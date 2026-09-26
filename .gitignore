@@ -1,0 +1,20 @@
+# Private local state, credentials, and content (never publish)
+/.local/
+/.pi-data/
+.env
+.env.*
+!.env.example
+
+# Local overrides, tools, and worktrees
+/Taskfile.yaml
+/Taskfile.yml
+/mise.local.toml
+/mise.*.local.toml
+/.tools/
+/.worktrees/
+
+# Build and OS artifacts
+/bin/
+/dist/
+*.log
+.DS_Store

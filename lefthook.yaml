@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/evilmartians/lefthook/master/schema.json
+pre-commit:
+  parallel: true
+  jobs:
+    - name: Go formatting
+      glob: "*.go"
+      run: test -z "$(mise exec go -- gofmt -l {staged_files})"
+    - name: Tests
+      glob: "*.go|go.mod|go.sum"
+      run: mise exec go -- go test ./...
+    - name: Formatting
+      run:
+        mise exec prettier -- prettier --check --ignore-unknown --
+        {staged_files}
+    - name: Staged whitespace
+      run: git diff --cached --check
+    - name: Secret leaks
+      run:
+        mise exec gitleaks -- gitleaks git --pre-commit --redact --staged
+        --no-banner

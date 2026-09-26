@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+tasks:
+  default:
+    silent: true
+    cmd: task -l
+
+  init:
+    desc: Install pinned tools, create private state, and install Git hooks
+    cmds:
+      - mise install --yes
+      - mise exec go -- go run ./cmd/computer init
+      - mise exec lefthook -- lefthook install
+
+  start:
+    desc: Start the host broker (loopback-only)
+    cmd: mise exec go -- go run ./cmd/computer serve
+
+  check:
+    desc: Format, vet, test, and build; verify public files
+    cmds:
+      - test -z "$(mise exec go -- gofmt -l cmd internal)"
+      - mise exec go -- go vet ./...
+      - mise exec go -- go test -race ./...
+      - mise exec go -- go build ./...
+      - mise exec prettier -- prettier --check --ignore-unknown .
+      - mise exec gitleaks -- gitleaks git --redact --no-banner
+
+  check:staged:
+    desc: Run pre-commit checks on staged changes
+    cmd: mise exec lefthook -- lefthook run pre-commit
