@@ -119,6 +119,9 @@ client, and an MCP adapter can be added when there is a concrete second client.
 
 ## Security boundaries and next steps
 
+The prioritized bring-up, guest computer-use plan, and acceptance checks are in
+[docs/next-steps.md](docs/next-steps.md).
+
 The VM isolates Pi from host files **except for what the broker exposes**. The
 host broker runs as your host user and must not gain broad macOS permissions
 merely because Pi is isolated. The shared directory is a deliberate capability;
