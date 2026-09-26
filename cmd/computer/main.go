@@ -134,13 +134,21 @@ func readToken(name string) (string, error) {
 	return token, nil
 }
 
+func loopbackAddress(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func serve(base string) error {
 	addr := os.Getenv("COMPUTER_LISTEN")
 	if addr == "" {
 		addr = defaultAddr
 	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+	if !loopbackAddress(addr) {
 		return errors.New("COMPUTER_LISTEN must be a loopback IP address and port")
 	}
 	token, err := readToken(filepath.Join(base, ".local", "token"))
@@ -151,6 +159,7 @@ func serve(base string) error {
 	if err != nil {
 		return err
 	}
+	defer handler.Close()
 	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

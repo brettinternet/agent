@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func request(handler http.Handler, method, endpoint, token, body string) *httptest.ResponseRecorder {
@@ -23,6 +25,9 @@ func request(handler http.Handler, method, endpoint, token, body string) *httpte
 
 func TestBroker(t *testing.T) {
 	share := t.TempDir()
+	if err := os.Chmod(share, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(share, "ok.txt"), []byte("allowed"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -36,10 +41,14 @@ func TestBroker(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(share, "large.txt"), bytes.Repeat([]byte("x"), MaxTextBytes+1), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(share, "binary.txt"), []byte{0xff}, 0600); err != nil {
+		t.Fatal(err)
+	}
 	handler, err := New(share, "test-token")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer handler.Close()
 	for _, tc := range []struct {
 		name, method, endpoint, token, body string
 		status                              int
@@ -53,6 +62,7 @@ func TestBroker(t *testing.T) {
 		{"absolute", "POST", "/v1/read-text", "test-token", `{"path":"/etc/passwd"}`, 400},
 		{"symlink escape", "POST", "/v1/read-text", "test-token", `{"path":"link.txt"}`, 403},
 		{"large", "POST", "/v1/read-text", "test-token", `{"path":"large.txt"}`, 413},
+		{"binary", "POST", "/v1/read-text", "test-token", `{"path":"binary.txt"}`, 415},
 		{"missing", "POST", "/v1/read-text", "test-token", `{"path":"missing.txt"}`, 404},
 		{"directory", "POST", "/v1/read-text", "test-token", `{"path":"subdir"}`, 404},
 		{"unknown field", "POST", "/v1/read-text", "test-token", `{"path":"ok.txt","other":1}`, 400},
@@ -81,11 +91,83 @@ func TestBroker(t *testing.T) {
 	}
 }
 
-func TestNewRequiresTokenAndShare(t *testing.T) {
-	if _, err := New(t.TempDir(), ""); err == nil {
+func TestPinnedShareSurvivesReplacement(t *testing.T) {
+	parent := t.TempDir()
+	share := filepath.Join(parent, "share")
+	if err := os.Mkdir(share, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "private.txt"), []byte("outside content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := New(share, "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	if err := os.Rename(share, filepath.Join(parent, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, share); err != nil {
+		t.Fatal(err)
+	}
+	res := request(handler, "POST", "/v1/read-text", "test-token", `{"path":"private.txt"}`)
+	if res.Code == http.StatusOK || strings.Contains(res.Body.String(), "outside content") {
+		t.Fatalf("share was retargeted: %d %q", res.Code, res.Body.String())
+	}
+}
+
+func TestFIFOReadDoesNotBlock(t *testing.T) {
+	share := t.TempDir()
+	if err := os.Chmod(share, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(share, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := New(share, "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- request(handler, "POST", "/v1/read-text", "test-token", `{"path":"pipe"}`).Code
+	}()
+	select {
+	case status := <-done:
+		if status != http.StatusNotFound {
+			t.Fatalf("FIFO returned %d", status)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FIFO read blocked")
+	}
+}
+
+func TestNewRequiresTokenAndPrivateShare(t *testing.T) {
+	share := t.TempDir()
+	if err := os.Chmod(share, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(share, ""); err == nil {
 		t.Fatal("empty token accepted")
 	}
 	if _, err := New(filepath.Join(t.TempDir(), "missing"), "token"); err == nil {
 		t.Fatal("missing share accepted")
+	}
+	parent := t.TempDir()
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(share, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(link, "token"); err == nil {
+		t.Fatal("symlink share accepted")
+	}
+	if err := os.Chmod(share, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(share, "token"); err == nil {
+		t.Fatal("world-readable share accepted")
 	}
 }

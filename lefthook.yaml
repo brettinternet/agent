@@ -6,7 +6,6 @@ pre-commit:
       glob: "*.go"
       run: test -z "$(mise exec go -- gofmt -l {staged_files})"
     - name: Tests
-      glob: "*.go|go.mod|go.sum"
       run: mise exec go -- go test ./...
     - name: Formatting
       run:
@@ -14,6 +13,10 @@ pre-commit:
         {staged_files}
     - name: Staged whitespace
       run: git diff --cached --check
+    - name: Public candidates
+      run: bash scripts/check-public-files
+    - name: Shell scripts
+      run: mise exec shellcheck -- shellcheck scripts/check-public-files
     - name: Secret leaks
       run:
         mise exec gitleaks -- gitleaks git --pre-commit --redact --staged

@@ -8,22 +8,22 @@ it never sends messages or changes host data.
 
 ## Host setup
 
-Requires macOS, [mise](https://mise.jdx.dev/), Git, and Go installed by mise.
-From a checkout:
+Requires an Apple Silicon Mac running macOS 15+ for the optional Tart VM,
+[mise](https://mise.jdx.dev/), and Git. Go, Task, Tart, Pi, and the check tools
+are pinned in `mise.toml`. From a checkout on the host:
 
 ```sh
 task init   # installs pinned tools, creates ignored .local/ state and token, installs hooks
 task start  # starts the host broker on 127.0.0.1:8765
 ```
 
-If `task` is not yet installed, use `mise exec task@3.52.0 -- task init` (mise
-will install the pinned task version) or install the pinned tool with
-`mise install --yes` first. `task init` is repeatable and never replaces the
-existing token or shared files. It creates `.local/share/welcome.txt` as a
-non-personal example; only files under `.local/share/` are readable through the
-broker. `task check` runs the full project checks; the installed Lefthook
-pre-commit hook runs targeted checks. There is no remote origin or automatic
-upload.
+If `task` is not yet installed, run `mise install --yes` once from the repo
+before `task init` (mise installs all pinned tools). `task init` is repeatable
+and never replaces the existing token or shared files. It creates
+`.local/share/welcome.txt` as a non-personal example; only files under
+`.local/share/` are readable through the broker. `task check` runs the full
+project checks; the installed Lefthook pre-commit hook runs targeted checks.
+There is no remote origin or automatic upload.
 
 The broker listens **only on loopback** and requires a random bearer token from
 `.local/token` on every endpoint. It rejects path traversal and symlinks leaving
@@ -31,6 +31,19 @@ the shared directory, limits responses to 64 KiB, and never writes host content.
 The token and shared content are ignored by Git. Keep the token private; anyone
 holding it and able to reach the broker can invoke the exposed tools. Changing a
 Git ignore rule is not an access control mechanism.
+
+## Optional Tart VM
+
+`task vm:create` downloads the latest macOS restore image and creates a fresh
+persistent VM named `computer` (allow substantial disk space); `task vm:start`
+boots it. Inside the VM, finish macOS setup and sign into a **separate** Apple
+Account for the assistant. Creating an Apple Account requires an Apple device or
+iCloud.com; it is not automated here. Verify a two-way iMessage conversation
+before installing Push and Pi in the guest. `SOUL.md` supplies Computer's
+public-safe identity; put private assistant context in ignored `.local/` or
+Push's private runtime directory, not Git. Neither `task init` nor `task start`
+creates a VM, changes your host's Apple Account, or enables Remote Login. Tart
+may require an unlocked host login keychain to start a VM.
 
 ## VM connection
 
@@ -42,21 +55,26 @@ network. Use an SSH local-forward from the VM to the host instead:
 VM's 127.0.0.1:8765 → SSH → host's 127.0.0.1:8765 → computer broker
 ```
 
-1. On the host, enable **Remote Login** for an appropriate host account, create
-   a dedicated SSH key for the VM, and authorize **only local forwarding to
+1. On the host, enable **Remote Login** for a dedicated SSH account, create a
+   dedicated SSH key for the VM, and authorize **only local forwarding to
    `127.0.0.1:8765`**. A key granted an unrestricted host shell defeats the VM
    isolation. Do not copy the host's login credentials or private SSH keys into
-   the VM. Set up a restricted key in the host account's
-   `~/.ssh/authorized_keys` with an entry shaped like:
+   the VM. Set up a restricted key in that account's `~/.ssh/authorized_keys`
+   with an entry shaped like:
 
    ```text
    restrict,port-forwarding,permitopen="127.0.0.1:8765",command="/usr/bin/false" ssh-ed25519 <guest-public-key> computer-vm
    ```
 
-   This is a sketch, not an automated SSH configuration: review your macOS SSH
-   server's effective settings and verify the key cannot get a shell or forward
-   to other destinations. Password login and other keys are separate host access
-   paths.
+   `permitopen` restricts `-L` destinations but **does not block `-R` remote
+   forwards**. In the host's `sshd_config`, restrict this **dedicated account**
+   with `Match User <dedicated-user>` followed by `AllowTcpForwarding local` and
+   `AllowStreamLocalForwarding no`. Review the effective sshd configuration and
+   verify the key can use only the intended `-L` tunnel: shell access and `-R`
+   forwarding must fail. This is a manual administrative step, not an automatic
+   change to your personal account's SSH configuration. Password login and other
+   keys are separate access paths; disable them for the dedicated account if it
+   is used solely for this tunnel.
 
 2. On the VM, verify the host's SSH fingerprint out of band and create a tunnel
    with the restricted key:
@@ -74,18 +92,30 @@ VM's 127.0.0.1:8765 → SSH → host's 127.0.0.1:8765 → computer broker
    `computer_read_text` tools. It reads the token in the VM and talks to
    `http://127.0.0.1:8765` over the tunnel.
 
-For a quick manual test in the VM, with the tunnel up:
+For a manual test in the VM, with the tunnel up and a checkout of this repo (the
+checkout contains **tracked files only**):
 
 ```sh
-curl -fsS -H "Authorization: Bearer $(cat ~/.config/computer/token)" \
-  http://127.0.0.1:8765/v1/time
+COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec go -- go run ./cmd/computer call time
+COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec go -- go run ./cmd/computer call read-text welcome.txt
+COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec npm:@earendil-works/pi-coding-agent -- pi --extension ./pi/host-tools.ts
 ```
 
-Never paste this command's token or private response into a public issue or log.
-Run Pi with `pi --extension ./pi/host-tools.ts` from this checkout in the VM, or
-install that reviewed extension in your Pi configuration. The broker's endpoint
-is not a general MCP server: the narrow Pi extension is the initial client, and
-an MCP adapter can be added when there is a concrete second client.
+Run `mise install --yes` in the guest, then authenticate the pinned Pi as the
+guest user. To make the tools available to **Push-launched Pi** as well as
+interactive Pi, run
+`mise exec npm:@earendil-works/pi-coding-agent -- pi install ./pi/host-tools.ts`
+from the guest checkout. After that, start Pi normally without repeating
+`--extension`. Configure Push with `agent = "pi"` and `assistant_root` pointing
+at that checkout; ensure the Push service `PATH` contains the pinned `pi`, and
+set `COMPUTER_TOKEN_FILE` to the **absolute** VM token path in its service
+environment. Keep iMessage handles and runtime configuration private outside
+Git. See
+[Push's iMessage setup](https://owainlewis.github.io/push/channels/imessage/)
+and [security guide](https://owainlewis.github.io/push/security/). Never paste
+the token or private tool output into a public issue or log. The broker's
+endpoint is not a general MCP server: the narrow Pi extension is the initial
+client, and an MCP adapter can be added when there is a concrete second client.
 
 ## Security boundaries and next steps
 

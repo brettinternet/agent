@@ -17,6 +17,15 @@ tasks:
     desc: Start the host broker (loopback-only)
     cmd: mise exec go -- go run ./cmd/computer serve
 
+  vm:create:
+    desc:
+      Create a fresh macOS VM (downloads a large IPSW; Apple Silicon/macOS 15+)
+    cmd: mise exec tart -- tart create --from-ipsw=latest computer
+
+  vm:start:
+    desc: Start the macOS VM (complete Apple Account setup inside the guest)
+    cmd: mise exec tart -- tart run computer
+
   check:
     desc: Format, vet, test, and build; verify public files
     cmds:
@@ -24,7 +33,9 @@ tasks:
       - mise exec go -- go vet ./...
       - mise exec go -- go test -race ./...
       - mise exec go -- go build ./...
+      - mise exec shellcheck -- shellcheck scripts/check-public-files
       - mise exec prettier -- prettier --check --ignore-unknown .
+      - bash scripts/check-public-files
       - mise exec gitleaks -- gitleaks git --redact --no-banner
 
   check:staged:

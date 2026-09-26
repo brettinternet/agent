@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +39,36 @@ func TestInitIsPrivateAndIdempotent(t *testing.T) {
 	contents, err := os.ReadFile(welcome)
 	if err != nil || string(contents) != "keep user content" {
 		t.Fatalf("welcome overwritten: %v", err)
+	}
+}
+
+func TestReadResponseWithEscapedText(t *testing.T) {
+	encoded, err := json.Marshal(struct{ Text string }{strings.Repeat("\n", 40<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) <= 70<<10 {
+		t.Fatal("test fixture did not exceed the old response limit")
+	}
+	read, err := readResponse(bytes.NewReader(encoded))
+	if err != nil || !bytes.Equal(read, encoded) {
+		t.Fatalf("valid response rejected: %v", err)
+	}
+	if _, err := readResponse(bytes.NewReader(bytes.Repeat([]byte("x"), maxResponseBytes+1))); err == nil {
+		t.Fatal("oversized response accepted")
+	}
+}
+
+func TestLoopbackOnly(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8765", "[::1]:8765"} {
+		if !loopbackAddress(addr) {
+			t.Fatalf("rejected loopback %q", addr)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:8765", "192.168.1.10:8765", "localhost:8765", ":8765", "example.com:8765", "invalid"} {
+		if loopbackAddress(addr) {
+			t.Fatalf("accepted non-loopback %q", addr)
+		}
 	}
 }
 

@@ -10,23 +10,43 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const MaxTextBytes = 64 << 10
 
+// Broker holds the validated share root for the lifetime of the server.
+type Broker struct {
+	root    *os.Root
+	handler http.Handler
+}
+
+func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) { b.handler.ServeHTTP(w, r) }
+func (b *Broker) Close() error                                     { return b.root.Close() }
+
 // New requires an existing private share directory and a nonempty token.
-func New(share, token string) (http.Handler, error) {
+func New(share, token string) (*Broker, error) {
 	if token == "" {
 		return nil, errors.New("missing token")
 	}
-	root, err := filepath.EvalSymlinks(share)
+	root, err := filepath.Abs(share)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(root)
-	if err != nil || !info.IsDir() {
-		return nil, errors.New("share must be a directory")
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("share must be an owner-only real directory")
+	}
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := pinned.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		_ = pinned.Close()
+		return nil, errors.New("share changed during startup")
 	}
 
 	mux := http.NewServeMux()
@@ -50,7 +70,7 @@ func New(share, token string) (http.Handler, error) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		text, status := readText(root, input.Path)
+		text, status := readText(pinned, input.Path)
 		if status != http.StatusOK {
 			http.Error(w, "file not available", status)
 			return
@@ -60,7 +80,7 @@ func New(share, token string) (http.Handler, error) {
 		}{text})
 	})
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return &Broker{root: pinned, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -68,24 +88,19 @@ func New(share, token string) (http.Handler, error) {
 			return
 		}
 		mux.ServeHTTP(w, r)
-	}), nil
+	})}, nil
 }
 
-func readText(root, name string) (string, int) {
+func readText(share *os.Root, name string) (string, int) {
 	if name == "." || !filepath.IsLocal(name) || strings.ContainsRune(name, 0) || len(name) > 256 {
 		return "", http.StatusBadRequest
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(root, name))
-	if err != nil {
+	file, err := share.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
 		return "", http.StatusNotFound
 	}
-	rel, err := filepath.Rel(root, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil {
 		return "", http.StatusForbidden
-	}
-	file, err := os.Open(resolved)
-	if err != nil {
-		return "", http.StatusNotFound
 	}
 	defer file.Close()
 	info, err := file.Stat()
@@ -101,6 +116,9 @@ func readText(root, name string) (string, int) {
 	}
 	if len(data) > MaxTextBytes {
 		return "", http.StatusRequestEntityTooLarge
+	}
+	if !utf8.Valid(data) {
+		return "", http.StatusUnsupportedMediaType
 	}
 	return string(data), http.StatusOK
 }

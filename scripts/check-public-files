@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Scan only paths that could enter Git, not ignored private state.
+if [[ -n "$(git ls-files --cached --ignored --exclude-standard)" ]]; then
+  printf 'Ignored files are staged; unstage private state before publishing.\n' >&2
+  exit 1
+fi
+
+while IFS= read -r -d '' candidate_file; do
+  if [[ -L "$candidate_file" || ! -f "$candidate_file" ]]; then
+    continue
+  fi
+  if (( $(wc -c < "$candidate_file") > 1048576 )); then
+    printf 'Public candidate exceeds 1 MiB: %s\n' "$candidate_file" >&2
+    exit 1
+  fi
+  mise exec gitleaks -- gitleaks dir --redact --no-banner --log-level warn "$candidate_file"
+done < <(git ls-files --cached --others --exclude-standard -z)
