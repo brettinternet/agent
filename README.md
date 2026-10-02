@@ -35,15 +35,23 @@ Git ignore rule is not an access control mechanism.
 ## Optional Tart VM
 
 `task vm:create` downloads the latest macOS restore image and creates a fresh
-persistent VM named `computer` (allow substantial disk space); `task vm:start`
-boots it. Inside the VM, finish macOS setup and sign into a **separate** Apple
-Account for the assistant. Creating an Apple Account requires an Apple device or
-iCloud.com; it is not automated here. Verify a two-way iMessage conversation
-before installing Push and Pi in the guest. `SOUL.md` supplies Computer's
-public-safe identity; put private assistant context in ignored `.local/` or
-Push's private runtime directory, not Git. Neither `task init` nor `task start`
-creates a VM, changes your host's Apple Account, or enables Remote Login. Tart
-may require an unlocked host login keychain to start a VM.
+persistent VM named `computer` with a 200 GB disk (allow substantial host disk
+space); `task vm:start` boots it with clipboard sharing enabled and audio/USB
+accessory passthrough disabled. Inside the VM, finish macOS setup and sign into
+a **separate** Apple Account for the assistant. Creating an Apple Account
+requires an Apple device or iCloud.com; it is not automated here. Verify a
+two-way iMessage conversation before installing Push and Pi in the guest.
+`SOUL.md` supplies Computer's public-safe identity; put private assistant
+context in ignored `.local/` or Push's private runtime directory, not Git.
+Neither `task init` nor `task start` creates a VM, changes your host's Apple
+Account, or enables Remote Login. Tart may require an unlocked host login
+keychain to start a VM.
+
+For repeatable guest dotfiles/tool installation, a private repository clone
+list, and an automatically restarted, unprivileged Tart guest helper, follow
+[guest setup](docs/guest-setup.md). The helper starts at desktop login;
+FileVault unlock remains manual. Clipboard sharing requires the helper in the
+guest.
 
 ## VM connection
 

@@ -20,11 +20,12 @@ tasks:
   vm:create:
     desc:
       Create a fresh macOS VM (downloads a large IPSW; Apple Silicon/macOS 15+)
-    cmd: mise exec tart -- tart create --from-ipsw=latest computer
+    cmd:
+      mise exec tart -- tart create --from-ipsw=latest --disk-size=200 computer
 
   vm:start:
     desc: Start the macOS VM (complete Apple Account setup inside the guest)
-    cmd: mise exec tart -- tart run computer
+    cmd: mise exec tart -- tart run --no-audio --no-usb-accessories computer
 
   check:
     desc: Format, vet, test, and build; verify public files
@@ -33,6 +34,7 @@ tasks:
       - mise exec go -- go vet ./...
       - mise exec go -- go test -race ./...
       - mise exec go -- go build ./...
+      - python3 -m unittest discover -s scripts -p 'test_*.py'
       - mise exec shellcheck -- shellcheck scripts/check-public-files
       - mise exec prettier -- prettier --check --ignore-unknown .
       - bash scripts/check-public-files
