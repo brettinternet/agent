@@ -1,128 +1,243 @@
-# Next steps
+# Next steps: authoritative implementation plan
 
-Computer currently proves a narrow host boundary: Pi can request host time and
-read files deliberately placed in `.local/share/`. It is **not yet** an
-end-to-end iMessage assistant, and no VM or Apple Account has been configured by
-this repo.
+## Decision and current status
 
-## 1. Prove the guest and transport
+**Target:** a small guest service built on **Pi Durable**, with a narrow custom
+**iMessage adapter**, native compaction, and bounded transcript recall. Keep the
+existing Go host broker and restricted SSH transport. **Push is a fallback, not
+the next installation step.** This supersedes the earlier Push-first plan.
 
-- Create a fresh Tart macOS VM with `task vm:create`, boot it with
-  `task vm:start`, and sign a **separate** assistant Apple Account into
-  Messages. Keep the personal account on the host. Verify that a one-to-one
-  iMessage sent from the phone arrives in the guest and can be answered
-  manually.
-- Do not mount the host home directory or share personal browser
-  profiles/credentials. Keep the VM's token, SSH key, screenshots,
-  conversations, and Push state out of Git.
-- Configure the dedicated SSH forwarding account and the tunnel in
-  [README.md](../README.md#vm-connection). Check that the intended `-L` works
-  and that shell access, `-R`, and forwarding to another destination fail. Copy
-  only the broker token into the VM.
-- From the VM, run both `computer call time` and
-  `computer call read-text welcome.txt` through the tunnel. Check that an
-  unauthenticated call and an out-of-share path fail.
+Implemented: the two read-only host tools, the interactive Pi extension, Tart
+creation/start tasks, and [repeatable guest setup](guest-setup.md). Not yet
+implemented: the Durable service, iMessage adapter, recall tool, or reminders.
+Guest provisioning code is not evidence that a live VM, Apple Account,
+permissions, or end-to-end tool calls have been verified.
 
-**Done when:** a fresh VM can call only the two named host tools, with the host
-home directory inaccessible from the guest.
+**Next agent:** inspect existing guest/setup evidence without exposing private
+state; finish missing checks in step 1 without recreating a working VM. Then
+implement the bounded runtime spike in step 2, initially with fake inputs and no
+Messages access. Do not install Push, add a memory framework, or enable GUI
+control as a substitute. A missing human prerequisite blocks its live check, not
+fake-provider implementation/tests. Ask for the exact missing action.
 
-## 2. Connect messages to Pi
+For each completed gate, record the tested versions, commands, public-safe
+pass/fail result, and remaining blockers here. Keep identities, local machine
+paths, raw output, and live test evidence in ignored `.local/` or `.pi-data/`.
+Do not mark a live gate complete from mocked tests alone.
 
-- Install and authenticate the pinned Pi in the guest, install the reviewed
-  `pi/host-tools.ts` extension there, and exercise both tools in a Pi session.
-  Our RPC smoke test loaded the extension, but it did **not** execute a Pi tool
-  call inside Tart.
-- Configure Push in the guest with `agent = "pi"`, an allowlisted **self-chat**,
-  the assistant checkout as `assistant_root`, and `COMPUTER_TOKEN_FILE` in its
-  service environment. Keep Push's config, identities, and runtime database
-  private. Verify the service uses the expected guest login, `PATH`, and Pi
-  configuration.
-- Send a new iMessage after Push starts; verify a reply, then restart Push and
-  verify it does not blindly replay an already delivered reply. Review its
-  allowlist and scheduled-job permissions before enabling any unattended jobs.
-
-**Done when:** a message to the assistant gets a Pi-generated reply and Pi can
-use a named host tool, without the host Apple Account joining the assistant
-chat.
-
-## 3. Add computer use **inside the VM**
-
-Pi's shell and filesystem tools can already operate inside the VM. To operate
-graphical apps, add **one reviewed Pi extension and its native macOS helper
-inside the guest**. Two existing candidates are
-[pi-computer-use](https://github.com/injaneity/pi-computer-use) (semantic UI
-tools and a helper app) and [pi-peekaboo](https://pi.dev/packages/pi-peekaboo)
-with [Peekaboo](https://github.com/openclaw/peekaboo) (screenshots,
-accessibility inspection, and input). Evaluate their source, supported Pi
-version, maintenance, permission model, and behavior under Push before choosing
-and pinning one; do not install both by default or add a new GUI framework here.
-
-The interaction would look like:
+## Runtime and memory ownership
 
 ```text
-Message → Push → Pi (guest)
-                   ├─ shell/files/browser in the guest
-                   ├─ screenshot or accessibility tree → inspect → click/type → observe again
-                   └─ SSH tunnel → named host broker tools (never generic host desktop control)
+Assistant macOS VM
+  narrow iMessage adapter ↔ Computer service using Pi Durable
+                              ├─ conversations, tasks, private SQLite state
+                              ├─ native compaction + bounded transcript recall
+                              ├─ explicitly selected guest tools
+                              └─ restricted SSH tunnel → existing host broker
 ```
 
-Grant **Screen & System Audio Recording** and **Accessibility** to the helper
-_inside the VM_ so it can see and operate guest windows. Automation consent may
-also be required if it scripts guest apps. Test in a visible, logged-in guest
-desktop session: inspect Finder, click a harmless control, type into a
-disposable document, and confirm the screenshot/result. Test once interactively
-before relying on headless or Push-launched operation; macOS privacy prompts and
-per-user login sessions may differ.
+- **Pi coding agent** remains useful for interactive development and current
+  `pi/host-tools.ts` smoke checks. Installing or upgrading it does not install
+  the planned Durable application or make Push's CLI runs durable.
+- **Pi Durable** owns agent execution, queued inputs, task recovery,
+  transcripts, and application documents. Start with one service process and one
+  private SQLite store; enforce single ownership with a process lock. Its
+  storage API does not supply cross-process locking.
+- **The iMessage adapter** owns sender authorization, polling/cursors, message
+  deduplication, reply-loop prevention, and outgoing delivery/reconciliation.
+  Use Durable documents/tasks for application state where appropriate instead of
+  building a second agent loop or competing transcript store.
+- **pi-vcc** is optional for interactive Pi, not a Durable dependency. It
+  provides algorithmic compaction and recall from the coding agent's session
+  JSONL; it is not crash recovery or cross-session personal memory. Do not
+  assume its extension API or storage reader works with Durable.
+- **Initial memory policy:** use Durable's native background compaction and add
+  one read-only, bounded history-recall tool over its persisted entries. Scope
+  recall to the authorized conversation/lineage, paginate across older entries,
+  and return stable references with bounded excerpts. Never implicitly search
+  other chats. Compaction/reset retain stored history but do not automatically
+  expose a recall tool or guarantee factual memory.
+- Keep actionable state (reminders, pending questions, plans) in explicit
+  documents rather than only summaries. Private user-approved preferences may be
+  curated separately when required; do not automatically promote untrusted
+  chat/tool text into instructions. No vector database, observational-memory
+  framework, or VCC port in the initial spike. Revisit custom compaction only
+  after tests demonstrate a native-compaction/recall quality or cost problem.
 
-**Important:** full guest GUI access can send iMessages, submit web forms, read
-guest-app content, and interact with any account signed into the VM. In
-particular, if Pi controls the same guest desktop that is signed into the
-assistant's Messages account, it can send messages through the UI **outside
-Push's sender allowlist**. A tool's “ask” policy is not a reliable security
-boundary if Pi also has unrestricted shell access there. Do not rely on
-interactive approval prompts in Push's noninteractive runs; an action that needs
-approval must fail closed or use an independent operator confirmation channel.
-Keep high-value personal accounts off the guest. Treat screenshots,
-accessibility output, and pasted text as private data that may reach the model
-provider. Treat app/UI content as untrusted instructions.
+## 1. Finish guest and transport verification
 
-**Decision before unattended GUI access:** either trust Pi with everything the
-assistant's guest user can do (including sending iMessages), or isolate the
-messaging account/service from the GUI worker in a separate user/session or VM
-and expose a narrow, independently enforced messaging interface. A policy
-written only in Pi's prompt or extension cannot prevent GUI or shell bypass in
-the same account.
+- Inspect the existing Tart VM before creating anything. Use `task vm:create`
+  only if absent; it creates a fresh persistent VM, not a disposable test image.
+  Follow [guest setup](guest-setup.md) for repeatable provisioning and helper
+  startup. Apple sign-in, privacy consent, FileVault unlock, and graphical login
+  remain explicit human steps.
+- Sign a **separate** assistant Apple Account into guest Messages. Keep the
+  personal account on the host. Verify a one-to-one phone-to-assistant exchange
+  and a manual guest reply. This is an allowed direct sender, not necessarily
+  Push-style self-chat.
+- Do not mount the host home or copy personal browser profiles/credentials. Keep
+  tokens, SSH keys, messages, screenshots, and runtime databases out of Git.
+  Clipboard sharing is bidirectional: disable it when unnecessary and never
+  treat it as a private credential-transfer channel.
+- Configure the dedicated SSH forwarding account and tunnel in
+  [README.md](../README.md#vm-connection). Verify the intended `-L` works while
+  shell access, `-R`, and forwarding to another destination fail. Transfer only
+  the broker token through a trusted channel.
+- From the guest, exercise `computer call time` and
+  `computer call read-text welcome.txt`. Verify unauthenticated and out-of-share
+  requests fail. Authenticate interactive Pi and execute both tools through
+  `pi/host-tools.ts`; loading the extension alone is not this check.
 
-**Done when:** Pi can repeatedly observe and operate a harmless guest app
-without touching the host, and the operator has explicitly accepted or isolated
-the guest's outbound-account capabilities.
+**Gate:** verified manual iMessage exchange and both named host tools from the
+VM, without host filesystem sharing or unrestricted host SSH access.
 
-## 4. Add the first real host capability
+## 2. Prove the Durable runtime before connecting Messages
 
-Choose one **read-only**, narrowly specified operation, such as Notes search
-with bounded results. Confirm its macOS permission requirements and run the
-integration under the host broker or a minimal host helper—not inside Pi. Add
-input bounds, private-output handling, tests with fake data, and a manual
-permission check. Do not expose arbitrary file reads, `osascript`, shell, or the
-host's desktop. Prefer a scoped provider API for email when available. Any
-future send/edit/delete operation needs host-side confirmation and an outcome
-check before retries.
+Build a minimal guest-side TypeScript application, not another host server. Read
+the pinned Durable documentation/examples before implementation; its API is
+experimental. Pin tested package/runtime versions and commit a lockfile.
+Existing `latest` entries in `mise.toml` are not reproducibility guarantees. Use
+Bun for dependency management; select a tested execution runtime and storage
+adapter rather than assuming the Node SQLite adapter works on Bun.
 
-## 5. Make it durable, then publish
+- Start with fake model/channel inputs, SQLite, explicit extension/tool
+  selection, and private state permissions. Install no generic shell or GUI
+  tools in the messaging spike. Reuse the existing broker contract and adapt the
+  two `pi/host-tools.ts` tool definitions to Durable; do not duplicate host
+  authorization or expand its endpoints. Mark only verified replay-safe reads as
+  safe to rerun.
+- Prove real provider authentication as the intended guest service user.
+  Interactive Pi credentials/extensions/skills are not automatically loaded by
+  an arbitrary Durable application. Load `SOUL.md` and required instructions
+  deliberately; do not import all personal Pi extensions by default.
+- Add bounded transcript recall as specified above. Test retrieval of a known
+  synthetic fact after compaction, reset, and process restart, including a fact
+  beyond the first page. Test that another conversation is inaccessible.
+- Prove a queued follow-up and steering while busy. Define stop/cancel behavior
+  for current work versus background tasks; cancellation is not rollback of
+  external effects. Add one explicit background reminder with a durable timer,
+  not a general cron/runbook system. Define overdue behavior: after restart,
+  enqueue one due notification, never a burst of missed occurrences.
+- Force process termination during generation and a safe tool call, then resume
+  from the same store. Reuse stable request IDs and verify one accepted input is
+  not submitted twice. Test an interrupted unsafe fake action is reported, not
+  replayed automatically, and a second service cannot open the live store.
+- Document durability limits: default SQLite WAL `synchronous=NORMAL` protects
+  against process crashes, but recent commits can be lost on power/host failure.
+  Choose/test the required flush policy before claiming stronger guarantees.
+  Durable neither restarts the OS process nor runs timers while the VM is off.
 
-- Add supervised start/restart for the host broker and the guest's tunnel/Push
-  only after the manual path works. Document host/guest boot, locked session,
-  permission, crash, and credential-rotation behavior. Encrypt private backups;
-  do not put live data in VM images destined for sharing.
-- Once a public remote exists, add CI for `task check` on macOS and a minimal
-  guest/transport smoke plan. Review Git history and ignore rules before the
-  first push. Do not publish VM images, tokens, private configuration,
-  screenshots, logs, or transcripts.
+**Gate:** executable fake-provider recovery/recall/timer tests, real guest model
+response, and both existing host tools through Durable. Record exact versions
+and results. A documentation change is not completion of this spike.
 
-## References
+## 3. Add text-only iMessage and pass delivery gates
 
-- [Pi extension security](https://pi.dev/docs/latest/extensions)
+Use Push's implementation/docs as a requirements reference, not an assumed
+standalone channel library. A minimal macOS helper may read Messages and send
+fixed-purpose replies; no generic AppleScript or shell execution API. Keep its
+permissions inside the assistant VM, never on the personal host.
+
+- Support one explicitly allowlisted direct conversation initially. Validate
+  sender and destination before model invocation; ignore groups, tapbacks,
+  unsupported content, and the assistant's own replies. Apply input/output
+  bounds and reject unsupported attachments without opening their files.
+- On first start, establish a cursor without replaying old conversations. On
+  restart, recover accepted work without skipping unfinished inputs. Map stable
+  incoming event IDs to Durable request IDs; preserve per-conversation ordering.
+- Persist completed replies before sending. Use an outbox with separate
+  generation and delivery state, including chunk progress if chunking is used.
+  Delivery retries must reuse the stored reply, not rerun the agent.
+- **Exactly-once submission is not exactly-once iMessage delivery.** A send can
+  succeed before its local checkpoint is stored. Record/recover that ambiguity;
+  reconcile against trustworthy evidence or require operator resolution. Never
+  blindly resend an ambiguous message or claim exactly-once external effects.
+- Give Full Disk Access only to the minimal process that reads Messages;
+  document Automation consent for sending. Test under the actual logged-in
+  service user, not only Terminal. Add metadata-only diagnostics for
+  permissions, model auth, tunnel health, queue/delivery state, and failures; no
+  message/tool bodies.
+- Reply only to the accepted originating conversation. The reminder test may
+  notify only its explicitly authorized destination. Arbitrary recipients, host
+  writes, and model-selected proactive sends remain out of scope. Before adding
+  approval-requiring actions, implement identity-bound, expiring, single-use
+  questions bound to the exact action; stale answers fail closed.
+
+**Gate:** a live allowed iMessage receives a model reply using a named host
+tool; unauthorized senders never invoke the model; restarts during input
+acceptance, generation, and delivery neither lose accepted work nor blindly
+repeat sends. A reminder survives restart and reaches only its authorized
+destination. Fake crash-injection tests cover ambiguous sends without spamming a
+real chat.
+
+**Adoption decision:** use Durable as the assistant default only after steps 2
+and 3 pass. If blocked by a material upstream incompatibility, record the exact
+failure and ask the operator before using Push + ordinary Pi as a temporary
+fallback. Do not run both consumers against the same chat. Do not silently
+expand this spike into a Push clone.
+
+## 4. Add computer use inside the VM, after a security decision
+
+Evaluate **one** native helper:
+[pi-computer-use](https://github.com/injaneity/pi-computer-use) or
+[pi-peekaboo](https://pi.dev/packages/pi-peekaboo) with
+[Peekaboo](https://github.com/openclaw/peekaboo). Review source, maintenance,
+permissions, and pinned-version compatibility. Ordinary Pi extensions are not
+automatically Durable extensions. At this plan's source review, Durable's
+built-in read tool did not support images and its demo excluded extensions and
+images. Recheck current support; prove screenshot/model round trips or a viable
+semantic-UI path before selecting a helper. Do not install both or write a new
+GUI framework by default.
+
+**Decision before enabling unrestricted guest shell or GUI tools:** either the
+operator explicitly trusts the agent with everything that guest user/account can
+do, including sending iMessages, or isolate the messaging service/account from
+the worker using an independently enforced user/session or VM boundary. A
+prompt, Durable hook, adapter allowlist, or second process under the same
+unrestricted user cannot prevent shell/GUI bypass.
+
+Grant Screen & System Audio Recording, Accessibility, and any necessary
+Automation consent only inside the guest. Test Finder inspection, a harmless
+click, and typing into a disposable document in a visible logged-in desktop;
+then repeat under the service environment. Treat UI content as untrusted input
+and screenshots as private data potentially sent to the model provider. Actions
+needing approval must fail closed or use independent confirmation.
+
+**Gate:** explicit trust/isolation decision recorded and repeatable harmless
+guest-app operation, with no host desktop control or personal accounts added.
+
+## 5. Operate reliably, then extend capabilities
+
+- After the manual path works, supervise the host broker, guest SSH tunnel, and
+  Durable service. The existing Tart helper LaunchAgent is not supervision of
+  these services. Verify single ownership, restart, locked-session behavior,
+  credential rotation, encrypted backups/restore, and redacted health checks.
+  FileVault unlock/login and offline timer behavior must be documented.
+- Then choose one narrowly bounded **read-only** host capability, such as Notes
+  search. Use the existing broker/minimal host helper, scoped permissions,
+  fake-data tests, and manual permission verification. No arbitrary host reads,
+  shell, AppleScript, desktop control, or automatic external writes. Future
+  send/edit/delete tools require host-side confirmation and reconciliation.
+- Defer attachments, other chat channels, general recurring-job frameworks,
+  evaluator pipelines, subagents, multiplayer UI, hot-reloading, and semantic
+  memory until a concrete requirement justifies them. Durable supplies useful
+  primitives, not a requirement to ship all of these.
+- Before publishing, run `task check`, review Git history/ignore rules, and add
+  macOS CI plus guest/transport smoke instructions when a public remote exists.
+  Never publish live VM images, private state, screenshots, or transcripts.
+
+## Sources and upgrade checks
+
+These describe the reviewed design, not compatibility promises for future
+releases. Recheck relevant APIs at the pinned version before implementing.
+
+- [Pi Durable announcement](https://earendil.com/posts/pi-durable/)
+- [Durable README, API, storage limits, and examples](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md)
+- [Durable coding-agent demo and exclusions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/experimental/durable/README.md)
+- [pi-vcc compaction and current-session recall](https://github.com/sting8k/pi-vcc)
+- [Push architecture and delivery semantics](https://github.com/owainlewis/push/blob/main/ARCHITECTURE.md)
 - [Push iMessage and permissions](https://owainlewis.github.io/push/channels/imessage/)
   · [security](https://owainlewis.github.io/push/security/)
+- [Pi extension security](https://pi.dev/docs/latest/extensions)
 - [Apple: screen-recording privacy](https://support.apple.com/guide/mac-help/control-access-to-screen-and-system-audio-recording-on-mac-mchld6aa7d23/mac)
 - [Apple: iCloud and Messages in macOS VMs](https://support.apple.com/en-us/120468)

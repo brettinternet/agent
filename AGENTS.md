@@ -1,5 +1,24 @@
 # Computer: agent instructions
 
+## Implementation direction
+
+Read `docs/next-steps.md` before planning or implementing assistant/VM work. It
+is the authoritative ordered plan and supersedes earlier Push-first guidance.
+Next: verify existing guest/transport setup, then a bounded Pi Durable runtime
+spike, then a text-only iMessage adapter. Do not recreate an existing VM, assume
+live gates passed, or install Push as the default. Push requires an explicit
+fallback decision after a documented Durable blocker.
+
+Keep the host broker boundary unchanged. pi-vcc is optional for interactive Pi,
+not a dependency of the planned Durable service; use native compaction plus
+bounded transcript recall initially. Do not assume coding-agent extensions or
+credentials automatically work with Durable. Record public-safe acceptance
+results and remaining blockers in the plan; keep live evidence private. Do not
+enable unrestricted guest shell/GUI access until the plan's trust/isolation
+decision is explicit.
+
+## Security and checks
+
 This repository is intended to be public. Treat every tracked file and commit as
 public. Never commit credentials, Apple Account identifiers, messages, notes,
 email, hostnames, local paths containing personal information, raw responses,

@@ -121,6 +121,12 @@ when clipboard sharing is not wanted.
 
 ## Still separate
 
+This script provisions the guest and interactive tools, not the planned Pi
+Durable assistant. Selecting `pi` or installing personal Pi extensions
+(including pi-vcc) does not configure Durable, its compaction, or iMessage.
+Continue with [the authoritative implementation plan](next-steps.md); do not
+install Push by default.
+
 Apple Account enrollment, Pi/model authentication, macOS privacy permissions,
 and the restricted **guest-to-host** SSH tunnel remain explicit setup steps.
 Neither this command nor the guest helper configures the host tunnel, grants

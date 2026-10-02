@@ -6,11 +6,20 @@ account. This proof of concept exposes **host time** and **read-only text from
 an explicitly shared directory**. It does not read Messages, Mail, or Notes, and
 it never sends messages or changes host data.
 
+**Planned assistant:** a guest service using **Pi Durable** with a narrow custom
+iMessage adapter. This is not implemented yet. Push is a fallback, not the
+default setup path. The [authoritative plan](docs/next-steps.md) defines the
+next work and adoption gates: verify the guest/transport, prove Durable recovery
+and recall, then connect text-only iMessage. Keep pi-vcc optional for
+interactive Pi; the planned service starts with Durable's native compaction and
+bounded recall.
+
 ## Host setup
 
 Requires an Apple Silicon Mac running macOS 15+ for the optional Tart VM,
 [mise](https://mise.jdx.dev/), and Git. Go, Task, Tart, Pi, and the check tools
-are pinned in `mise.toml`. From a checkout on the host:
+are declared in `mise.toml`; some currently use `latest`, not exact pins. From a
+checkout on the host:
 
 ```sh
 task init   # installs pinned tools, creates ignored .local/ state and token, installs hooks
@@ -40,12 +49,12 @@ space); `task vm:start` boots it with clipboard sharing enabled and audio/USB
 accessory passthrough disabled. Inside the VM, finish macOS setup and sign into
 a **separate** Apple Account for the assistant. Creating an Apple Account
 requires an Apple device or iCloud.com; it is not automated here. Verify a
-two-way iMessage conversation before installing Push and Pi in the guest.
+two-way iMessage conversation before connecting an automated assistant.
 `SOUL.md` supplies Computer's public-safe identity; put private assistant
-context in ignored `.local/` or Push's private runtime directory, not Git.
-Neither `task init` nor `task start` creates a VM, changes your host's Apple
-Account, or enables Remote Login. Tart may require an unlocked host login
-keychain to start a VM.
+context and runtime state in ignored `.local/` or `.pi-data/`, not Git. Neither
+`task init` nor `task start` creates a VM, changes your host's Apple Account, or
+enables Remote Login. Tart may require an unlocked host login keychain to start
+a VM.
 
 For repeatable guest dotfiles/tool installation, a private repository clone
 list, and an automatically restarted, unprivileged Tart guest helper, follow
@@ -109,20 +118,19 @@ COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec go -- go run ./cmd/comput
 COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec npm:@earendil-works/pi-coding-agent -- pi --extension ./pi/host-tools.ts
 ```
 
-Run `mise install --yes` in the guest, then authenticate the pinned Pi as the
-guest user. To make the tools available to **Push-launched Pi** as well as
-interactive Pi, run
+Run `mise install --yes` in the guest, then authenticate Pi as the guest user.
+For persistent **interactive Pi** tool registration, run
 `mise exec npm:@earendil-works/pi-coding-agent -- pi install ./pi/host-tools.ts`
-from the guest checkout. After that, start Pi normally without repeating
-`--extension`. Configure Push with `agent = "pi"` and `assistant_root` pointing
-at that checkout; ensure the Push service `PATH` contains the pinned `pi`, and
-set `COMPUTER_TOKEN_FILE` to the **absolute** VM token path in its service
-environment. Keep iMessage handles and runtime configuration private outside
-Git. See
-[Push's iMessage setup](https://owainlewis.github.io/push/channels/imessage/)
-and [security guide](https://owainlewis.github.io/push/security/). Never paste
+from the guest checkout; subsequent Pi sessions need no `--extension` flag. This
+does not install a messaging service or register tools with Pi Durable. The
+planned Durable spike must adapt these tools to its API while preserving the
+broker contract. Set `COMPUTER_TOKEN_FILE` to an absolute owner-only guest path
+in the eventual service environment and verify model authentication there.
+
+Do not install Push as the next step; follow [the plan](docs/next-steps.md).
+Keep iMessage handles and runtime configuration private outside Git. Never paste
 the token or private tool output into a public issue or log. The broker's
-endpoint is not a general MCP server: the narrow Pi extension is the initial
+endpoint is not a general MCP server: the narrow Pi extension is the current
 client, and an MCP adapter can be added when there is a concrete second client.
 
 ## Security boundaries and next steps
