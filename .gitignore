@@ -15,6 +15,7 @@
 
 # Build and OS artifacts
 __pycache__/
+node_modules/
 /bin/
 /dist/
 *.log

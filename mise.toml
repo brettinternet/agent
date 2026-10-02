@@ -1,5 +1,7 @@
 [tools]
 go = "1.27.1"
+node = "26.10.0"
+bun = "1.4.2"
 task = "latest"
 lefthook = "latest"
 gitleaks = "latest"

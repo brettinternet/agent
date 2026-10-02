@@ -35,10 +35,23 @@ tasks:
       - mise exec go -- go test -race ./...
       - mise exec go -- go build ./...
       - python3 -m unittest discover -s scripts -p 'test_*.py'
+      - task: guest:check
       - mise exec shellcheck -- shellcheck scripts/check-public-files
       - mise exec prettier -- prettier --check --ignore-unknown .
       - bash scripts/check-public-files
       - mise exec gitleaks -- gitleaks git --redact --no-banner
+
+  guest:check:
+    desc: Check the pinned Durable spike with synthetic inputs only
+    cmds:
+      - mise exec bun -- bun install --frozen-lockfile
+      - mise exec bun -- bun run typecheck
+      - mise exec bun -- bun run test
+
+  guest:start:
+    desc:
+      Run the local stdin guest spike (fake provider by default; no Messages)
+    cmd: mise exec node -- node guest/main.ts
 
   check:staged:
     desc: Run pre-commit checks on staged changes
