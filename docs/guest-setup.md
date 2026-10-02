@@ -119,6 +119,31 @@ Move its plist out of `~/Library/LaunchAgents/` if it should also stay disabled
 at subsequent logins. Stop/start the VM with `tart run --no-clipboard computer`
 when clipboard sharing is not wanted.
 
+## Clipboard recovery
+
+Once the LaunchAgent is installed, **do not start a second helper manually**.
+The service already runs `--run-agent`; competing copies are unnecessary. A
+working `tart exec` channel alone does not prove clipboard sharing is healthy.
+
+If clipboard sharing stops, first verify that the active VM was not started with
+`--no-clipboard`. Close any manually started helper Terminal process, leaving
+the LaunchAgent in charge. Then run this **inside a guest Terminal**:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/local.computer.tart-guest-agent"
+```
+
+This restarts only the guest helper, not the VM or other apps. Test both
+directions with harmless disposable text and the VM window focused; never
+inspect or test with credentials. Do not repeatedly start new helpers as a
+workaround.
+
+Observed recovery on Tart 2.38.0 / guest macOS 27.0.1: two helper processes were
+present; stopping the manual copy alone did not restore sharing. Restarting the
+managed LaunchAgent restored both directions, confirmed by the operator. The
+underlying cause of the stalled clipboard connection is not yet proven; no
+automatic restart loop or speculative upstream fix has been added.
+
 ## Still separate
 
 This script provisions the guest and interactive tools, not the planned Pi
