@@ -62,6 +62,10 @@ list, and an automatically restarted, unprivileged Tart guest helper, follow
 FileVault unlock remains manual. Clipboard sharing requires the helper in the
 guest.
 
+For an opt-in managed background VM, see [VM service](docs/vm-service.md).
+`task vm:start` remains the foreground method; `task vm:service -- configure`
+prepares a headless service without starting it or enabling login startup.
+
 ## VM connection
 
 Tart's normal NAT allows the guest to reach a host network listener, but this

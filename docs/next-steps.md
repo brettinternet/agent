@@ -25,6 +25,22 @@ pass/fail result, and remaining blockers here. Keep identities, local machine
 paths, raw output, and live test evidence in ignored `.local/` or `.pi-data/`.
 Do not mark a live gate complete from mocked tests alone.
 
+## Host VM supervision addition
+
+The opt-in [host VM LaunchAgent](vm-service.md) preserves foreground startup and
+adds independent start/stop and login-startup controls. It supervises Tart only,
+not the broker, tunnel, or Durable service. On macOS 27.0.1 with Tart 2.38.0,
+`VM_SERVICE_LAUNCHD_TEST=1 python3 -m unittest discover -s scripts -p 'test_vm_service.py'`
+passed 14 checks, including a real launchd lifecycle with a synthetic process:
+start, repeat start, enable/disable without stopping, crash restart, successful
+exit, and unload. The synthetic job was unloaded; the existing VM and backup
+were not changed. Actual VM service startup/shutdown, login/reboot, guest
+FileVault, and locked-session checks remain OPEN. No host VM service or
+automatic login startup was installed/enabled by this verification. `task check`
+passed, including Go, Python, guest TypeScript/runtime, formatting, and secret
+checks. Independent review identified loaded-job identity and dormant-job
+foreground-conflict gaps; both were fixed with regression coverage.
+
 ## Runtime and memory ownership
 
 ```text

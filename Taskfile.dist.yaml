@@ -27,6 +27,10 @@ tasks:
     desc: Start the macOS VM (complete Apple Account setup inside the guest)
     cmd: mise exec tart -- tart run --no-audio --no-usb-accessories computer
 
+  vm:service:
+    desc: Manage the background VM (configure/start/stop/status/enable/disable)
+    cmd: python3 scripts/vm-service.py {{.CLI_ARGS}}
+
   check:
     desc: Format, vet, test, and build; verify public files
     cmds:
