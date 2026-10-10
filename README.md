@@ -7,12 +7,15 @@ an explicitly shared directory**. It does not read Messages, Mail, or Notes, and
 it never sends messages or changes host data.
 
 **Planned assistant:** a guest service using **Pi Durable** with a narrow custom
-iMessage adapter. This is not implemented yet. Push is a fallback, not the
-default setup path. The [authoritative plan](docs/next-steps.md) defines the
-next work and adoption gates: verify the guest/transport, prove Durable recovery
-and recall, then connect text-only iMessage. Keep pi-vcc optional for
-interactive Pi; the planned service starts with Durable's native compaction and
-bounded recall.
+iMessage adapter. The [Durable runtime spike](docs/durable-spike.md) is
+implemented and tested with synthetic inputs; the iMessage adapter and live
+adoption gates are not complete. Push is a fallback, not the default setup path.
+The [authoritative plan](docs/next-steps.md) defines the next work and adoption
+gates: verify the guest/transport, prove Durable recovery and recall, then
+connect text-only iMessage. Keep pi-vcc optional for interactive Pi; the planned
+service starts with Durable's native compaction and bounded recall. Run
+`task guest:check` for the fake-provider runtime tests and `task guest:start`
+for the local stdin spike (fake provider by default).
 
 ## Host setup
 

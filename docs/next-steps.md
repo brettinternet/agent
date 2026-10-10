@@ -8,22 +8,57 @@ existing Go host broker and restricted SSH transport. **Push is a fallback, not
 the next installation step.** This supersedes the earlier Push-first plan.
 
 Implemented: the two read-only host tools, the interactive Pi extension, Tart
-creation/start tasks, and [repeatable guest setup](guest-setup.md). Not yet
-implemented: the Durable service, iMessage adapter, recall tool, or reminders.
-Guest provisioning code is not evidence that a live VM, Apple Account,
-permissions, or end-to-end tool calls have been verified.
+creation/start tasks, [repeatable guest setup](guest-setup.md), and the
+[bounded Durable spike](durable-spike.md): private SQLite, scoped recall, one
+background reminder, and executable fake-provider recovery tests. Not yet
+implemented: the iMessage adapter or service supervision. Live model/tool and
+manual Messages gates remain open; synthetic tests do not complete them.
 
-**Next agent:** inspect existing guest/setup evidence without exposing private
-state; finish missing checks in step 1 without recreating a working VM. Then
-implement the bounded runtime spike in step 2, initially with fake inputs and no
-Messages access. Do not install Push, add a memory framework, or enable GUI
-control as a substitute. A missing human prerequisite blocks its live check, not
-fake-provider implementation/tests. Ask for the exact missing action.
+**Next agent:** preserve the working VM and stopped backup. Complete the live
+step 1/2 gates when their human prerequisites are available; the synthetic step
+2 implementation is now present. Restricted tunnel setup remains pending. The
+selected authentication design is guest-local ChatGPT subscription OAuth
+(`openai-codex/gpt-6-astra`, `medium` thinking). Login support is implemented;
+live authentication and manual Messages exchange remain unverified. Do not
+access Messages or proceed to step 3 yet. Do not install Push, add a memory
+framework, or enable GUI control as a substitute. A missing human prerequisite
+blocks its live check, not fake-provider implementation/tests. Ask for the exact
+missing action.
 
 For each completed gate, record the tested versions, commands, public-safe
 pass/fail result, and remaining blockers here. Keep identities, local machine
 paths, raw output, and live test evidence in ignored `.local/` or `.pi-data/`.
 Do not mark a live gate complete from mocked tests alone.
+
+## Verification record
+
+Tested on macOS 27.0.1 with Tart 2.38.0, Node 26.10.0, Bun 1.4.2, Pi Durable/Pi
+AI/Chord 1.0.0, and TypeScript 6.0.2. Runtime/API review used upstream `v1.0.0`;
+exact dependencies are recorded in `bun.lock`.
+
+| Check                            | Command / evidence                                                                                        | Result                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Existing guest                   | `tart list --format json`; metadata-only `tart exec` probes                                               | Running, non-root helper and existing checkout present; no VM recreated. Stopped backup preserved.                                    |
+| Host isolation                   | Inspected active Tart argument flags, without publishing raw process data                                 | No directory-share flag; clipboard currently enabled.                                                                                 |
+| Live transport                   | Metadata-only account/config/token checks and unauthenticated guest loopback HTTP probe                   | OPEN: restricted transport setup and authenticated/negative-forwarding checks remain pending.                                         |
+| Manual Messages                  | Operator response                                                                                         | OPEN: account setup and manual exchange prerequisites remain incomplete. No Messages data accessed.                                   |
+| Synthetic runtime on host        | `task check`                                                                                              | PASS: Go vet/race/build, 5 provisioning tests, TypeScript, 15 runtime tests, formatting and secret/public-file checks.                |
+| Synthetic runtime in guest       | Public-source-only isolated staging; `bun install --frozen-lockfile`, `bun run typecheck`, `bun run test` | PASS as the unprivileged guest user; same pinned Node/Bun versions, 15 runtime tests. Existing guest checkout untouched.              |
+| Independent acceptance check     | Read-only verifier plus executable tests                                                                  | Original 9 tests passed; added passing foreground close/stop recovery and ambient-credential isolation coverage after its gap report. |
+| Real provider / named host tools | Guest service environment and restricted tunnel required                                                  | OPEN: guest Codex subscription OAuth login pending; no real model response or live Durable/interactive-Pi tool calls verified.        |
+
+The runtime tests force SIGKILL during generation and safe/unsafe tools, reject
+competing processes, reuse request IDs, retrieve a synthetic fact beyond the
+first page after native compaction/reset/restart, reject cross-conversation
+recall, exercise steering/follow-up queues, and recover one overdue reminder.
+They also cover private paths/permissions, guest-local OAuth
+refresh/persistence, model/thinking selection, and both broker tools against
+fake HTTP responses. These are process-crash tests, not power-loss or real
+delivery proof. State and guest staging evidence remain private and ignored.
+
+**Gate status:** steps 1 and 2 are still open for the listed live prerequisites.
+No Push installation, Messages consumer, host SSH changes, or external sends
+were performed.
 
 ## Host VM supervision addition
 

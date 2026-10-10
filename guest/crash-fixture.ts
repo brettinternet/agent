@@ -75,5 +75,5 @@ process.send!({
   ),
 });
 await harness.close(context);
-store.release();
+await store.release();
 process.disconnect!();

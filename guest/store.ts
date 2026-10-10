@@ -3,6 +3,7 @@ import { resolve, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openNodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { credentialsForOwnedStore } from "./credentials.ts";
 
 export async function openStore(directory: string) {
   process.umask(0o077);
@@ -50,9 +51,14 @@ export async function openStore(directory: string) {
       );
       if (policy?.synchronous !== 1)
         throw new Error("Unexpected SQLite flush policy");
+      const auth = credentialsForOwnedStore(path);
       return {
         storage: await SqliteStorage.open(database),
-        release: () => lock.close(),
+        credentials: auth.credentials,
+        async release() {
+          await auth.close();
+          lock.close();
+        },
       };
     } catch (error) {
       await database.close();

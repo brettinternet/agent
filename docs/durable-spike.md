@@ -99,14 +99,51 @@ The application deliberately reads the checked-in `SOUL.md` and
 `guest/instructions.md`. It does not discover interactive Pi credentials,
 extensions, skills, or private personal instructions.
 
-For the first real test, explicitly provide `OPENAI_API_KEY` in the **guest
-service user's environment**, set `COMPUTER_PROVIDER=openai` and
-`COMPUTER_MODEL` to an available model ID from the pinned provider catalog, and
-run `task guest:start`. The live provider path currently supports only OpenAI
-API-key authentication. Do not copy host Pi credentials. Other providers or
-OAuth require an explicit authentication design rather than silently borrowing
-interactive Pi's credential store. Never paste a key into a chat, commit it, or
-include it in command arguments.
+### ChatGPT subscription (selected setup)
+
+A subscription uses **OAuth**, not an OpenAI API key. In an interactive **guest
+Terminal**, run `task guest:login`. It selects the pinned provider's device-code
+flow: open the displayed OpenAI URL and approve the one-time code privately.
+This does not start an OAuth callback listener or copy host credentials. The
+account must have subscription/Codex and device-login access. The command
+refuses noninteractive use so device codes do not enter agent logs.
+
+Then explicitly select the real provider for the smoke test or service:
+
+```sh
+COMPUTER_PROVIDER=openai-codex COMPUTER_MODEL=gpt-6-astra COMPUTER_THINKING=medium task guest:smoke
+COMPUTER_PROVIDER=openai-codex COMPUTER_MODEL=gpt-6-astra COMPUTER_THINKING=medium task guest:start
+```
+
+The pinned catalog supports this model and thinking level. Selecting Codex also
+defaults to these choices; omitting `COMPUTER_PROVIDER` still selects the fake
+provider. `COMPUTER_THINKING` is validated against the selected model and stored
+in Durable's agent configuration, including on restart. Catalog support is not
+proof that a particular subscription can access a model; the live test checks
+it.
+
+Login and service must use the same working directory and `COMPUTER_STATE_DIR`.
+OAuth credentials live only in that private store's `auth.json` (mode `0600`).
+The service ownership lock also excludes simultaneous login/refresh processes;
+within the process, credential reads/modifications serialize token refresh.
+Updates use owner-only temporary files and atomic replacement, not shared Pi
+credential files. Failed refresh preserves the last saved credential. A crash
+between provider-side rotation and local persistence can still require login
+again; never claim exactly-once remote refresh. Stop the service before logging
+in again. No tokens, callback codes, or raw provider errors are logged.
+
+`task guest:smoke` submits one stable synthetic greeting request and reports
+only pass/fail plus provider/model/thinking metadata. Retrying reuses the same
+smoke submission. The private stored response must be a successful text answer
+from the selected provider/model; an accepted input or idle runtime alone is not
+a pass. This does not test the broker tools.
+
+### API-key alternative
+
+For separate API billing, supply `OPENAI_API_KEY` privately in the guest service
+environment and select `COMPUTER_PROVIDER=openai` plus an available
+`COMPUTER_MODEL`. Never paste a key into chat, commit it, or put it in command
+arguments. A ChatGPT subscription does not issue an equivalent API key.
 
 Before asking for host tools, complete the restricted SSH setup in
 [README](../README.md#vm-connection), establish the tunnel, and set
@@ -126,6 +163,10 @@ VM.
 - A competing process being refused while the first owns the store.
 - Retrieval of an older synthetic fact after native compaction, reset, and
   restart, across multiple pages, without access to another conversation.
+- Foreground close/reopen versus stop during generation, queued-input
+  cancellation, and fake-provider isolation from ambient API credentials.
+- Guest-local OAuth persistence, serialized refresh, unsafe credential-file
+  rejection, and Codex model/medium-thinking selection without network access.
 - Follow-up versus steering at a busy tool boundary; background reminder
   persistence, overdue deduplication, and explicit background cancellation.
 - Explicit tools/instructions, rejection of an uninstalled shell tool, private

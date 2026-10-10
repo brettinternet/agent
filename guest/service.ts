@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
+import {
+  getSupportedThinkingLevels,
+  type CredentialStore,
+  type Models,
+  type ModelThinkingLevel,
+} from "@earendil-works/pi-ai";
 import {
   createRegistry,
   defineExtension,
@@ -14,8 +19,9 @@ import { openStore } from "./store.ts";
 
 export async function openService(
   directory: string,
-  models: Models,
+  buildModels: (credentials: CredentialStore) => Models,
   model: ModelRef,
+  thinkingLevel: ModelThinkingLevel = "off",
 ) {
   const soul = await readFile(new URL("../SOUL.md", import.meta.url), "utf8");
   const instructions = await readFile(
@@ -36,6 +42,13 @@ export async function openService(
   const store = await openStore(directory);
   let harness: Harness;
   try {
+    const models = buildModels(store.credentials);
+    const selected = models.getModel(model.provider, model.modelId);
+    if (
+      !selected ||
+      !getSupportedThinkingLevels(selected).includes(thinkingLevel)
+    )
+      throw new Error("Unsupported model or thinking level");
     harness = await Harness.open(
       store.storage,
       {
@@ -51,19 +64,20 @@ export async function openService(
     );
   } catch (error) {
     await store.storage.close(context);
-    store.release();
+    await store.release();
     throw error;
   }
   try {
     const root = await harness.root(context, {
       agent: {
         model,
+        thinkingLevel,
         extensions: [extension],
         tools: [hostTime, readText, historyRecall],
       },
     });
     // Reapply the selected model deliberately, never inherit personal Pi config.
-    await root.configure({ model }, context);
+    await root.configure({ model, thinkingLevel }, context);
     harness.resume();
     return {
       harness,
@@ -91,12 +105,12 @@ export async function openService(
       async close() {
         // Closing preserves pending work; unlike stop, it does not cancel it.
         await harness.close(context);
-        store.release();
+        await store.release();
       },
     };
   } catch (error) {
     await harness.close(context);
-    store.release();
+    await store.release();
     throw error;
   }
 }

@@ -47,7 +47,11 @@ test("both Durable host tools preserve authentication and narrow broker endpoint
     ),
     fauxAssistantMessage("Synthetic final"),
   ]);
-  const service = await openService(`${directory}/state`, f.models, f.model);
+  const service = await openService(
+    `${directory}/state`,
+    () => f.models,
+    f.model,
+  );
   try {
     assert.equal(
       (

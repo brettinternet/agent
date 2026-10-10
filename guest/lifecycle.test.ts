@@ -28,7 +28,7 @@ for (const operation of ["close", "stop"] as const) {
           return fauxAssistantMessage("Not reached");
         },
       ]);
-      let service = await openService(directory, f.models, f.model);
+      let service = await openService(directory, () => f.models, f.model);
       try {
         const first = await service.submit("active", "Synthetic active input");
         await started.promise;
@@ -43,7 +43,7 @@ for (const operation of ["close", "stop"] as const) {
             fauxAssistantMessage("Recovered"),
             fauxAssistantMessage("Follow-up"),
           ]);
-          service = await openService(directory, f.models, f.model);
+          service = await openService(directory, () => f.models, f.model);
           const same = await service.submit("active", "Synthetic active input");
           assert.equal(same.id, first.id);
           assert.equal((await same.wait(context)).status, "done");

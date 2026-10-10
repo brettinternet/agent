@@ -57,6 +57,16 @@ tasks:
       Run the local stdin guest spike (fake provider by default; no Messages)
     cmd: mise exec node -- node guest/main.ts
 
+  guest:login:
+    desc:
+      Log in with ChatGPT subscription in a guest Terminal (private device code)
+    cmd: mise exec node -- node guest/login.ts
+
+  guest:smoke:
+    desc:
+      Verify the explicitly selected real provider without logging its answer
+    cmd: mise exec node -- node guest/smoke.ts
+
   check:staged:
     desc: Run pre-commit checks on staged changes
     cmd: mise exec lefthook -- lefthook run pre-commit

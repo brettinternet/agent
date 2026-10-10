@@ -27,7 +27,7 @@ test("explicit tools/instructions, private SQLite, stable IDs and unauthorized t
     }),
     answer(),
   ]);
-  const service = await openService(directory, f.models, f.model);
+  const service = await openService(directory, () => f.models, f.model);
   try {
     const agent = await service.root.agent(context);
     assert.deepEqual(agent.tools.map((tool) => tool.name).sort(), [
@@ -55,7 +55,7 @@ test("explicit tools/instructions, private SQLite, stable IDs and unauthorized t
     await assert.rejects(service.submit("reminder:1", "reserved"));
     await assert.rejects(service.submit("bad", "x".repeat(16_385)));
     await assert.rejects(
-      openService(directory, f.models, f.model),
+      openService(directory, () => f.models, f.model),
       /owned|unavailable/,
     );
     for (const name of await readdir(directory))
@@ -63,7 +63,7 @@ test("explicit tools/instructions, private SQLite, stable IDs and unauthorized t
   } finally {
     await service.close();
   }
-  const reopened = await openService(directory, f.models, f.model);
+  const reopened = await openService(directory, () => f.models, f.model);
   try {
     assert.equal(
       (
@@ -82,15 +82,21 @@ test("private state rejects unsafe permissions, symlinks and shared files", asyn
   const f = fake();
   const directory = await testDirectory();
   await chmod(directory, 0o755);
-  await assert.rejects(openService(directory, f.models, f.model), /owner-only/);
+  await assert.rejects(
+    openService(directory, () => f.models, f.model),
+    /owner-only/,
+  );
   await chmod(directory, 0o700);
   const alias = `${directory}-link`;
   await symlink(directory, alias);
-  await assert.rejects(openService(alias, f.models, f.model), /canonical/);
+  await assert.rejects(
+    openService(alias, () => f.models, f.model),
+    /canonical/,
+  );
   await writeFile(`${directory}/session.sqlite`, "", { mode: 0o644 });
   await chmod(`${directory}/session.sqlite`, 0o644);
   await assert.rejects(
-    openService(directory, f.models, f.model),
+    openService(directory, () => f.models, f.model),
     /private regular/,
   );
 });
@@ -98,7 +104,7 @@ test("private state rejects unsafe permissions, symlinks and shared files", asyn
 test("recall finds older synthetic fact after native compaction, reset and restart; isolates conversations", async () => {
   const directory = await testDirectory();
   const f = fake(Array.from({ length: 25 }, answer));
-  let service = await openService(directory, f.models, f.model);
+  let service = await openService(directory, () => f.models, f.model);
   let factReference = "";
   try {
     await (
@@ -157,7 +163,7 @@ test("recall finds older synthetic fact after native compaction, reset and resta
       !JSON.stringify(await service.root.context(context)).includes("7319"),
     );
     await service.close();
-    service = await openService(directory, f.models, f.model);
+    service = await openService(directory, () => f.models, f.model);
     let before: number | undefined;
     let pages = 0;
     for (;;) {
@@ -229,7 +235,11 @@ test("busy follow-up and steering queue at a tool boundary", async () => {
     answer(),
     answer(),
   ]);
-  const service = await openService(await testDirectory(), f.models, f.model);
+  const service = await openService(
+    await testDirectory(),
+    () => f.models,
+    f.model,
+  );
   try {
     const first = await service.submit("first", "First");
     await started.promise;
@@ -263,7 +273,7 @@ test("busy follow-up and steering queue at a tool boundary", async () => {
 test("one background reminder survives close and ordinary stop; overdue restart enqueues once", async () => {
   const directory = await testDirectory();
   const f = fake(Array.from({ length: 5 }, answer));
-  let service = await openService(directory, f.models, f.model);
+  let service = await openService(directory, () => f.models, f.model);
   const due = Date.now() + 200;
   try {
     const taskId = await service.remind(due, "Synthetic reminder");
@@ -276,11 +286,11 @@ test("one background reminder survives close and ordinary stop; overdue restart 
     );
     await service.close();
     await new Promise((resolve) => setTimeout(resolve, 250));
-    service = await openService(directory, f.models, f.model);
+    service = await openService(directory, () => f.models, f.model);
     await service.harness.waitForTask(taskId, context);
     await service.root.waitForIdle(context);
     await service.close();
-    service = await openService(directory, f.models, f.model);
+    service = await openService(directory, () => f.models, f.model);
     await service.root.waitForIdle(context);
     assert.equal(
       (await service.root.entries({}, 100, undefined, context)).items.filter(
@@ -301,7 +311,11 @@ test("one background reminder survives close and ordinary stop; overdue restart 
   } finally {
     await service.close();
   }
-  const cancel = await openService(await testDirectory(), f.models, f.model);
+  const cancel = await openService(
+    await testDirectory(),
+    () => f.models,
+    f.model,
+  );
   try {
     const id = await cancel.remind(Date.now() + 60_000, "Cancel this");
     await cancel.stop(true);

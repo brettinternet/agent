@@ -1,36 +1,15 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
-import {
-  fauxAssistantMessage,
-  fauxProvider,
-} from "@earendil-works/pi-ai/providers/faux";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { guestModels, modelSettings } from "./models.ts";
 import { openService } from "./service.ts";
 
 async function main() {
-  const models = createModels();
-  const provider = process.env.COMPUTER_PROVIDER ?? "faux";
-  const modelId = process.env.COMPUTER_MODEL ?? "faux-1";
-  if (provider === "faux") {
-    const faux = fauxProvider();
-    const response = () => {
-      faux.appendResponses([response]);
-      return fauxAssistantMessage(
-        "Synthetic response; no live provider or channel used.",
-      );
-    };
-    faux.setResponses([response]);
-    models.setProvider(faux.provider);
-  } else if (provider === "openai" && process.env.OPENAI_API_KEY) {
-    models.setProvider(openaiProvider());
-  } else {
-    throw new Error("Explicit provider credentials required");
-  }
-  if (!models.getModel(provider, modelId)) throw new Error("Unknown model");
+  const { model, thinkingLevel } = modelSettings(process.env);
   const service = await openService(
     process.env.COMPUTER_STATE_DIR ?? ".local/durable",
-    models,
-    { provider, modelId },
+    (credentials) => guestModels(credentials, model.provider),
+    model,
+    thinkingLevel,
   );
   const report = (value: object) =>
     process.stdout.write(JSON.stringify(value) + "\n");
@@ -40,6 +19,7 @@ async function main() {
     closing = true;
     process.stdin.destroy();
     await service.close();
+    cleanupSessionResources();
   };
   process.once("SIGINT", () => {
     void close();
@@ -47,7 +27,12 @@ async function main() {
   process.once("SIGTERM", () => {
     void close();
   });
-  report({ status: "ready", provider });
+  report({
+    status: "ready",
+    provider: model.provider,
+    model: model.modelId,
+    thinkingLevel,
+  });
   try {
     let pending = "";
     process.stdin.setEncoding("utf8");
