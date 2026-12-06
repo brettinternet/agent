@@ -87,8 +87,13 @@ VM's 127.0.0.1:8765 → SSH → host's 127.0.0.1:8765 → computer broker
    with an entry shaped like:
 
    ```text
-   restrict,port-forwarding,permitopen="127.0.0.1:8765",command="/usr/bin/false" ssh-ed25519 <guest-public-key> computer-vm
+   restrict,port-forwarding,permitopen="127.0.0.1:8765",command="/usr/bin/false" ssh-mldsa44-ed25519 <guest-public-key> computer-vm
    ```
+
+   Use `ssh-mldsa44-ed25519` once both host and VM run OpenSSH 10.6+ (fall back
+   to `ssh-ed25519` only on older OpenSSH builds). On macOS hosts, also override
+   `/etc/ssh/crypto/apple.conf` in `/etc/ssh/sshd_config.d/` so `sshd` offers
+   `mlkem768x25519-sha256` ahead of classical `ecdh-sha2-nistp256`.
 
    `permitopen` restricts `-L` destinations but **does not block `-R` remote
    forwards**. In the host's `sshd_config`, restrict this **dedicated account**
@@ -104,7 +109,8 @@ VM's 127.0.0.1:8765 → SSH → host's 127.0.0.1:8765 → computer broker
    with the restricted key:
 
    ```sh
-   ssh -N -o ExitOnForwardFailure=yes -i ~/.ssh/computer-host \
+   ssh -N -o ExitOnForwardFailure=yes -o KexAlgorithms=mlkem768x25519-sha256 \
+     -i ~/.ssh/computer-host \
      -L 127.0.0.1:8765:127.0.0.1:8765 host-user@host-address
    ```
 
