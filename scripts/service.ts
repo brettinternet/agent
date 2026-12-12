@@ -5,7 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const SERVICE_LABEL = "com.local.agent";
 
@@ -116,14 +116,17 @@ function main() {
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       const miseBin = findMiseBin();
       const pathParts = [
-        join(homedir(), ".local", "share", "mise", "shims"),
-        join(homedir(), ".local", "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
+        ...new Set([
+          dirname(miseBin),
+          join(homedir(), ".local", "share", "mise", "shims"),
+          join(homedir(), ".local", "bin"),
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          "/usr/bin",
+          "/bin",
+          "/usr/sbin",
+          "/sbin",
+        ]),
       ];
       const content = renderLaunchAgentPlist({
         repoRoot,
