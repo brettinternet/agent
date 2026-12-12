@@ -4,10 +4,11 @@ version: "3"
 
 tasks:
   init:
-    desc: Install tools, deps, local files, and hooks
+    desc: Install tools, deps, local files, voice transcriber, and hooks
     cmds:
       - task: mise
       - task: worktree
+      - task: voice
       - task: config
 
   mise:
@@ -29,6 +30,14 @@ tasks:
   deps:
     desc: Install Bun dependencies
     cmd: mise exec bun -- bun install --frozen-lockfile
+
+  voice:
+    desc:
+      Install local Apple Silicon Whisper CLI (mlx-whisper) via uv if missing
+    status:
+      - test "$(uname -s)" != "Darwin" -o "$(uname -m)" != "arm64" || command -v
+        mlx_whisper >/dev/null 2>&1 || command -v whisper-cli >/dev/null 2>&1
+    cmd: mise exec uv -- uv tool install mlx-whisper
 
   config:
     desc:

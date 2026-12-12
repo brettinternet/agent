@@ -12,6 +12,9 @@ jobs:
     overlap: skip
     noop_exit_code: 78
     run: [mise, exec, bun, --, bun, scripts/watchdog.ts]
+    on_success: [mise, exec, --, task, healthcheck:ping]
+    on_noop: [mise, exec, --, task, healthcheck:ping]
+    on_failure: [mise, exec, --, task, healthcheck:ping]
 
   watch-pull:
     description: >
@@ -24,3 +27,6 @@ jobs:
     overlap: skip
     noop_exit_code: 78
     run: [mise, exec, --, task, watch:pull]
+    on_success: [mise, exec, --, task, healthcheck:ping]
+    on_noop: [mise, exec, --, task, healthcheck:ping]
+    on_failure: [mise, exec, --, task, healthcheck:ping]

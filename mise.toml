@@ -2,6 +2,7 @@
 
 [tool_alias]
 hum = "github:brettinternet/hum"
+noon = "github:brettinternet/noon"
 tell = "github:brettinternet/tell"
 varlock = "github:dmno-dev/varlock"
 
@@ -11,10 +12,12 @@ biome = "2.6.10"
 bun = "1.4.5"
 hum = { version = "latest", minimum_release_age = "0" }
 lefthook = "latest"
+noon = { version = "latest", minimum_release_age = "0" }
 prettier = "3.10.2"
 shellcheck = "0.12.0"
 task = "3.55.0"
 tell = { version = "latest", minimum_release_age = "0" }
+uv = "latest"
 varlock = { version = "1.22.0", version_prefix = "varlock@" }
 worktrunk = "latest"
 

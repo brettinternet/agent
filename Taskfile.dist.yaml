@@ -45,6 +45,12 @@ tasks:
     cmd:
       "{{.ENV_RUN}} -- mise exec bun -- bun scripts/watch-pull.ts {{.CLI_ARGS}}"
 
+  healthcheck:ping:
+    desc:
+      Ping configured Healthchecks endpoint for a Noon job (silent noop if
+      unset)
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun scripts/healthcheck-ping.ts"
+
   smoke:
     desc: Verify the configured real provider without logging responses
     cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/smoke.ts"
