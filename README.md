@@ -1,169 +1,142 @@
-# Computer
+# Agent
 
-A small, local host-tools broker for a Pi assistant running in a macOS VM. The
-host keeps its personal Apple Account; the VM can use a separate assistant
-account. This proof of concept exposes **host time** and **read-only text from
-an explicitly shared directory**. It does not read Messages, Mail, or Notes, and
-it never sends messages or changes host data.
+A durable local personal assistant built in TypeScript on Bun and
+[`@earendil-works/pi-durable`](https://github.com/earendil-works/pi). Runs
+directly on your host macOS machine with persistent cross-session memory, safe
+non-nagging tool guardrails, two-way Telegram chat, proactive
+[Tell](https://github.com/brettinternet/tell) alerts, optional multi-host
+[Watch](https://github.com/brettinternet/watch) consolidation, and controlled
+macOS integrations (Calendar, Reminders, Notes, Contacts, Mail, and iMessage).
 
-**Planned assistant:** a guest service using **Pi Durable** with a narrow custom
-iMessage adapter. The [Durable runtime spike](docs/durable-spike.md) is
-implemented and tested with synthetic inputs; the iMessage adapter and live
-adoption gates are not complete. Push is a fallback, not the default setup path.
-The [authoritative plan](docs/next-steps.md) defines the next work and adoption
-gates: verify the guest/transport, prove Durable recovery and recall, then
-connect text-only iMessage. Keep pi-vcc optional for interactive Pi; the planned
-service starts with Durable's native compaction and bounded recall. Run
-`task guest:check` for the fake-provider runtime tests and `task guest:start`
-for the local stdin spike (fake provider by default).
+All tracked files are public-safe. Personal configuration, prompts, secrets, and
+runtime state live exclusively in gitignored local files (`agent.local.yaml`,
+`SOUL.local.md`, `.env.local`, and `.state/`).
 
-## Host setup
+## Quick start
 
-Requires an Apple Silicon Mac running macOS 15+ for the optional Tart VM,
-[mise](https://mise.jdx.dev/), and Git. Go, Task, Tart, Pi, and the check tools
-are declared in `mise.toml`; some currently use `latest`, not exact pins. From a
-checkout on the host:
+Requires [mise](https://mise.jdx.dev/) and macOS for the native Apple
+integrations (the core durable runtime, memory, policy gate, Telegram adapter,
+and Watch ingest run anywhere Bun runs).
 
 ```sh
-task init   # installs pinned tools, creates ignored .local/ state and token, installs hooks
-task start  # starts the host broker on 127.0.0.1:8765
+task init    # install pinned tools, bun deps, git hooks, .env.local, and agent.local.yaml
+task ci      # run Betterleaks, Biome, Prettier, ShellCheck, TypeScript, and all 52 tests
+task chat    # interactive local terminal chat (uses synthetic faux provider until configured)
+task start   # run the daemon (Telegram + Watch ingest + NDJSON stdin)
 ```
 
-If `task` is not yet installed, run `mise install --yes` once from the repo
-before `task init` (mise installs all pinned tools). `task init` is repeatable
-and never replaces the existing token or shared files. It creates
-`.local/share/welcome.txt` as a non-personal example; only files under
-`.local/share/` are readable through the broker. `task check` runs the full
-project checks; the installed Lefthook pre-commit hook runs targeted checks.
-There is no remote origin or automatic upload.
+For supervised background development, run `mise exec -- hum up --detach`
+(configured in `hum.yaml`).
 
-The broker listens **only on loopback** and requires a random bearer token from
-`.local/token` on every endpoint. It rejects path traversal and symlinks leaving
-the shared directory, limits responses to 64 KiB, and never writes host content.
-The token and shared content are ignored by Git. Keep the token private; anyone
-holding it and able to reach the broker can invoke the exposed tools. Changing a
-Git ignore rule is not an access control mechanism.
+## Configuration
 
-## Optional Tart VM
+| File               | Git       | Purpose                                                 |
+| ------------------ | --------- | ------------------------------------------------------- |
+| `agent.yaml`       | committed | Safe shared defaults (faux provider, approval gates on) |
+| `agent.local.yaml` | ignored   | Per-host overrides (deep-merged; lists replace)         |
+| `SOUL.md`          | committed | Default public-safe assistant identity and boundaries   |
+| `SOUL.local.md`    | ignored   | Optional private personal context appended to `SOUL.md` |
+| `.env.schema`      | committed | Fail-closed Varlock variable contract                   |
+| `.env.local`       | ignored   | Private API keys, bot tokens, and ingest tokens         |
+| `.state/`          | ignored   | Owner-only SQLite databases, OAuth auth, and memory     |
 
-`task vm:create` downloads the latest macOS restore image and creates a fresh
-persistent VM named `computer` with a 200 GB disk (allow substantial host disk
-space); `task vm:start` boots it with clipboard sharing enabled and audio/USB
-accessory passthrough disabled. Inside the VM, finish macOS setup and sign into
-a **separate** Apple Account for the assistant. Creating an Apple Account
-requires an Apple device or iCloud.com; it is not automated here. Verify a
-two-way iMessage conversation before connecting an automated assistant.
-`SOUL.md` supplies Computer's public-safe identity; put private assistant
-context and runtime state in ignored `.local/` or `.pi-data/`, not Git. Neither
-`task init` nor `task start` creates a VM, changes your host's Apple Account, or
-enables Remote Login. Tart may require an unlocked host login keychain to start
-a VM.
+### Selecting a model provider
 
-For repeatable guest dotfiles/tool installation, a private repository clone
-list, and an automatically restarted, unprivileged Tart guest helper, follow
-[guest setup](docs/guest-setup.md). The helper starts at desktop login;
-FileVault unlock remains manual. Clipboard sharing requires the helper in the
-guest.
+Supported providers (`AGENT_PROVIDER` or `model.provider` in
+`agent.local.yaml`): `faux` (default), `anthropic`, `openai`, `openai-codex`,
+`openrouter`, and `google`.
 
-For an opt-in managed background VM, see [VM service](docs/vm-service.md).
-`task vm:start` remains the foreground method; `task vm:service -- configure`
-prepares a headless service without starting it or enabling login startup.
+- API-key providers: set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `OPENROUTER_API_KEY`, or `GEMINI_API_KEY` in `.env.local`.
+- ChatGPT/Codex OAuth: run `task login` in an interactive Terminal (stores
+  `auth.json` privately in `.state/` with mode `0600`).
+- Verify live connectivity without logging model replies: `task smoke`.
 
-## VM connection
+## Two-way Telegram & Tell alerts
 
-Tart's normal NAT allows the guest to reach a host network listener, but this
-project intentionally does **not** expose a plaintext listener on the host's
-network. Use an SSH local-forward from the VM to the host instead:
+- **Telegram (`src/channels/telegram.ts`)**: Uses `getUpdates` long-polling — no
+  inbound ports, webhooks, or public tunnels required, and Telegram queues
+  messages while your Mac sleeps. Set `TELEGRAM_BOT_TOKEN` and
+  `TELEGRAM_ALLOWED_USERS` (comma-separated numeric user IDs, fail-closed) in
+  `.env.local`, then enable `channels.telegram.enabled: true` in
+  `agent.local.yaml`.
+  - Supports `/status`, `/usage`, `/approvals`, `/approve <id>`, `/deny <id>`,
+    and `/stop`.
+  - Tier-2 actions send an inline `[Approve] [Deny]` message card.
+- **Tell (`src/channels/tell.ts`)**: Proactive alerts (due reminders, approval
+  escalations, and optional `tell_notify` calls) delegate to `tell notify`,
+  preserving your existing Tell desktop, Pushover, or fallback routing without
+  duplicating notification logic.
 
-```text
-VM's 127.0.0.1:8765 → SSH → host's 127.0.0.1:8765 → computer broker
-```
+## 3-Tier Safe Autonomy (No Permission Nagging)
 
-1. On the host, enable **Remote Login** for a dedicated SSH account, create a
-   dedicated SSH key for the VM, and authorize **only local forwarding to
-   `127.0.0.1:8765`**. A key granted an unrestricted host shell defeats the VM
-   isolation. Do not copy the host's login credentials or private SSH keys into
-   the VM. Set up a restricted key in that account's `~/.ssh/authorized_keys`
-   with an entry shaped like:
+Instead of giving the assistant a generic `bash` tool and policing shell strings
+with interactive prompts, `agent` exposes only narrow, schema-validated tools
+and enforces a 3-tier policy in host code (`src/policy/gate.ts`) via Pi
+Durable's `beforeTool` hook:
 
-   ```text
-   restrict,port-forwarding,permitopen="127.0.0.1:8765",command="/usr/bin/false" ssh-mldsa44-ed25519 <guest-public-key> computer-vm
-   ```
+1. **Tier 1 — Auto-allow (zero friction):** All read-only tools, memory updates,
+   durable reminders, and writes to explicitly allowlisted Reminders lists
+   (`allow_reminder_lists`) or Notes folders (`allow_note_folders`).
+2. **Tier 2 — Async one-tap approval:** External writes (`imessage_send`,
+   `calendar_create`, non-allowlisted reminders/notes). The host pauses the tool
+   call, stores a durable approval bound to `SHA-256(toolName + canonicalArgs)`,
+   and sends an `[Approve] [Deny]` prompt. Approval is single-use and cannot be
+   bypassed or retargeted.
+3. **Tier 3 — Hard deny:** Tools listed in `policy.deny` or unregistered tools
+   (like `bash`) fail immediately without prompting.
 
-   Use `ssh-mldsa44-ed25519` once both host and VM run OpenSSH 10.6+ (fall back
-   to `ssh-ed25519` only on older OpenSSH builds). On macOS hosts, also override
-   `/etc/ssh/crypto/apple.conf` in `/etc/ssh/sshd_config.d/` so `sshd` offers
-   `mlkem768x25519-sha256` ahead of classical `ecdh-sha2-nistp256`.
+## 3-Layer Durable Memory
 
-   `permitopen` restricts `-L` destinations but **does not block `-R` remote
-   forwards**. In the host's `sshd_config`, restrict this **dedicated account**
-   with `Match User <dedicated-user>` followed by `AllowTcpForwarding local` and
-   `AllowStreamLocalForwarding no`. Review the effective sshd configuration and
-   verify the key can use only the intended `-L` tunnel: shell access and `-R`
-   forwarding must fail. This is a manual administrative step, not an automatic
-   change to your personal account's SSH configuration. Password login and other
-   keys are separate access paths; disable them for the dedicated account if it
-   is used solely for this tunnel.
+1. **Durable session SQLite (`.state/session.sqlite`)**: Pi Durable append-only
+   transcripts, background compaction, and conversation-scoped `history_recall`
+   across resets/restarts.
+2. **Curated Markdown files (`.state/memory/*.md` and `daily/YYYY-MM-DD.md`)**:
+   Human-editable `profile.md`, `preferences.md`, `projects.md`, and `people.md`
+   injected cleanly as demarcated data context (`<curated_memory_data>`).
+3. **SQLite FTS5 index (`.state/app.sqlite`)**: Porter-stemmed BM25 search via
+   `memory_search`, `memory_save`, and `memory_forget`, tagging every item with
+   provenance (`user_stated`, `external_observed`, or `inferred`).
 
-2. On the VM, verify the host's SSH fingerprint out of band and create a tunnel
-   with the restricted key:
+## Optional Multi-Host Watch Consolidation
+
+`watch` (`../watch`) stays completely independent and continues sending its own
+notifications if `agent` is off or unconfigured. To consolidate signals from
+multiple `watch` clones across your LAN:
+
+1. Set a strong `WATCH_INGEST_TOKEN` (16+ chars) in `.env.local` and enable
+   `watch.ingest_enabled: true` in `agent.local.yaml` (bind to loopback + SSH
+   tunnel, or a Tailscale interface — never unauthenticated plaintext LAN HTTP).
+2. On each `watch` host (local or remote), run
+   `scripts/watch-push.ts --best-effort` after triage (or from a `watch`
+   action/Noon job):
 
    ```sh
-   ssh -N -o ExitOnForwardFailure=yes -o KexAlgorithms=mlkem768x25519-sha256 \
-     -i ~/.ssh/computer-host \
-     -L 127.0.0.1:8765:127.0.0.1:8765 host-user@host-address
+   WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \
+     bun /path/to/agent/scripts/watch-push.ts /path/to/watch --best-effort
    ```
 
-3. Copy **only** the broker token to an owner-only file inside the VM (e.g.
-   `~/.config/computer/token`, mode `0600`), via a trusted channel. Do not mount
-   the host home directory into Tart. Run Pi in the VM with the checked-in
-   [`pi/host-tools.ts`](pi/host-tools.ts) extension; set `COMPUTER_TOKEN_FILE`
-   to that VM token file. The extension adds `computer_host_time` and
-   `computer_read_text` tools. It reads the token in the VM and talks to
-   `http://127.0.0.1:8765` over the tunnel.
+3. For a local `../watch` clone on the same host, setting
+   `watch.local_path: ../watch` in `agent.local.yaml` also syncs `.state/` on
+   demand without needing HTTP.
 
-For a manual test in the VM, with the tunnel up and a checkout of this repo (the
-checkout contains **tracked files only**):
+The assistant queries consolidated hosts via `watch_sources`, `watch_inbox`, and
+`watch_followups`.
 
-```sh
-COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec go -- go run ./cmd/computer call time
-COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec go -- go run ./cmd/computer call read-text welcome.txt
-COMPUTER_TOKEN_FILE=~/.config/computer/token mise exec npm:@earendil-works/pi-coding-agent -- pi --extension ./pi/host-tools.ts
-```
+## macOS Host Tools
 
-Run `mise install --yes` in the guest, then authenticate Pi as the guest user.
-For persistent **interactive Pi** tool registration, run
-`mise exec npm:@earendil-works/pi-coding-agent -- pi install ./pi/host-tools.ts`
-from the guest checkout; subsequent Pi sessions need no `--extension` flag. This
-does not install a messaging service or register tools with Pi Durable. The
-planned Durable spike must adapt these tools to its API while preserving the
-broker contract. Set `COMPUTER_TOKEN_FILE` to an absolute owner-only guest path
-in the eventual service environment and verify model authentication there.
+Enable only what you want in `agent.local.yaml` under `macos:`:
 
-Do not install Push as the next step; follow [the plan](docs/next-steps.md).
-Keep iMessage handles and runtime configuration private outside Git. Never paste
-the token or private tool output into a public issue or log. The broker's
-endpoint is not a general MCP server: the narrow Pi extension is the current
-client, and an MCP adapter can be added when there is a concrete second client.
+| Tool group | Config flag           | Permissions required                                              |
+| ---------- | --------------------- | ----------------------------------------------------------------- |
+| System     | always on             | None (`host_time`)                                                |
+| Calendar   | `macos.calendar`      | Automation → Calendar                                             |
+| Reminders  | `macos.reminders`     | Automation → Reminders                                            |
+| Contacts   | `macos.contacts`      | Automation → Contacts                                             |
+| Notes      | `macos.notes`         | Automation → Notes (+ optional `notes_vault_dir`)                 |
+| Mail       | `macos.mail`          | Automation → Mail (read-only)                                     |
+| iMessage   | `macos.imessage_read` | **Full Disk Access** for `~/Library/Messages/chat.db` (read-only) |
+| iMessage   | `macos.imessage_send` | Automation → Messages (always Tier-2 approval-gated)              |
 
-## Security boundaries and next steps
-
-The prioritized bring-up, guest computer-use plan, and acceptance checks are in
-[docs/next-steps.md](docs/next-steps.md).
-
-The VM isolates Pi from host files **except for what the broker exposes**. The
-host broker runs as your host user and must not gain broad macOS permissions
-merely because Pi is isolated. The shared directory is a deliberate capability;
-don't put secrets there unless you intend the assistant and its model provider
-to see them. A compromised VM with the token can use every exposed tool, but
-cannot request arbitrary host commands through this API. SSH protects the token
-and content in transit. Keep VM networking and shared folders independently
-constrained.
-
-Later Apple integrations should be separate, explicitly reviewed tools: e.g.
-Notes search/read through macOS Automation or scoped email-provider APIs. Some
-methods (such as reading the Messages database) require Full Disk Access, which
-is broad and should go to a minimal helper rather than an unrestricted agent.
-Sending, editing, and deleting need explicit host-side confirmation and
-reconciliation after ambiguous outcomes. Do not put private artifacts in this
-repo's Git history.
+See [docs/architecture.md](docs/architecture.md) for the full design, threat
+model, and `launchd` supervision notes.

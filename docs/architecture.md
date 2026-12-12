@@ -1,0 +1,85 @@
+# Architecture & Operations
+
+## Runtime Overview
+
+```text
+Telegram Bot (long-polling) ──┐
+Local CLI (`task chat`) ──────┼──▶ AgentService (Bun + @earendil-works/pi-durable)
+NDJSON stdin / scripts ───────┘         │
+                                        ├── Storage: BunSqliteStorage (.state/session.sqlite)
+                                        │            + exclusive lock (.state/owner.sqlite)
+                                        │            + app DB (.state/app.sqlite)
+                                        ├── PolicyGate (beforeTool hook: Tier 1/2/3 + SHA-256 approvals)
+                                        ├── MemoryStore (curated Markdown + daily notes + SQLite FTS5)
+                                        ├── Reminders (durable Pi tasks with runtime.sleep)
+                                        ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot)
+                                        ├── TellNotifier (`tell notify` outbound escalation bridge)
+                                        └── macOS Tools (argv-only JXA, vault reader, read-only chat.db)
+```
+
+## Storage & Crash Recovery
+
+- `.state/` is enforced owner-only (`0700`), canonical, non-symlinked, and free
+  of world/group readable files.
+- `.state/owner.sqlite` holds a SQLite `BEGIN EXCLUSIVE` transaction for the
+  lifetime of the process. Competing instances fail immediately; `SIGKILL`
+  releases the OS lock cleanly without stale-PID lock stealing.
+- `.state/session.sqlite` runs `BunSqliteDatabase` (`src/storage/bun-sqlite.ts`)
+  verified directly against `@earendil-works/pi-durable/testing`'s storage
+  conformance suite, plus subprocess `SIGKILL` recovery tests
+  (`src/tests/recovery.test.ts`).
+- `.state/app.sqlite` holds non-transcript structured tables: `memory_items` +
+  `memory_fts`, `approvals`, `watch_hosts` / `watch_items` / `watch_followups`,
+  and `channel_state` (Telegram durable update offset and last active chat ID).
+
+## Threat Model & Prompt Injection Defenses
+
+Running on the host removes VM friction while making indirect prompt injection
+from Mail, Slack, iMessages, Watch items, and Notes the primary threat. Five
+structural boundaries enforce safety:
+
+1. **No generic shell tool:** `bash` is never registered. Subprocess calls to
+   macOS apps use fixed static JXA scripts receiving JSON arguments strictly in
+   `argv`, never shell or source interpolation.
+2. **Host-enforced Tier-2 approval binding:** External writes require a durable
+   approval row bound to `SHA-256(toolName + canonicalJson(args))`, consumed
+   atomically on first use. A prompt injection cannot alter recipients or
+   message bodies after approval.
+3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
+   in `TELEGRAM_ALLOWED_USERS`. Watch ingest uses constant-time bearer
+   comparison, enforces a 1 MiB body cap, and binds to `127.0.0.1` by default.
+4. **Provenance-tagged memory:** Core Markdown files are injected inside
+   `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
+   `external_observed`, and `inferred` separately.
+5. **Vault path confinement:** `notes_read_vault` resolves canonical realpaths
+   with `O_NOFOLLOW` and rejects symlinks or relative paths escaping
+   `notes_vault_dir`.
+
+## Transport for Multi-Host Watch Consolidation
+
+Do **not** bind `WATCH_INGEST_BIND=0.0.0.0` on an untrusted network. Use either:
+
+- **Tailscale / WireGuard IP:** Bind `WATCH_INGEST_BIND` to the host's private
+  Tailscale IP and protect the endpoint with a high-entropy
+  `WATCH_INGEST_TOKEN`.
+- **Restricted SSH local forward:** Keep `WATCH_INGEST_BIND=127.0.0.1` and
+  forward `127.0.0.1:8765` from each remote Watch host over SSH (using
+  post-quantum `mlkem768x25519-sha256` KEX where supported).
+
+## Running Continuously on macOS (`launchd`)
+
+Use `hum up --detach` during development. For persistent login/boot execution
+across sleep/wake cycles, create a per-user LaunchAgent at
+`~/Library/LaunchAgents/com.local.agent.plist` invoking
+`mise exec -- task start` inside your checkout directory with `KeepAlive: true`
+and private log paths inside `.state/`.
+
+Notes on macOS permissions (TCC):
+
+- First run of Calendar, Reminders, Contacts, Notes, or Mail tools triggers
+  macOS Automation prompts for the responsible process.
+- Enabling `macos.imessage_read: true` requires granting **Full Disk Access** to
+  the host runtime (or confining `chat.db` reading to a dedicated minimal helper
+  binary in a future pass if you want narrower FDA scope).
+- Keep `macos.imessage_read` and `macos.imessage_send` disabled until explicitly
+  needed.
