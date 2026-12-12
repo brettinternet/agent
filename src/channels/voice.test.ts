@@ -119,4 +119,73 @@ describe("Telegram voice note transcription", () => {
     ).toBe(true);
     db.close();
   });
+
+  it("disables keepalive and retries transient ECONNRESET on Telegram voice download", async () => {
+    const db = new Database(":memory:");
+    let getFileCalls = 0;
+    let downloadCalls = 0;
+    let receivedText = "";
+    const keepaliveFlags: Array<boolean | undefined> = [];
+
+    const channel = new TelegramChannel({
+      token: "123:synthetic",
+      allowedUsers: ["42"],
+      db,
+      transcribeVoice: async () => "retry succeeded",
+      fetchImpl: async (url, init) => {
+        keepaliveFlags.push(init?.keepalive);
+        if (url.includes("/file/bot")) {
+          downloadCalls += 1;
+          if (downloadCalls === 1) {
+            throw new Error(
+              "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass verbose: true in the second argument to fetch()",
+            );
+          }
+          return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+        }
+        const method = url.split("/").pop() ?? "";
+        if (method === "getFile") {
+          getFileCalls += 1;
+          if (getFileCalls === 1) {
+            throw new Error("ECONNRESET: The socket connection was closed unexpectedly.");
+          }
+          return new Response(
+            JSON.stringify({ ok: true, result: { file_id: "f1", file_path: "voice/v1.oga" } }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      },
+    });
+
+    try {
+      await channel.handleUpdate(
+        {
+          update_id: 11,
+          message: {
+            message_id: 78,
+            from: { id: 42 },
+            chat: { id: 999, type: "private" },
+            date: 1700000001,
+            voice: { file_id: "f1", duration: 3, file_size: 512 },
+          },
+        },
+        {
+          onMessage: async (msg) => {
+            receivedText = msg.text;
+            return "Got it.";
+          },
+          onApprovalDecision: async () => "ok",
+        },
+      );
+
+      expect(getFileCalls).toBe(2);
+      expect(downloadCalls).toBe(2);
+      expect(receivedText).toBe("[Voice note] retry succeeded");
+      expect(keepaliveFlags.length).toBeGreaterThan(0);
+      expect(keepaliveFlags.every((flag) => flag === false)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

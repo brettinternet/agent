@@ -11,6 +11,35 @@ const MAX_TELEGRAM_HTML = 4096;
 const MAX_TELEGRAM_CAPTION = 1024;
 const MAX_VOICE_BYTES = 20 * 1024 * 1024;
 const TYPING_REFRESH_MS = 4000;
+const TRANSIENT_NETWORK_RE =
+  /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ECONNREFUSED|FailedToOpenSocket)\b|socket connection was closed unexpectedly/i;
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && TRANSIENT_NETWORK_RE.test(code)) return true;
+  return TRANSIENT_NETWORK_RE.test(error.message);
+}
+
+async function retryTransientNetwork<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  baseDelayMs = 150,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= maxAttempts || !isTransientNetworkError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * attempt));
+    }
+  }
+  throw lastError;
+}
 
 const TELEGRAM_COMMANDS = [
   { command: "status", description: "Model, Watch hosts, Herdr watches, pending approvals" },
@@ -184,6 +213,7 @@ export class TelegramChannel implements Channel {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal,
+      keepalive: false,
     });
     if (!response.ok) {
       throw new Error(`Telegram ${method} returned HTTP ${response.status}`);
@@ -233,6 +263,7 @@ export class TelegramChannel implements Channel {
       const response = await this.fetchImpl(`${this.apiBaseUrl}/bot${this.token}/sendPhoto`, {
         method: "POST",
         body: form,
+        keepalive: false,
       });
       if (!response.ok) {
         throw new Error(`Telegram sendPhoto returned HTTP ${response.status}`);
@@ -425,25 +456,31 @@ export class TelegramChannel implements Channel {
 
   private async downloadAndTranscribe(fileId: string): Promise<string> {
     if (!this.transcribeVoice) throw new Error("Voice transcriber not configured");
-    const info = await this.apiCall<{ file_id: string; file_path?: string }>("getFile", {
-      file_id: fileId,
-    });
+    const info = await retryTransientNetwork(() =>
+      this.apiCall<{ file_id: string; file_path?: string }>("getFile", {
+        file_id: fileId,
+      }),
+    );
     if (!info.file_path) throw new Error("Telegram getFile returned no file_path");
 
-    const response = await this.fetchImpl(
-      `${this.apiBaseUrl}/file/bot${this.token}/${info.file_path}`,
-    );
-    if (!response.ok) {
-      throw new Error(`Telegram file download failed (HTTP ${response.status})`);
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const filePath = info.file_path;
+    const bytes = await retryTransientNetwork(async () => {
+      const response = await this.fetchImpl(
+        `${this.apiBaseUrl}/file/bot${this.token}/${filePath}`,
+        { keepalive: false },
+      );
+      if (!response.ok) {
+        throw new Error(`Telegram file download failed (HTTP ${response.status})`);
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    });
     if (bytes.byteLength > MAX_VOICE_BYTES) {
       throw new Error("Downloaded voice note exceeds 20 MiB limit");
     }
 
     const workDir = await mkdtemp(join(tmpdir(), "agent-tg-voice-"));
     try {
-      const ext = extname(info.file_path) || ".ogg";
+      const ext = extname(filePath) || ".ogg";
       const localPath = join(workDir, `voice${ext}`);
       await writeFile(localPath, bytes, { mode: 0o600 });
       return (await this.transcribeVoice(localPath)).trim();

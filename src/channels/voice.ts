@@ -31,6 +31,16 @@ function findWhisperCppModel(configured?: string): string | null {
   return null;
 }
 
+const TRANSIENT_NETWORK_RE =
+  /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ECONNREFUSED|FailedToOpenSocket)\b|socket connection was closed unexpectedly/i;
+
+function isTransientNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && TRANSIENT_NETWORK_RE.test(code)) return true;
+  return TRANSIENT_NETWORK_RE.test(error.message);
+}
+
 async function transcribeWithOpenAi(
   audioPath: string,
   apiKey: string,
@@ -38,20 +48,35 @@ async function transcribeWithOpenAi(
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
 ): Promise<string> {
   const bytes = await readFile(audioPath);
-  const form = new FormData();
-  form.append("file", new Blob([bytes]), basename(audioPath));
-  form.append("model", model);
+  const fileName = basename(audioPath);
 
-  const response = await fetchImpl("https://api.openai.com/v1/audio/transcriptions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: form,
-  });
-  if (!response.ok) {
-    throw new Error(`OpenAI transcription failed (HTTP ${response.status})`);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const form = new FormData();
+      form.append("file", new Blob([bytes]), fileName);
+      form.append("model", model);
+
+      const response = await fetchImpl("https://api.openai.com/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+        keepalive: false,
+      });
+      if (!response.ok) {
+        throw new Error(`OpenAI transcription failed (HTTP ${response.status})`);
+      }
+      const json = (await response.json()) as { text?: string };
+      return (json.text ?? "").trim();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= 3 || !isTransientNetworkError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+    }
   }
-  const json = (await response.json()) as { text?: string };
-  return (json.text ?? "").trim();
+  throw lastError;
 }
 
 /**
