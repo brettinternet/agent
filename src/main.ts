@@ -1,39 +1,12 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { handleSlashCommand } from "./channels/commands.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
 import { buildAgentModels, resolveModelSelection } from "./models.ts";
-import { type AgentService, openService } from "./service.ts";
+import { openService } from "./service.ts";
 import { startWatchIngestServer, type WatchIngestServer } from "./watch/ingest.ts";
-
-function formatStatus(service: AgentService): string {
-  const hosts = service.watch.listHosts();
-  const pending = service.policy.listPending();
-  const watchedAgents = service.herdr?.watcher.list() ?? [];
-  const hostSummary =
-    hosts.length === 0
-      ? "none"
-      : hosts.map((h) => `${h.host} (${h.sources.join(", ") || "no sources"})`).join("; ");
-  return [
-    `Model: ${service.model.provider}/${service.model.modelId} (thinking: ${service.thinkingLevel})`,
-    `Pending approvals: ${pending.length}`,
-    `Watch hosts: ${hostSummary}`,
-    `Herdr watches: ${watchedAgents.length === 0 ? "none" : watchedAgents.map((w) => w.name).join(", ")}`,
-  ].join("\n");
-}
-
-async function formatUsage(service: AgentService): Promise<string> {
-  const usage = await service.usage();
-  const models = Object.entries(usage.models);
-  if (models.length === 0) return "No model usage recorded yet.";
-  return models
-    .map(
-      ([id, u]) =>
-        `${id}: in=${u.input} out=${u.output} cacheRead=${u.cacheRead} cost=$${u.cost.total.toFixed(4)}`,
-    )
-    .join("\n");
-}
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
@@ -103,34 +76,7 @@ async function main() {
         }
         return res.message;
       },
-      onSlashCommand: async (command, args) => {
-        switch (command) {
-          case "status":
-            return formatStatus(service);
-          case "usage":
-            return formatUsage(service);
-          case "stop":
-            await service.stop(args === "all");
-            return "Stopped active run.";
-          case "approvals": {
-            const pending = service.policy.listPending();
-            if (pending.length === 0) return "No pending approvals.";
-            return pending.map((a) => `${a.id}: ${a.summary}`).join("\n");
-          }
-          case "approve": {
-            if (!args) return "Usage: /approve <id>";
-            const res = await service.resolveApproval(args, "approved");
-            return res.reply ? `${res.message}\n\n${res.reply}` : res.message;
-          }
-          case "deny": {
-            if (!args) return "Usage: /deny <id>";
-            const res = await service.resolveApproval(args, "denied");
-            return res.message;
-          }
-          default:
-            return null;
-        }
-      },
+      onSlashCommand: (command, args) => handleSlashCommand(service, command, args),
     });
   } else {
     service.policy.setApprovalRequestHandler(async (approval) => {
