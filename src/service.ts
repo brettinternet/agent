@@ -23,6 +23,7 @@ import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
+import { openMcpBridge } from "./mcp/bridge.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
@@ -35,6 +36,7 @@ import {
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
+import { createWebTools } from "./web/tools.ts";
 
 const RUNTIME_SAFETY_INSTRUCTIONS = [
   "You are running locally on the host with only the explicitly registered tools.",
@@ -119,9 +121,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     retentionDays: config.watch.retention_days,
     localWatchPath,
   });
-  const policy = new PolicyGate(store.appDb, config.policy, {
-    onApprovalRequested: options.onApprovalRequested,
+  const mcpBridge = await openMcpBridge(config.mcp.servers, rootDir, (message) => {
+    process.stderr.write(`${message}\n`);
   });
+
+  const policy = new PolicyGate(
+    store.appDb,
+    {
+      ...config.policy,
+      approve: [...new Set([...config.policy.approve, ...mcpBridge.approvalTools])],
+    },
+    {
+      onApprovalRequested: options.onApprovalRequested,
+    },
+  );
   const tell = new TellNotifier(config.channels.tell, options.runner);
 
   const reminderTask = createReminderTask(async (rem) => {
@@ -155,6 +168,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
     ...createTellTools(tell),
     ...createLogTools(options.directory),
+    ...createWebTools(config.web),
+    ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
 
@@ -194,6 +209,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       context,
     );
   } catch (error) {
+    await mcpBridge.close();
     await store.storage.close(context);
     await store.release();
     throw error;
@@ -278,11 +294,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       usage: () => harness.usage(context),
       async close() {
         herdr?.watcher.stop();
+        await mcpBridge.close();
         await harness.close(context);
         await store.release();
       },
     };
   } catch (error) {
+    await mcpBridge.close();
     await harness.close(context);
     await store.release();
     throw error;

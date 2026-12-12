@@ -1,12 +1,23 @@
 import type { Database } from "bun:sqlite";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { Channel, ChannelHandlers, IncomingMessage } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 4000;
+const MAX_VOICE_BYTES = 20 * 1024 * 1024;
 
 interface TelegramUser {
   id: number;
   username?: string;
+}
+
+interface TelegramVoiceLike {
+  file_id: string;
+  duration?: number;
+  file_size?: number;
+  mime_type?: string;
 }
 
 interface TelegramMessage {
@@ -15,6 +26,9 @@ interface TelegramMessage {
   chat: { id: number; type: string };
   date: number;
   text?: string;
+  caption?: string;
+  voice?: TelegramVoiceLike;
+  audio?: TelegramVoiceLike;
 }
 
 interface TelegramCallbackQuery {
@@ -45,6 +59,7 @@ export interface TelegramChannelOptions {
   pollTimeoutSeconds?: number;
   apiBaseUrl?: string;
   fetchImpl?: TelegramFetch;
+  transcribeVoice?: (audioPath: string) => Promise<string>;
 }
 
 export function chunkTelegramText(text: string, maxLen = MAX_TELEGRAM_CHUNK): string[] {
@@ -89,6 +104,7 @@ export class TelegramChannel implements Channel {
   private readonly pollTimeoutSeconds: number;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: TelegramFetch;
+  private readonly transcribeVoice?: (audioPath: string) => Promise<string>;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
   private handlers: ChannelHandlers | null = null;
@@ -108,6 +124,7 @@ export class TelegramChannel implements Channel {
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 30;
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.transcribeVoice = options.transcribeVoice;
     this.initSchema();
   }
 
@@ -239,14 +256,44 @@ export class TelegramChannel implements Channel {
     }
 
     const msg = update.message;
-    if (!msg?.from || typeof msg.text !== "string") return;
+    if (!msg?.from) return;
     const senderId = String(msg.from.id);
     if (!this.allowedUsers.has(senderId)) return;
 
     const chatId = String(msg.chat.id);
     this.setState("telegram.last_chat_id", chatId);
 
-    const text = msg.text.trim();
+    let text = typeof msg.text === "string" ? msg.text.trim() : "";
+    const media = msg.voice ?? msg.audio;
+    if (!text && media) {
+      if (!this.transcribeVoice) {
+        await this.sendText(chatId, "Voice note transcription is disabled in configuration.");
+        return;
+      }
+      if (media.file_size && media.file_size > MAX_VOICE_BYTES) {
+        await this.sendText(chatId, "Voice note exceeds the 20 MiB limit.");
+        return;
+      }
+      await this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+      try {
+        const transcript = await this.downloadAndTranscribe(media.file_id);
+        if (!transcript) {
+          await this.sendText(chatId, "Voice note transcribed to empty text.");
+          return;
+        }
+        const caption = msg.caption?.trim();
+        text = caption
+          ? `[Voice note] ${transcript}\n[Caption] ${caption}`
+          : `[Voice note] ${transcript}`;
+      } catch (error) {
+        await this.sendText(
+          chatId,
+          `Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+    }
+
     if (!text) return;
 
     const incoming: IncomingMessage = {
@@ -277,6 +324,35 @@ export class TelegramChannel implements Channel {
     const reply = await handlers.onMessage(incoming);
     if (reply) {
       await this.sendText(chatId, reply);
+    }
+  }
+
+  private async downloadAndTranscribe(fileId: string): Promise<string> {
+    if (!this.transcribeVoice) throw new Error("Voice transcriber not configured");
+    const info = await this.apiCall<{ file_id: string; file_path?: string }>("getFile", {
+      file_id: fileId,
+    });
+    if (!info.file_path) throw new Error("Telegram getFile returned no file_path");
+
+    const response = await this.fetchImpl(
+      `${this.apiBaseUrl}/file/bot${this.token}/${info.file_path}`,
+    );
+    if (!response.ok) {
+      throw new Error(`Telegram file download failed (HTTP ${response.status})`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_VOICE_BYTES) {
+      throw new Error("Downloaded voice note exceeds 20 MiB limit");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "agent-tg-voice-"));
+    try {
+      const ext = extname(info.file_path) || ".ogg";
+      const localPath = join(workDir, `voice${ext}`);
+      await writeFile(localPath, bytes, { mode: 0o600 });
+      return (await this.transcribeVoice(localPath)).trim();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
     }
   }
 

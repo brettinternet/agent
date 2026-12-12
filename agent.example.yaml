@@ -27,6 +27,10 @@ channels:
   telegram:
     # Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in .env.local before enabling.
     enabled: false
+    voice:
+      enabled: true
+      provider: auto # auto (local mlx_whisper -> whisper-cli) | openai
+      allow_cloud_fallback: false
   tell:
     enabled: true
 
@@ -49,3 +53,33 @@ herdr:
   default_kind: pi
   default_worktree: true
   ignore_focused: true
+
+web:
+  search_enabled: true
+  fetch_enabled: true
+  search_model: openai/gpt-4o-mini
+
+mcp:
+  servers: {}
+  # Uncomment any read-only stdio MCP servers you want to expose:
+  # servers:
+  #   watch:
+  #     enabled: true
+  #     command: [mise, exec, bun, --, bun, ../watch/src/watch-mcp.ts, ../watch, --read-only]
+  #     allow_tools:
+  #       - inbox_recent
+  #       - inbox_get
+  #       - followups_list
+  #       - status
+  #       - owners_info
+  #       - slack_channels_list
+  #       - slack_conversations_history
+  #       - slack_conversations_search_messages
+  #   hum:
+  #     enabled: true
+  #     command: [hum, mcp]
+  #     allow_tools: [list, status, logs, events]
+  #   noon:
+  #     enabled: true
+  #     command: [noon, mcp]
+  #     allow_tools: [list_projects, status, list_jobs, list_runs, get_run]

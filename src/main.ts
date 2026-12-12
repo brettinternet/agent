@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
+import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
 import { buildAgentModels, resolveModelSelection } from "./models.ts";
 import { type AgentService, openService } from "./service.ts";
@@ -69,6 +70,9 @@ async function main() {
       allowedUsers,
       db: service.store.appDb,
       pollTimeoutSeconds: config.channels.telegram.poll_timeout_seconds,
+      transcribeVoice: config.channels.telegram.voice.enabled
+        ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
+        : undefined,
     });
 
     service.policy.setApprovalRequestHandler(async (approval) => {

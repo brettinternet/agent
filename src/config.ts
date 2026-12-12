@@ -5,6 +5,37 @@ import { SUPPORTED_PROVIDERS } from "./models.ts";
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+export const TelegramVoiceConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openai"]).default("auto"),
+  mlx_model: z.string().min(1).default("mlx-community/whisper-small.en-mlx"),
+  whisper_cpp_model: z.string().min(1).optional(),
+  openai_model: z.string().min(1).default("gpt-4o-mini-transcribe"),
+  allow_cloud_fallback: z.boolean().default(false),
+});
+
+export type TelegramVoiceConfig = z.infer<typeof TelegramVoiceConfigSchema>;
+
+export const WebConfigSchema = z.object({
+  search_enabled: z.boolean().default(true),
+  fetch_enabled: z.boolean().default(true),
+  search_model: z.string().min(1).default("openai/gpt-4o-mini"),
+});
+
+export type WebConfig = z.infer<typeof WebConfigSchema>;
+
+export const McpServerConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  command: z.array(z.string().min(1)).min(1),
+  cwd: z.string().min(1).optional(),
+  allow_tools: z.array(z.string().min(1)).default([]),
+  require_approval: z.array(z.string().min(1)).default([]),
+  timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
+  env_passthrough: z.array(z.string().min(1)).default([]),
+});
+
+export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   model: z
     .object({
@@ -78,8 +109,25 @@ export const AgentConfigSchema = z.object({
         .object({
           enabled: z.boolean().default(false),
           poll_timeout_seconds: z.number().int().min(1).max(60).default(30),
+          voice: TelegramVoiceConfigSchema.default({
+            enabled: true,
+            provider: "auto",
+            mlx_model: "mlx-community/whisper-small.en-mlx",
+            openai_model: "gpt-4o-mini-transcribe",
+            allow_cloud_fallback: false,
+          }),
         })
-        .default({ enabled: false, poll_timeout_seconds: 30 }),
+        .default({
+          enabled: false,
+          poll_timeout_seconds: 30,
+          voice: {
+            enabled: true,
+            provider: "auto",
+            mlx_model: "mlx-community/whisper-small.en-mlx",
+            openai_model: "gpt-4o-mini-transcribe",
+            allow_cloud_fallback: false,
+          },
+        }),
       tell: z
         .object({
           enabled: z.boolean().default(true),
@@ -88,7 +136,17 @@ export const AgentConfigSchema = z.object({
         .default({ enabled: true, default_level: "normal" }),
     })
     .default({
-      telegram: { enabled: false, poll_timeout_seconds: 30 },
+      telegram: {
+        enabled: false,
+        poll_timeout_seconds: 30,
+        voice: {
+          enabled: true,
+          provider: "auto",
+          mlx_model: "mlx-community/whisper-small.en-mlx",
+          openai_model: "gpt-4o-mini-transcribe",
+          allow_cloud_fallback: false,
+        },
+      },
       tell: { enabled: true, default_level: "normal" },
     }),
   macos: z
@@ -138,6 +196,18 @@ export const AgentConfigSchema = z.object({
       default_worktree: true,
       ignore_focused: true,
     }),
+  web: WebConfigSchema.default({
+    search_enabled: true,
+    fetch_enabled: true,
+    search_model: "openai/gpt-4o-mini",
+  }),
+  mcp: z
+    .object({
+      servers: z
+        .record(z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/), McpServerConfigSchema)
+        .default({}),
+    })
+    .default({ servers: {} }),
 });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;

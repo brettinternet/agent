@@ -8,13 +8,14 @@ multi-host [Watch](https://github.com/brettinternet/watch) consolidation, and
 [Herdr](https://herdr.dev) agent supervision.
 
 ```text
-Telegram / CLI ──▶ agent (Bun + pi-durable SQLite)
-                     ├── Memory      curated Markdown + daily notes + SQLite FTS5
-                     ├── PolicyGate  Tier 1 auto · Tier 2 one-tap approve · Tier 3 deny (no bash)
-                     ├── macOS       Calendar · Reminders · Contacts · Notes/Vault · Mail · iMessage
-                     ├── Watch       local .state/ + authenticated LAN snapshot ingest
-                     ├── Herdr       snapshot · read · worktree agent launches · socket watch alerts
-                     └── Tell        proactive alerts and escalation cascades
+Telegram (text + voice) / CLI ──▶ agent (Bun + pi-durable SQLite, launchd)
+                                    ├── Memory      curated Markdown + daily notes + SQLite FTS5
+                                    ├── PolicyGate  Tier 1 auto · Tier 2 one-tap approve · Tier 3 deny
+                                    ├── macOS       Calendar · Reminders · Contacts · Notes · Mail · iMessage
+                                    ├── Web & MCP   web_search · SSRF-safe web_fetch · allowlisted stdio MCP
+                                    ├── Watch       local .state/ + authenticated LAN snapshot ingest
+                                    ├── Herdr       snapshot · read · worktree agent launches · socket alerts
+                                    └── Tell        proactive alerts and Noon watchdog escalation
 ```
 
 Tracked files are public-safe. Personal overrides, secrets, and state stay in
@@ -23,10 +24,11 @@ gitignored `agent.local.yaml`, `SOUL.local.md`, `.env.local`, and `.state/`.
 ## Quickstart
 
 ```sh
-task init    # tools, deps, git hooks, .env.local, agent.local.yaml
-task chat    # interactive local REPL (synthetic faux provider by default)
-task start   # daemon: Telegram + Watch ingest + Herdr watcher + NDJSON stdin
-task ci      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
+task init             # tools, deps, git hooks, .env.local, agent.local.yaml
+task chat             # interactive local REPL (synthetic faux provider by default)
+task start            # foreground daemon (Telegram + Watch ingest + Herdr watcher)
+task service:install  # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
+task ci               # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
 ```
 
 ```dotenv
@@ -71,11 +73,11 @@ No generic `bash` tool exists. Every call passes through `PolicyGate`
 (`beforeTool` hook), binding Tier-2 approvals to
 `SHA-256(toolName + canonicalArgs)`:
 
-| Tier            | Behavior                                               | Tools                                                                                                                                                                                                                                                                                                                   |
-| --------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1 — Auto**    | Runs silently                                          | `host_time`, `memory_*`, `history_recall`, `reminder_*`, `watch_*`, `calendar_events`, `reminders_list`, `contacts_search`, `notes_search`, `notes_read_vault`, `mail_*`, `imessage_recent`, `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`, `tell_notify`, plus allowlisted reminder lists / note folders |
-| **2 — Approve** | One-tap Telegram `[Approve] [Deny]` or `/approve <id>` | `imessage_send`, `calendar_create`, `reminders_add`, `reminders_complete`, `notes_append`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`                                                                                                                                                                |
-| **3 — Deny**    | Blocked without prompting                              | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                    |
+| Tier            | Behavior                                               | Tools                                                                                                                                                                                                                                                                                                                                           |
+| --------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 — Auto**    | Runs silently                                          | `host_time`, `memory_*`, `history_recall`, `reminder_*`, `agent_logs`, `web_search`, `web_fetch`, `watch_*`, `calendar_events`, `reminders_list`, `contacts_search`, `notes_search`, `notes_read_vault`, `mail_*`, `imessage_recent`, `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`, `tell_notify`, allowlisted read-only `mcp_*` |
+| **2 — Approve** | One-tap Telegram `[Approve] [Deny]` or `/approve <id>` | `imessage_send`, `calendar_create`, `reminders_add`, `reminders_complete`, `notes_append`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`                                                                                                                                                                                        |
+| **3 — Deny**    | Blocked without prompting                              | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                                            |
 
 Telegram commands: `/status`, `/usage`, `/approvals`, `/approve <id>`,
 `/deny <id>`, `/stop`.
