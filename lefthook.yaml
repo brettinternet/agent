@@ -1,23 +1,30 @@
+---
 # yaml-language-server: $schema=https://raw.githubusercontent.com/evilmartians/lefthook/master/schema.json
+
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
   jobs:
-    - name: Go formatting
-      glob: "*.go"
-      run: test -z "$(mise exec go -- gofmt -l {staged_files})"
-    - name: Tests
-      run: mise exec go -- go test ./...
-    - name: Formatting
-      run:
-        mise exec prettier -- prettier --check --ignore-unknown --
-        {staged_files}
-    - name: Staged whitespace
-      run: git diff --cached --check
-    - name: Public candidates
+    - name: Check staged JS/TS/JSON with Biome
+      glob: "**/*.{js,jsx,ts,tsx,json,jsonc}"
+      run: scripts/biome-check-staged.sh {staged_files}
+    - name: Check staged YAML/Markdown with Prettier
+      glob: "**/*.{yaml,yml,md}"
+      run: scripts/prettier-check-staged.sh {staged_files}
+    - name: Lint staged shell scripts
+      glob: "**/*.sh"
+      run: mise exec shellcheck -- shellcheck {staged_files}
+    - name: Check public-file safety
       run: bash scripts/check-public-files
-    - name: Shell scripts
-      run: mise exec shellcheck -- shellcheck scripts/check-public-files
-    - name: Secret leaks
+    - name: Check for secret leaks
       run:
-        mise exec gitleaks -- gitleaks git --pre-commit --redact --staged
-        --no-banner
+        mise exec betterleaks -- betterleaks git --pre-commit --redact --staged
+        --verbose --no-banner
+    - name: Check for configured secret values
+      run: scripts/varlock-scan-staged.sh
+
+commit-msg:
+  jobs:
+    - name: Check commit message
+      run: scripts/check-commit-message {1}

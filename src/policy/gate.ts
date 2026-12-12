@@ -1,0 +1,299 @@
+import type { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import type { ToolCall } from "@earendil-works/pi-ai";
+import { hook, ToolTask } from "@earendil-works/pi-durable";
+import type { AgentConfig } from "../config.ts";
+
+export type PolicyDecision =
+  | { tier: "allow" }
+  | { tier: "deny"; reason: string }
+  | { tier: "approve"; summary: string };
+
+export interface ApprovalRecord {
+  id: string;
+  toolName: string;
+  argsJson: string;
+  argsHash: string;
+  summary: string;
+  status: "pending" | "approved" | "denied" | "consumed" | "expired";
+  createdAt: number;
+  expiresAt: number;
+  resolvedAt: number | null;
+}
+
+export type ApprovalRequestHandler = (approval: ApprovalRecord) => Promise<void> | void;
+
+const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
+
+/** Canonical deterministic JSON representation for tamper-resistant approval binding. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+export function hashToolInvocation(toolName: string, args: unknown): string {
+  return createHash("sha256")
+    .update(toolName)
+    .update("\0")
+    .update(canonicalJson(args ?? {}))
+    .digest("hex");
+}
+
+function summarizeCall(toolName: string, args: Record<string, unknown>): string {
+  switch (toolName) {
+    case "imessage_send":
+      return `Send iMessage to ${String(args.to ?? "?")} : "${String(args.text ?? "").slice(0, 160)}"`;
+    case "calendar_create":
+      return `Create calendar event "${String(args.title ?? "?")}" (${String(args.start_iso ?? "?")} → ${String(args.end_iso ?? "?")})`;
+    case "reminders_add":
+      return `Add reminder in "${String(args.list ?? "default")}": ${String(args.title ?? "?")}`;
+    case "reminders_complete":
+      return `Complete reminder ${String(args.id ?? "?")} in "${String(args.list ?? "default")}"`;
+    case "notes_append":
+      return `Append to Apple Note "${String(args.title ?? "?")}" in folder "${String(args.folder ?? "Notes")}"`;
+    default:
+      return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
+  }
+}
+
+interface ApprovalRow {
+  id: string;
+  tool_name: string;
+  args_json: string;
+  args_hash: string;
+  summary: string;
+  status: ApprovalRecord["status"];
+  created_at: number;
+  expires_at: number;
+  resolved_at: number | null;
+}
+
+function rowToApproval(row: ApprovalRow): ApprovalRecord {
+  return {
+    id: row.id,
+    toolName: row.tool_name,
+    argsJson: row.args_json,
+    argsHash: row.args_hash,
+    summary: row.summary,
+    status: row.status,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    resolvedAt: row.resolved_at,
+  };
+}
+
+/**
+ * Host-enforced 3-tier tool policy engine (auto-allow / async-approve / hard-deny)
+ * backed by durable SQLite approvals bound to exact SHA-256(toolName + args).
+ */
+export class PolicyGate {
+  private readonly db: Database;
+  private readonly denySet: ReadonlySet<string>;
+  private readonly approveSet: ReadonlySet<string>;
+  private readonly allowReminderLists: ReadonlySet<string>;
+  private readonly allowNoteFolders: ReadonlySet<string>;
+  private readonly ttlMs: number;
+  private onRequest?: ApprovalRequestHandler;
+
+  constructor(
+    db: Database,
+    policy: AgentConfig["policy"],
+    options: { ttlMs?: number; onApprovalRequested?: ApprovalRequestHandler } = {},
+  ) {
+    this.db = db;
+    this.denySet = new Set(policy.deny);
+    this.approveSet = new Set(policy.approve);
+    this.allowReminderLists = new Set(policy.allow_reminder_lists.map((s) => s.toLowerCase()));
+    this.allowNoteFolders = new Set(policy.allow_note_folders.map((s) => s.toLowerCase()));
+    this.ttlMs = options.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+    this.onRequest = options.onApprovalRequested;
+    this.initSchema();
+  }
+
+  setApprovalRequestHandler(handler: ApprovalRequestHandler | undefined): void {
+    this.onRequest = handler;
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        tool_name TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS approvals_lookup_idx
+        ON approvals (tool_name, args_hash, status);
+    `);
+  }
+
+  evaluate(toolName: string, rawArgs: Record<string, unknown> = {}): PolicyDecision {
+    if (this.denySet.has(toolName)) {
+      return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
+    }
+    if (!this.approveSet.has(toolName)) {
+      return { tier: "allow" };
+    }
+    // Conditional Tier-1 auto-allow for explicitly allowlisted personal workspaces.
+    if (toolName === "reminders_add" || toolName === "reminders_complete") {
+      const list = typeof rawArgs.list === "string" ? rawArgs.list.trim().toLowerCase() : "";
+      if (list && this.allowReminderLists.has(list)) {
+        return { tier: "allow" };
+      }
+    }
+    if (toolName === "notes_append") {
+      const folder = typeof rawArgs.folder === "string" ? rawArgs.folder.trim().toLowerCase() : "";
+      if (folder && this.allowNoteFolders.has(folder)) {
+        return { tier: "allow" };
+      }
+    }
+    return { tier: "approve", summary: summarizeCall(toolName, rawArgs) };
+  }
+
+  private expireStale(now: number): void {
+    this.db
+      .prepare(
+        `UPDATE approvals SET status = 'expired', resolved_at = ?
+         WHERE status IN ('pending', 'approved') AND expires_at <= ?`,
+      )
+      .run(now, now);
+  }
+
+  /** Atomically consumes an approved grant matching the exact tool + canonical arguments. */
+  consumeApproved(
+    toolName: string,
+    args: Record<string, unknown>,
+    now = Date.now(),
+  ): ApprovalRecord | null {
+    this.expireStale(now);
+    const argsHash = hashToolInvocation(toolName, args);
+    const row = this.db
+      .prepare(
+        `SELECT * FROM approvals
+         WHERE tool_name = ? AND args_hash = ? AND status = 'approved' AND expires_at > ?
+         ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(toolName, argsHash, now) as ApprovalRow | null;
+    if (!row) return null;
+    const updated = this.db
+      .prepare(
+        `UPDATE approvals SET status = 'consumed', resolved_at = ?
+         WHERE id = ? AND status = 'approved'`,
+      )
+      .run(now, row.id);
+    if (updated.changes !== 1) return null;
+    return { ...rowToApproval(row), status: "consumed", resolvedAt: now };
+  }
+
+  requestApproval(
+    toolName: string,
+    args: Record<string, unknown>,
+    summary: string,
+    now = Date.now(),
+  ): ApprovalRecord {
+    this.expireStale(now);
+    const argsHash = hashToolInvocation(toolName, args);
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM approvals
+         WHERE tool_name = ? AND args_hash = ? AND status = 'pending' AND expires_at > ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(toolName, argsHash, now) as ApprovalRow | null;
+    if (existing) return rowToApproval(existing);
+
+    const record: ApprovalRecord = {
+      id: `appr_${randomUUID().slice(0, 10)}`,
+      toolName,
+      argsJson: canonicalJson(args),
+      argsHash,
+      summary,
+      status: "pending",
+      createdAt: now,
+      expiresAt: now + this.ttlMs,
+      resolvedAt: null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, tool_name, args_json, args_hash, summary, status, created_at, expires_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        record.id,
+        record.toolName,
+        record.argsJson,
+        record.argsHash,
+        record.summary,
+        record.status,
+        record.createdAt,
+        record.expiresAt,
+      );
+    return record;
+  }
+
+  resolve(id: string, decision: "approved" | "denied", now = Date.now()): ApprovalRecord | null {
+    this.expireStale(now);
+    const res = this.db
+      .prepare(
+        `UPDATE approvals SET status = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+      )
+      .run(decision, now, id, now);
+    if (res.changes !== 1) return null;
+    return this.get(id);
+  }
+
+  get(id: string): ApprovalRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM approvals WHERE id = ?")
+      .get(id) as ApprovalRow | null;
+    return row ? rowToApproval(row) : null;
+  }
+
+  listPending(now = Date.now()): ApprovalRecord[] {
+    this.expireStale(now);
+    const rows = this.db
+      .prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
+      .all() as ApprovalRow[];
+    return rows.map(rowToApproval);
+  }
+
+  /** Evaluates a tool call for the beforeTool hook (enforcing deny/approve/consume). */
+  async checkToolCall(call: ToolCall): Promise<{ readonly block?: string } | undefined> {
+    const args = (call.arguments ?? {}) as Record<string, unknown>;
+    const decision = this.evaluate(call.name, args);
+    if (decision.tier === "allow") return undefined;
+    if (decision.tier === "deny") return { block: decision.reason };
+
+    const granted = this.consumeApproved(call.name, args);
+    if (granted) return undefined;
+
+    const pending = this.requestApproval(call.name, args, decision.summary);
+    if (this.onRequest) {
+      try {
+        await this.onRequest(pending);
+      } catch {
+        // Never bypass approval if notification delivery fails.
+      }
+    }
+    return {
+      block: `Approval required (${pending.id}): ${pending.summary}. Tell the user an approval request was sent and wait for their confirmation before retrying with the exact same arguments.`,
+    };
+  }
+
+  /** Creates the Pi Durable `ToolTask.beforeTool` hook enforcing the 3-tier policy. */
+  createHook() {
+    return hook(ToolTask, {
+      beforeTool: (call: ToolCall) => this.checkToolCall(call),
+    });
+  }
+}

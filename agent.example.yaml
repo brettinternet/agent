@@ -1,0 +1,41 @@
+# Per-host private configuration. `task init` copies this to gitignored agent.local.yaml.
+# Deep-merges over agent.yaml (lists replace). Keep secrets in .env.local, never here.
+
+model:
+  provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
+  # id: claude-sonnet-4-5
+  thinking: medium
+
+policy:
+  # Lists where the agent can create/complete reminders without asking.
+  allow_reminder_lists:
+    - Agent
+    - Watch
+  # Apple Notes folders where appending does not require approval.
+  allow_note_folders:
+    - Agent
+
+watch:
+  # Optional local ../watch checkout path for direct read-only fallback.
+  local_path: ../watch
+  # Enable HTTP snapshot ingestion from remote/local watch clones over Tailscale/SSH.
+  ingest_enabled: false
+  # ingest_bind: 127.0.0.1
+  # ingest_port: 8765
+
+channels:
+  telegram:
+    # Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in .env.local before enabling.
+    enabled: false
+  tell:
+    enabled: true
+
+macos:
+  calendar: true
+  reminders: true
+  contacts: true
+  notes: true
+  mail: true
+  imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
+  imessage_send: false # always requires explicit approval before sending
+  # notes_vault_dir: ../notes

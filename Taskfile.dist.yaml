@@ -1,5 +1,14 @@
+---
 # yaml-language-server: $schema=https://taskfile.dev/schema.json
 version: "3"
+
+vars:
+  ENV_RUN: >-
+    mise exec varlock -- varlock run -p "{{.ROOT_DIR}}/.env.schema" -p
+    "{{.ROOT_DIR}}/.env.local"
+
+includes:
+  setup: .taskfiles/setup.yaml
 
 tasks:
   default:
@@ -7,66 +16,81 @@ tasks:
     cmd: task -l
 
   init:
-    desc: Install pinned tools, create private state, and install Git hooks
+    desc: Install pinned tools, dependencies, local overrides, and Git hooks
+    aliases: [setup]
     cmds:
-      - mise install --yes
-      - mise exec go -- go run ./cmd/computer init
-      - mise exec lefthook -- lefthook install
+      - task: setup:init
 
   start:
-    desc: Start the host broker (loopback-only)
-    cmd: mise exec go -- go run ./cmd/computer serve
+    desc: Run the durable agent daemon (Telegram + Watch ingest + stdin NDJSON)
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/main.ts {{.CLI_ARGS}}"
 
-  vm:create:
+  chat:
+    desc: Start an interactive local terminal chat with the durable agent
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/chat.ts {{.CLI_ARGS}}"
+
+  login:
     desc:
-      Create a fresh macOS VM (downloads a large IPSW; Apple Silicon/macOS 15+)
-    cmd:
-      mise exec tart -- tart create --from-ipsw=latest --disk-size=200 computer
+      Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/login.ts"
 
-  vm:start:
-    desc: Start the macOS VM (complete Apple Account setup inside the guest)
-    cmd: mise exec tart -- tart run --no-audio --no-usb-accessories computer
+  smoke:
+    desc: Verify the configured real provider without logging responses
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/smoke.ts"
 
-  vm:service:
-    desc: Manage the background VM (configure/start/stop/status/enable/disable)
-    cmd: python3 scripts/vm-service.py {{.CLI_ARGS}}
+  typecheck:
+    desc: Run TypeScript type checks
+    cmd: mise exec bun -- bun run typecheck
 
-  check:
-    desc: Format, vet, test, and build; verify public files
-    cmds:
-      - test -z "$(mise exec go -- gofmt -l cmd internal)"
-      - mise exec go -- go vet ./...
-      - mise exec go -- go test -race ./...
-      - mise exec go -- go build ./...
-      - python3 -m unittest discover -s scripts -p 'test_*.py'
-      - task: guest:check
-      - mise exec shellcheck -- shellcheck scripts/check-public-files
-      - mise exec prettier -- prettier --check --ignore-unknown .
-      - bash scripts/check-public-files
-      - mise exec gitleaks -- gitleaks git --redact --no-banner
-
-  guest:check:
-    desc: Check the pinned Durable spike with synthetic inputs only
-    cmds:
-      - mise exec bun -- bun install --frozen-lockfile
-      - mise exec bun -- bun run typecheck
-      - mise exec bun -- bun run test
-
-  guest:start:
-    desc:
-      Run the local stdin guest spike (fake provider by default; no Messages)
-    cmd: mise exec node -- node guest/main.ts
-
-  guest:login:
-    desc:
-      Log in with ChatGPT subscription in a guest Terminal (private device code)
-    cmd: mise exec node -- node guest/login.ts
-
-  guest:smoke:
-    desc:
-      Verify the explicitly selected real provider without logging its answer
-    cmd: mise exec node -- node guest/smoke.ts
+  test:
+    desc: Run all tests with Bun
+    cmd: mise exec bun -- bun test
 
   check:staged:
-    desc: Run pre-commit checks on staged changes
+    desc: Run fast pre-commit checks scoped to staged files
+    aliases: [check-staged]
     cmd: mise exec lefthook -- lefthook run pre-commit
+
+  check:scripts:
+    desc: Lint and format-check TypeScript, JSON, and shell scripts
+    cmds:
+      - mise exec biome -- biome check
+      - mise exec shellcheck -- shellcheck scripts/*.sh
+        scripts/check-commit-message scripts/check-public-files
+
+  check:format:
+    desc: Check YAML and Markdown formatting with Prettier
+    cmd: mise exec prettier -- prettier --check "**/*.{yaml,yml,md}"
+
+  check:public:
+    desc:
+      Verify no ignored, oversized, or secret-bearing public candidate files
+      exist
+    cmd: bash scripts/check-public-files
+
+  check:
+    desc:
+      Run all static checks (Biome, ShellCheck, Prettier, TypeScript, public
+      files)
+    cmds:
+      - task: check:scripts
+      - task: check:format
+      - task: typecheck
+      - task: check:public
+
+  fix:
+    desc: Auto-format and apply safe lint fixes across the project
+    cmds:
+      - mise exec biome -- biome check --write
+      - mise exec prettier -- prettier --write "**/*.{yaml,yml,md}"
+
+  security:
+    desc: Scan Git history for leaked secrets
+    cmd: mise exec betterleaks -- betterleaks git --redact --verbose --no-banner
+
+  ci:
+    desc: Full local and CI gate (security, static checks, and tests)
+    cmds:
+      - task: security
+      - task: check
+      - task: test

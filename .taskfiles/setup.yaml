@@ -1,0 +1,69 @@
+---
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+tasks:
+  init:
+    desc: Install tools, deps, local files, and hooks
+    cmds:
+      - task: mise
+      - task: worktree
+      - task: config
+
+  mise:
+    desc: Trust and install pinned tools via mise
+    cmds:
+      - mise trust -q
+      - mise install -q
+    preconditions:
+      - sh: command -v mise
+        msg: mise is not installed
+
+  worktree:
+    desc: Prepare a checkout without starting services or copying private state
+    cmds:
+      - task: deps
+      - task: env:init
+      - task: lefthook
+
+  deps:
+    desc: Install Bun dependencies
+    cmd: mise exec bun -- bun install --frozen-lockfile
+
+  config:
+    desc:
+      Scaffold gitignored agent.local.yaml from agent.example.yaml if missing
+    status:
+      - test -f agent.local.yaml
+    cmds:
+      - cp agent.example.yaml agent.local.yaml
+      - echo "Wrote agent.local.yaml — customize providers, channels, watch, and
+        macOS tools"
+
+  env:init:
+    desc: Create an empty private .env.local if missing, then validate schema
+    cmds:
+      - test -f .env.local || (touch .env.local && chmod 600 .env.local)
+      - task: env:check
+
+  env:check:
+    desc: Validate and resolve the Varlock environment
+    cmd: '{{.ENV_RUN}} -- true && echo "Environment valid"'
+
+  env:encrypt:
+    desc: Encrypt one value for use in .env.local
+    cmd: mise exec varlock -- varlock encrypt
+
+  env:run:
+    desc: Run a command with the scoped Varlock environment
+    cmd: "{{.ENV_RUN}} -- {{.CLI_ARGS}}"
+
+  upgrade:
+    desc: Upgrade pinned project tools and rewrite mise.toml
+    cmd: mise upgrade --bump --local
+
+  lefthook:
+    desc: Install Lefthook Git hooks
+    cmd: mise exec lefthook -- lefthook install
+    preconditions:
+      - test -f lefthook.yaml

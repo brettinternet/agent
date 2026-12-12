@@ -1,0 +1,440 @@
+import type { Database } from "bun:sqlite";
+import { existsSync, readFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+
+export const PRIORITY_ORDER = ["none", "low", "normal", "high", "emergency"] as const;
+export type WatchPriority = (typeof PRIORITY_ORDER)[number];
+
+export function priorityRank(priority: string): number {
+  const index = (PRIORITY_ORDER as readonly string[]).indexOf(priority);
+  return index === -1 ? 0 : index;
+}
+
+export const WatchSignalSchema = z.object({
+  key: z.string().min(1).max(256),
+  kind: z.string().min(1).max(64),
+  source: z.string().min(1).max(64),
+  channel: z.string().max(256).default(""),
+  author: z.string().max(256).default(""),
+  time: z.string().max(64).default(""),
+  url: z.string().max(1024).optional(),
+  text: z.string().max(2000).optional(),
+});
+
+export const WatchItemSchema = z.object({
+  key: z.string().min(1).max(256),
+  at: z.string().min(1).max(64),
+  priority: z.enum(PRIORITY_ORDER),
+  category: z.string().min(1).max(128),
+  reason: z.string().max(2000),
+  notified: z.boolean().default(false),
+  actions: z.array(z.string().max(128)).max(32).default([]),
+  signals: z.array(WatchSignalSchema).max(50).default([]),
+});
+
+export const WatchFollowupSchema = z.object({
+  id: z.string().min(1).max(128),
+  ask: z.string().min(1).max(1000),
+  priority: z.enum(PRIORITY_ORDER).default("normal"),
+  status: z.enum(["open", "closed"]).default("open"),
+  source: z.string().max(128).optional(),
+  url: z.string().max(1024).optional(),
+  created_at: z.string().max(64).optional(),
+  updated_at: z.string().max(64).optional(),
+});
+
+export const WatchSnapshotSchema = z.object({
+  host: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/),
+  sent_at: z.string().max(64).optional(),
+  sources: z.array(z.string().min(1).max(128)).max(100).default([]),
+  items: z.array(WatchItemSchema).max(250).default([]),
+  followups: z.array(WatchFollowupSchema).max(250).default([]),
+});
+
+export type WatchSnapshot = z.infer<typeof WatchSnapshotSchema>;
+export type WatchItem = z.infer<typeof WatchItemSchema>;
+export type WatchFollowup = z.infer<typeof WatchFollowupSchema>;
+
+export interface StoredWatchHost {
+  host: string;
+  sources: string[];
+  lastSeenAt: number;
+  itemCount: number;
+  openFollowupCount: number;
+}
+
+export interface StoredWatchItem extends WatchItem {
+  host: string;
+  receivedAt: number;
+}
+
+export interface StoredWatchFollowup extends WatchFollowup {
+  host: string;
+  receivedAt: number;
+}
+
+export interface WatchQueryOptions {
+  host?: string;
+  source?: string;
+  minPriority?: WatchPriority;
+  category?: string;
+  query?: string;
+  days?: number;
+  limit?: number;
+}
+
+/**
+ * Consolidates triaged watch snapshots from local and remote LAN watch clones into appDb.
+ * Optional by design: if watch is unconfigured or offline, queries simply return empty results.
+ */
+export class WatchStore {
+  private readonly db: Database;
+  private readonly retentionDays: number;
+  private readonly localWatchPath: string | null;
+
+  constructor(
+    db: Database,
+    options: { retentionDays?: number; localWatchPath?: string | null } = {},
+  ) {
+    this.db = db;
+    this.retentionDays = options.retentionDays ?? 14;
+    this.localWatchPath = options.localWatchPath ?? null;
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS watch_hosts (
+        host TEXT PRIMARY KEY,
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        last_seen_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS watch_items (
+        host TEXT NOT NULL,
+        item_key TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        priority TEXT NOT NULL,
+        category TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        notified INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (host, item_key)
+      );
+      CREATE INDEX IF NOT EXISTS watch_items_at_idx ON watch_items (at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS watch_followups (
+        host TEXT NOT NULL,
+        followup_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        priority TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '',
+        ask TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (host, followup_id)
+      );
+    `);
+  }
+
+  ingest(
+    snapshot: WatchSnapshot,
+    now = Date.now(),
+  ): { itemsStored: number; followupsStored: number } {
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO watch_hosts (host, sources_json, last_seen_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(host) DO UPDATE SET
+             sources_json = excluded.sources_json,
+             last_seen_at = excluded.last_seen_at`,
+        )
+        .run(snapshot.host, JSON.stringify([...new Set(snapshot.sources)].sort()), now);
+
+      const upsertItem = this.db.prepare(
+        `INSERT INTO watch_items (host, item_key, at_ms, priority, category, reason, notified, payload_json, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host, item_key) DO UPDATE SET
+           at_ms = excluded.at_ms,
+           priority = excluded.priority,
+           category = excluded.category,
+           reason = excluded.reason,
+           notified = excluded.notified,
+           payload_json = excluded.payload_json,
+           received_at = excluded.received_at`,
+      );
+
+      for (const item of snapshot.items) {
+        const parsedAt = Date.parse(item.at);
+        const atMs = Number.isFinite(parsedAt) ? parsedAt : now;
+        upsertItem.run(
+          snapshot.host,
+          item.key,
+          atMs,
+          item.priority,
+          item.category,
+          item.reason,
+          item.notified ? 1 : 0,
+          JSON.stringify(item),
+          now,
+        );
+      }
+
+      // Replace the host's active followups snapshot cleanly so dismissed items disappear.
+      this.db.prepare("DELETE FROM watch_followups WHERE host = ?").run(snapshot.host);
+      const insertFollowup = this.db.prepare(
+        `INSERT INTO watch_followups (host, followup_id, status, priority, source, ask, payload_json, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const f of snapshot.followups) {
+        insertFollowup.run(
+          snapshot.host,
+          f.id,
+          f.status,
+          f.priority,
+          f.source ?? "",
+          f.ask,
+          JSON.stringify(f),
+          now,
+        );
+      }
+
+      const cutoff = now - this.retentionDays * 86_400_000;
+      this.db.prepare("DELETE FROM watch_items WHERE at_ms < ?").run(cutoff);
+    });
+    tx();
+    return {
+      itemsStored: snapshot.items.length,
+      followupsStored: snapshot.followups.length,
+    };
+  }
+
+  /** Optionally imports fresh state from a configured local ../watch checkout on demand. */
+  syncLocalIfPresent(now = Date.now()): boolean {
+    if (!this.localWatchPath) return false;
+    const stateDir = join(this.localWatchPath, ".state");
+    if (!existsSync(stateDir)) return false;
+
+    const localHost = hostname().split(".")[0] || "local";
+    const sources = new Set<string>();
+    const items: WatchItem[] = [];
+    const followups: WatchFollowup[] = [];
+
+    const inboxFile = join(stateDir, "inbox.json");
+    if (existsSync(inboxFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(inboxFile, "utf8")) as { items?: unknown[] };
+        for (const entry of raw.items ?? []) {
+          const parsed = WatchItemSchema.safeParse(entry);
+          if (parsed.success) {
+            items.push(parsed.data);
+            for (const s of parsed.data.signals) {
+              sources.add(`${s.kind}/${s.source}`);
+            }
+          }
+        }
+      } catch {
+        // Ignore partially written or unreadable local state.
+      }
+    }
+
+    const followupsFile = join(stateDir, "followups.json");
+    if (existsSync(followupsFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(followupsFile, "utf8")) as
+          | Record<string, unknown>
+          | { items?: unknown[] };
+        const list = Array.isArray(raw?.items)
+          ? raw.items
+          : Object.values((raw as Record<string, unknown>) ?? {});
+        for (const entry of list) {
+          if (!entry || typeof entry !== "object") continue;
+          const rec = entry as Record<string, unknown>;
+          const anchors = Array.isArray(rec.anchors)
+            ? (rec.anchors as Array<{ kind?: string; source?: string }>)
+            : [];
+          const firstSource = anchors[0]
+            ? `${anchors[0].kind ?? ""}/${anchors[0].source ?? ""}`.replace(/^\/|\/$/g, "")
+            : undefined;
+          if (firstSource) sources.add(firstSource);
+          const candidate = {
+            id: typeof rec.id === "string" ? rec.id : "",
+            ask: typeof rec.ask === "string" ? rec.ask : "",
+            priority: typeof rec.priority === "string" ? rec.priority : "normal",
+            status: rec.closed || rec.status === "closed" ? "closed" : "open",
+            source: firstSource,
+            url: typeof rec.url === "string" ? rec.url : undefined,
+            created_at: typeof rec.created === "string" ? rec.created : undefined,
+            updated_at: typeof rec.updated === "string" ? rec.updated : undefined,
+          };
+          const parsed = WatchFollowupSchema.safeParse(candidate);
+          if (parsed.success) followups.push(parsed.data);
+        }
+      } catch {
+        // Ignore unreadable followups state.
+      }
+    }
+
+    this.ingest(
+      {
+        host: localHost,
+        sent_at: new Date(now).toISOString(),
+        sources: [...sources],
+        items,
+        followups,
+      },
+      now,
+    );
+    return true;
+  }
+
+  listHosts(): StoredWatchHost[] {
+    this.syncLocalIfPresent();
+    const rows = this.db
+      .prepare(
+        `SELECT
+           h.host,
+           h.sources_json,
+           h.last_seen_at,
+           (SELECT COUNT(*) FROM watch_items i WHERE i.host = h.host) AS item_count,
+           (SELECT COUNT(*) FROM watch_followups f WHERE f.host = h.host AND f.status = 'open') AS open_followup_count
+         FROM watch_hosts h
+         ORDER BY h.last_seen_at DESC`,
+      )
+      .all() as Array<{
+      host: string;
+      sources_json: string;
+      last_seen_at: number;
+      item_count: number;
+      open_followup_count: number;
+    }>;
+
+    return rows.map((row) => ({
+      host: row.host,
+      sources: JSON.parse(row.sources_json) as string[],
+      lastSeenAt: row.last_seen_at,
+      itemCount: row.item_count,
+      openFollowupCount: row.open_followup_count,
+    }));
+  }
+
+  queryItems(options: WatchQueryOptions = {}): StoredWatchItem[] {
+    this.syncLocalIfPresent();
+    const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
+    const days = Math.min(Math.max(options.days ?? 3, 1), this.retentionDays);
+    const since = Date.now() - days * 86_400_000;
+
+    const where: string[] = ["at_ms >= ?"];
+    const params: (string | number)[] = [since];
+
+    if (options.host) {
+      where.push("host = ?");
+      params.push(options.host);
+    }
+    if (options.category) {
+      where.push("lower(category) = lower(?)");
+      params.push(options.category);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT host, payload_json, received_at
+         FROM watch_items
+         WHERE ${where.join(" AND ")}
+         ORDER BY at_ms DESC
+         LIMIT 250`,
+      )
+      .all(...params) as Array<{ host: string; payload_json: string; received_at: number }>;
+
+    const minRank = options.minPriority ? priorityRank(options.minPriority) : 0;
+    const sourceFilter = options.source?.trim().toLowerCase();
+    const queryFilter = options.query?.trim().toLowerCase();
+
+    const results: StoredWatchItem[] = [];
+    for (const row of rows) {
+      const item = JSON.parse(row.payload_json) as WatchItem;
+      if (priorityRank(item.priority) < minRank) continue;
+      if (sourceFilter) {
+        const matchedSource = item.signals.some((s) => {
+          const full = `${s.kind}/${s.source}`.toLowerCase();
+          return (
+            full === sourceFilter ||
+            s.kind.toLowerCase() === sourceFilter ||
+            s.source.toLowerCase() === sourceFilter
+          );
+        });
+        if (!matchedSource) continue;
+      }
+      if (queryFilter) {
+        const haystack = [
+          item.reason,
+          item.category,
+          ...item.signals.flatMap((s) => [s.author, s.channel, s.text ?? ""]),
+        ]
+          .join("\n")
+          .toLowerCase();
+        if (!haystack.includes(queryFilter)) continue;
+      }
+      results.push({ ...item, host: row.host, receivedAt: row.received_at });
+      if (results.length >= limit) break;
+    }
+    return results;
+  }
+
+  queryFollowups(
+    options: {
+      host?: string;
+      source?: string;
+      status?: "open" | "closed" | "all";
+      query?: string;
+    } = {},
+  ): StoredWatchFollowup[] {
+    this.syncLocalIfPresent();
+    const status = options.status ?? "open";
+    const where: string[] = [];
+    const params: string[] = [];
+
+    if (status !== "all") {
+      where.push("status = ?");
+      params.push(status);
+    }
+    if (options.host) {
+      where.push("host = ?");
+      params.push(options.host);
+    }
+
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT host, payload_json, received_at
+         FROM watch_followups
+         ${clause}
+         ORDER BY received_at DESC
+         LIMIT 200`,
+      )
+      .all(...params) as Array<{ host: string; payload_json: string; received_at: number }>;
+
+    const sourceFilter = options.source?.trim().toLowerCase();
+    const queryFilter = options.query?.trim().toLowerCase();
+
+    return rows
+      .map((row) => ({
+        ...(JSON.parse(row.payload_json) as WatchFollowup),
+        host: row.host,
+        receivedAt: row.received_at,
+      }))
+      .filter((item) => {
+        if (sourceFilter && !(item.source ?? "").toLowerCase().includes(sourceFilter)) return false;
+        if (queryFilter && !item.ask.toLowerCase().includes(queryFilter)) return false;
+        return true;
+      });
+  }
+}

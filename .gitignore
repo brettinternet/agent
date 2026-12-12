@@ -1,19 +1,30 @@
-# Private local state, credentials, and content (never publish)
+# Private local state, credentials, and personal overrides (never commit)
+/.state/
 /.local/
 /.pi-data/
 .env
-.env.*
-!.env.example
+.env.local
+.env.*.local
+*.local.yaml
+*.local.md
 
-# Local overrides, tools, and worktrees
+# Local tools and worktrees
 /Taskfile.yaml
 /Taskfile.yml
+/.task/
 /mise.local.toml
 /mise.*.local.toml
 /.tools/
 /.worktrees/
 
-# Build and OS artifacts
+# AI local overrides
+.claude/settings.local.json
+.opencode/
+CLAUDE.local.md
+GEMINI.local.md
+AGENTS.local.md
+
+# Dependencies and OS artifacts
 __pycache__/
 node_modules/
 /bin/

@@ -1,13 +1,13 @@
 {
   "compilerOptions": {
     "target": "ESNext",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
+    "module": "Preserve",
+    "moduleResolution": "bundler",
     "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["bun"]
   },
-  "include": ["guest/**/*.ts", "pi/broker-client.ts"]
+  "include": ["src/**/*.ts", "scripts/**/*.ts"]
 }

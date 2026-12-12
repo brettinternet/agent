@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/brettinternet/hum/main/hum.schema.json
+version: 1
+processes:
+  agent:
+    argv: [mise, exec, --, task, start]
+    stop_grace: 15s

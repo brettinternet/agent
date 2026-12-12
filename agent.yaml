@@ -1,0 +1,67 @@
+# Public shared defaults for agent.
+# Per-host private overrides live in gitignored agent.local.yaml (deep-merged over this file).
+
+model:
+  provider: faux
+  thinking: off
+
+memory:
+  # Curated markdown files always injected as untrusted data context (kept concise).
+  core_files:
+    - profile.md
+    - preferences.md
+    - projects.md
+    - people.md
+  # Maximum characters injected per curated memory file.
+  max_core_chars: 4000
+
+policy:
+  # Tools explicitly disabled on this host (hard-denied before execution).
+  deny: []
+  # Tools that require out-of-band human approval (e.g. Telegram Approve/Deny button)
+  # before executing. External writes stay approval-gated by default.
+  approve:
+    - imessage_send
+    - calendar_create
+    - notes_append
+    - reminders_add
+    - reminders_complete
+  # Reminders lists where the assistant may add/complete items without asking.
+  allow_reminder_lists:
+    - Agent
+    - Watch
+  # Apple Notes folders where the assistant may append without asking.
+  allow_note_folders: []
+
+watch:
+  # Optional path to a local ../watch checkout for fallback read-only state inspection.
+  local_path: ""
+  # Enable the authenticated Watch snapshot ingest server (requires WATCH_INGEST_TOKEN).
+  ingest_enabled: false
+  ingest_bind: 127.0.0.1
+  ingest_port: 8765
+  # Retain ingested snapshots for this many days.
+  retention_days: 14
+
+channels:
+  telegram:
+    enabled: false
+    poll_timeout_seconds: 30
+  tell:
+    # Delegate proactive alerts/escalations to `tell notify` when available on PATH.
+    enabled: true
+    default_level: normal
+
+macos:
+  # Enable individual macOS integrations explicitly.
+  calendar: true
+  reminders: true
+  contacts: true
+  notes: true
+  mail: false
+  # Reading ~/Library/Messages/chat.db requires Full Disk Access; opt in explicitly.
+  imessage_read: false
+  # Sending iMessages always passes through Tier-2 approval unless explicitly overridden.
+  imessage_send: false
+  # Optional read-only Markdown notes vault directory (e.g. ../notes).
+  notes_vault_dir: ""
