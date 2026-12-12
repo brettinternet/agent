@@ -9,6 +9,7 @@ import { startWatchIngestServer, type WatchIngestServer } from "./watch/ingest.t
 function formatStatus(service: AgentService): string {
   const hosts = service.watch.listHosts();
   const pending = service.policy.listPending();
+  const watchedAgents = service.herdr?.watcher.list() ?? [];
   const hostSummary =
     hosts.length === 0
       ? "none"
@@ -17,6 +18,7 @@ function formatStatus(service: AgentService): string {
     `Model: ${service.model.provider}/${service.model.modelId} (thinking: ${service.thinkingLevel})`,
     `Pending approvals: ${pending.length}`,
     `Watch hosts: ${hostSummary}`,
+    `Herdr watches: ${watchedAgents.length === 0 ? "none" : watchedAgents.map((w) => w.name).join(", ")}`,
   ].join("\n");
 }
 
@@ -126,6 +128,23 @@ async function main() {
     });
   }
 
+  if (service.herdr) {
+    service.herdr.watcher.setAlertHandler(async (event) => {
+      const headline = `Herdr agent "${event.name}" is ${event.status}`;
+      const body = event.tail ? `${headline}\n\n${event.tail.slice(-800)}` : headline;
+      const lastChatId = telegram?.getLastChatId();
+      if (telegram && lastChatId) {
+        await telegram.sendText(lastChatId, body).catch(() => {});
+      }
+      await service.tell.notify({
+        title: headline,
+        body: event.tail ? event.tail.slice(-400) : headline,
+        level: event.status === "blocked" ? "high" : "normal",
+      });
+    });
+    await service.herdr.watcher.start();
+  }
+
   let closing = false;
   const close = async () => {
     if (closing) return;
@@ -151,10 +170,11 @@ async function main() {
     thinkingLevel,
     telegram: Boolean(telegram),
     watchIngest: watchServer ? watchServer.url : false,
+    herdr: Boolean(service.herdr),
   });
 
   // Headless NDJSON stdin control loop (also keeps daemon alive when running under Hum/launchd).
-  const keepAliveForServices = Boolean(telegram || watchServer);
+  const keepAliveForServices = Boolean(telegram || watchServer || service.herdr);
   try {
     let pending = "";
     process.stdin.setEncoding("utf8");

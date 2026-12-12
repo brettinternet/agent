@@ -123,6 +123,27 @@ multiple `watch` clones across your LAN:
 The assistant queries consolidated hosts via `watch_sources`, `watch_inbox`, and
 `watch_followups`.
 
+## Herdr Development Supervision
+
+Enable `herdr.enabled: true` and configure `herdr.allowed_roots` (e.g.
+`[~/dev]`) in `agent.local.yaml` to supervise Pi, Claude Code, and Codex agents
+running in Herdr:
+
+- **Tier 1 (auto-allow):** `herdr_snapshot` (all workspaces, tabs, panes, and
+  live agent states), `herdr_read` (bounded tail of any agent/pane),
+  `herdr_open` (open/reuse workspaces, tabs, splits, or git worktrees inside
+  `allowed_roots` without stealing focus), and `herdr_watch` (socket-backed
+  alerts on Telegram/Tell whenever an unfocused watched agent becomes `blocked`,
+  `done`, `idle`, or exits).
+- **Tier 2 (one-tap approval):** `herdr_agent_start` (defaults to an isolated
+  git worktree branch `agent/<name>`), `herdr_agent_prompt` (refuses `blocked`,
+  `working`, or user-focused panes), and `herdr_pane_close` (refuses focused
+  panes).
+- **Omitted by design:** Raw terminal injection (`pane send-text`,
+  `pane send-keys`, `pane run`) is never exposed, and blocked coding agents are
+  never auto-unblocked — the watcher summarizes why they are blocked and pings
+  you instead.
+
 ## macOS Host Tools
 
 Enable only what you want in `agent.local.yaml` under `macos:`:

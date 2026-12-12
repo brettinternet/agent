@@ -55,6 +55,18 @@ function summarizeCall(toolName: string, args: Record<string, unknown>): string 
       return `Complete reminder ${String(args.id ?? "?")} in "${String(args.list ?? "default")}"`;
     case "notes_append":
       return `Append to Apple Note "${String(args.title ?? "?")}" in folder "${String(args.folder ?? "Notes")}"`;
+    case "herdr_agent_start": {
+      const wt =
+        args.use_primary_checkout === true
+          ? "primary checkout"
+          : `worktree ${String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`)}`;
+      const promptPreview = args.prompt ? ` — "${String(args.prompt).slice(0, 140)}"` : "";
+      return `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${promptPreview}`;
+    }
+    case "herdr_agent_prompt":
+      return `Prompt Herdr agent "${String(args.target ?? "?")}": "${String(args.prompt ?? "").slice(0, 160)}"`;
+    case "herdr_pane_close":
+      return `Close Herdr pane/agent "${String(args.target ?? "?")}"`;
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
   }

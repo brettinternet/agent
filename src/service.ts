@@ -17,6 +17,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath } from "./config.ts";
+import { HerdrClient } from "./herdr/client.ts";
+import { createHerdrTools } from "./herdr/tools.ts";
+import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { MemoryStore } from "./memory/store.ts";
@@ -53,6 +56,7 @@ export interface OpenServiceOptions {
   chatDbPath?: string;
   onApprovalRequested?: ApprovalRequestHandler;
   onReminderFired?: ReminderNotifyFn;
+  onHerdrAlert?: WatchAlertHandler;
 }
 
 export interface AgentService {
@@ -63,6 +67,7 @@ export interface AgentService {
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
   readonly tell: TellNotifier;
+  readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
   readonly model: ModelRef;
   readonly thinkingLevel: ModelThinkingLevel;
   submit(
@@ -127,6 +132,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   });
 
   const notesVaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
+  let herdr: { client: HerdrClient; watcher: HerdrWatcher } | null = null;
+  if (config.herdr.enabled) {
+    const client = new HerdrClient(config.herdr, options.runner);
+    const watcher = new HerdrWatcher(store.appDb, client, {
+      ignoreFocused: config.herdr.ignore_focused,
+      onAlert: options.onHerdrAlert,
+    });
+    herdr = { client, watcher };
+  }
+
   const tools = [
     ...createMemoryTools(memory),
     ...createReminderTools(reminderTask),
@@ -138,6 +153,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       runner: options.runner,
     }),
     ...createTellTools(tell),
+    ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
 
   const extension = defineExtension({
@@ -230,6 +246,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       watch,
       policy,
       tell,
+      herdr,
       model: options.model,
       thinkingLevel,
       submit,
@@ -258,6 +275,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       usage: () => harness.usage(context),
       async close() {
+        herdr?.watcher.stop();
         await harness.close(context);
         await store.release();
       },

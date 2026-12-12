@@ -39,3 +39,13 @@ macos:
   imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
   imessage_send: false # always requires explicit approval before sending
   # notes_vault_dir: ../notes
+
+herdr:
+  enabled: false
+  session: default
+  # allowed_roots:
+  #   - ~/dev
+  # allowed_machines: []
+  default_kind: pi
+  default_worktree: true
+  ignore_focused: true

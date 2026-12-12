@@ -26,6 +26,9 @@ policy:
     - notes_append
     - reminders_add
     - reminders_complete
+    - herdr_agent_start
+    - herdr_agent_prompt
+    - herdr_pane_close
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -65,3 +68,21 @@ macos:
   imessage_send: false
   # Optional read-only Markdown notes vault directory (e.g. ../notes).
   notes_vault_dir: ""
+
+herdr:
+  # Opt in per host to inspect and supervise Herdr workspaces, tabs, panes, and coding agents.
+  enabled: false
+  session: default
+  # Saved SSH machine labels permitted for `herdr --machine <label>` (empty = local only).
+  allowed_machines: []
+  # Directory roots where spaces/tabs/worktrees/agents may be opened (fail-closed when empty).
+  allowed_roots: []
+  allowed_kinds:
+    - pi
+    - claude
+    - codex
+  default_kind: pi
+  # Default to isolated git worktrees when spawning a coding agent on a git repository.
+  default_worktree: true
+  # Skip proactive alerts and refuse mutating panes currently focused by the user.
+  ignore_focused: true

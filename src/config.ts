@@ -35,6 +35,9 @@ export const AgentConfigSchema = z.object({
           "notes_append",
           "reminders_add",
           "reminders_complete",
+          "herdr_agent_start",
+          "herdr_agent_prompt",
+          "herdr_pane_close",
         ]),
       allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
       allow_note_folders: z.array(z.string().min(1)).default([]),
@@ -47,6 +50,9 @@ export const AgentConfigSchema = z.object({
         "notes_append",
         "reminders_add",
         "reminders_complete",
+        "herdr_agent_start",
+        "herdr_agent_prompt",
+        "herdr_pane_close",
       ],
       allow_reminder_lists: ["Agent", "Watch"],
       allow_note_folders: [],
@@ -105,6 +111,32 @@ export const AgentConfigSchema = z.object({
       imessage_read: false,
       imessage_send: false,
       notes_vault_dir: "",
+    }),
+  herdr: z
+    .object({
+      enabled: z.boolean().default(false),
+      session: z
+        .string()
+        .min(1)
+        .max(64)
+        .regex(/^[a-zA-Z0-9._-]+$/)
+        .default("default"),
+      allowed_machines: z.array(z.string().min(1).max(64)).default([]),
+      allowed_roots: z.array(z.string().min(1)).default([]),
+      allowed_kinds: z.array(z.enum(["pi", "claude", "codex"])).default(["pi", "claude", "codex"]),
+      default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
+      default_worktree: z.boolean().default(true),
+      ignore_focused: z.boolean().default(true),
+    })
+    .default({
+      enabled: false,
+      session: "default",
+      allowed_machines: [],
+      allowed_roots: [],
+      allowed_kinds: ["pi", "claude", "codex"],
+      default_kind: "pi",
+      default_worktree: true,
+      ignore_focused: true,
     }),
 });
 

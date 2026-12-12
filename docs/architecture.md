@@ -14,6 +14,7 @@ NDJSON stdin / scripts ───────┘         │
                                         ├── Reminders (durable Pi tasks with runtime.sleep)
                                         ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot)
                                         ├── TellNotifier (`tell notify` outbound escalation bridge)
+                                        ├── HerdrClient + HerdrWatcher (CLI + Unix socket supervision)
                                         └── macOS Tools (argv-only JXA, vault reader, read-only chat.db)
 ```
 
@@ -35,7 +36,7 @@ NDJSON stdin / scripts ───────┘         │
 ## Threat Model & Prompt Injection Defenses
 
 Running on the host removes VM friction while making indirect prompt injection
-from Mail, Slack, iMessages, Watch items, and Notes the primary threat. Five
+from Mail, Slack, iMessages, Watch items, and Notes the primary threat. Six
 structural boundaries enforce safety:
 
 1. **No generic shell tool:** `bash` is never registered. Subprocess calls to
@@ -54,6 +55,12 @@ structural boundaries enforce safety:
 5. **Vault path confinement:** `notes_read_vault` resolves canonical realpaths
    with `O_NOFOLLOW` and rejects symlinks or relative paths escaping
    `notes_vault_dir`.
+6. **Herdr capability containment:** Herdr supervision targets an explicit
+   session (never inherited `HERDR_*` env), confines layouts and agent launches
+   to canonical `allowed_roots`, defaults spawned coding agents to isolated git
+   worktrees, refuses to prompt `blocked`/`working`/`focused` agents, omits raw
+   `pane send-text`/`pane run`, and gates `herdr_agent_start`,
+   `herdr_agent_prompt`, and `herdr_pane_close` behind Tier-2 approval.
 
 ## Transport for Multi-Host Watch Consolidation
 
