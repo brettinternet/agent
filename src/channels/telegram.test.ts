@@ -185,4 +185,29 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("uploads PNG visuals via sendPhoto multipart with HTML caption", async () => {
+    const db = new Database(":memory:");
+    try {
+      let receivedForm: FormData | null = null;
+      const channel = new TelegramChannel({
+        token: "synthetic-token",
+        allowedUsers: ["1001"],
+        db,
+        fetchImpl: async (_url, init) => {
+          if (init?.body instanceof FormData) receivedForm = init.body;
+          return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+        },
+      });
+      await channel.sendPhoto("1001", new Uint8Array([0x89, 0x50, 0x4e, 0x47]), "**Schedule**");
+      expect(receivedForm).not.toBeNull();
+      const form = receivedForm as unknown as FormData;
+      expect(form.get("chat_id")).toBe("1001");
+      expect(form.get("caption")).toBe("<b>Schedule</b>");
+      expect(form.get("parse_mode")).toBe("HTML");
+      expect(form.get("photo")).toBeInstanceOf(Blob);
+    } finally {
+      db.close();
+    }
+  });
 });

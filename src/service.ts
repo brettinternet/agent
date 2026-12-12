@@ -17,6 +17,7 @@ import {
   section,
 } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
+import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
 import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath } from "./config.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
@@ -61,6 +62,7 @@ export interface OpenServiceOptions {
   onApprovalRequested?: ApprovalRequestHandler;
   onReminderFired?: ReminderNotifyFn;
   onHerdrAlert?: WatchAlertHandler;
+  onSendVisual?: VisualSender;
 }
 
 export interface AgentService {
@@ -168,6 +170,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       runner: options.runner,
     }),
     ...createTellTools(tell),
+    ...(options.onSendVisual ? createVisualTools(options.onSendVisual) : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
     ...createWebTools(config.web),
     ...mcpBridge.tools,

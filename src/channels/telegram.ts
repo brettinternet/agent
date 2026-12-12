@@ -8,7 +8,16 @@ import type { Channel, ChannelHandlers, IncomingMessage } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
 const MAX_TELEGRAM_HTML = 4096;
+const MAX_TELEGRAM_CAPTION = 1024;
 const MAX_VOICE_BYTES = 20 * 1024 * 1024;
+const TYPING_REFRESH_MS = 4000;
+
+const TELEGRAM_COMMANDS = [
+  { command: "status", description: "Model, Watch hosts, Herdr watches, pending approvals" },
+  { command: "usage", description: "Token usage and estimated spend" },
+  { command: "approvals", description: "List pending Tier-2 tool approvals" },
+  { command: "stop", description: "Abort the active assistant run" },
+] as const;
 
 interface TelegramUser {
   id: number;
@@ -210,6 +219,70 @@ export class TelegramChannel implements Channel {
     }
   }
 
+  async sendPhoto(chatId: string, png: Uint8Array, caption?: string): Promise<void> {
+    const sendMultipart = async (captionText?: string, htmlMode = false) => {
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      const copy = new Uint8Array(png.byteLength);
+      copy.set(png);
+      form.append("photo", new Blob([copy.buffer], { type: "image/png" }), "visual.png");
+      if (captionText) {
+        form.append("caption", captionText.slice(0, MAX_TELEGRAM_CAPTION));
+        if (htmlMode) form.append("parse_mode", "HTML");
+      }
+      const response = await this.fetchImpl(`${this.apiBaseUrl}/bot${this.token}/sendPhoto`, {
+        method: "POST",
+        body: form,
+      });
+      if (!response.ok) {
+        throw new Error(`Telegram sendPhoto returned HTTP ${response.status}`);
+      }
+      const payload = (await response.json()) as TelegramApiResponse<unknown>;
+      if (!payload.ok) {
+        throw new Error(`Telegram sendPhoto error: ${payload.description ?? "unknown"}`);
+      }
+    };
+
+    const trimmed = caption?.trim();
+    if (trimmed) {
+      const html = markdownToTelegramHtml(trimmed);
+      if (html && html.length <= MAX_TELEGRAM_CAPTION) {
+        try {
+          await sendMultipart(html, true);
+          return;
+        } catch {
+          // Fall back to plain caption if Telegram rejects HTML entities.
+        }
+      }
+    }
+    await sendMultipart(trimmed);
+  }
+
+  private async setReaction(
+    chatId: string,
+    messageId: number,
+    emoji: string | null,
+  ): Promise<void> {
+    await this.apiCall("setMessageReaction", {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: emoji ? [{ type: "emoji", emoji }] : [],
+    }).catch(() => {});
+  }
+
+  private async withTyping<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+    const ping = () => {
+      void this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+    };
+    ping();
+    const timer = setInterval(ping, TYPING_REFRESH_MS);
+    try {
+      return await fn();
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
   async sendApprovalPrompt(approval: ApprovalRecord, chatId?: string): Promise<void> {
     const targetChat = chatId ?? this.getLastChatId();
     if (!targetChat) return;
@@ -281,65 +354,72 @@ export class TelegramChannel implements Channel {
 
     let text = typeof msg.text === "string" ? msg.text.trim() : "";
     const media = msg.voice ?? msg.audio;
-    if (!text && media) {
-      if (!this.transcribeVoice) {
-        await this.sendText(chatId, "Voice note transcription is disabled in configuration.");
-        return;
-      }
-      if (media.file_size && media.file_size > MAX_VOICE_BYTES) {
-        await this.sendText(chatId, "Voice note exceeds the 20 MiB limit.");
-        return;
-      }
-      await this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
-      try {
-        const transcript = await this.downloadAndTranscribe(media.file_id);
-        if (!transcript) {
-          await this.sendText(chatId, "Voice note transcribed to empty text.");
+    if (!text && !media) return;
+
+    await this.setReaction(chatId, msg.message_id, "👀");
+    try {
+      if (!text && media) {
+        if (!this.transcribeVoice) {
+          await this.sendText(chatId, "Voice note transcription is disabled in configuration.");
           return;
         }
-        const caption = msg.caption?.trim();
-        text = caption
-          ? `[Voice note] ${transcript}\n[Caption] ${caption}`
-          : `[Voice note] ${transcript}`;
-      } catch (error) {
-        await this.sendText(
-          chatId,
-          `Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return;
-      }
-    }
-
-    if (!text) return;
-
-    const incoming: IncomingMessage = {
-      channel: this.name,
-      requestId: `tg:${chatId}:${msg.message_id}`,
-      senderId,
-      chatId,
-      text,
-      receivedAt: msg.date * 1000,
-    };
-
-    if (text.startsWith("/") && handlers.onSlashCommand) {
-      const space = text.indexOf(" ");
-      const command = (space === -1 ? text.slice(1) : text.slice(1, space))
-        .split("@")[0]
-        ?.toLowerCase();
-      const args = space === -1 ? "" : text.slice(space + 1).trim();
-      if (command) {
-        const reply = await handlers.onSlashCommand(command, args, incoming);
-        if (reply !== null) {
-          await this.sendText(chatId, reply);
+        if (media.file_size && media.file_size > MAX_VOICE_BYTES) {
+          await this.sendText(chatId, "Voice note exceeds the 20 MiB limit.");
+          return;
+        }
+        try {
+          const transcript = await this.withTyping(chatId, () =>
+            this.downloadAndTranscribe(media.file_id),
+          );
+          if (!transcript) {
+            await this.sendText(chatId, "Voice note transcribed to empty text.");
+            return;
+          }
+          const caption = msg.caption?.trim();
+          text = caption
+            ? `[Voice note] ${transcript}\n[Caption] ${caption}`
+            : `[Voice note] ${transcript}`;
+        } catch (error) {
+          await this.sendText(
+            chatId,
+            `Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
           return;
         }
       }
-    }
 
-    await this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
-    const reply = await handlers.onMessage(incoming);
-    if (reply) {
-      await this.sendText(chatId, reply);
+      if (!text) return;
+
+      const incoming: IncomingMessage = {
+        channel: this.name,
+        requestId: `tg:${chatId}:${msg.message_id}`,
+        senderId,
+        chatId,
+        text,
+        receivedAt: msg.date * 1000,
+      };
+
+      if (text.startsWith("/") && handlers.onSlashCommand) {
+        const space = text.indexOf(" ");
+        const command = (space === -1 ? text.slice(1) : text.slice(1, space))
+          .split("@")[0]
+          ?.toLowerCase();
+        const args = space === -1 ? "" : text.slice(space + 1).trim();
+        if (command) {
+          const reply = await handlers.onSlashCommand(command, args, incoming);
+          if (reply !== null) {
+            await this.sendText(chatId, reply);
+            return;
+          }
+        }
+      }
+
+      const reply = await this.withTyping(chatId, () => handlers.onMessage(incoming));
+      if (reply) {
+        await this.sendText(chatId, reply);
+      }
+    } finally {
+      await this.setReaction(chatId, msg.message_id, null);
     }
   }
 
@@ -376,6 +456,7 @@ export class TelegramChannel implements Channel {
     if (this.abortController) return;
     this.handlers = handlers;
     this.abortController = new AbortController();
+    void this.apiCall("setMyCommands", { commands: TELEGRAM_COMMANDS }).catch(() => {});
     this.loopPromise = this.pollLoop(this.abortController.signal);
   }
 

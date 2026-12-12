@@ -40,6 +40,7 @@ async function main() {
   const { model, thinkingLevel } = resolveModelSelection(process.env, config.model);
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
+  let telegram: TelegramChannel | null = null;
   const service = await openService({
     directory: stateDir,
     buildModels: (credentials) =>
@@ -47,6 +48,15 @@ async function main() {
     model,
     thinkingLevel,
     config,
+    onSendVisual: config.channels.telegram.enabled
+      ? async (png, caption) => {
+          const chatId = telegram?.getLastChatId();
+          if (!telegram || !chatId) {
+            throw new Error("No active Telegram chat ID available for sending visual");
+          }
+          await telegram.sendPhoto(chatId, png, caption);
+        }
+      : undefined,
   });
 
   const report = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -62,7 +72,6 @@ async function main() {
     });
   }
 
-  let telegram: TelegramChannel | null = null;
   if (config.channels.telegram.enabled) {
     const botToken = process.env.TELEGRAM_BOT_TOKEN ?? "";
     const allowedUsers = parseAllowedUsers(process.env.TELEGRAM_ALLOWED_USERS);

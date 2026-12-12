@@ -1,8 +1,12 @@
 /**
  * Converts standard LLM Markdown into Telegram-safe HTML (`parse_mode: "HTML"`).
- * Handles headings, bold, italic, strikethrough, inline/fenced code, safe links,
- * blockquotes, and bullet lists while preserving snake_case and escaping HTML.
+ * Supports headings, bold/italic/strikethrough, spoilers (`||...||`), inline &
+ * fenced code, safe links, auto-expandable blockquotes, `<details><summary>`,
+ * bullet lists, and mobile-friendly flattened tables.
  */
+
+const EXPANDABLE_QUOTE_LINES = 4;
+const EXPANDABLE_QUOTE_CHARS = 240;
 
 function escapeHtml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -25,6 +29,12 @@ function formatInline(escapedText: string): string {
     if (!isSafeLinkUrl(unescapedUrl)) return label;
     return `<a href="${escapeAttr(unescapedUrl)}">${label}</a>`;
   });
+
+  // Telegram spoilers: ||hidden||
+  out = out.replace(/\|\|([^\n|]+?)\|\|/g, "<tg-spoiler>$1</tg-spoiler>");
+
+  // Bold + Italic: ***text***
+  out = out.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<b><i>$1</i></b>");
 
   // Bold: **text** or __text__
   out = out.replace(/\*\*([^\n*]+?(?:\*(?!\*)[^\n*]*?)*)\*\*/g, "<b>$1</b>");
@@ -50,34 +60,52 @@ export function markdownToTelegramHtml(markdown: string): string {
     return token;
   };
 
-  // 1. Extract fenced code blocks before escaping/parsing.
+  // 1. Extract explicit <details><summary>...</summary>...</details> into expandable cards.
   let working = markdown
     .replace(/\r\n/g, "\n")
-    .replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang: string, code: string) => {
+    .replace(
+      /<details>\s*(?:<summary>([\s\S]*?)<\/summary>)?\s*([\s\S]*?)<\/details>/gi,
+      (_m, rawSummary: string | undefined, rawBody: string) => {
+        const summary = rawSummary?.trim();
+        const bodyHtml = markdownToTelegramHtml(rawBody.trim());
+        const header = summary ? `<b>${formatInline(escapeHtml(summary))}</b>\n` : "";
+        return hold(`${header}<blockquote expandable>${bodyHtml}</blockquote>`);
+      },
+    );
+
+  // 2. Extract fenced code blocks before escaping/parsing.
+  working = working.replace(
+    /```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g,
+    (_m, lang: string, code: string) => {
       const trimmed = code.replace(/\n$/, "");
       const escaped = escapeHtml(trimmed);
       const html = lang
         ? `<pre><code class="language-${escapeAttr(lang)}">${escaped}</code></pre>`
         : `<pre><code>${escaped}</code></pre>`;
       return hold(html);
-    });
+    },
+  );
 
-  // 2. Extract inline code spans.
+  // 3. Extract inline code spans.
   working = working.replace(/`([^`\n]+)`/g, (_m, code: string) => {
     return hold(`<code>${escapeHtml(code)}</code>`);
   });
 
-  // 3. Escape remaining HTML entities.
+  // 4. Escape remaining HTML entities.
   working = escapeHtml(working);
 
-  // 4. Process block-level Markdown line by line.
+  // 5. Process block-level Markdown line by line.
   const lines = working.split("\n");
   const rendered: string[] = [];
   let quoteBuf: string[] = [];
 
   const flushQuote = () => {
     if (quoteBuf.length === 0) return;
-    rendered.push(`<blockquote>${quoteBuf.join("\n")}</blockquote>`);
+    const joined = quoteBuf.join("\n");
+    const expandable =
+      quoteBuf.length >= EXPANDABLE_QUOTE_LINES || joined.length >= EXPANDABLE_QUOTE_CHARS;
+    const tag = expandable ? "<blockquote expandable>" : "<blockquote>";
+    rendered.push(`${tag}${joined}</blockquote>`);
     quoteBuf = [];
   };
 
@@ -138,7 +166,7 @@ export function markdownToTelegramHtml(markdown: string): string {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  // 5. Restore code placeholders.
+  // 6. Restore placeholders.
   html = html.replace(/\uE000TGPH(\d+)\uE001/g, (_m, idx: string) => {
     return placeholders[Number(idx)] ?? "";
   });
