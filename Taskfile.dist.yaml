@@ -23,22 +23,22 @@ tasks:
 
   start:
     desc: Run the durable agent daemon (Telegram + Watch ingest + stdin NDJSON)
-    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/main.ts {{.CLI_ARGS}}"
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/main.ts {{.CLI_ARGS}}"
 
   chat:
     desc: Start an interactive local terminal chat with the durable agent
-    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/chat.ts {{.CLI_ARGS}}"
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/chat.ts {{.CLI_ARGS}}"
 
   login:
     desc:
       Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
-    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/login.ts"
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/login.ts"
 
   doctor:
     desc:
       Check configuration, credentials, permissions, channels, Watch, and
       service health
-    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/doctor.ts {{.CLI_ARGS}}"
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/doctor.ts {{.CLI_ARGS}}"
 
   watch:pull:
     desc: Pull Watch snapshots read-only over SSH from configured pull_sources
