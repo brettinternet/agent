@@ -3,7 +3,7 @@
 
 model:
   provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
-  # id: claude-sonnet-4-5
+  # id: claude-sonnet-4-6
   thinking: medium
 
 policy:

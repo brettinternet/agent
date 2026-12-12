@@ -20,7 +20,7 @@ async function smoke() {
   });
   try {
     const submission = await service.submit(
-      "provider-smoke-1",
+      `provider-smoke-${Date.now()}`,
       "This is a synthetic connectivity check. Reply with a brief greeting. Do not use any tools or retrieve personal information.",
     );
     const result = await submission.wait(context);

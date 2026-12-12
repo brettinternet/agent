@@ -31,10 +31,10 @@ const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
 
 const DEFAULT_MODEL_BY_PROVIDER: Record<SupportedProvider, string> = {
   faux: "faux-1",
-  anthropic: "claude-sonnet-4-5",
+  anthropic: "claude-sonnet-4-6",
   openai: "gpt-5.4",
   "openai-codex": "gpt-6-astra",
-  openrouter: "anthropic/claude-sonnet-4.5",
+  openrouter: "anthropic/claude-sonnet-4.6",
   google: "gemini-2.5-pro",
 };
 
