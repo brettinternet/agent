@@ -318,6 +318,11 @@ async function main() {
       writeFileSync(plist, content, { mode: 0o600 });
       // Reload if already bootstrapped so edits take effect immediately.
       runLaunchctl(["bootout", serviceTarget]);
+      const unloadDeadline = Date.now() + LAUNCHD_EXIT_TIMEOUT_SECONDS * 1000;
+      while (Date.now() < unloadDeadline) {
+        if (runLaunchctl(["print", serviceTarget]).code !== 0) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
       const res = runLaunchctl(["bootstrap", domain, plist]);
       if (res.code !== 0) {
         process.stderr.write(`launchctl bootstrap failed: ${res.stderr.trim()}\n`);
