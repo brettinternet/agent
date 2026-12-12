@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { resolve } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { UserEntry } from "@earendil-works/pi-durable";
@@ -64,10 +65,13 @@ describe("Lifecycle semantics and entrypoint isolation", () => {
   }
 
   it("entrypoint defaults to faux despite ambient credentials and closes cleanly on EOF", async () => {
-    const proc = Bun.spawn([process.execPath, "src/main.ts"], {
+    const workDir = await testDirectory();
+    const stateDir = await testDirectory();
+    const proc = Bun.spawn([process.execPath, resolve("src/main.ts")], {
+      cwd: workDir,
       env: {
         ...process.env,
-        AGENT_STATE_DIR: await testDirectory(),
+        AGENT_STATE_DIR: stateDir,
         AGENT_PROVIDER: "faux",
         AGENT_MODEL: "faux-1",
         OPENAI_API_KEY: "synthetic-not-a-credential",

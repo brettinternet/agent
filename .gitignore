@@ -7,6 +7,7 @@
 .env.*.local
 *.local.yaml
 *.local.md
+.noon.vars
 
 # Local tools and worktrees
 /Taskfile.yaml

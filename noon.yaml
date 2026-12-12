@@ -1,0 +1,14 @@
+version: 1
+vars_file: .noon.vars # per-clone schedule overrides; gitignored
+
+jobs:
+  watchdog:
+    description: >
+      Verify the com.local.agent launchd service is running every 5 minutes and
+      notify via Tell if it is down. Noop (78) when healthy or not installed.
+    schedule: "${WATCHDOG_SCHEDULE:-*/5 * * * *}"
+    timeout: 30s
+    missed: skip
+    overlap: skip
+    noop_exit_code: 78
+    run: [mise, exec, bun, --, bun, scripts/watchdog.ts]

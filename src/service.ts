@@ -20,6 +20,7 @@ import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath }
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
+import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { MemoryStore } from "./memory/store.ts";
@@ -153,6 +154,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       runner: options.runner,
     }),
     ...createTellTools(tell),
+    ...createLogTools(options.directory),
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
 

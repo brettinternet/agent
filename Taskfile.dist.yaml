@@ -38,6 +38,34 @@ tasks:
     desc: Verify the configured real provider without logging responses
     cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/smoke.ts"
 
+  service:install:
+    desc: Install and start the reboot-safe macOS launchd service
+    cmd: mise exec bun -- bun scripts/service.ts install
+
+  service:start:
+    desc: Start the installed launchd service
+    cmd: mise exec bun -- bun scripts/service.ts start
+
+  service:stop:
+    desc: Stop the launchd service
+    cmd: mise exec bun -- bun scripts/service.ts stop
+
+  service:restart:
+    desc: Restart the launchd service
+    cmd: mise exec bun -- bun scripts/service.ts restart
+
+  service:status:
+    desc: Inspect launchd service state, PID, and log paths
+    cmd: mise exec bun -- bun scripts/service.ts status
+
+  service:logs:
+    desc: Tail launchd service stdout/stderr logs
+    cmd: mise exec bun -- bun scripts/service.ts logs
+
+  service:uninstall:
+    desc: Stop and remove the macOS launchd service plist
+    cmd: mise exec bun -- bun scripts/service.ts uninstall
+
   typecheck:
     desc: Run TypeScript type checks
     cmd: mise exec bun -- bun run typecheck
