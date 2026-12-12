@@ -1,0 +1,327 @@
+import type { Database } from "bun:sqlite";
+import type { ApprovalRecord } from "../policy/gate.ts";
+import type { Channel, ChannelHandlers, IncomingMessage } from "./types.ts";
+
+const MAX_TELEGRAM_CHUNK = 4000;
+
+interface TelegramUser {
+  id: number;
+  username?: string;
+}
+
+interface TelegramMessage {
+  message_id: number;
+  from?: TelegramUser;
+  chat: { id: number; type: string };
+  date: number;
+  text?: string;
+}
+
+interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: TelegramMessage;
+  data?: string;
+}
+
+export interface TelegramUpdate {
+  update_id: number;
+  message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}
+
+interface TelegramApiResponse<T> {
+  ok: boolean;
+  result?: T;
+  description?: string;
+}
+
+export type TelegramFetch = (url: string, init?: RequestInit) => Promise<Response>;
+
+export interface TelegramChannelOptions {
+  token: string;
+  allowedUsers: readonly string[];
+  db: Database;
+  pollTimeoutSeconds?: number;
+  apiBaseUrl?: string;
+  fetchImpl?: TelegramFetch;
+}
+
+export function chunkTelegramText(text: string, maxLen = MAX_TELEGRAM_CHUNK): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxLen) return [trimmed];
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  while (remaining.length > maxLen) {
+    let splitAt = remaining.lastIndexOf("\n", maxLen);
+    if (splitAt < Math.floor(maxLen / 2)) {
+      splitAt = remaining.lastIndexOf(" ", maxLen);
+    }
+    if (splitAt < 1) splitAt = maxLen;
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+export function parseAllowedUsers(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s));
+}
+
+/**
+ * Two-way Telegram Bot adapter using long-polling (`getUpdates`).
+ * - Requires zero inbound ports or public webhooks.
+ * - Buffers messages on Telegram's side while the Mac sleeps.
+ * - Persists update offset & active chat ID durably in SQLite.
+ * - Supports one-tap inline Approve/Deny buttons for Tier-2 tool approvals.
+ */
+export class TelegramChannel implements Channel {
+  readonly name = "telegram";
+  private readonly token: string;
+  private readonly allowedUsers: ReadonlySet<string>;
+  private readonly db: Database;
+  private readonly pollTimeoutSeconds: number;
+  private readonly apiBaseUrl: string;
+  private readonly fetchImpl: TelegramFetch;
+  private abortController: AbortController | null = null;
+  private loopPromise: Promise<void> | null = null;
+  private handlers: ChannelHandlers | null = null;
+
+  constructor(options: TelegramChannelOptions) {
+    if (!options.token.trim()) {
+      throw new Error("TELEGRAM_BOT_TOKEN is required when Telegram channel is enabled");
+    }
+    if (options.allowedUsers.length === 0) {
+      throw new Error(
+        "TELEGRAM_ALLOWED_USERS must list at least one numeric user ID (fail-closed)",
+      );
+    }
+    this.token = options.token.trim();
+    this.allowedUsers = new Set(options.allowedUsers);
+    this.db = options.db;
+    this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 30;
+    this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS channel_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+  }
+
+  private getState(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM channel_state WHERE key = ?").get(key) as {
+      value: string;
+    } | null;
+    return row ? row.value : null;
+  }
+
+  private setState(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO channel_state (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+  }
+
+  getOffset(): number {
+    const stored = this.getState("telegram.offset");
+    const parsed = stored ? Number(stored) : 0;
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  getLastChatId(): string | null {
+    return this.getState("telegram.last_chat_id");
+  }
+
+  private async apiCall<T>(
+    method: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const response = await this.fetchImpl(`${this.apiBaseUrl}/bot${this.token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Telegram ${method} returned HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as TelegramApiResponse<T>;
+    if (!payload.ok) {
+      throw new Error(`Telegram ${method} error: ${payload.description ?? "unknown"}`);
+    }
+    return payload.result as T;
+  }
+
+  async sendText(chatId: string, text: string): Promise<void> {
+    for (const chunk of chunkTelegramText(text)) {
+      await this.apiCall("sendMessage", {
+        chat_id: chatId,
+        text: chunk,
+        disable_web_page_preview: true,
+      });
+    }
+  }
+
+  async sendApprovalPrompt(approval: ApprovalRecord, chatId?: string): Promise<void> {
+    const targetChat = chatId ?? this.getLastChatId();
+    if (!targetChat) return;
+    await this.apiCall("sendMessage", {
+      chat_id: targetChat,
+      text: `Approval needed (${approval.id}):\n${approval.summary}`,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "Approve", callback_data: `appr:approve:${approval.id}` },
+            { text: "Deny", callback_data: `appr:deny:${approval.id}` },
+          ],
+        ],
+      },
+    });
+  }
+
+  /** Processes one Telegram update (exported for direct deterministic testing). */
+  async handleUpdate(update: TelegramUpdate, handlers: ChannelHandlers): Promise<void> {
+    // Advance durable offset immediately so crash/restart never loops on poison updates.
+    if (update.update_id >= this.getOffset()) {
+      this.setState("telegram.offset", String(update.update_id + 1));
+    }
+
+    if (update.callback_query) {
+      const cb = update.callback_query;
+      const actorId = String(cb.from.id);
+      if (!this.allowedUsers.has(actorId)) {
+        await this.apiCall("answerCallbackQuery", {
+          callback_query_id: cb.id,
+          text: "Unauthorized",
+          show_alert: true,
+        }).catch(() => {});
+        return;
+      }
+      const data = cb.data ?? "";
+      const match = /^appr:(approve|deny):([a-zA-Z0-9_-]+)$/.exec(data);
+      if (!match) return;
+      const decision = match[1] === "approve" ? "approved" : "denied";
+      const approvalId = match[2] ?? "";
+      const chatId = cb.message ? String(cb.message.chat.id) : (this.getLastChatId() ?? actorId);
+      const outcome = await handlers.onApprovalDecision({
+        approvalId,
+        decision,
+        actorId,
+        chatId,
+      });
+      await this.apiCall("answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: outcome.slice(0, 180),
+      }).catch(() => {});
+      if (cb.message) {
+        await this.apiCall("editMessageText", {
+          chat_id: cb.message.chat.id,
+          message_id: cb.message.message_id,
+          text: `${cb.message.text ?? approvalId}\n\n→ ${outcome}`,
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const msg = update.message;
+    if (!msg?.from || typeof msg.text !== "string") return;
+    const senderId = String(msg.from.id);
+    if (!this.allowedUsers.has(senderId)) return;
+
+    const chatId = String(msg.chat.id);
+    this.setState("telegram.last_chat_id", chatId);
+
+    const text = msg.text.trim();
+    if (!text) return;
+
+    const incoming: IncomingMessage = {
+      channel: this.name,
+      requestId: `tg:${chatId}:${msg.message_id}`,
+      senderId,
+      chatId,
+      text,
+      receivedAt: msg.date * 1000,
+    };
+
+    if (text.startsWith("/") && handlers.onSlashCommand) {
+      const space = text.indexOf(" ");
+      const command = (space === -1 ? text.slice(1) : text.slice(1, space))
+        .split("@")[0]
+        ?.toLowerCase();
+      const args = space === -1 ? "" : text.slice(space + 1).trim();
+      if (command) {
+        const reply = await handlers.onSlashCommand(command, args, incoming);
+        if (reply !== null) {
+          await this.sendText(chatId, reply);
+          return;
+        }
+      }
+    }
+
+    await this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+    const reply = await handlers.onMessage(incoming);
+    if (reply) {
+      await this.sendText(chatId, reply);
+    }
+  }
+
+  async start(handlers: ChannelHandlers): Promise<void> {
+    if (this.abortController) return;
+    this.handlers = handlers;
+    this.abortController = new AbortController();
+    this.loopPromise = this.pollLoop(this.abortController.signal);
+  }
+
+  private async pollLoop(signal: AbortSignal): Promise<void> {
+    let backoffMs = 1000;
+    while (!signal.aborted) {
+      try {
+        const updates = await this.apiCall<TelegramUpdate[]>(
+          "getUpdates",
+          {
+            offset: this.getOffset(),
+            timeout: this.pollTimeoutSeconds,
+            allowed_updates: ["message", "callback_query"],
+          },
+          signal,
+        );
+        backoffMs = 1000;
+        for (const update of updates) {
+          if (signal.aborted) break;
+          if (this.handlers) {
+            await this.handleUpdate(update, this.handlers);
+          }
+        }
+      } catch {
+        if (signal.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 30_000);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.abortController) return;
+    this.abortController.abort();
+    this.abortController = null;
+    if (this.loopPromise) {
+      await this.loopPromise.catch(() => {});
+      this.loopPromise = null;
+    }
+  }
+}

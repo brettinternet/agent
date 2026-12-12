@@ -1,0 +1,153 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, it } from "bun:test";
+import {
+  chunkTelegramText,
+  parseAllowedUsers,
+  TelegramChannel,
+  type TelegramFetch,
+} from "./telegram.ts";
+import type { ApprovalDecisionEvent, IncomingMessage } from "./types.ts";
+
+function mockTelegramFetch() {
+  const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const fetchImpl: TelegramFetch = async (url, init) => {
+    const method = url.split("/").pop() ?? "";
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    sent.push({ method, body });
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+  return { sent, fetchImpl };
+}
+
+describe("TelegramChannel", () => {
+  it("fails closed when allowedUsers is empty and ignores unauthorized senders", async () => {
+    const db = new Database(":memory:");
+    try {
+      expect(() => new TelegramChannel({ token: "synthetic-token", allowedUsers: [], db })).toThrow(
+        /fail-closed/,
+      );
+
+      const { sent, fetchImpl } = mockTelegramFetch();
+      const channel = new TelegramChannel({
+        token: "synthetic-token",
+        allowedUsers: ["1001"],
+        db,
+        fetchImpl,
+      });
+
+      const received: IncomingMessage[] = [];
+      const decisions: ApprovalDecisionEvent[] = [];
+
+      // Unauthorized user message must be silently dropped while offset advances.
+      await channel.handleUpdate(
+        {
+          update_id: 50,
+          message: {
+            message_id: 1,
+            from: { id: 9999 },
+            chat: { id: 9999, type: "private" },
+            date: 1700000000,
+            text: "Ignore me",
+          },
+        },
+        {
+          onMessage: async (m) => {
+            received.push(m);
+            return "reply";
+          },
+          onApprovalDecision: async (d) => {
+            decisions.push(d);
+            return "ok";
+          },
+        },
+      );
+      expect(received.length).toBe(0);
+      expect(channel.getOffset()).toBe(51);
+
+      // Authorized message processed and reply delivered.
+      await channel.handleUpdate(
+        {
+          update_id: 51,
+          message: {
+            message_id: 2,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000001,
+            text: "Check my calendar",
+          },
+        },
+        {
+          onMessage: async (m) => {
+            received.push(m);
+            return "You have 1 meeting.";
+          },
+          onApprovalDecision: async () => "ok",
+        },
+      );
+      expect(received.length).toBe(1);
+      expect(received[0]?.requestId).toBe("tg:1001:2");
+      expect(channel.getLastChatId()).toBe("1001");
+      expect(
+        sent.some((c) => c.method === "sendMessage" && c.body.text === "You have 1 meeting."),
+      ).toBe(true);
+
+      // Inline approval callback from unauthorized user is rejected.
+      await channel.handleUpdate(
+        {
+          update_id: 52,
+          callback_query: {
+            id: "cb-bad",
+            from: { id: 9999 },
+            data: "appr:approve:appr_abc",
+          },
+        },
+        {
+          onMessage: async () => null,
+          onApprovalDecision: async (d) => {
+            decisions.push(d);
+            return "approved";
+          },
+        },
+      );
+      expect(decisions.length).toBe(0);
+
+      // Inline approval callback from authorized user routes decision.
+      await channel.handleUpdate(
+        {
+          update_id: 53,
+          callback_query: {
+            id: "cb-ok",
+            from: { id: 1001 },
+            message: {
+              message_id: 9,
+              chat: { id: 1001, type: "private" },
+              date: 1700000002,
+              text: "Approval needed (appr_abc)",
+            },
+            data: "appr:approve:appr_abc",
+          },
+        },
+        {
+          onMessage: async () => null,
+          onApprovalDecision: async (d) => {
+            decisions.push(d);
+            return "Approved appr_abc";
+          },
+        },
+      );
+      expect(decisions).toEqual([
+        { approvalId: "appr_abc", decision: "approved", actorId: "1001", chatId: "1001" },
+      ]);
+      expect(channel.getOffset()).toBe(54);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("chunks long replies cleanly and parses allowed user IDs", () => {
+    expect(parseAllowedUsers("123, 456, invalid, 789")).toEqual(["123", "456", "789"]);
+    const chunks = chunkTelegramText(`${"hello ".repeat(300)}\n${"world ".repeat(300)}`, 1000);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.every((c) => c.length <= 1000)).toBe(true);
+  });
+});
