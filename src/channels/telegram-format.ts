@@ -1,0 +1,147 @@
+/**
+ * Converts standard LLM Markdown into Telegram-safe HTML (`parse_mode: "HTML"`).
+ * Handles headings, bold, italic, strikethrough, inline/fenced code, safe links,
+ * blockquotes, and bullet lists while preserving snake_case and escaping HTML.
+ */
+
+function escapeHtml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function escapeAttr(url: string): string {
+  return escapeHtml(url).replaceAll('"', "&quot;");
+}
+
+function isSafeLinkUrl(url: string): boolean {
+  return /^(https?:\/\/|mailto:)/i.test(url.trim());
+}
+
+function formatInline(escapedText: string): string {
+  let out = escapedText;
+
+  // Markdown links: [label](url)
+  out = out.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_m, label: string, rawUrl: string) => {
+    const unescapedUrl = rawUrl.replaceAll("&amp;", "&");
+    if (!isSafeLinkUrl(unescapedUrl)) return label;
+    return `<a href="${escapeAttr(unescapedUrl)}">${label}</a>`;
+  });
+
+  // Bold: **text** or __text__
+  out = out.replace(/\*\*([^\n*]+?(?:\*(?!\*)[^\n*]*?)*)\*\*/g, "<b>$1</b>");
+  out = out.replace(/(?<!\w)__([^\n_]+?)__(?!\w)/g, "<b>$1</b>");
+
+  // Strikethrough: ~~text~~
+  out = out.replace(/~~([^\n~]+?)~~/g, "<s>$1</s>");
+
+  // Italic: *text* (non-space boundaries so `2 * 3` is untouched)
+  out = out.replace(/(?<!\*)\*(?!\s)([^\n*]+?)(?<!\s)\*(?!\*)/g, "<i>$1</i>");
+
+  // Italic: _text_ only outside word characters (preserves snake_case_identifiers)
+  out = out.replace(/(?<!\w)_(?!\s)([^\n_]+?)(?<!\s)_(?!\w)/g, "<i>$1</i>");
+
+  return out;
+}
+
+export function markdownToTelegramHtml(markdown: string): string {
+  const placeholders: string[] = [];
+  const hold = (html: string): string => {
+    const token = `\uE000TGPH${placeholders.length}\uE001`;
+    placeholders.push(html);
+    return token;
+  };
+
+  // 1. Extract fenced code blocks before escaping/parsing.
+  let working = markdown
+    .replace(/\r\n/g, "\n")
+    .replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang: string, code: string) => {
+      const trimmed = code.replace(/\n$/, "");
+      const escaped = escapeHtml(trimmed);
+      const html = lang
+        ? `<pre><code class="language-${escapeAttr(lang)}">${escaped}</code></pre>`
+        : `<pre><code>${escaped}</code></pre>`;
+      return hold(html);
+    });
+
+  // 2. Extract inline code spans.
+  working = working.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+    return hold(`<code>${escapeHtml(code)}</code>`);
+  });
+
+  // 3. Escape remaining HTML entities.
+  working = escapeHtml(working);
+
+  // 4. Process block-level Markdown line by line.
+  const lines = working.split("\n");
+  const rendered: string[] = [];
+  let quoteBuf: string[] = [];
+
+  const flushQuote = () => {
+    if (quoteBuf.length === 0) return;
+    rendered.push(`<blockquote>${quoteBuf.join("\n")}</blockquote>`);
+    quoteBuf = [];
+  };
+
+  for (const line of lines) {
+    // Blockquotes (`> text`, already escaped to `&gt; text`)
+    const quoteMatch = /^&gt;[ \t]?(.*)$/.exec(line);
+    if (quoteMatch) {
+      quoteBuf.push(formatInline(quoteMatch[1] ?? ""));
+      continue;
+    }
+    flushQuote();
+
+    // Drop pure horizontal rules (`---`, `***`, `___`)
+    if (/^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
+      continue;
+    }
+
+    // Drop Markdown table separator rows (`| --- | :---: |`)
+    if (/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/.test(line)) {
+      continue;
+    }
+
+    // Simplify Markdown table rows (`| a | b |`) into compact mobile-friendly lines
+    if (/^[ \t]*\|.+\|[ \t]*$/.test(line)) {
+      const cells = line
+        .trim()
+        .slice(1, -1)
+        .split("|")
+        .map((c) => formatInline(c.trim()))
+        .filter((c) => c.length > 0);
+      if (cells.length > 0) {
+        rendered.push(`• ${cells.join(" — ")}`);
+      }
+      continue;
+    }
+
+    // Headings (`# Title` .. `###### Title`) -> bold line
+    const headingMatch = /^#{1,6}[ \t]+(.+?)[ \t]*#*$/.exec(line);
+    if (headingMatch) {
+      rendered.push(`<b>${formatInline(headingMatch[1] ?? "")}</b>`);
+      continue;
+    }
+
+    // Unordered bullets (`- item`, `* item`, `+ item`) -> `• item`
+    const bulletMatch = /^([ \t]*)[-*+][ \t]+(.+)$/.exec(line);
+    if (bulletMatch) {
+      const indent = (bulletMatch[1] ?? "").length >= 2 ? "  " : "";
+      rendered.push(`${indent}• ${formatInline(bulletMatch[2] ?? "")}`);
+      continue;
+    }
+
+    rendered.push(formatInline(line));
+  }
+  flushQuote();
+
+  let html = rendered
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // 5. Restore code placeholders.
+  html = html.replace(/\uE000TGPH(\d+)\uE001/g, (_m, idx: string) => {
+    return placeholders[Number(idx)] ?? "";
+  });
+
+  return html;
+}

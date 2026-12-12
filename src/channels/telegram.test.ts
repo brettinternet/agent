@@ -150,4 +150,39 @@ describe("TelegramChannel", () => {
     expect(chunks.length).toBeGreaterThan(2);
     expect(chunks.every((c) => c.length <= 1000)).toBe(true);
   });
+
+  it("sends Markdown formatted as Telegram HTML and falls back to plain text on 400", async () => {
+    const db = new Database(":memory:");
+    try {
+      const sent: Array<Record<string, unknown>> = [];
+      let failHtml = false;
+      const channel = new TelegramChannel({
+        token: "synthetic-token",
+        allowedUsers: ["1001"],
+        db,
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          sent.push(body);
+          if (failHtml && body.parse_mode === "HTML") {
+            return new Response(JSON.stringify({ ok: false, description: "Bad Request" }), {
+              status: 400,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+        },
+      });
+
+      await channel.sendText("1001", "### Heading\n- **Bold** and `code`");
+      expect(sent[0]?.parse_mode).toBe("HTML");
+      expect(sent[0]?.text).toBe("<b>Heading</b>\n• <b>Bold</b> and <code>code</code>");
+
+      failHtml = true;
+      await channel.sendText("1001", "**fallback**");
+      expect(sent[1]?.parse_mode).toBe("HTML");
+      expect(sent[2]?.parse_mode).toBeUndefined();
+      expect(sent[2]?.text).toBe("**fallback**");
+    } finally {
+      db.close();
+    }
+  });
 });

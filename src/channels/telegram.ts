@@ -3,9 +3,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import { markdownToTelegramHtml } from "./telegram-format.ts";
 import type { Channel, ChannelHandlers, IncomingMessage } from "./types.ts";
 
-const MAX_TELEGRAM_CHUNK = 4000;
+const MAX_TELEGRAM_CHUNK = 3400;
+const MAX_TELEGRAM_HTML = 4096;
 const MAX_VOICE_BYTES = 20 * 1024 * 1024;
 
 interface TelegramUser {
@@ -186,6 +188,20 @@ export class TelegramChannel implements Channel {
 
   async sendText(chatId: string, text: string): Promise<void> {
     for (const chunk of chunkTelegramText(text)) {
+      const html = markdownToTelegramHtml(chunk);
+      if (html && html.length <= MAX_TELEGRAM_HTML) {
+        try {
+          await this.apiCall("sendMessage", {
+            chat_id: chatId,
+            text: html,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+          });
+          continue;
+        } catch {
+          // Fall back to plain text if Telegram rejects HTML entities/tags.
+        }
+      }
       await this.apiCall("sendMessage", {
         chat_id: chatId,
         text: chunk,
