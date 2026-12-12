@@ -104,7 +104,7 @@ export async function scheduleReminder(
     const existing = doc.items[reminderId];
     if (existing) {
       if (existing.due === due && existing.text === text) {
-        return existing;
+        return { ...existing };
       }
       throw new Error(`Reminder id already exists with different content: ${reminderId}`);
     }
@@ -194,7 +194,7 @@ export function createReminderTools(reminderTask: ReturnType<typeof createRemind
     async execute(args, api, taskContext) {
       const items = await api.commit(async (tx) => {
         const doc = await tx.doc(RemindersDoc, api.conversationId);
-        return Object.values(doc.items);
+        return Object.values(doc.items).map((item) => ({ ...item }));
       }, taskContext);
       const filtered = args.include_inactive
         ? items
