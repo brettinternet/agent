@@ -74,6 +74,7 @@ async function main() {
           msg.requestId,
           msg.text,
           config.channels.telegram.when_busy,
+          { conversational: true, receivedAt: msg.receivedAt },
         );
         return {
           wait: () => service.waitForReply(submission),

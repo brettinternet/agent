@@ -5,6 +5,14 @@ model:
   provider: faux
   thinking: off
 
+context:
+  # Trigger background compaction after a turn when active context exceeds this token cap (0 disables).
+  max_tokens: 60000
+  # Recent tokens kept verbatim during compaction.
+  keep_recent_tokens: 12000
+  # Cleanly reset active context after this many hours of silence when no approvals are pending (0 disables).
+  idle_reset_hours: 8
+
 memory:
   # Curated markdown files always injected as untrusted data context (kept concise).
   core_files:

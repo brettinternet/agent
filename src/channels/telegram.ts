@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
+import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import { markdownToTelegramHtml } from "./telegram-format.ts";
 import type { Channel, ChannelHandlers, IncomingMessage, SubmittedMessage } from "./types.ts";
@@ -14,6 +15,7 @@ const TYPING_REFRESH_MS = 4000;
 const MAX_COALESCED_CHARS = 15_000;
 const MAX_COALESCED_MESSAGES = 20;
 const MAX_SENT_ANSWERS = 256;
+const MAX_QUOTED_CHARS = 400;
 const TRANSIENT_NETWORK_RE =
   /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ECONNREFUSED|FailedToOpenSocket)\b|socket connection was closed unexpectedly/i;
 
@@ -45,7 +47,9 @@ async function retryTransientNetwork<T>(
 }
 
 const TELEGRAM_COMMANDS = [
-  { command: "status", description: "Model, Watch hosts, Herdr watches, pending approvals" },
+  { command: "status", description: "Model, context size, Watch hosts, Herdr watches, approvals" },
+  { command: "new", description: "Start a fresh conversation thread" },
+  { command: "compact", description: "Summarize older turns to shrink active context" },
   { command: "usage", description: "Token usage and estimated spend" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
   { command: "stop", description: "Abort the active assistant run" },
@@ -53,6 +57,7 @@ const TELEGRAM_COMMANDS = [
 
 interface TelegramUser {
   id: number;
+  is_bot?: boolean;
   username?: string;
 }
 
@@ -61,6 +66,18 @@ interface TelegramVoiceLike {
   duration?: number;
   file_size?: number;
   mime_type?: string;
+}
+
+interface TelegramQuotedMessage {
+  message_id: number;
+  from?: TelegramUser;
+  date?: number;
+  text?: string;
+  caption?: string;
+  voice?: TelegramVoiceLike;
+  audio?: TelegramVoiceLike;
+  photo?: unknown[];
+  document?: { file_name?: string };
 }
 
 interface TelegramMessage {
@@ -72,6 +89,40 @@ interface TelegramMessage {
   caption?: string;
   voice?: TelegramVoiceLike;
   audio?: TelegramVoiceLike;
+  reply_to_message?: TelegramQuotedMessage;
+}
+
+function formatQuotedReply(
+  quoted: TelegramQuotedMessage | undefined,
+  currentMsgDateSec: number,
+): string | null {
+  if (!quoted) return null;
+  let snippet = quoted.text?.trim() || "";
+  if (!snippet) {
+    const caption = quoted.caption?.trim();
+    if (quoted.voice || quoted.audio) {
+      snippet = caption ? `[voice note] ${caption}` : "[voice note]";
+    } else if (quoted.photo) {
+      snippet = caption ? `[photo] ${caption}` : "[photo]";
+    } else if (quoted.document) {
+      const label = quoted.document.file_name ? `[file: ${quoted.document.file_name}]` : "[file]";
+      snippet = caption ? `${label} ${caption}` : label;
+    } else if (caption) {
+      snippet = caption;
+    }
+  }
+  if (!snippet) return null;
+
+  const normalized = snippet.replace(/\s+/g, " ").trim();
+  const truncated =
+    normalized.length > MAX_QUOTED_CHARS
+      ? `${normalized.slice(0, MAX_QUOTED_CHARS - 1).trimEnd()}…`
+      : normalized;
+  const author = quoted.from?.is_bot ? "assistant" : "your earlier message";
+  const ageMs =
+    typeof quoted.date === "number" ? Math.max(0, (currentMsgDateSec - quoted.date) * 1000) : 0;
+  const ageSuffix = ageMs >= DEFAULT_TIME_GAP_MS ? ` (${formatCompactDuration(ageMs)} ago)` : "";
+  return `[Replying to ${author}${ageSuffix}: "${truncated}"]`;
 }
 
 interface TelegramCallbackQuery {
@@ -643,7 +694,7 @@ export class TelegramChannel implements Channel {
         ?.toLowerCase();
       const args = space === -1 ? "" : rawText.slice(space + 1).trim();
       if (command) {
-        if (command === "stop") {
+        if (command === "stop" || command === "new") {
           this.discardChatBuffer(chatId);
         }
         return this.handleSlashCommand(
@@ -810,6 +861,11 @@ export class TelegramChannel implements Channel {
       }
 
       if (!text) return;
+
+      const quotedHeader = formatQuotedReply(msg.reply_to_message, msg.date);
+      if (quotedHeader) {
+        text = `${quotedHeader}\n${text}`;
+      }
 
       buffered = true;
       await this.enqueueBufferedMessage(chatId, handlers, {

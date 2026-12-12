@@ -2,8 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { CompactionEntry, InboxDoc, UserEntry } from "@earendil-works/pi-durable";
+import { CompactionEntry, InboxDoc, ResetEntry, UserEntry } from "@earendil-works/pi-durable";
+import { handleSlashCommand } from "../channels/commands.ts";
 import { AgentConfigSchema } from "../config.ts";
+import { formatTimeHeader, IDLE_ROLLOVER_HANDOFF } from "../context.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { recallConversationHistory } from "../memory/tools.ts";
 import { openService } from "../service.ts";
@@ -378,6 +380,132 @@ describe("AgentService core durability, security, and approval gates", () => {
         (await service.root.entries({}, 100, undefined, context)).items.filter(UserEntry.is).length,
       ).toBe(1);
       expect(fired).toEqual(["Synthetic reminder"]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("annotates time gaps, skips idle rollover while approvals are pending, and resets cleanly after idle gap", async () => {
+    const directory = await testDirectory();
+    let clock = Date.UTC(2026, 3, 21, 16, 0, 0); // 2026-04-21 16:00 UTC
+    const config = AgentConfigSchema.parse({
+      context: { idle_reset_hours: 8, max_tokens: 0, keep_recent_tokens: 12_000 },
+      macos: {
+        imessage_send: true,
+        calendar: false,
+        reminders: false,
+        contacts: false,
+        notes: false,
+      },
+    });
+    const f = fake([
+      answer(),
+      answer(),
+      answer(),
+      fauxAssistantMessage(fauxToolCall("imessage_send", { to: "+15550199", text: "Ping" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Need approval."),
+      answer(),
+      answer(),
+    ]);
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+      now: () => clock,
+    });
+    try {
+      // Pure helper check: same-day <15m gap returns null; day change or >=15m returns header.
+      expect(formatTimeHeader(clock + 5 * 60_000, clock, { timeZone: "UTC" })).toBeNull();
+      expect(formatTimeHeader(clock + 25 * 60_000, clock, { timeZone: "UTC" })).toContain(
+        "25m since last message",
+      );
+      expect(
+        formatTimeHeader(Date.UTC(2026, 3, 22, 0, 5, 0), Date.UTC(2026, 3, 21, 23, 55, 0), {
+          timeZone: "UTC",
+        }),
+      ).toBe("[Wed Apr 22, 00:05 UTC]");
+
+      // Turn 1 (fresh context): includes local timestamp header.
+      await service.ask("t1", "Morning check", "followUp", { conversational: true });
+      // Turn 2 (5m later): no header.
+      clock += 5 * 60_000;
+      await service.ask("t2", "Follow-up right away", "followUp", { conversational: true });
+      // Turn 3 (30m later): includes 30m gap header, no reset.
+      clock += 30 * 60_000;
+      await service.ask("t3", "Half hour later", "followUp", { conversational: true });
+
+      const activeBefore = await service.root.context(context);
+      const textsBefore = activeBefore.entries
+        .filter(UserEntry.is)
+        .map((e) => String(e.model?.[0]?.content ?? ""));
+      expect(textsBefore[0]).toMatch(/^\[.+\]\nMorning check$/);
+      expect(textsBefore[1]).toBe("Follow-up right away");
+      expect(textsBefore[2]).toMatch(/^\[.+ — 30m since last message\]\nHalf hour later$/);
+      expect(activeBefore.entries.some(ResetEntry.is)).toBe(false);
+
+      // Trigger a pending Tier-2 approval, advance 9h: idle rollover MUST be deferred.
+      clock += 60_000;
+      await service.ask("t4", "Text +15550199 Ping", "followUp", { conversational: true });
+      expect(service.policy.listPending().length).toBe(1);
+      const pendingId = service.policy.listPending()[0]?.id ?? "";
+
+      clock += 9 * 3_600_000;
+      await service.ask("t5", "Still waiting on approval", "followUp", { conversational: true });
+      expect((await service.root.context(context)).entries.some(ResetEntry.is)).toBe(false);
+
+      // Deny approval, advance another 9h: idle rollover fires cleanly with handoff + gap header.
+      await service.resolveApproval(pendingId, "denied");
+      clock += 9 * 3_600_000;
+      await service.ask("t6", "Fresh morning message", "followUp", { conversational: true });
+
+      const activeAfter = await service.root.context(context);
+      expect(activeAfter.entries.some(ResetEntry.is)).toBe(true);
+      expect(JSON.stringify(activeAfter.messages)).toContain(IDLE_ROLLOVER_HANDOFF);
+      const userAfter = activeAfter.entries
+        .filter(UserEntry.is)
+        .map((e) => String(e.model?.[0]?.content ?? ""));
+      expect(userAfter.length).toBe(1);
+      expect(userAfter[0]).toMatch(/^\[.+ — 9h since last message\]\nFresh morning message$/);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("supports /new, /compact, and proactive background compaction above context.max_tokens", async () => {
+    const directory = await testDirectory();
+    const config = AgentConfigSchema.parse({
+      context: { max_tokens: 6_000, keep_recent_tokens: 5_000, idle_reset_hours: 0 },
+    });
+    const f = fake(Array.from({ length: 20 }, answer));
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+    });
+    try {
+      await service.ask("small-1", "Hi there");
+      // /compact below keep_recent_tokens reports honestly without failing.
+      const smallCompact = await handleSlashCommand(service, "compact", "");
+      expect(smallCompact).toContain("already small");
+
+      // /new resets active context cleanly.
+      const resetMsg = await handleSlashCommand(service, "new", "Focus on trip");
+      expect(resetMsg).toContain("Focus on trip");
+      expect((await service.contextStats()).turns).toBe(0);
+
+      // Exceed max_tokens (6000) to trigger proactive background compaction automatically.
+      for (let i = 0; i < 6; i += 1) {
+        await service.ask(`big-${i}`, `Turn ${i}: ${"context filler words ".repeat(220)}`);
+      }
+      await service.root.waitForIdle(context);
+      await service.harness.waitForIdle(context);
+
+      const entries = (await service.root.entries({}, 100, undefined, context)).items;
+      expect(entries.some(CompactionEntry.is)).toBe(true);
     } finally {
       await service.close();
     }

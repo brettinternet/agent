@@ -1,5 +1,6 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import type { UsageState } from "@earendil-works/pi-durable";
+import type { ContextStats } from "../context.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { AgentService } from "../service.ts";
@@ -9,6 +10,7 @@ export interface StatusSnapshot {
   provider: string;
   modelId: string;
   thinkingLevel: string;
+  context?: ContextStats;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
   herdrWatches: readonly WatchEntry[];
@@ -58,10 +60,20 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
     "**Status**",
     "",
     `- **Model:** \`${snapshot.provider}/${snapshot.modelId}\` · thinking \`${snapshot.thinkingLevel}\``,
+  ];
+  if (snapshot.context) {
+    const ctx = snapshot.context;
+    const tokenPart =
+      ctx.maxTokens > 0
+        ? `~\`${formatCompactNumber(ctx.estimatedTokens)}\` / \`${formatCompactNumber(ctx.maxTokens)}\` tokens`
+        : `~\`${formatCompactNumber(ctx.estimatedTokens)}\` tokens`;
+    lines.push(`- **Context:** ${tokenPart} · ${pluralize(ctx.turns, "turn")}`);
+  }
+  lines.push(
     snapshot.pendingApprovals === 0
       ? "- **Approvals:** none"
       : `- **Approvals:** ${snapshot.pendingApprovals} pending (/approvals)`,
-  ];
+  );
 
   if (snapshot.watchHosts.length === 0) {
     lines.push("- **Watch hosts:** none");
@@ -186,12 +198,28 @@ export async function handleSlashCommand(
         provider: service.model.provider,
         modelId: service.model.modelId,
         thinkingLevel: service.thinkingLevel,
+        context: await service.contextStats(),
         pendingApprovals: service.policy.listPending().length,
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
       });
     case "usage":
       return formatUsageCommand(await service.usage());
+    case "new": {
+      const note = args.trim();
+      await service.resetContext(note || undefined);
+      return note
+        ? `Started a fresh thread with note: ${note}`
+        : "Started a fresh thread. Earlier messages stay searchable via history recall and durable memory.";
+    }
+    case "compact": {
+      const res = await service.compactContext(args.trim() || undefined);
+      if (res.compacted) {
+        return `Compacted context: \`${formatCompactNumber(res.beforeTokens)}\` → \`${formatCompactNumber(res.afterTokens)}\` tokens.`;
+      }
+      const stats = await service.contextStats();
+      return `Context is already small (~\`${formatCompactNumber(res.beforeTokens)}\` tokens, below the \`${formatCompactNumber(stats.keepRecentTokens)}\` keep-recent window). Use \`/new\` to start a fresh thread.`;
+    }
     case "stop": {
       const all = args === "all";
       await service.stop(all);

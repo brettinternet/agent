@@ -30,6 +30,14 @@ describe("Telegram slash command formatting", () => {
         provider: "openrouter",
         modelId: "anthropic/claude-sonnet-4",
         thinkingLevel: "off",
+        context: {
+          estimatedTokens: 24_200,
+          maxTokens: 60_000,
+          keepRecentTokens: 12_000,
+          turns: 18,
+          entries: 42,
+          lastUserTimestamp: NOW - 60_000,
+        },
         pendingApprovals: 2,
         watchHosts: [
           {
@@ -63,6 +71,9 @@ describe("Telegram slash command formatting", () => {
     expect(html).toContain("<b>Status</b>");
     expect(html).toContain(
       "• <b>Model:</b> <code>openrouter/anthropic/claude-sonnet-4</code> · thinking <code>off</code>",
+    );
+    expect(html).toContain(
+      "• <b>Context:</b> ~<code>24.2k</code> / <code>60k</code> tokens · 18 turns",
     );
     expect(html).toContain("• <b>Approvals:</b> 2 pending (/approvals)");
     expect(html).toContain("<b>Watch hosts (2)</b>");

@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { handleSlashCommand } from "./channels/commands.ts";
 import { loadConfig } from "./config.ts";
 import { buildAgentModels, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
@@ -25,7 +26,7 @@ async function chat() {
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   process.stdout.write(
-    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel})\nCommands: /approvals, /approve <id>, /deny <id>, /usage, /stop, /quit\n\n`,
+    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel})\nCommands: /status, /new, /compact, /approvals, /approve <id>, /deny <id>, /usage, /stop, /quit\n\n`,
   );
 
   try {
@@ -38,35 +39,20 @@ async function chat() {
       }
       if (!line) continue;
       if (line === "/quit" || line === "/exit") break;
-      if (line === "/stop") {
-        await service.stop();
-        process.stdout.write("stopped.\n");
-        continue;
-      }
-      if (line === "/approvals") {
-        const list = service.policy.listPending();
-        process.stdout.write(
-          list.length === 0
-            ? "No pending approvals.\n"
-            : `${list.map((a) => `${a.id}: ${a.summary}`).join("\n")}\n`,
-        );
-        continue;
-      }
-      if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
-        const [cmd, id] = line.split(/\s+/);
-        if (!id) continue;
-        const res = await service.resolveApproval(id, cmd === "/approve" ? "approved" : "denied");
-        process.stdout.write(`${res.message}\n`);
-        if (res.reply) process.stdout.write(`agent> ${res.reply}\n`);
-        continue;
-      }
-      if (line === "/usage") {
-        const usage = await service.usage();
-        process.stdout.write(`${JSON.stringify(usage.models, null, 2)}\n`);
-        continue;
+      if (line.startsWith("/")) {
+        const space = line.indexOf(" ");
+        const cmd = (space === -1 ? line.slice(1) : line.slice(1, space)).toLowerCase();
+        const args = space === -1 ? "" : line.slice(space + 1).trim();
+        const handled = await handleSlashCommand(service, cmd, args);
+        if (handled !== null) {
+          process.stdout.write(`${handled}\n\n`);
+          continue;
+        }
       }
 
-      const reply = await service.ask(`cli:${Date.now()}`, line);
+      const reply = await service.ask(`cli:${Date.now()}`, line, "followUp", {
+        conversational: true,
+      });
       process.stdout.write(`agent> ${reply ?? "(no reply)"}\n\n`);
     }
   } finally {

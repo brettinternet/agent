@@ -13,12 +13,19 @@ import {
   createRegistry,
   defineExtension,
   Harness,
+  LiveDoc,
   type ModelRef,
   section,
 } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
 import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath } from "./config.ts";
+import {
+  type ContextStats,
+  estimateContextStats,
+  formatTimeHeader,
+  IDLE_ROLLOVER_HANDOFF,
+} from "./context.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -63,11 +70,25 @@ export interface OpenServiceOptions {
   onReminderFired?: ReminderNotifyFn;
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
+  now?: () => number;
 }
 
 export interface ReplyResult {
   answerId: number;
   text: string | null;
+}
+
+export interface SubmitOptions {
+  /** Apply idle rollover check and local time-gap header for interactive chat turns. */
+  conversational?: boolean;
+  /** Override wall-clock timestamp (ms) for this user message. */
+  receivedAt?: number;
+}
+
+export interface CompactResult {
+  compacted: boolean;
+  beforeTokens: number;
+  afterTokens: number;
 }
 
 export interface AgentService {
@@ -85,11 +106,20 @@ export interface AgentService {
     requestId: string,
     content: string,
     whenBusy?: "followUp" | "steer",
+    options?: SubmitOptions,
   ): ReturnType<Conversation["submit"]>;
   waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
   ): Promise<ReplyResult | null>;
-  ask(requestId: string, content: string, whenBusy?: "followUp" | "steer"): Promise<string | null>;
+  ask(
+    requestId: string,
+    content: string,
+    whenBusy?: "followUp" | "steer",
+    options?: SubmitOptions,
+  ): Promise<string | null>;
+  contextStats(): Promise<ContextStats>;
+  resetContext(handoff?: string): Promise<void>;
+  compactContext(instructions?: string): Promise<CompactResult>;
   resolveApproval(
     id: string,
     decision: "approved" | "denied",
@@ -212,10 +242,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       {
         models,
         registry,
+        now: options.now,
         settings: {
           extensions: [extension],
           retry: { maxRetries: 1 },
-          compaction: { enabled: true },
+          compaction: {
+            enabled: true,
+            keepRecentTokens: config.context.keep_recent_tokens,
+          },
           steeringMode: "all",
           followUpMode: "all",
         },
@@ -245,10 +279,66 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     );
     harness.resume();
 
+    const nowFn = options.now ?? Date.now;
+    let closing = false;
+
+    async function contextStats(): Promise<ContextStats> {
+      const view = await root.context(context);
+      return estimateContextStats(
+        view,
+        config.context.max_tokens,
+        config.context.keep_recent_tokens,
+      );
+    }
+
+    async function resetContext(handoff?: string): Promise<void> {
+      const note = handoff?.trim();
+      await root.reset(note || undefined, context);
+    }
+
+    async function compactContext(instructions?: string): Promise<CompactResult> {
+      const before = await contextStats();
+      const note = instructions?.trim();
+      const taskId = await root.compact(note || undefined, context);
+      const completed = await harness.waitForTask(taskId, context);
+      if (
+        completed.state.outcome.status === "completed" &&
+        completed.state.outcome.result.submissionId !== undefined
+      ) {
+        const sub = await harness.submission(completed.state.outcome.result.submissionId, context);
+        await sub?.wait(context);
+        const after = await contextStats();
+        return {
+          compacted: true,
+          beforeTokens: before.estimatedTokens,
+          afterTokens: after.estimatedTokens,
+        };
+      }
+      return {
+        compacted: false,
+        beforeTokens: before.estimatedTokens,
+        afterTokens: before.estimatedTokens,
+      };
+    }
+
+    async function maybeAutoCompact(): Promise<void> {
+      if (closing || config.context.max_tokens <= 0) return;
+      const live = await harness.snapshot(LiveDoc, root.id, context);
+      if (live?.compactions && live.compactions.length > 0) return;
+      const stats = await contextStats();
+      if (
+        stats.estimatedTokens > config.context.max_tokens &&
+        stats.estimatedTokens > config.context.keep_recent_tokens
+      ) {
+        await root.compact(undefined, context);
+      }
+    }
+
     async function submit(
       requestId: string,
       content: string,
       whenBusy: "followUp" | "steer" = "followUp",
+      submitOptions?: SubmitOptions,
     ) {
       if (
         !/^[A-Za-z0-9:_-]{1,128}$/.test(requestId) ||
@@ -259,7 +349,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ) {
         throw new Error("Invalid input");
       }
-      return root.submit({ type: "input", requestId, content, whenBusy }, context);
+
+      let finalContent = content;
+      if (submitOptions?.conversational) {
+        const existing = await root.commit(
+          (tx) => tx.submissionByRequest(root.id, requestId),
+          context,
+        );
+        if (existing === undefined) {
+          const stats = await contextStats();
+          const nowMs = submitOptions.receivedAt ?? nowFn();
+          const idleMs = config.context.idle_reset_hours * 3_600_000;
+          if (
+            idleMs > 0 &&
+            stats.lastUserTimestamp !== null &&
+            nowMs - stats.lastUserTimestamp >= idleMs &&
+            policy.listPending().length === 0
+          ) {
+            const live = await harness.snapshot(LiveDoc, root.id, context);
+            if (live?.run === undefined) {
+              await root.reset(IDLE_ROLLOVER_HANDOFF, context);
+            }
+          }
+          const timeHeader = formatTimeHeader(nowMs, stats.lastUserTimestamp);
+          if (timeHeader && timeHeader.length + 1 + content.length <= 16_384) {
+            finalContent = `${timeHeader}\n${content}`;
+          }
+        }
+      }
+
+      return root.submit({ type: "input", requestId, content: finalContent, whenBusy }, context);
     }
 
     async function waitForReply(
@@ -268,6 +387,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const settled = await submission.wait(context);
       if (settled.status !== "done" || settled.type !== "input") return null;
       const entry = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+      void maybeAutoCompact().catch(() => {});
       return { answerId: settled.answer, text: extractAssistantText(entry) };
     }
 
@@ -275,8 +395,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       requestId: string,
       content: string,
       whenBusy: "followUp" | "steer" = "followUp",
+      submitOptions?: SubmitOptions,
     ): Promise<string | null> {
-      const submission = await submit(requestId, content, whenBusy);
+      const submission = await submit(requestId, content, whenBusy, submitOptions);
       return (await waitForReply(submission))?.text ?? null;
     }
 
@@ -294,6 +415,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       submit,
       waitForReply,
       ask,
+      contextStats,
+      resetContext,
+      compactContext,
       async resolveApproval(id, decision) {
         const resolved = policy.resolve(id, decision);
         if (!resolved) {
@@ -318,6 +442,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       usage: () => harness.usage(context),
       async close() {
+        closing = true;
         herdr?.watcher.stop();
         await harness.close(context);
         await mcpBridge.close();

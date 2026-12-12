@@ -458,4 +458,130 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("includes quoted reply_to_message context with author, age, truncation, and discards buffer on /new", async () => {
+    const db = new Database(":memory:");
+    const { fetchImpl } = mockTelegramFetch();
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 30,
+      fetchImpl,
+    });
+    try {
+      const received: IncomingMessage[] = [];
+      const commands: string[] = [];
+      const handlers = {
+        onMessage: async (m: IncomingMessage) => {
+          received.push(m);
+          return "Got it";
+        },
+        onApprovalDecision: async () => "ok",
+        onSlashCommand: async (cmd: string) => {
+          commands.push(cmd);
+          return "Fresh thread.";
+        },
+      };
+
+      const longQuoted = `Flight options:\n\n${"Option A details ".repeat(40)}`;
+      await channel.handleUpdate(
+        {
+          update_id: 400,
+          message: {
+            message_id: 40,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_010_800,
+            text: "Book the second one",
+            reply_to_message: {
+              message_id: 10,
+              from: { id: 42, is_bot: true },
+              date: 1_700_000_000, // 3h earlier
+              text: longQuoted,
+            },
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 401,
+          message: {
+            message_id: 41,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_010_801,
+            text: "window seat please",
+          },
+        },
+        handlers,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 70));
+
+      expect(received.length).toBe(1);
+      const combined = received[0]?.text ?? "";
+      expect(combined).toStartWith('[Replying to assistant (3h ago): "Flight options: Option A');
+      expect(combined).toContain('…"]\nBook the second one\n\nwindow seat please');
+
+      // Media-only reply fallback + /new discards buffered text.
+      await channel.handleUpdate(
+        {
+          update_id: 402,
+          message: {
+            message_id: 42,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_010_900,
+            text: "What was in that chart?",
+            reply_to_message: {
+              message_id: 15,
+              from: { id: 1001, is_bot: false },
+              date: 1_700_010_890,
+              photo: [{}],
+              caption: "Weekly burn",
+            },
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received[1]?.text).toBe(
+        '[Replying to your earlier message: "[photo] Weekly burn"]\nWhat was in that chart?',
+      );
+
+      await channel.handleUpdate(
+        {
+          update_id: 403,
+          message: {
+            message_id: 43,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_010_950,
+            text: "Drop me",
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 404,
+          message: {
+            message_id: 44,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_010_951,
+            text: "/new",
+          },
+        },
+        handlers,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(commands).toEqual(["new"]);
+      expect(received.length).toBe(2);
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });
