@@ -1,163 +1,94 @@
-# Agent
+# agent
 
-A durable local personal assistant built in TypeScript on Bun and
-[`@earendil-works/pi-durable`](https://github.com/earendil-works/pi). Runs
-directly on your host macOS machine with persistent cross-session memory, safe
-non-nagging tool guardrails, two-way Telegram chat, proactive
-[Tell](https://github.com/brettinternet/tell) alerts, optional multi-host
-[Watch](https://github.com/brettinternet/watch) consolidation, and controlled
-macOS integrations (Calendar, Reminders, Notes, Contacts, Mail, and iMessage).
+Durable local personal assistant on Bun and
+[`@earendil-works/pi-durable`](https://github.com/earendil-works/pi). Runs on
+your host with persistent memory, narrow tools, non-nagging approval gates,
+Telegram chat, [Tell](https://github.com/brettinternet/tell) alerts, optional
+multi-host [Watch](https://github.com/brettinternet/watch) consolidation, and
+[Herdr](https://herdr.dev) agent supervision.
 
-All tracked files are public-safe. Personal configuration, prompts, secrets, and
-runtime state live exclusively in gitignored local files (`agent.local.yaml`,
-`SOUL.local.md`, `.env.local`, and `.state/`).
-
-## Quick start
-
-Requires [mise](https://mise.jdx.dev/) and macOS for the native Apple
-integrations (the core durable runtime, memory, policy gate, Telegram adapter,
-and Watch ingest run anywhere Bun runs).
-
-```sh
-task init    # install pinned tools, bun deps, git hooks, .env.local, and agent.local.yaml
-task ci      # run Betterleaks, Biome, Prettier, ShellCheck, TypeScript, and all 52 tests
-task chat    # interactive local terminal chat (uses synthetic faux provider until configured)
-task start   # run the daemon (Telegram + Watch ingest + NDJSON stdin)
+```text
+Telegram / CLI ──▶ agent (Bun + pi-durable SQLite)
+                     ├── Memory      curated Markdown + daily notes + SQLite FTS5
+                     ├── PolicyGate  Tier 1 auto · Tier 2 one-tap approve · Tier 3 deny (no bash)
+                     ├── macOS       Calendar · Reminders · Contacts · Notes/Vault · Mail · iMessage
+                     ├── Watch       local .state/ + authenticated LAN snapshot ingest
+                     ├── Herdr       snapshot · read · worktree agent launches · socket watch alerts
+                     └── Tell        proactive alerts and escalation cascades
 ```
 
-For supervised background development, run `mise exec -- hum up --detach`
-(configured in `hum.yaml`).
+Tracked files are public-safe. Personal overrides, secrets, and state stay in
+gitignored `agent.local.yaml`, `SOUL.local.md`, `.env.local`, and `.state/`.
 
-## Configuration
+## Quickstart
 
-| File               | Git       | Purpose                                                 |
-| ------------------ | --------- | ------------------------------------------------------- |
-| `agent.yaml`       | committed | Safe shared defaults (faux provider, approval gates on) |
-| `agent.local.yaml` | ignored   | Per-host overrides (deep-merged; lists replace)         |
-| `SOUL.md`          | committed | Default public-safe assistant identity and boundaries   |
-| `SOUL.local.md`    | ignored   | Optional private personal context appended to `SOUL.md` |
-| `.env.schema`      | committed | Fail-closed Varlock variable contract                   |
-| `.env.local`       | ignored   | Private API keys, bot tokens, and ingest tokens         |
-| `.state/`          | ignored   | Owner-only SQLite databases, OAuth auth, and memory     |
+```sh
+task init    # tools, deps, git hooks, .env.local, agent.local.yaml
+task chat    # interactive local REPL (synthetic faux provider by default)
+task start   # daemon: Telegram + Watch ingest + Herdr watcher + NDJSON stdin
+task ci      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
+```
 
-### Selecting a model provider
+```dotenv
+# .env.local (resolved fail-closed via Varlock; never committed)
+ANTHROPIC_API_KEY=...              # or OPENAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY (or `task login` for Codex OAuth)
+TELEGRAM_BOT_TOKEN=...             # from @BotFather
+TELEGRAM_ALLOWED_USERS=123456789   # comma-separated numeric Telegram user IDs (fail-closed)
+WATCH_INGEST_TOKEN=...             # optional 16+ char bearer token for LAN watch snapshots
+```
 
-Supported providers (`AGENT_PROVIDER` or `model.provider` in
-`agent.local.yaml`): `faux` (default), `anthropic`, `openai`, `openai-codex`,
-`openrouter`, and `google`.
+```yaml
+# agent.local.yaml (deep-merges over agent.yaml; lists replace)
+model:
+  provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
+  thinking: medium
+channels:
+  telegram: { enabled: true }
+  tell: { enabled: true }
+watch:
+  local_path: ../watch
+  ingest_enabled: false
+herdr:
+  enabled: true
+  session: default
+  allowed_roots: [~/dev]
+  default_kind: pi
+  default_worktree: true
+macos:
+  calendar: true
+  reminders: true
+  contacts: true
+  notes: true
+  mail: true
+  notes_vault_dir: ../notes
+  imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
+  imessage_send: false # always Tier-2 approval-gated
+```
 
-- API-key providers: set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-  `OPENROUTER_API_KEY`, or `GEMINI_API_KEY` in `.env.local`.
-- ChatGPT/Codex OAuth: run `task login` in an interactive Terminal (stores
-  `auth.json` privately in `.state/` with mode `0600`).
-- Verify live connectivity without logging model replies: `task smoke`.
+## Tools & guardrails
 
-## Two-way Telegram & Tell alerts
+No generic `bash` tool exists. Every call passes through `PolicyGate`
+(`beforeTool` hook), binding Tier-2 approvals to
+`SHA-256(toolName + canonicalArgs)`:
 
-- **Telegram (`src/channels/telegram.ts`)**: Uses `getUpdates` long-polling — no
-  inbound ports, webhooks, or public tunnels required, and Telegram queues
-  messages while your Mac sleeps. Set `TELEGRAM_BOT_TOKEN` and
-  `TELEGRAM_ALLOWED_USERS` (comma-separated numeric user IDs, fail-closed) in
-  `.env.local`, then enable `channels.telegram.enabled: true` in
-  `agent.local.yaml`.
-  - Supports `/status`, `/usage`, `/approvals`, `/approve <id>`, `/deny <id>`,
-    and `/stop`.
-  - Tier-2 actions send an inline `[Approve] [Deny]` message card.
-- **Tell (`src/channels/tell.ts`)**: Proactive alerts (due reminders, approval
-  escalations, and optional `tell_notify` calls) delegate to `tell notify`,
-  preserving your existing Tell desktop, Pushover, or fallback routing without
-  duplicating notification logic.
+| Tier            | Behavior                                               | Tools                                                                                                                                                                                                                                                                                                                   |
+| --------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 — Auto**    | Runs silently                                          | `host_time`, `memory_*`, `history_recall`, `reminder_*`, `watch_*`, `calendar_events`, `reminders_list`, `contacts_search`, `notes_search`, `notes_read_vault`, `mail_*`, `imessage_recent`, `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`, `tell_notify`, plus allowlisted reminder lists / note folders |
+| **2 — Approve** | One-tap Telegram `[Approve] [Deny]` or `/approve <id>` | `imessage_send`, `calendar_create`, `reminders_add`, `reminders_complete`, `notes_append`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`                                                                                                                                                                |
+| **3 — Deny**    | Blocked without prompting                              | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                    |
 
-## 3-Tier Safe Autonomy (No Permission Nagging)
+Telegram commands: `/status`, `/usage`, `/approvals`, `/approve <id>`,
+`/deny <id>`, `/stop`.
 
-Instead of giving the assistant a generic `bash` tool and policing shell strings
-with interactive prompts, `agent` exposes only narrow, schema-validated tools
-and enforces a 3-tier policy in host code (`src/policy/gate.ts`) via Pi
-Durable's `beforeTool` hook:
+## Optional LAN Watch consolidation
 
-1. **Tier 1 — Auto-allow (zero friction):** All read-only tools, memory updates,
-   durable reminders, and writes to explicitly allowlisted Reminders lists
-   (`allow_reminder_lists`) or Notes folders (`allow_note_folders`).
-2. **Tier 2 — Async one-tap approval:** External writes (`imessage_send`,
-   `calendar_create`, non-allowlisted reminders/notes). The host pauses the tool
-   call, stores a durable approval bound to `SHA-256(toolName + canonicalArgs)`,
-   and sends an `[Approve] [Deny]` prompt. Approval is single-use and cannot be
-   bypassed or retargeted.
-3. **Tier 3 — Hard deny:** Tools listed in `policy.deny` or unregistered tools
-   (like `bash`) fail immediately without prompting.
+`watch` stays standalone and keeps notifying via Tell if `agent` is off. To feed
+multiple LAN `watch` machines into this host (over Tailscale or SSH tunnel):
 
-## 3-Layer Durable Memory
+```sh
+WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \
+  bun scripts/watch-push.ts /path/to/watch --best-effort
+```
 
-1. **Durable session SQLite (`.state/session.sqlite`)**: Pi Durable append-only
-   transcripts, background compaction, and conversation-scoped `history_recall`
-   across resets/restarts.
-2. **Curated Markdown files (`.state/memory/*.md` and `daily/YYYY-MM-DD.md`)**:
-   Human-editable `profile.md`, `preferences.md`, `projects.md`, and `people.md`
-   injected cleanly as demarcated data context (`<curated_memory_data>`).
-3. **SQLite FTS5 index (`.state/app.sqlite`)**: Porter-stemmed BM25 search via
-   `memory_search`, `memory_save`, and `memory_forget`, tagging every item with
-   provenance (`user_stated`, `external_observed`, or `inferred`).
-
-## Optional Multi-Host Watch Consolidation
-
-`watch` (`../watch`) stays completely independent and continues sending its own
-notifications if `agent` is off or unconfigured. To consolidate signals from
-multiple `watch` clones across your LAN:
-
-1. Set a strong `WATCH_INGEST_TOKEN` (16+ chars) in `.env.local` and enable
-   `watch.ingest_enabled: true` in `agent.local.yaml` (bind to loopback + SSH
-   tunnel, or a Tailscale interface — never unauthenticated plaintext LAN HTTP).
-2. On each `watch` host (local or remote), run
-   `scripts/watch-push.ts --best-effort` after triage (or from a `watch`
-   action/Noon job):
-
-   ```sh
-   WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \
-     bun /path/to/agent/scripts/watch-push.ts /path/to/watch --best-effort
-   ```
-
-3. For a local `../watch` clone on the same host, setting
-   `watch.local_path: ../watch` in `agent.local.yaml` also syncs `.state/` on
-   demand without needing HTTP.
-
-The assistant queries consolidated hosts via `watch_sources`, `watch_inbox`, and
-`watch_followups`.
-
-## Herdr Development Supervision
-
-Enable `herdr.enabled: true` and configure `herdr.allowed_roots` (e.g.
-`[~/dev]`) in `agent.local.yaml` to supervise Pi, Claude Code, and Codex agents
-running in Herdr:
-
-- **Tier 1 (auto-allow):** `herdr_snapshot` (all workspaces, tabs, panes, and
-  live agent states), `herdr_read` (bounded tail of any agent/pane),
-  `herdr_open` (open/reuse workspaces, tabs, splits, or git worktrees inside
-  `allowed_roots` without stealing focus), and `herdr_watch` (socket-backed
-  alerts on Telegram/Tell whenever an unfocused watched agent becomes `blocked`,
-  `done`, `idle`, or exits).
-- **Tier 2 (one-tap approval):** `herdr_agent_start` (defaults to an isolated
-  git worktree branch `agent/<name>`), `herdr_agent_prompt` (refuses `blocked`,
-  `working`, or user-focused panes), and `herdr_pane_close` (refuses focused
-  panes).
-- **Omitted by design:** Raw terminal injection (`pane send-text`,
-  `pane send-keys`, `pane run`) is never exposed, and blocked coding agents are
-  never auto-unblocked — the watcher summarizes why they are blocked and pings
-  you instead.
-
-## macOS Host Tools
-
-Enable only what you want in `agent.local.yaml` under `macos:`:
-
-| Tool group | Config flag           | Permissions required                                              |
-| ---------- | --------------------- | ----------------------------------------------------------------- |
-| System     | always on             | None (`host_time`)                                                |
-| Calendar   | `macos.calendar`      | Automation → Calendar                                             |
-| Reminders  | `macos.reminders`     | Automation → Reminders                                            |
-| Contacts   | `macos.contacts`      | Automation → Contacts                                             |
-| Notes      | `macos.notes`         | Automation → Notes (+ optional `notes_vault_dir`)                 |
-| Mail       | `macos.mail`          | Automation → Mail (read-only)                                     |
-| iMessage   | `macos.imessage_read` | **Full Disk Access** for `~/Library/Messages/chat.db` (read-only) |
-| iMessage   | `macos.imessage_send` | Automation → Messages (always Tier-2 approval-gated)              |
-
-See [docs/architecture.md](docs/architecture.md) for the full design, threat
-model, and `launchd` supervision notes.
+See [docs/architecture.md](docs/architecture.md) for storage durability, prompt
+injection defenses, macOS TCC/FDA notes, and `launchd` setup.
