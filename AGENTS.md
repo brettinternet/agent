@@ -25,9 +25,9 @@
 
 ## Restarting the Running Agent
 
-After every code or configuration change that affects the running agent (once
-checks and tests pass), gracefully restart the local service so all latest
-changes take effect immediately:
+After every code or configuration change that affects the running agent is
+merged into `main` (once checks and tests pass), gracefully restart the local
+service from the primary checkout so all latest changes take effect immediately:
 
 - Run `task service:restart`. It sends `SIGTERM` so the daemon stops Telegram
   polling and new Watch ingest requests, flushes buffered messages, drains
@@ -36,8 +36,8 @@ changes take effect immediately:
   drain window recovers automatically from Pi Durable on startup.
 - If `scripts/service.ts` (the `launchd` plist definition) changed, run
   `task service:install` instead so `launchd` reloads the updated plist.
-- If the local service is not installed on this host (for example in CI or an
-  isolated worktree without `.state/`), skip the restart rather than failing.
+- If the local service is not installed on this host (for example in CI), skip
+  the restart rather than failing.
 
 ## Architecture & Security Boundaries
 
@@ -72,7 +72,15 @@ Core runtime rules:
 
 ## Git & Worktrees
 
-- Agent-created feature branches should use Worktrunk worktrees under
-  `.worktrees/`. Worktrees never receive `.env.local` or `.state/`.
+- **Default workflow:** Do all agent work in an isolated Worktrunk worktree
+  under `.worktrees/` rather than editing the primary `main` checkout directly
+  (unless explicitly instructed otherwise):
+  1. Create a worktree from `main` via
+     `mise exec worktrunk -- wt switch --create <branch> --base main --no-cd --format=json`.
+  2. Implement, verify, and commit inside the worktree.
+  3. Merge the verified branch back into `main` in the primary checkout, remove
+     the session-owned worktree, and restart the running agent from the primary
+     checkout (`task service:restart`).
+- Worktrees never receive `.env.local` or `.state/`.
 - Use `gh` for GitHub operations. Never run `git push` or open pull requests
   without explicit instruction.
