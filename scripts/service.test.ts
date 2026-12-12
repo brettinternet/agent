@@ -5,7 +5,7 @@ describe("launchd service plist generator", () => {
   it("renders a valid KeepAlive/RunAtLoad plist with owner-only umask and private logs", () => {
     const xml = renderLaunchAgentPlist({
       repoRoot: "/Users/example/dev/agent",
-      stateDir: "/Users/example/dev/agent/.state",
+      logDir: "/Users/example/dev/agent/.local/logs",
       miseBin: "/opt/homebrew/bin/mise",
       pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
     });
@@ -13,6 +13,6 @@ describe("launchd service plist generator", () => {
     expect(xml).toContain("<key>RunAtLoad</key>\n  <true/>");
     expect(xml).toContain("<key>KeepAlive</key>\n  <true/>");
     expect(xml).toContain("<key>Umask</key>\n  <integer>63</integer>");
-    expect(xml).toContain("/Users/example/dev/agent/.state/agent.err.log");
+    expect(xml).toContain("/Users/example/dev/agent/.local/logs/agent.err.log");
   });
 });

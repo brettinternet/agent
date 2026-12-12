@@ -3,7 +3,7 @@
  * Manage a reboot-safe macOS launchd LaunchAgent for `agent`.
  * Usage: bun scripts/service.ts <install|start|stop|restart|status|logs|uninstall>
  */
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -24,14 +24,14 @@ function escapeXml(value: string): string {
 
 export function renderLaunchAgentPlist(options: {
   repoRoot: string;
-  stateDir: string;
+  logDir: string;
   miseBin: string;
   pathEnv: string;
   label?: string;
 }): string {
   const label = options.label ?? SERVICE_LABEL;
-  const stdoutLog = join(options.stateDir, "agent.log");
-  const stderrLog = join(options.stateDir, "agent.err.log");
+  const stdoutLog = join(options.logDir, "agent.log");
+  const stderrLog = join(options.logDir, "agent.err.log");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -106,6 +106,7 @@ function main() {
   const command = process.argv[2] ?? "status";
   const repoRoot = resolve(process.cwd());
   const stateDir = resolve(repoRoot, process.env.AGENT_STATE_DIR || ".state");
+  const logDir = resolve(repoRoot, ".local", "logs");
   const plist = plistPath();
   const domain = uidTarget();
   const serviceTarget = `${domain}/${SERVICE_LABEL}`;
@@ -114,6 +115,11 @@ function main() {
     case "install": {
       mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      mkdirSync(logDir, { recursive: true, mode: 0o700 });
+      for (const logFile of [join(logDir, "agent.log"), join(logDir, "agent.err.log")]) {
+        if (!existsSync(logFile)) writeFileSync(logFile, "", { mode: 0o600 });
+        chmodSync(logFile, 0o600);
+      }
       const miseBin = findMiseBin();
       const pathParts = [
         ...new Set([
@@ -130,7 +136,7 @@ function main() {
       ];
       const content = renderLaunchAgentPlist({
         repoRoot,
-        stateDir,
+        logDir,
         miseBin,
         pathEnv: pathParts.join(":"),
       });
@@ -192,8 +198,8 @@ function main() {
             lastExitCode: lastExit ? lastExit[1]?.trim() : null,
             plist,
             logs: {
-              stdout: join(stateDir, "agent.log"),
-              stderr: join(stateDir, "agent.err.log"),
+              stdout: join(logDir, "agent.log"),
+              stderr: join(logDir, "agent.err.log"),
             },
           },
           null,
@@ -203,8 +209,8 @@ function main() {
       break;
     }
     case "logs": {
-      const errPath = join(stateDir, "agent.err.log");
-      const outPath = join(stateDir, "agent.log");
+      const errPath = join(logDir, "agent.err.log");
+      const outPath = join(logDir, "agent.log");
       if (existsSync(errPath)) {
         const lines = readFileSync(errPath, "utf8").trimEnd().split("\n").slice(-40);
         process.stdout.write(`=== stderr (${errPath}) ===\n${lines.join("\n")}\n`);

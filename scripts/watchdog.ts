@@ -32,7 +32,7 @@ function main() {
     process.exit(78);
   }
 
-  const reason = `LaunchAgent ${SERVICE_LABEL} is not running. Inspect .state/agent.err.log or run \`task service:status\`.`;
+  const reason = `LaunchAgent ${SERVICE_LABEL} is not running. Inspect .local/logs/agent.err.log or run \`task service:status\`.`;
   notifyDown(reason);
   process.stderr.write(`${reason}\n`);
   process.exit(1);

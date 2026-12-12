@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
   type CredentialStore,
@@ -167,7 +168,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       runner: options.runner,
     }),
     ...createTellTools(tell),
-    ...createLogTools(options.directory),
+    ...createLogTools(join(rootDir, ".local", "logs")),
     ...createWebTools(config.web),
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
