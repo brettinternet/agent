@@ -45,6 +45,8 @@ watch:
   ingest_port: 8765
   # Retain ingested snapshots for this many days.
   retention_days: 14
+  # Optional remote Watch clones pulled read-only over SSH (configure in gitignored agent.local.yaml).
+  pull_sources: []
 
 channels:
   telegram:

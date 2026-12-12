@@ -79,6 +79,76 @@ export interface StoredWatchFollowup extends WatchFollowup {
   receivedAt: number;
 }
 
+export function buildWatchSnapshot(
+  host: string,
+  inboxJson: string | null,
+  followupsJson: string | null,
+  now = Date.now(),
+): WatchSnapshot {
+  const sources = new Set<string>();
+  const items: WatchItem[] = [];
+  const followups: WatchFollowup[] = [];
+
+  if (inboxJson) {
+    try {
+      const raw = JSON.parse(inboxJson) as { items?: unknown[] };
+      for (const entry of raw.items ?? []) {
+        const parsed = WatchItemSchema.safeParse(entry);
+        if (parsed.success) {
+          items.push(parsed.data);
+          for (const s of parsed.data.signals) {
+            sources.add(`${s.kind}/${s.source}`);
+          }
+        }
+      }
+    } catch {
+      // Ignore partially written or unreadable inbox state.
+    }
+  }
+
+  if (followupsJson) {
+    try {
+      const raw = JSON.parse(followupsJson) as Record<string, unknown> | { items?: unknown[] };
+      const list = Array.isArray(raw?.items)
+        ? raw.items
+        : Object.values((raw as Record<string, unknown>) ?? {});
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        const anchors = Array.isArray(rec.anchors)
+          ? (rec.anchors as Array<{ kind?: string; source?: string }>)
+          : [];
+        const firstSource = anchors[0]
+          ? `${anchors[0].kind ?? ""}/${anchors[0].source ?? ""}`.replace(/^\/|\/$/g, "")
+          : undefined;
+        if (firstSource) sources.add(firstSource);
+        const candidate = {
+          id: typeof rec.id === "string" ? rec.id : "",
+          ask: typeof rec.ask === "string" ? rec.ask : "",
+          priority: typeof rec.priority === "string" ? rec.priority : "normal",
+          status: rec.closed || rec.status === "closed" ? "closed" : "open",
+          source: firstSource,
+          url: typeof rec.url === "string" ? rec.url : undefined,
+          created_at: typeof rec.created === "string" ? rec.created : undefined,
+          updated_at: typeof rec.updated === "string" ? rec.updated : undefined,
+        };
+        const parsed = WatchFollowupSchema.safeParse(candidate);
+        if (parsed.success) followups.push(parsed.data);
+      }
+    } catch {
+      // Ignore unreadable followups state.
+    }
+  }
+
+  return {
+    host,
+    sent_at: new Date(now).toISOString(),
+    sources: [...sources].sort(),
+    items,
+    followups,
+  };
+}
+
 export interface WatchQueryOptions {
   host?: string;
   source?: string;
@@ -224,75 +294,12 @@ export class WatchStore {
     if (!existsSync(stateDir)) return false;
 
     const localHost = hostname().split(".")[0] || "local";
-    const sources = new Set<string>();
-    const items: WatchItem[] = [];
-    const followups: WatchFollowup[] = [];
-
     const inboxFile = join(stateDir, "inbox.json");
-    if (existsSync(inboxFile)) {
-      try {
-        const raw = JSON.parse(readFileSync(inboxFile, "utf8")) as { items?: unknown[] };
-        for (const entry of raw.items ?? []) {
-          const parsed = WatchItemSchema.safeParse(entry);
-          if (parsed.success) {
-            items.push(parsed.data);
-            for (const s of parsed.data.signals) {
-              sources.add(`${s.kind}/${s.source}`);
-            }
-          }
-        }
-      } catch {
-        // Ignore partially written or unreadable local state.
-      }
-    }
-
     const followupsFile = join(stateDir, "followups.json");
-    if (existsSync(followupsFile)) {
-      try {
-        const raw = JSON.parse(readFileSync(followupsFile, "utf8")) as
-          | Record<string, unknown>
-          | { items?: unknown[] };
-        const list = Array.isArray(raw?.items)
-          ? raw.items
-          : Object.values((raw as Record<string, unknown>) ?? {});
-        for (const entry of list) {
-          if (!entry || typeof entry !== "object") continue;
-          const rec = entry as Record<string, unknown>;
-          const anchors = Array.isArray(rec.anchors)
-            ? (rec.anchors as Array<{ kind?: string; source?: string }>)
-            : [];
-          const firstSource = anchors[0]
-            ? `${anchors[0].kind ?? ""}/${anchors[0].source ?? ""}`.replace(/^\/|\/$/g, "")
-            : undefined;
-          if (firstSource) sources.add(firstSource);
-          const candidate = {
-            id: typeof rec.id === "string" ? rec.id : "",
-            ask: typeof rec.ask === "string" ? rec.ask : "",
-            priority: typeof rec.priority === "string" ? rec.priority : "normal",
-            status: rec.closed || rec.status === "closed" ? "closed" : "open",
-            source: firstSource,
-            url: typeof rec.url === "string" ? rec.url : undefined,
-            created_at: typeof rec.created === "string" ? rec.created : undefined,
-            updated_at: typeof rec.updated === "string" ? rec.updated : undefined,
-          };
-          const parsed = WatchFollowupSchema.safeParse(candidate);
-          if (parsed.success) followups.push(parsed.data);
-        }
-      } catch {
-        // Ignore unreadable followups state.
-      }
-    }
+    const inboxJson = existsSync(inboxFile) ? readFileSync(inboxFile, "utf8") : null;
+    const followupsJson = existsSync(followupsFile) ? readFileSync(followupsFile, "utf8") : null;
 
-    this.ingest(
-      {
-        host: localHost,
-        sent_at: new Date(now).toISOString(),
-        sources: [...sources],
-        items,
-        followups,
-      },
-      now,
-    );
+    this.ingest(buildWatchSnapshot(localHost, inboxJson, followupsJson, now), now);
     return true;
   }
 

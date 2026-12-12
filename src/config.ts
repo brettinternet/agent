@@ -95,6 +95,28 @@ export const AgentConfigSchema = z.object({
       ingest_bind: z.string().min(1).default("127.0.0.1"),
       ingest_port: z.number().int().min(1).max(65535).default(8765),
       retention_days: z.number().int().min(1).max(365).default(14),
+      pull_sources: z
+        .array(
+          z.object({
+            host: z
+              .string()
+              .min(1)
+              .max(64)
+              .regex(/^[a-zA-Z0-9._-]+$/),
+            ssh: z
+              .string()
+              .min(1)
+              .max(128)
+              .regex(/^[a-zA-Z0-9][a-zA-Z0-9@._-]*$/),
+            path: z
+              .string()
+              .min(1)
+              .max(256)
+              .regex(/^(?:~\/|\/)[a-zA-Z0-9/._-]+$/)
+              .refine((p) => !p.includes(".."), "path must not contain '..'"),
+          }),
+        )
+        .default([]),
     })
     .default({
       local_path: "",
@@ -102,6 +124,7 @@ export const AgentConfigSchema = z.object({
       ingest_bind: "127.0.0.1",
       ingest_port: 8765,
       retention_days: 14,
+      pull_sources: [],
     }),
   channels: z
     .object({

@@ -12,3 +12,15 @@ jobs:
     overlap: skip
     noop_exit_code: 78
     run: [mise, exec, bun, --, bun, scripts/watchdog.ts]
+
+  watch-pull:
+    description: >
+      Pull Watch .state/ snapshots read-only over SSH from configured
+      watch.pull_sources into this host's local ingest endpoint. Noop (78) when
+      ingest or pull_sources are not configured.
+    schedule: "${WATCH_PULL_SCHEDULE:-*/15 * * * *}"
+    timeout: 2m
+    missed: skip
+    overlap: skip
+    noop_exit_code: 78
+    run: [mise, exec, --, task, watch:pull]

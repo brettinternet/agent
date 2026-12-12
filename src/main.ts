@@ -42,7 +42,8 @@ async function main() {
 
   const service = await openService({
     directory: stateDir,
-    buildModels: (credentials) => buildAgentModels(credentials, model.provider, process.env),
+    buildModels: (credentials) =>
+      buildAgentModels(credentials, model.provider, process.env, model.modelId),
     model,
     thinkingLevel,
     config,

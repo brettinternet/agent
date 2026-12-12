@@ -34,6 +34,17 @@ tasks:
       Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
     cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/login.ts"
 
+  doctor:
+    desc:
+      Check configuration, credentials, permissions, channels, Watch, and
+      service health
+    cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/doctor.ts {{.CLI_ARGS}}"
+
+  watch:pull:
+    desc: Pull Watch snapshots read-only over SSH from configured pull_sources
+    cmd:
+      "{{.ENV_RUN}} -- mise exec bun -- bun scripts/watch-pull.ts {{.CLI_ARGS}}"
+
   smoke:
     desc: Verify the configured real provider without logging responses
     cmd: "{{.ENV_RUN}} -- mise exec bun -- bun src/smoke.ts"

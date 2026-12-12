@@ -61,4 +61,23 @@ describe("config loading and merging", () => {
     expect(deepMerge(base, over)).toEqual({ a: { x: 1, y: 3 }, list: [9] });
     expect(base.a.y).toBe(2);
   });
+
+  it("rejects SSH flag injection and path traversal in watch.pull_sources", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-pull-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "watch:\n  pull_sources:\n    - host: a\n      ssh: -oProxyCommand=evil\n      path: ~/dev/watch\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "watch:\n  pull_sources:\n    - host: a\n      ssh: box\n      path: ~/dev/../etc\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -22,6 +22,11 @@ watch:
   ingest_enabled: false
   # ingest_bind: 127.0.0.1
   # ingest_port: 8765
+  # Optional read-only SSH pull sources (keeps ingest_bind on 127.0.0.1 and secrets on this host):
+  # pull_sources:
+  #   - host: work-laptop
+  #     ssh: work-laptop
+  #     path: ~/dev/watch
 
 channels:
   telegram:

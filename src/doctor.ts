@@ -1,0 +1,444 @@
+import { Database } from "bun:sqlite";
+import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseAllowedUsers } from "./channels/telegram.ts";
+import { type AgentConfig, loadConfig, resolveLocalPath } from "./config.ts";
+import { resolveModelSelection } from "./models.ts";
+
+export type CheckStatus = "pass" | "warn" | "fail" | "info";
+
+export interface DoctorCheck {
+  name: string;
+  status: CheckStatus;
+  detail: string;
+}
+
+export interface DoctorOptions {
+  rootDir?: string;
+  env?: Record<string, string | undefined>;
+  offline?: boolean;
+  fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+}
+
+const PROVIDER_ENV_KEY: Record<string, string> = {
+  anthropic: "ANTHROPIC_API_KEY",
+  openai: "OPENAI_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+  google: "GEMINI_API_KEY",
+};
+
+function isOwnerLockHeld(ownerDbPath: string): boolean {
+  if (!existsSync(ownerDbPath)) return false;
+  let db: Database | null = null;
+  try {
+    db = new Database(ownerDbPath, { create: false });
+    db.exec("PRAGMA busy_timeout = 0;");
+    db.exec("BEGIN IMMEDIATE;");
+    db.exec("ROLLBACK;");
+    return false;
+  } catch {
+    return true;
+  } finally {
+    db?.close();
+  }
+}
+
+function readWatchHostsSummary(appDbPath: string): string | null {
+  if (!existsSync(appDbPath)) return null;
+  let db: Database | null = null;
+  try {
+    db = new Database(appDbPath, { readonly: true });
+    const rows = db
+      .prepare("SELECT host, last_seen_at FROM watch_hosts ORDER BY last_seen_at DESC")
+      .all() as Array<{ host: string; last_seen_at: number }>;
+    if (rows.length === 0) return "no ingested hosts yet";
+    const now = Date.now();
+    return rows
+      .map((r) => {
+        const ageMin = Math.max(0, Math.round((now - r.last_seen_at) / 60_000));
+        return `${r.host} (${ageMin}m ago)`;
+      })
+      .join(", ");
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+function checkLaunchdService(): DoctorCheck {
+  if (process.platform !== "darwin") {
+    return { name: "service", status: "info", detail: `non-macOS (${process.platform})` };
+  }
+  const plistPath = join(homedir(), "Library", "LaunchAgents", "com.local.agent.plist");
+  if (!existsSync(plistPath)) {
+    return {
+      name: "service",
+      status: "info",
+      detail: "launchd service not installed (run `task service:install`)",
+    };
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const res = Bun.spawnSync(["launchctl", "print", `gui/${uid}/com.local.agent`], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (res.exitCode !== 0) {
+    return { name: "service", status: "warn", detail: "plist installed but not loaded" };
+  }
+  const text = res.stdout.toString();
+  const running = /state = running/.test(text);
+  const pidMatch = text.match(/\bpid = (\d+)/);
+  if (running) {
+    return {
+      name: "service",
+      status: "pass",
+      detail: `launchd running (pid ${pidMatch?.[1] ?? "?"})`,
+    };
+  }
+  return { name: "service", status: "warn", detail: "launchd loaded but not running" };
+}
+
+export async function runDoctorChecks(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
+  const rootDir = options.rootDir ?? process.cwd();
+  const env = options.env ?? process.env;
+  const offline = options.offline ?? false;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const checks: DoctorCheck[] = [];
+
+  // 1. Config
+  let config: AgentConfig;
+  try {
+    config = loadConfig(rootDir, env);
+    const hasLocal = existsSync(join(rootDir, "agent.local.yaml"));
+    checks.push({
+      name: "config",
+      status: hasLocal ? "pass" : "warn",
+      detail: hasLocal
+        ? "agent.yaml + agent.local.yaml valid"
+        : "agent.yaml valid (agent.local.yaml missing; run `task init`)",
+    });
+  } catch (error) {
+    checks.push({
+      name: "config",
+      status: "fail",
+      detail: `invalid config: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return checks;
+  }
+
+  // 2. .env.local
+  const envLocalPath = join(rootDir, ".env.local");
+  if (!existsSync(envLocalPath)) {
+    checks.push({
+      name: "env",
+      status: "warn",
+      detail: ".env.local missing (run `task init`)",
+    });
+  } else {
+    const mode = statSync(envLocalPath).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      checks.push({
+        name: "env",
+        status: "fail",
+        detail: `.env.local mode 0${mode.toString(8)} is group/world accessible (expected 0600)`,
+      });
+    } else {
+      checks.push({ name: "env", status: "pass", detail: ".env.local present (0600)" });
+    }
+  }
+
+  // 3. State directory & lock
+  const stateDir =
+    resolveLocalPath(rootDir, env.AGENT_STATE_DIR || ".state") ?? join(rootDir, ".state");
+  if (!existsSync(stateDir)) {
+    checks.push({
+      name: "state",
+      status: "info",
+      detail: `${stateDir} not initialized yet (created on first run)`,
+    });
+  } else {
+    const st = lstatSync(stateDir);
+    const mode = st.mode & 0o777;
+    if (st.isSymbolicLink()) {
+      checks.push({ name: "state", status: "fail", detail: "state dir must not be a symlink" });
+    } else if ((mode & 0o077) !== 0) {
+      checks.push({
+        name: "state",
+        status: "fail",
+        detail: `state dir mode 0${mode.toString(8)} is not owner-only (expected 0700)`,
+      });
+    } else {
+      const locked = isOwnerLockHeld(join(stateDir, "owner.sqlite"));
+      checks.push({
+        name: "state",
+        status: "pass",
+        detail: `0700 owner-only (${locked ? "daemon lock active" : "unlocked / stopped"})`,
+      });
+    }
+  }
+
+  // 4. Model provider & credentials
+  try {
+    const { model, thinkingLevel } = resolveModelSelection(env, config.model);
+    if (model.provider === "faux") {
+      checks.push({
+        name: "model",
+        status: "warn",
+        detail: "provider=faux (synthetic responses; set model.provider in agent.local.yaml)",
+      });
+    } else if (model.provider === "openai-codex") {
+      const credPath = join(stateDir, "credentials.json");
+      const hasOAuth = existsSync(credPath);
+      checks.push({
+        name: "model",
+        status: hasOAuth ? "pass" : "fail",
+        detail: hasOAuth
+          ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, OAuth present)`
+          : `${model.provider}/${model.modelId} missing OAuth credentials (run \`task login\`)`,
+      });
+    } else {
+      const envKey = PROVIDER_ENV_KEY[model.provider];
+      const hasKey = Boolean(envKey && env[envKey]?.trim());
+      checks.push({
+        name: "model",
+        status: hasKey ? "pass" : "fail",
+        detail: hasKey
+          ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, ${envKey} set)`
+          : `${model.provider}/${model.modelId} missing ${envKey} in .env.local`,
+      });
+    }
+  } catch (error) {
+    checks.push({
+      name: "model",
+      status: "fail",
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  // 5. Telegram
+  const tgEnabled = config.channels.telegram.enabled;
+  const tgToken = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  const tgUsers = parseAllowedUsers(env.TELEGRAM_ALLOWED_USERS);
+  if (tgEnabled || tgToken) {
+    const tokenFormatOk = /^\d+:.+/.test(tgToken);
+    if (!tgToken) {
+      checks.push({
+        name: "telegram",
+        status: "fail",
+        detail: "enabled but TELEGRAM_BOT_TOKEN is empty",
+      });
+    } else if (!tokenFormatOk) {
+      checks.push({
+        name: "telegram",
+        status: "fail",
+        detail: "TELEGRAM_BOT_TOKEN must be <bot_id>:<token> from @BotFather",
+      });
+    } else if (tgUsers.length === 0) {
+      checks.push({
+        name: "telegram",
+        status: tgEnabled ? "fail" : "warn",
+        detail:
+          "TELEGRAM_BOT_TOKEN is set but TELEGRAM_ALLOWED_USERS has no numeric user IDs (fail-closed)",
+      });
+    } else if (!tgEnabled) {
+      checks.push({
+        name: "telegram",
+        status: "info",
+        detail: `credentials ready (${tgUsers.length} allowed user(s)) but channels.telegram.enabled=false`,
+      });
+    } else if (!offline) {
+      try {
+        const res = await fetchImpl(`https://api.telegram.org/bot${tgToken}/getMe`, {
+          signal: AbortSignal.timeout(5_000),
+        });
+        const body = (await res.json()) as { ok?: boolean; result?: { username?: string } };
+        if (res.ok && body.ok) {
+          checks.push({
+            name: "telegram",
+            status: "pass",
+            detail: `connected as @${body.result?.username ?? "bot"} (${tgUsers.length} allowed user(s))`,
+          });
+        } else {
+          checks.push({
+            name: "telegram",
+            status: "fail",
+            detail: `getMe rejected token (HTTP ${res.status})`,
+          });
+        }
+      } catch (error) {
+        checks.push({
+          name: "telegram",
+          status: "warn",
+          detail: `token/users valid, getMe unreachable: ${error instanceof Error ? error.message : "network error"}`,
+        });
+      }
+    } else {
+      checks.push({
+        name: "telegram",
+        status: "pass",
+        detail: `configured (${tgUsers.length} allowed user(s); offline check)`,
+      });
+    }
+  } else {
+    checks.push({ name: "telegram", status: "info", detail: "disabled" });
+  }
+
+  // 6. Watch (local + ingest + pull_sources)
+  const localWatch = resolveLocalPath(rootDir, config.watch.local_path);
+  if (localWatch) {
+    const hasState = existsSync(join(localWatch, ".state"));
+    checks.push({
+      name: "watch:local",
+      status: hasState ? "pass" : "warn",
+      detail: hasState
+        ? `${config.watch.local_path} (.state present)`
+        : `${config.watch.local_path} missing .state directory`,
+    });
+  }
+
+  if (config.watch.ingest_enabled) {
+    const token = env.WATCH_INGEST_TOKEN ?? "";
+    const bind = config.watch.ingest_bind;
+    const port = config.watch.ingest_port;
+    if (token.length < 16) {
+      checks.push({
+        name: "watch:ingest",
+        status: "fail",
+        detail: "ingest_enabled=true but WATCH_INGEST_TOKEN is missing or < 16 chars",
+      });
+    } else if (bind === "0.0.0.0" || bind === "::") {
+      checks.push({
+        name: "watch:ingest",
+        status: "warn",
+        detail: `bound to ${bind}:${port} — bind to 127.0.0.1 or a private interface instead`,
+      });
+    } else {
+      let health = "offline";
+      if (!offline) {
+        try {
+          const res = await fetchImpl(`http://${bind}:${port}/healthz`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          health = res.ok ? "listening" : `HTTP ${res.status}`;
+        } catch {
+          health = "not listening";
+        }
+      }
+      const hostsSummary = readWatchHostsSummary(join(stateDir, "app.sqlite"));
+      checks.push({
+        name: "watch:ingest",
+        status: "pass",
+        detail: `${bind}:${port} (${health}; token set${hostsSummary ? `; hosts: ${hostsSummary}` : ""})`,
+      });
+    }
+  } else {
+    checks.push({ name: "watch:ingest", status: "info", detail: "disabled" });
+  }
+
+  if (config.watch.pull_sources.length > 0) {
+    const labels = config.watch.pull_sources.map((s) => s.host).join(", ");
+    checks.push({
+      name: "watch:pull",
+      status: config.watch.ingest_enabled ? "pass" : "warn",
+      detail: config.watch.ingest_enabled
+        ? `${config.watch.pull_sources.length} SSH pull source(s): ${labels}`
+        : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false`,
+    });
+  }
+
+  // 7. Optional integrations
+  if (config.channels.tell.enabled) {
+    const tellBin = Bun.which("tell");
+    checks.push({
+      name: "tell",
+      status: tellBin ? "pass" : "warn",
+      detail: tellBin
+        ? "tell CLI found on PATH"
+        : "channels.tell.enabled=true but `tell` not on PATH",
+    });
+  }
+
+  if (config.herdr.enabled) {
+    const herdrBin = Bun.which("herdr");
+    if (!herdrBin) {
+      checks.push({ name: "herdr", status: "fail", detail: "enabled but `herdr` not on PATH" });
+    } else if (config.herdr.allowed_roots.length === 0) {
+      checks.push({
+        name: "herdr",
+        status: "warn",
+        detail: "enabled with empty allowed_roots (write/open tools fail-closed)",
+      });
+    } else {
+      checks.push({
+        name: "herdr",
+        status: "pass",
+        detail: `CLI ready (session=${config.herdr.session}, ${config.herdr.allowed_roots.length} root(s))`,
+      });
+    }
+  }
+
+  const vaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
+  if (vaultDir) {
+    checks.push({
+      name: "macos:vault",
+      status: existsSync(vaultDir) ? "pass" : "warn",
+      detail: existsSync(vaultDir)
+        ? `${config.macos.notes_vault_dir} exists`
+        : `${vaultDir} not found`,
+    });
+  }
+
+  if (config.macos.imessage_read) {
+    const chatDb = join(homedir(), "Library", "Messages", "chat.db");
+    let readable = false;
+    try {
+      accessSync(chatDb, constants.R_OK);
+      readable = true;
+    } catch {
+      readable = false;
+    }
+    checks.push({
+      name: "macos:imessage",
+      status: readable ? "pass" : "warn",
+      detail: readable
+        ? "chat.db readable"
+        : "imessage_read=true but ~/Library/Messages/chat.db is not readable (needs Full Disk Access)",
+    });
+  }
+
+  // 8. Service
+  checks.push(checkLaunchdService());
+
+  return checks;
+}
+
+if (import.meta.main) {
+  const args = new Set(process.argv.slice(2));
+  const offline = args.has("--offline");
+  const json = args.has("--json");
+
+  const checks = await runDoctorChecks({ offline });
+  const failures = checks.filter((c) => c.status === "fail").length;
+  const warnings = checks.filter((c) => c.status === "warn").length;
+
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: failures === 0, failures, warnings, checks }, null, 2)}\n`,
+    );
+  } else {
+    const pad = Math.max(...checks.map((c) => c.name.length), 10);
+    for (const c of checks) {
+      const badge = c.status.toUpperCase().padEnd(4);
+      process.stdout.write(`${badge}  ${c.name.padEnd(pad)}  ${c.detail}\n`);
+    }
+    process.stdout.write(
+      `\nSummary: ${failures === 0 ? "OK" : "FAIL"} (${checks.length} checks, ${failures} fail, ${warnings} warn)\n`,
+    );
+  }
+
+  if (failures > 0) {
+    process.exitCode = 1;
+  }
+}

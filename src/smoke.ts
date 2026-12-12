@@ -13,7 +13,8 @@ async function smoke() {
   }
   const service = await openService({
     directory: process.env.AGENT_STATE_DIR || ".state",
-    buildModels: (credentials) => buildAgentModels(credentials, model.provider, process.env),
+    buildModels: (credentials) =>
+      buildAgentModels(credentials, model.provider, process.env, model.modelId),
     model,
     thinkingLevel,
     config,
