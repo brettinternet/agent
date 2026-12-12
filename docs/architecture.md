@@ -83,6 +83,10 @@ and private log paths inside `.state/`.
 
 Notes on macOS permissions (TCC):
 
+- Run `task macos:permissions` once after setup (and after
+  `task service:install`) to proactively trigger and verify macOS Automation,
+  Files & Folders, and Full Disk Access checks for both the `launchd` service
+  and the current terminal.
 - First run of Calendar, Reminders, Contacts, Notes, or Mail tools triggers
   macOS Automation prompts for the responsible process.
 - Enabling `macos.imessage_read: true` requires granting **Full Disk Access** to
