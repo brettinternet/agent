@@ -7,7 +7,7 @@ export interface CommandResult {
 export interface CommandRunner {
   exec(
     argv: readonly string[],
-    options?: { stdin?: string; timeoutMs?: number; maxOutputBytes?: number },
+    options?: { stdin?: string; cwd?: string; timeoutMs?: number; maxOutputBytes?: number },
   ): Promise<CommandResult>;
 }
 
@@ -48,15 +48,19 @@ export const bunCommandRunner: CommandRunner = {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+      HOME: process.env.HOME ?? "",
+      LANG: process.env.LANG ?? "en_US.UTF-8",
+    };
+    if (process.env.SSH_AUTH_SOCK) env.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+
     const proc = Bun.spawn([...argv], {
+      cwd: options.cwd,
       stdin: options.stdin !== undefined ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
-        HOME: process.env.HOME ?? "",
-        LANG: process.env.LANG ?? "en_US.UTF-8",
-      },
+      env,
     });
 
     if (options.stdin !== undefined && proc.stdin) {

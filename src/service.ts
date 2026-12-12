@@ -43,6 +43,7 @@ import {
   scheduleReminder,
 } from "./reminders.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
+import { createCalendarAgendaTool } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
 import { createWebTools } from "./web/tools.ts";
@@ -201,6 +202,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createMemoryTools(memory),
     ...createReminderTools(reminderTask),
     ...createWatchTools(watch),
+    ...createCalendarAgendaTool({
+      macosCalendarEnabled: config.macos.calendar,
+      localWatchPath,
+      pullSources: config.watch.pull_sources,
+      runner: options.runner,
+    }),
     ...createMacosTools({
       config: config.macos,
       notesVaultDir,
