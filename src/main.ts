@@ -53,6 +53,7 @@ async function main() {
       allowedUsers,
       db: service.store.appDb,
       pollTimeoutSeconds: config.channels.telegram.poll_timeout_seconds,
+      debounceMs: config.channels.telegram.debounce_ms,
       transcribeVoice: config.channels.telegram.voice.enabled
         ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
         : undefined,
@@ -68,7 +69,16 @@ async function main() {
     });
 
     await telegram.start({
-      onMessage: async (msg) => service.ask(msg.requestId, msg.text),
+      onMessage: async (msg) => {
+        const submission = await service.submit(
+          msg.requestId,
+          msg.text,
+          config.channels.telegram.when_busy,
+        );
+        return {
+          wait: () => service.waitForReply(submission),
+        };
+      },
       onApprovalDecision: async (event) => {
         const res = await service.resolveApproval(event.approvalId, event.decision);
         if (res.reply) {
@@ -105,15 +115,43 @@ async function main() {
     await service.herdr.watcher.start();
   }
 
-  let closing = false;
-  const close = async () => {
-    if (closing) return;
-    closing = true;
-    process.stdin.destroy();
-    if (telegram) await telegram.stop();
-    if (watchServer) watchServer.stop();
-    await service.close();
-    cleanupSessionResources();
+  const rawDrainMs = Number(process.env.AGENT_SHUTDOWN_DRAIN_MS);
+  const shutdownDrainMs =
+    Number.isFinite(rawDrainMs) && rawDrainMs >= 0 ? Math.min(rawDrainMs, 120_000) : 25_000;
+
+  let closePromise: Promise<void> | null = null;
+  let resolveShutdownSignal: (() => void) | null = null;
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      resolveShutdownSignal?.();
+      process.stdin.destroy();
+
+      // Phase 1: Stop accepting new ingress and flush already-received messages.
+      if (telegram) await telegram.stopPolling();
+      if (watchServer) await watchServer.stop();
+
+      // Phase 2: Drain active turns and outbound replies within the grace window.
+      if (shutdownDrainMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          (async () => {
+            await service.harness.waitForIdle(context);
+            if (telegram) await telegram.waitForReplies();
+          })().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, shutdownDrainMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+
+      // Phase 3: Final teardown (harness closes before MCP bridge and SQLite lock).
+      if (telegram) await telegram.stop();
+      await service.close();
+      cleanupSessionResources();
+    })();
+    return closePromise;
   };
 
   process.once("SIGINT", () => {
@@ -138,68 +176,71 @@ async function main() {
   try {
     let pending = "";
     process.stdin.setEncoding("utf8");
-    for await (const chunk of process.stdin) {
-      pending += chunk;
-      for (;;) {
-        const end = pending.indexOf("\n");
-        if (end === -1) break;
-        if (end > 32_768) throw new Error("Input too large");
-        const line = pending.slice(0, end);
-        pending = pending.slice(end + 1);
-        if (!line.trim()) continue;
-        try {
-          const command = JSON.parse(line);
-          switch (command.op) {
-            case "input": {
-              if (typeof command.id !== "string" || typeof command.text !== "string") {
-                throw new Error("Invalid input");
+    try {
+      for await (const chunk of process.stdin) {
+        pending += chunk;
+        for (;;) {
+          const end = pending.indexOf("\n");
+          if (end === -1) break;
+          if (end > 32_768) throw new Error("Input too large");
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 1);
+          if (!line.trim()) continue;
+          try {
+            const command = JSON.parse(line);
+            switch (command.op) {
+              case "input": {
+                if (typeof command.id !== "string" || typeof command.text !== "string") {
+                  throw new Error("Invalid input");
+                }
+                const submission = await service.submit(command.id, command.text, command.mode);
+                report({ status: "accepted", submission: submission.id });
+                break;
               }
-              const submission = await service.submit(command.id, command.text, command.mode);
-              report({ status: "accepted", submission: submission.id });
-              break;
-            }
-            case "wait":
-              await service.root.waitForIdle(context);
-              report({ status: "idle" });
-              break;
-            case "remind":
-              if (typeof command.text !== "string") throw new Error("Invalid reminder");
-              await service.remind(command.due, command.text, command.id);
-              report({ status: "scheduled" });
-              break;
-            case "approve":
-            case "deny": {
-              if (typeof command.id !== "string") throw new Error("Invalid approval id");
-              const res = await service.resolveApproval(
-                command.id,
-                command.op === "approve" ? "approved" : "denied",
-              );
-              report({ status: res.ok ? command.op : "rejected", id: command.id });
-              break;
-            }
-            case "stop":
-              if (command.background !== undefined && typeof command.background !== "boolean") {
-                throw new Error("Invalid stop");
+              case "wait":
+                await service.root.waitForIdle(context);
+                report({ status: "idle" });
+                break;
+              case "remind":
+                if (typeof command.text !== "string") throw new Error("Invalid reminder");
+                await service.remind(command.due, command.text, command.id);
+                report({ status: "scheduled" });
+                break;
+              case "approve":
+              case "deny": {
+                if (typeof command.id !== "string") throw new Error("Invalid approval id");
+                const res = await service.resolveApproval(
+                  command.id,
+                  command.op === "approve" ? "approved" : "denied",
+                );
+                report({ status: res.ok ? command.op : "rejected", id: command.id });
+                break;
               }
-              await service.stop(command.background);
-              report({ status: "stopped" });
-              break;
-            default:
-              throw new Error("Unsupported command");
+              case "stop":
+                if (command.background !== undefined && typeof command.background !== "boolean") {
+                  throw new Error("Invalid stop");
+                }
+                await service.stop(command.background);
+                report({ status: "stopped" });
+                break;
+              default:
+                throw new Error("Unsupported command");
+            }
+          } catch {
+            report({ status: "rejected" });
           }
-        } catch {
-          report({ status: "rejected" });
         }
+        if (pending.length > 32_768) throw new Error("Input too large");
       }
-      if (pending.length > 32_768) throw new Error("Input too large");
+    } catch (error) {
+      if (!closePromise) throw error;
     }
     if (pending.trim()) report({ status: "rejected" });
 
     // If running as a background daemon with Telegram or Watch ingest, wait until SIGINT/SIGTERM.
-    if (keepAliveForServices && !closing) {
+    if (keepAliveForServices && !closePromise) {
       await new Promise<void>((resolve) => {
-        process.once("SIGINT", resolve);
-        process.once("SIGTERM", resolve);
+        resolveShutdownSignal = resolve;
       });
     }
   } finally {

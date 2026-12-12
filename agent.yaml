@@ -52,6 +52,10 @@ channels:
   telegram:
     enabled: false
     poll_timeout_seconds: 30
+    # Sliding burst-coalescing window before submitting consecutive messages (0 disables).
+    debounce_ms: 1200
+    # How messages arriving mid-run enter Pi Durable's inbox: steer | followUp.
+    when_busy: steer
     voice:
       enabled: true
       provider: auto # auto | mlx_whisper | whisper_cpp | openai

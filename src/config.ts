@@ -132,6 +132,8 @@ export const AgentConfigSchema = z.object({
         .object({
           enabled: z.boolean().default(false),
           poll_timeout_seconds: z.number().int().min(1).max(60).default(30),
+          debounce_ms: z.number().int().min(0).max(10_000).default(1200),
+          when_busy: z.enum(["steer", "followUp"]).default("steer"),
           voice: TelegramVoiceConfigSchema.default({
             enabled: true,
             provider: "auto",
@@ -143,6 +145,8 @@ export const AgentConfigSchema = z.object({
         .default({
           enabled: false,
           poll_timeout_seconds: 30,
+          debounce_ms: 1200,
+          when_busy: "steer",
           voice: {
             enabled: true,
             provider: "auto",
@@ -162,6 +166,8 @@ export const AgentConfigSchema = z.object({
       telegram: {
         enabled: false,
         poll_timeout_seconds: 30,
+        debounce_ms: 1200,
+        when_busy: "steer",
         voice: {
           enabled: true,
           provider: "auto",

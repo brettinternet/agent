@@ -6,7 +6,7 @@ import {
   TelegramChannel,
   type TelegramFetch,
 } from "./telegram.ts";
-import type { ApprovalDecisionEvent, IncomingMessage } from "./types.ts";
+import type { ApprovalDecisionEvent, ChannelHandlers, IncomingMessage } from "./types.ts";
 
 function mockTelegramFetch() {
   const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
@@ -207,6 +207,254 @@ describe("TelegramChannel", () => {
       expect(form.get("parse_mode")).toBe("HTML");
       expect(form.get("photo")).toBeInstanceOf(Blob);
     } finally {
+      db.close();
+    }
+  });
+
+  it("coalesces burst messages within debounceMs, defers durable offset until submit, and discards buffer on /stop", async () => {
+    const db = new Database(":memory:");
+    try {
+      const { sent, fetchImpl } = mockTelegramFetch();
+      const channel = new TelegramChannel({
+        token: "synthetic-token",
+        allowedUsers: ["1001"],
+        db,
+        debounceMs: 40,
+        fetchImpl,
+      });
+
+      const received: IncomingMessage[] = [];
+      const handlers = {
+        onMessage: async (m: IncomingMessage) => {
+          received.push(m);
+          return "Combined reply";
+        },
+        onApprovalDecision: async () => "ok",
+        onSlashCommand: async (cmd: string) => (cmd === "stop" ? "Stopped." : null),
+      };
+
+      await channel.handleUpdate(
+        {
+          update_id: 100,
+          message: {
+            message_id: 10,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000010,
+            text: "Hey",
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 101,
+          message: {
+            message_id: 11,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000011,
+            text: "check my mail from Alice",
+          },
+        },
+        handlers,
+      );
+
+      // Still inside debounce window: nothing submitted yet, durable offset has not advanced.
+      expect(received.length).toBe(0);
+      expect(channel.getOffset()).toBe(0);
+
+      // Wait for debounce flush.
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      expect(received.length).toBe(1);
+      expect(received[0]?.requestId).toBe("tg:1001:10-11");
+      expect(received[0]?.text).toBe("Hey\n\ncheck my mail from Alice");
+      expect(channel.getOffset()).toBe(102);
+      expect(
+        sent.filter((c) => c.method === "sendMessage" && c.body.text === "Combined reply").length,
+      ).toBe(1);
+
+      // /stop discards an unsent buffered message and executes immediately.
+      await channel.handleUpdate(
+        {
+          update_id: 102,
+          message: {
+            message_id: 12,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000012,
+            text: "Nevermind this",
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 103,
+          message: {
+            message_id: 13,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000013,
+            text: "/stop",
+          },
+        },
+        handlers,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      expect(received.length).toBe(1);
+      expect(channel.getOffset()).toBe(104);
+      expect(sent.some((c) => c.method === "sendMessage" && c.body.text === "Stopped.")).toBe(true);
+      await channel.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("handles mid-run messages and slash commands without blocking and deduplicates shared answerId replies", async () => {
+    const db = new Database(":memory:");
+    const { sent, fetchImpl } = mockTelegramFetch();
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 0,
+      fetchImpl,
+    });
+    try {
+      const sharedReply = Promise.withResolvers<{ answerId: number; text: string }>();
+      const received: IncomingMessage[] = [];
+      const commands: string[] = [];
+
+      const handlers = {
+        onMessage: async (m: IncomingMessage) => {
+          received.push(m);
+          return { wait: () => sharedReply.promise };
+        },
+        onApprovalDecision: async () => "ok",
+        onSlashCommand: async (cmd: string) => {
+          commands.push(cmd);
+          return "status ok";
+        },
+      };
+
+      // Turn 1 starts but stays in-flight; handleUpdate must return immediately after submit.
+      await channel.handleUpdate(
+        {
+          update_id: 200,
+          message: {
+            message_id: 20,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000020,
+            text: "Check mail",
+          },
+        },
+        handlers,
+      );
+
+      // Mid-run steering message and /status both process immediately while turn 1 is still pending.
+      await channel.handleUpdate(
+        {
+          update_id: 201,
+          message: {
+            message_id: 21,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000021,
+            text: "Only from Alice",
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 202,
+          message: {
+            message_id: 22,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000022,
+            text: "/status",
+          },
+        },
+        handlers,
+      );
+
+      expect(received.map((m) => m.text)).toEqual(["Check mail", "Only from Alice"]);
+      expect(commands).toEqual(["status"]);
+      expect(channel.getOffset()).toBe(203);
+
+      // Both submissions settle on the same assistant entry ID: reply must be sent only once.
+      sharedReply.resolve({ answerId: 99, text: "Checked Alice's mail." });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const replies = sent.filter(
+        (c) => c.method === "sendMessage" && c.body.text === "Checked Alice's mail.",
+      );
+      expect(replies.length).toBe(1);
+    } finally {
+      await channel.stop().catch(() => {});
+      db.close();
+    }
+  });
+
+  it("drains buffered messages and delivers in-flight replies during stopPolling + waitForReplies", async () => {
+    const db = new Database(":memory:");
+    const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 5_000,
+      fetchImpl: async (url, init) => {
+        const method = String(url).split("/").pop() ?? "";
+        sent.push({
+          method,
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+        });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          status: 200,
+        });
+      },
+    });
+
+    try {
+      const deferred = Promise.withResolvers<{ answerId: number; text: string }>();
+      const handlers: ChannelHandlers = {
+        onMessage: async () => ({ wait: () => deferred.promise }),
+        onApprovalDecision: async () => "ok",
+      };
+
+      await channel.handleUpdate(
+        {
+          update_id: 300,
+          message: {
+            message_id: 30,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1700000030,
+            text: "Buffered before shutdown",
+          },
+        },
+        handlers,
+      );
+
+      // stopPolling flushes the 5s debounce buffer immediately without dropping outbound delivery.
+      await channel.stopPolling();
+      expect(channel.getOffset()).toBe(301);
+
+      const waitPromise = channel.waitForReplies();
+      deferred.resolve({ answerId: 100, text: "Delivered during drain" });
+      await waitPromise;
+      await channel.stop();
+
+      const replies = sent.filter(
+        (c) => c.method === "sendMessage" && c.body.text === "Delivered during drain",
+      );
+      expect(replies.length).toBe(1);
+    } finally {
+      await channel.stop().catch(() => {});
       db.close();
     }
   });

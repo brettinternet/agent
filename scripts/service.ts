@@ -8,6 +8,166 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 export const SERVICE_LABEL = "com.local.agent";
+export const LAUNCHD_EXIT_TIMEOUT_SECONDS = 35;
+
+export interface LaunchctlResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface LaunchctlStatus {
+  loaded: boolean;
+  running: boolean;
+  pid: number | null;
+  lastExitCode: string | null;
+}
+
+export function parseLaunchctlStatus(res: LaunchctlResult): LaunchctlStatus {
+  const loaded = res.code === 0;
+  const running = loaded && /state = running/.test(res.stdout);
+  const pidMatch = /pid = (\d+)/.exec(res.stdout);
+  const lastExit = /last exit code = ([^\n]+)/.exec(res.stdout);
+  return {
+    loaded,
+    running,
+    pid: pidMatch ? Number(pidMatch[1]) : null,
+    lastExitCode: lastExit ? (lastExit[1]?.trim() ?? null) : null,
+  };
+}
+
+export interface GracefulRestartOptions {
+  serviceTarget: string;
+  domain: string;
+  plist: string;
+  plistExists: boolean;
+  runLaunchctl: (args: string[]) => LaunchctlResult;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  drainTimeoutMs?: number;
+  startupTimeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface GracefulRestartResult {
+  ok: boolean;
+  oldPid: number | null;
+  newPid: number | null;
+  forced: boolean;
+  error?: string;
+}
+
+/**
+ * Gracefully restarts the launchd service:
+ * 1. Sends SIGTERM so the daemon stops accepting new ingress, drains in-flight
+ *    turns/replies, and checkpoints SQLite before releasing owner.sqlite.
+ * 2. Waits for the old PID to exit (falling back to `kickstart -k` only if the
+ *    drain timeout elapses).
+ * 3. Kicks the service without `-k` if KeepAlive is waiting on ThrottleInterval,
+ *    then waits until a new PID is running.
+ */
+export async function gracefulRestart(
+  options: GracefulRestartOptions,
+): Promise<GracefulRestartResult> {
+  if (!options.plistExists) {
+    return {
+      ok: false,
+      oldPid: null,
+      newPid: null,
+      forced: false,
+      error: "Service not installed; run `task service:install` first.",
+    };
+  }
+
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = options.now ?? Date.now;
+  const drainTimeoutMs = options.drainTimeoutMs ?? LAUNCHD_EXIT_TIMEOUT_SECONDS * 1000;
+  const startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 250;
+
+  let status = parseLaunchctlStatus(options.runLaunchctl(["print", options.serviceTarget]));
+  if (!status.loaded) {
+    const boot = options.runLaunchctl(["bootstrap", options.domain, options.plist]);
+    if (boot.code !== 0) {
+      return {
+        ok: false,
+        oldPid: null,
+        newPid: null,
+        forced: false,
+        error: `Failed to start ${SERVICE_LABEL}: ${boot.stderr.trim()}`,
+      };
+    }
+  }
+
+  const oldPid = status.running ? status.pid : null;
+  let forced = false;
+
+  if (oldPid !== null) {
+    const term = options.runLaunchctl(["kill", "SIGTERM", options.serviceTarget]);
+    if (term.code !== 0) {
+      return {
+        ok: false,
+        oldPid,
+        newPid: null,
+        forced: false,
+        error: `Failed to signal ${SERVICE_LABEL}: ${term.stderr.trim()}`,
+      };
+    }
+
+    const drainDeadline = now() + drainTimeoutMs;
+    while (now() < drainDeadline) {
+      await sleep(pollIntervalMs);
+      status = parseLaunchctlStatus(options.runLaunchctl(["print", options.serviceTarget]));
+      if (!status.running || status.pid !== oldPid) break;
+    }
+
+    if (status.running && status.pid === oldPid) {
+      const kick = options.runLaunchctl(["kickstart", "-k", options.serviceTarget]);
+      if (kick.code !== 0) {
+        return {
+          ok: false,
+          oldPid,
+          newPid: null,
+          forced: true,
+          error: `Forced restart failed: ${kick.stderr.trim()}`,
+        };
+      }
+      forced = true;
+      status = parseLaunchctlStatus(options.runLaunchctl(["print", options.serviceTarget]));
+    }
+  }
+
+  if (!status.running || status.pid === null || status.pid === oldPid) {
+    const kick = options.runLaunchctl(["kickstart", options.serviceTarget]);
+    if (kick.code !== 0) {
+      return {
+        ok: false,
+        oldPid,
+        newPid: null,
+        forced,
+        error: `Failed to start ${SERVICE_LABEL} after drain: ${kick.stderr.trim()}`,
+      };
+    }
+  }
+
+  const startDeadline = now() + startupTimeoutMs;
+  for (;;) {
+    status = parseLaunchctlStatus(options.runLaunchctl(["print", options.serviceTarget]));
+    if (status.running && status.pid !== null && status.pid !== oldPid) {
+      return { ok: true, oldPid, newPid: status.pid, forced };
+    }
+    if (now() >= startDeadline) {
+      return {
+        ok: false,
+        oldPid,
+        newPid: status.pid,
+        forced,
+        error: `Timed out waiting for ${SERVICE_LABEL} to start after restart.`,
+      };
+    }
+    await sleep(pollIntervalMs);
+  }
+}
 
 export function plistPath(home = homedir()): string {
   return join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
@@ -32,6 +192,8 @@ export function renderLaunchAgentPlist(options: {
   const label = options.label ?? SERVICE_LABEL;
   const stdoutLog = join(options.logDir, "agent.log");
   const stderrLog = join(options.logDir, "agent.err.log");
+  const envSchema = join(options.repoRoot, ".env.schema");
+  const envLocal = join(options.repoRoot, ".env.local");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -42,9 +204,20 @@ export function renderLaunchAgentPlist(options: {
   <array>
     <string>${escapeXml(options.miseBin)}</string>
     <string>exec</string>
+    <string>varlock</string>
     <string>--</string>
-    <string>task</string>
-    <string>start</string>
+    <string>varlock</string>
+    <string>run</string>
+    <string>-p</string>
+    <string>${escapeXml(envSchema)}</string>
+    <string>-p</string>
+    <string>${escapeXml(envLocal)}</string>
+    <string>--</string>
+    <string>${escapeXml(options.miseBin)}</string>
+    <string>exec</string>
+    <string>--</string>
+    <string>bun</string>
+    <string>src/main.ts</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${escapeXml(options.repoRoot)}</string>
@@ -59,6 +232,8 @@ export function renderLaunchAgentPlist(options: {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ExitTimeOut</key>
+  <integer>${LAUNCHD_EXIT_TIMEOUT_SECONDS}</integer>
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>Umask</key>
@@ -98,7 +273,7 @@ function findMiseBin(): string {
   throw new Error("mise binary not found on PATH");
 }
 
-function main() {
+async function main() {
   if (process.platform !== "darwin") {
     process.stderr.write("launchd service manager is macOS-only.\n");
     process.exit(1);
@@ -173,29 +348,37 @@ function main() {
       break;
     }
     case "restart": {
-      const kick = runLaunchctl(["kickstart", "-k", serviceTarget]);
-      if (kick.code !== 0) {
-        process.stderr.write(`Restart failed (is it installed?): ${kick.stderr.trim()}\n`);
+      const result = await gracefulRestart({
+        serviceTarget,
+        domain,
+        plist,
+        plistExists: existsSync(plist),
+        runLaunchctl,
+      });
+      if (!result.ok) {
+        process.stderr.write(`${result.error ?? `Restart failed for ${SERVICE_LABEL}`}\n`);
         process.exit(1);
       }
-      process.stdout.write(`Restarted ${SERVICE_LABEL}\n`);
+      const transition =
+        result.oldPid !== null
+          ? ` (pid ${result.oldPid} -> ${result.newPid})`
+          : ` (pid ${result.newPid})`;
+      const mode = result.forced ? "Restarted (after drain timeout)" : "Gracefully restarted";
+      process.stdout.write(`${mode} ${SERVICE_LABEL}${transition}\n`);
       break;
     }
     case "status": {
       const installed = existsSync(plist);
-      const print = runLaunchctl(["print", serviceTarget]);
-      const running = print.code === 0 && /state = running/.test(print.stdout);
-      const pidMatch = /pid = (\d+)/.exec(print.stdout);
-      const lastExit = /last exit code = ([^\n]+)/.exec(print.stdout);
+      const parsed = parseLaunchctlStatus(runLaunchctl(["print", serviceTarget]));
       process.stdout.write(
         `${JSON.stringify(
           {
             label: SERVICE_LABEL,
             installed,
-            loaded: print.code === 0,
-            running,
-            pid: pidMatch ? Number(pidMatch[1]) : null,
-            lastExitCode: lastExit ? lastExit[1]?.trim() : null,
+            loaded: parsed.loaded,
+            running: parsed.running,
+            pid: parsed.pid,
+            lastExitCode: parsed.lastExitCode,
             plist,
             logs: {
               stdout: join(logDir, "agent.log"),
@@ -236,5 +419,5 @@ function main() {
 }
 
 if (import.meta.main) {
-  main();
+  await main();
 }

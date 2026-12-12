@@ -10,17 +10,34 @@
   tools via `mise exec <tool> -- <cmd>` (or `mise exec -- <cmd>`).
 - Use the smallest verification loop that covers the change:
 
-| Change                                        | Run                  |
-| --------------------------------------------- | -------------------- |
-| Before every commit (staged files only)       | `task check:staged`  |
-| TypeScript, JSON, or shell scripts            | `task check:scripts` |
-| YAML or Markdown docs                         | `task check:format`  |
-| Type checking                                 | `task typecheck`     |
-| Unit, storage conformance, and recovery tests | `task test`          |
-| Full local and CI gate                        | `task ci`            |
+| Change                                        | Run                    |
+| --------------------------------------------- | ---------------------- |
+| Before every commit (staged files only)       | `task check:staged`    |
+| TypeScript, JSON, or shell scripts            | `task check:scripts`   |
+| YAML or Markdown docs                         | `task check:format`    |
+| Type checking                                 | `task typecheck`       |
+| Unit, storage conformance, and recovery tests | `task test`            |
+| Full local and CI gate                        | `task ci`              |
+| Gracefully restart the running local agent    | `task service:restart` |
 
 - Format with `task fix`. Use Conventional Commits (`type(scope): summary`),
   enforced by `lefthook`.
+
+## Restarting the Running Agent
+
+After every code or configuration change that affects the running agent (once
+checks and tests pass), gracefully restart the local service so all latest
+changes take effect immediately:
+
+- Run `task service:restart`. It sends `SIGTERM` so the daemon stops Telegram
+  polling and new Watch ingest requests, flushes buffered messages, drains
+  in-flight turns and outbound replies (up to 25s), checkpoints SQLite, releases
+  `owner.sqlite`, and verifies the new PID is running. Any turn that exceeds the
+  drain window recovers automatically from Pi Durable on startup.
+- If `scripts/service.ts` (the `launchd` plist definition) changed, run
+  `task service:install` instead so `launchd` reloads the updated plist.
+- If the local service is not installed on this host (for example in CI or an
+  isolated worktree without `.state/`), skip the restart rather than failing.
 
 ## Architecture & Security Boundaries
 

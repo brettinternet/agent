@@ -65,6 +65,11 @@ export interface OpenServiceOptions {
   onSendVisual?: VisualSender;
 }
 
+export interface ReplyResult {
+  answerId: number;
+  text: string | null;
+}
+
 export interface AgentService {
   readonly harness: Harness;
   readonly root: Conversation;
@@ -81,7 +86,10 @@ export interface AgentService {
     content: string,
     whenBusy?: "followUp" | "steer",
   ): ReturnType<Conversation["submit"]>;
-  ask(requestId: string, content: string): Promise<string | null>;
+  waitForReply(
+    submission: Awaited<ReturnType<Conversation["submit"]>>,
+  ): Promise<ReplyResult | null>;
+  ask(requestId: string, content: string, whenBusy?: "followUp" | "steer"): Promise<string | null>;
   resolveApproval(
     id: string,
     decision: "approved" | "denied",
@@ -208,6 +216,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           extensions: [extension],
           retry: { maxRetries: 1 },
           compaction: { enabled: true },
+          steeringMode: "all",
+          followUpMode: "all",
         },
       },
       context,
@@ -252,12 +262,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return root.submit({ type: "input", requestId, content, whenBusy }, context);
     }
 
-    async function ask(requestId: string, content: string): Promise<string | null> {
-      const submission = await submit(requestId, content);
+    async function waitForReply(
+      submission: Awaited<ReturnType<Conversation["submit"]>>,
+    ): Promise<ReplyResult | null> {
       const settled = await submission.wait(context);
       if (settled.status !== "done" || settled.type !== "input") return null;
       const entry = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-      return extractAssistantText(entry);
+      return { answerId: settled.answer, text: extractAssistantText(entry) };
+    }
+
+    async function ask(
+      requestId: string,
+      content: string,
+      whenBusy: "followUp" | "steer" = "followUp",
+    ): Promise<string | null> {
+      const submission = await submit(requestId, content, whenBusy);
+      return (await waitForReply(submission))?.text ?? null;
     }
 
     return {
@@ -272,6 +292,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       model: options.model,
       thinkingLevel,
       submit,
+      waitForReply,
       ask,
       async resolveApproval(id, decision) {
         const resolved = policy.resolve(id, decision);
@@ -298,8 +319,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       usage: () => harness.usage(context),
       async close() {
         herdr?.watcher.stop();
-        await mcpBridge.close();
         await harness.close(context);
+        await mcpBridge.close();
         await store.release();
       },
     };

@@ -21,7 +21,7 @@ export interface WatchIngestServerOptions {
 export interface WatchIngestServer {
   readonly url: string;
   readonly port: number;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 /**
@@ -106,8 +106,8 @@ export function startWatchIngestServer(options: WatchIngestServerOptions): Watch
   return {
     url: `http://${options.bind}:${port}`,
     port,
-    stop() {
-      server.stop(true);
+    async stop() {
+      await server.stop(false);
     },
   };
 }

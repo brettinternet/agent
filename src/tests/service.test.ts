@@ -287,6 +287,50 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
+  it("batches multiple busy steers and follow-ups into single runs sharing one answerId", async () => {
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    let modelCalls = 0;
+    const f = fake([
+      async () => {
+        modelCalls += 1;
+        started.resolve();
+        await gate.promise;
+        return fauxAssistantMessage("First turn reply");
+      },
+      async () => {
+        modelCalls += 1;
+        return fauxAssistantMessage("Batched reply");
+      },
+    ]);
+    const service = await openService({
+      directory: await testDirectory(),
+      buildModels: () => f.models,
+      model: f.model,
+    });
+    try {
+      const first = await service.submit("m1", "Initial");
+      await started.promise;
+      const s2 = await service.submit("m2", "Second", "steer");
+      const s3 = await service.submit("m3", "Third", "steer");
+      gate.resolve();
+
+      const [r1, r2, r3] = await Promise.all([
+        service.waitForReply(first),
+        service.waitForReply(s2),
+        service.waitForReply(s3),
+      ]);
+      expect(r1?.text).toBe("First turn reply");
+      expect(r2?.text).toBe("Batched reply");
+      expect(r3?.text).toBe("Batched reply");
+      expect(r2?.answerId).toBe(r3?.answerId);
+      expect(modelCalls).toBe(2);
+    } finally {
+      gate.resolve();
+      await service.close();
+    }
+  });
+
   it("persists background reminders across stop/close and fires overdue reminder exactly once", async () => {
     const directory = await testDirectory();
     const f = fake(Array.from({ length: 5 }, answer));

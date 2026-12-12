@@ -98,4 +98,66 @@ describe("Lifecycle semantics and entrypoint isolation", () => {
     expect(stdout).not.toContain("Synthetic private input");
     expect(stdout).not.toContain("Synthetic response");
   });
+
+  it("drains an in-flight submission cleanly on SIGTERM before exiting", async () => {
+    const workDir = await testDirectory();
+    const stateDir = await testDirectory();
+    const proc = Bun.spawn([process.execPath, resolve("src/main.ts")], {
+      cwd: workDir,
+      env: {
+        ...process.env,
+        AGENT_STATE_DIR: stateDir,
+        AGENT_PROVIDER: "faux",
+        AGENT_MODEL: "faux-1",
+      },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let sentSignal = false;
+    const events: Array<Record<string, unknown>> = [];
+
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      for (;;) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const evt = JSON.parse(line) as Record<string, unknown>;
+        events.push(evt);
+        if (evt.status === "ready") {
+          proc.stdin.write('{"op":"input","id":"sigterm-1","text":"Drain me"}\n');
+        } else if (evt.status === "accepted" && !sentSignal) {
+          sentSignal = true;
+          proc.kill("SIGTERM");
+        }
+      }
+    }
+
+    const exitCode = await proc.exited;
+    expect(exitCode).toBe(0);
+    expect(events.map((e) => e.status)).toEqual(["ready", "accepted"]);
+
+    // Verify the submission settled cleanly before exit and owner.sqlite was released.
+    const f = fake();
+    const reopened = await openService({
+      directory: stateDir,
+      buildModels: () => f.models,
+      model: f.model,
+    });
+    try {
+      const entries = await reopened.root.entries({}, 100, undefined, context);
+      expect(entries.items.filter(UserEntry.is).length).toBe(1);
+    } finally {
+      await reopened.close();
+    }
+  });
 });

@@ -4,13 +4,16 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import { markdownToTelegramHtml } from "./telegram-format.ts";
-import type { Channel, ChannelHandlers, IncomingMessage } from "./types.ts";
+import type { Channel, ChannelHandlers, IncomingMessage, SubmittedMessage } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
 const MAX_TELEGRAM_HTML = 4096;
 const MAX_TELEGRAM_CAPTION = 1024;
 const MAX_VOICE_BYTES = 20 * 1024 * 1024;
 const TYPING_REFRESH_MS = 4000;
+const MAX_COALESCED_CHARS = 15_000;
+const MAX_COALESCED_MESSAGES = 20;
+const MAX_SENT_ANSWERS = 256;
 const TRANSIENT_NETWORK_RE =
   /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ECONNREFUSED|FailedToOpenSocket)\b|socket connection was closed unexpectedly/i;
 
@@ -97,9 +100,37 @@ export interface TelegramChannelOptions {
   allowedUsers: readonly string[];
   db: Database;
   pollTimeoutSeconds?: number;
+  debounceMs?: number;
+  maxDebounceMs?: number;
   apiBaseUrl?: string;
   fetchImpl?: TelegramFetch;
   transcribeVoice?: (audioPath: string) => Promise<string>;
+}
+
+interface BufferedMessage {
+  updateId: number;
+  messageId: number;
+  senderId: string;
+  text: string;
+  receivedAt: number;
+}
+
+interface ChatBuffer {
+  chatId: string;
+  handlers: ChannelHandlers;
+  messages: BufferedMessage[];
+  totalChars: number;
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+function isSubmittedMessage(value: unknown): value is SubmittedMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "wait" in value &&
+    typeof (value as SubmittedMessage).wait === "function"
+  );
 }
 
 export function chunkTelegramText(text: string, maxLen = MAX_TELEGRAM_CHUNK): string[] {
@@ -142,12 +173,27 @@ export class TelegramChannel implements Channel {
   private readonly allowedUsers: ReadonlySet<string>;
   private readonly db: Database;
   private readonly pollTimeoutSeconds: number;
+  private readonly debounceMs: number;
+  private readonly maxDebounceMs: number;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: TelegramFetch;
   private readonly transcribeVoice?: (audioPath: string) => Promise<string>;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
   private handlers: ChannelHandlers | null = null;
+  private pollOffset = 0;
+  private highWaterUpdateId = -1;
+  private readonly pendingUpdateIds = new Set<number>();
+  private readonly chatChains = new Map<string, Promise<void>>();
+  private readonly buffers = new Map<string, ChatBuffer>();
+  private readonly typing = new Map<
+    string,
+    { count: number; timer: ReturnType<typeof setInterval> }
+  >();
+  private readonly pendingSubmits = new Set<Promise<void>>();
+  private readonly pendingReplies = new Set<Promise<void>>();
+  private readonly sentAnswers = new Set<string>();
+  private stopped = false;
 
   constructor(options: TelegramChannelOptions) {
     if (!options.token.trim()) {
@@ -162,10 +208,15 @@ export class TelegramChannel implements Channel {
     this.allowedUsers = new Set(options.allowedUsers);
     this.db = options.db;
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 30;
+    this.debounceMs = Math.max(0, options.debounceMs ?? 0);
+    this.maxDebounceMs =
+      options.maxDebounceMs ??
+      (this.debounceMs > 0 ? Math.min(Math.max(this.debounceMs * 4, 5000), 15_000) : 0);
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.transcribeVoice = options.transcribeVoice;
     this.initSchema();
+    this.pollOffset = this.getOffset();
   }
 
   private initSchema(): void {
@@ -301,16 +352,240 @@ export class TelegramChannel implements Channel {
     }).catch(() => {});
   }
 
-  private async withTyping<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+  private acquireTyping(chatId: string): void {
+    const existing = this.typing.get(chatId);
+    if (existing) {
+      existing.count += 1;
+      return;
+    }
     const ping = () => {
       void this.apiCall("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
     };
     ping();
     const timer = setInterval(ping, TYPING_REFRESH_MS);
+    this.typing.set(chatId, { count: 1, timer });
+  }
+
+  private releaseTyping(chatId: string): void {
+    const existing = this.typing.get(chatId);
+    if (!existing) return;
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      clearInterval(existing.timer);
+      this.typing.delete(chatId);
+    }
+  }
+
+  private clearAllTyping(): void {
+    for (const state of this.typing.values()) {
+      clearInterval(state.timer);
+    }
+    this.typing.clear();
+  }
+
+  private async withTyping<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+    this.acquireTyping(chatId);
     try {
       return await fn();
     } finally {
-      clearInterval(timer);
+      this.releaseTyping(chatId);
+    }
+  }
+
+  private beginUpdate(updateId: number): void {
+    this.pendingUpdateIds.add(updateId);
+    if (updateId > this.highWaterUpdateId) {
+      this.highWaterUpdateId = updateId;
+    }
+    if (updateId + 1 > this.pollOffset) {
+      this.pollOffset = updateId + 1;
+    }
+  }
+
+  private completeUpdate(updateId: number): void {
+    this.pendingUpdateIds.delete(updateId);
+    let nextDurable: number;
+    if (this.pendingUpdateIds.size === 0) {
+      nextDurable = this.highWaterUpdateId + 1;
+    } else {
+      let minPending = Number.POSITIVE_INFINITY;
+      for (const id of this.pendingUpdateIds) {
+        if (id < minPending) minPending = id;
+      }
+      nextDurable = minPending;
+    }
+    if (nextDurable > this.getOffset()) {
+      this.setState("telegram.offset", String(nextDurable));
+    }
+  }
+
+  private trackPendingSubmit(promise: Promise<void>): void {
+    const tracked = promise.finally(() => {
+      this.pendingSubmits.delete(tracked);
+    });
+    this.pendingSubmits.add(tracked);
+  }
+
+  private recordSentAnswer(key: string): void {
+    this.sentAnswers.add(key);
+    if (this.sentAnswers.size > MAX_SENT_ANSWERS) {
+      const oldest = this.sentAnswers.values().next().value;
+      if (oldest !== undefined) this.sentAnswers.delete(oldest);
+    }
+  }
+
+  private async clearReactions(chatId: string, messageIds: readonly number[]): Promise<void> {
+    await Promise.all(messageIds.map((id) => this.setReaction(chatId, id, null)));
+  }
+
+  private discardChatBuffer(chatId: string): void {
+    const buf = this.buffers.get(chatId);
+    if (!buf) return;
+    if (buf.timer) clearTimeout(buf.timer);
+    this.buffers.delete(chatId);
+    const messageIds = buf.messages.map((m) => m.messageId);
+    for (const msg of buf.messages) {
+      this.completeUpdate(msg.updateId);
+    }
+    void this.clearReactions(chatId, messageIds);
+  }
+
+  private async enqueueBufferedMessage(
+    chatId: string,
+    handlers: ChannelHandlers,
+    item: BufferedMessage,
+  ): Promise<void> {
+    let buf = this.buffers.get(chatId);
+    const addedLen = item.text.length + (buf ? 2 : 0);
+    if (
+      buf &&
+      (buf.totalChars + addedLen > MAX_COALESCED_CHARS ||
+        buf.messages.length >= MAX_COALESCED_MESSAGES)
+    ) {
+      await this.flushChatBuffer(chatId);
+      buf = undefined;
+    }
+
+    if (!buf) {
+      buf = {
+        chatId,
+        handlers,
+        messages: [item],
+        totalChars: item.text.length,
+        startedAt: Date.now(),
+        timer: null,
+      };
+      this.buffers.set(chatId, buf);
+    } else {
+      buf.messages.push(item);
+      buf.totalChars += addedLen;
+      buf.handlers = handlers;
+    }
+
+    if (this.debounceMs <= 0 || this.stopped) {
+      await this.flushChatBuffer(chatId);
+      return;
+    }
+
+    if (buf.timer) clearTimeout(buf.timer);
+    const remainingMax = Math.max(0, this.maxDebounceMs - (Date.now() - buf.startedAt));
+    const delay = Math.min(this.debounceMs, remainingMax);
+    if (delay <= 0) {
+      await this.flushChatBuffer(chatId);
+      return;
+    }
+    buf.timer = setTimeout(() => {
+      const task = this.flushChatBuffer(chatId).catch(() => {});
+      this.trackPendingSubmit(task);
+    }, delay);
+  }
+
+  private async flushChatBuffer(chatId: string): Promise<void> {
+    const buf = this.buffers.get(chatId);
+    if (!buf) return;
+    if (buf.timer) clearTimeout(buf.timer);
+    this.buffers.delete(chatId);
+
+    const first = buf.messages[0];
+    const last = buf.messages[buf.messages.length - 1];
+    if (!first || !last) return;
+
+    const messageIds = buf.messages.map((m) => m.messageId);
+    const updateIds = buf.messages.map((m) => m.updateId);
+    const requestId =
+      buf.messages.length === 1
+        ? `tg:${chatId}:${first.messageId}`
+        : `tg:${chatId}:${first.messageId}-${last.messageId}`;
+    const incoming: IncomingMessage = {
+      channel: this.name,
+      requestId,
+      senderId: first.senderId,
+      chatId,
+      text: buf.messages.map((m) => m.text).join("\n\n"),
+      receivedAt: last.receivedAt,
+    };
+
+    this.acquireTyping(chatId);
+    let handedOff = false;
+    try {
+      const result = await buf.handlers.onMessage(incoming);
+      for (const id of updateIds) this.completeUpdate(id);
+
+      if (isSubmittedMessage(result)) {
+        handedOff = true;
+        const replyTask = this.awaitSubmittedReply(chatId, messageIds, result);
+        this.pendingReplies.add(replyTask);
+        void replyTask.finally(() => this.pendingReplies.delete(replyTask));
+        return;
+      }
+      if (result) {
+        await this.sendText(chatId, result);
+      }
+    } finally {
+      for (const id of updateIds) {
+        if (this.pendingUpdateIds.has(id)) this.completeUpdate(id);
+      }
+      if (!handedOff) {
+        this.releaseTyping(chatId);
+        await this.clearReactions(chatId, messageIds);
+      }
+    }
+  }
+
+  private async awaitSubmittedReply(
+    chatId: string,
+    messageIds: readonly number[],
+    submitted: SubmittedMessage,
+  ): Promise<void> {
+    try {
+      const reply = await submitted.wait();
+      if (!this.stopped && reply?.text) {
+        const dedupKey =
+          reply.answerId !== undefined ? `${chatId}:${String(reply.answerId)}` : null;
+        if (!dedupKey || !this.sentAnswers.has(dedupKey)) {
+          if (dedupKey) this.recordSentAnswer(dedupKey);
+          await this.sendText(chatId, reply.text);
+        }
+      }
+    } catch {
+      // Closed harness or transient send error; cleaned up in finally.
+    } finally {
+      this.releaseTyping(chatId);
+      if (!this.stopped) {
+        await this.clearReactions(chatId, messageIds);
+      }
+    }
+  }
+
+  /** Flushes all buffered messages and waits for their durable submission. */
+  async flushPending(): Promise<void> {
+    while (this.chatChains.size > 0) {
+      await Promise.allSettled([...this.chatChains.values()]);
+    }
+    const chatIds = [...this.buffers.keys()];
+    await Promise.allSettled(chatIds.map((chatId) => this.flushChatBuffer(chatId)));
+    while (this.pendingSubmits.size > 0) {
+      await Promise.allSettled([...this.pendingSubmits]);
     }
   }
 
@@ -332,14 +607,82 @@ export class TelegramChannel implements Channel {
   }
 
   /** Processes one Telegram update (exported for direct deterministic testing). */
-  async handleUpdate(update: TelegramUpdate, handlers: ChannelHandlers): Promise<void> {
-    // Advance durable offset immediately so crash/restart never loops on poison updates.
-    if (update.update_id >= this.getOffset()) {
-      this.setState("telegram.offset", String(update.update_id + 1));
-    }
+  handleUpdate(update: TelegramUpdate, handlers: ChannelHandlers): Promise<void> {
+    this.beginUpdate(update.update_id);
 
     if (update.callback_query) {
-      const cb = update.callback_query;
+      return this.handleCallbackQuery(update.update_id, update.callback_query, handlers);
+    }
+
+    const msg = update.message;
+    if (!msg?.from) {
+      this.completeUpdate(update.update_id);
+      return Promise.resolve();
+    }
+    const senderId = String(msg.from.id);
+    if (!this.allowedUsers.has(senderId)) {
+      this.completeUpdate(update.update_id);
+      return Promise.resolve();
+    }
+
+    const chatId = String(msg.chat.id);
+    this.setState("telegram.last_chat_id", chatId);
+
+    const rawText = typeof msg.text === "string" ? msg.text.trim() : "";
+    const media = msg.voice ?? msg.audio;
+    if (!rawText && !media) {
+      this.completeUpdate(update.update_id);
+      return Promise.resolve();
+    }
+
+    // Slash commands run immediately without waiting for active turns or debounce buffers.
+    if (rawText.startsWith("/") && handlers.onSlashCommand) {
+      const space = rawText.indexOf(" ");
+      const command = (space === -1 ? rawText.slice(1) : rawText.slice(1, space))
+        .split("@")[0]
+        ?.toLowerCase();
+      const args = space === -1 ? "" : rawText.slice(space + 1).trim();
+      if (command) {
+        if (command === "stop") {
+          this.discardChatBuffer(chatId);
+        }
+        return this.handleSlashCommand(
+          update.update_id,
+          msg,
+          chatId,
+          senderId,
+          command,
+          args,
+          rawText,
+          handlers,
+        );
+      }
+    }
+
+    // Acknowledge receipt immediately and serialize per-chat ingestion (preserving voice + text order).
+    const reactionPromise = this.setReaction(chatId, msg.message_id, "👀");
+    const prev = this.chatChains.get(chatId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        await reactionPromise;
+        await this.ingestMessage(update.update_id, msg, chatId, senderId, rawText, media, handlers);
+      })
+      .finally(() => {
+        if (this.chatChains.get(chatId) === next) {
+          this.chatChains.delete(chatId);
+        }
+      });
+    this.chatChains.set(chatId, next);
+    return next;
+  }
+
+  private async handleCallbackQuery(
+    updateId: number,
+    cb: TelegramCallbackQuery,
+    handlers: ChannelHandlers,
+  ): Promise<void> {
+    try {
       const actorId = String(cb.from.id);
       if (!this.allowedUsers.has(actorId)) {
         await this.apiCall("answerCallbackQuery", {
@@ -372,22 +715,69 @@ export class TelegramChannel implements Channel {
           text: `${cb.message.text ?? approvalId}\n\n→ ${outcome}`,
         }).catch(() => {});
       }
+    } finally {
+      this.completeUpdate(updateId);
+    }
+  }
+
+  private async handleSlashCommand(
+    updateId: number,
+    msg: TelegramMessage,
+    chatId: string,
+    senderId: string,
+    command: string,
+    args: string,
+    rawText: string,
+    handlers: ChannelHandlers,
+  ): Promise<void> {
+    await this.setReaction(chatId, msg.message_id, "👀");
+    const incoming: IncomingMessage = {
+      channel: this.name,
+      requestId: `tg:${chatId}:${msg.message_id}`,
+      senderId,
+      chatId,
+      text: rawText,
+      receivedAt: msg.date * 1000,
+    };
+    let reply: string | null | undefined;
+    try {
+      reply = await handlers.onSlashCommand?.(command, args, incoming);
+    } catch (error) {
+      this.completeUpdate(updateId);
+      await this.setReaction(chatId, msg.message_id, null);
+      throw error;
+    }
+    if (reply !== null && reply !== undefined) {
+      try {
+        await this.sendText(chatId, reply);
+      } finally {
+        this.completeUpdate(updateId);
+        await this.setReaction(chatId, msg.message_id, null);
+      }
       return;
     }
 
-    const msg = update.message;
-    if (!msg?.from) return;
-    const senderId = String(msg.from.id);
-    if (!this.allowedUsers.has(senderId)) return;
+    // Unknown slash command falls through as a regular message.
+    await this.enqueueBufferedMessage(chatId, handlers, {
+      updateId,
+      messageId: msg.message_id,
+      senderId,
+      text: rawText,
+      receivedAt: msg.date * 1000,
+    });
+  }
 
-    const chatId = String(msg.chat.id);
-    this.setState("telegram.last_chat_id", chatId);
-
-    let text = typeof msg.text === "string" ? msg.text.trim() : "";
-    const media = msg.voice ?? msg.audio;
-    if (!text && !media) return;
-
-    await this.setReaction(chatId, msg.message_id, "👀");
+  private async ingestMessage(
+    updateId: number,
+    msg: TelegramMessage,
+    chatId: string,
+    senderId: string,
+    rawText: string,
+    media: TelegramVoiceLike | undefined,
+    handlers: ChannelHandlers,
+  ): Promise<void> {
+    let text = rawText;
+    let buffered = false;
     try {
       if (!text && media) {
         if (!this.transcribeVoice) {
@@ -421,36 +811,19 @@ export class TelegramChannel implements Channel {
 
       if (!text) return;
 
-      const incoming: IncomingMessage = {
-        channel: this.name,
-        requestId: `tg:${chatId}:${msg.message_id}`,
+      buffered = true;
+      await this.enqueueBufferedMessage(chatId, handlers, {
+        updateId,
+        messageId: msg.message_id,
         senderId,
-        chatId,
         text,
         receivedAt: msg.date * 1000,
-      };
-
-      if (text.startsWith("/") && handlers.onSlashCommand) {
-        const space = text.indexOf(" ");
-        const command = (space === -1 ? text.slice(1) : text.slice(1, space))
-          .split("@")[0]
-          ?.toLowerCase();
-        const args = space === -1 ? "" : text.slice(space + 1).trim();
-        if (command) {
-          const reply = await handlers.onSlashCommand(command, args, incoming);
-          if (reply !== null) {
-            await this.sendText(chatId, reply);
-            return;
-          }
-        }
-      }
-
-      const reply = await this.withTyping(chatId, () => handlers.onMessage(incoming));
-      if (reply) {
-        await this.sendText(chatId, reply);
-      }
+      });
     } finally {
-      await this.setReaction(chatId, msg.message_id, null);
+      if (!buffered) {
+        this.completeUpdate(updateId);
+        await this.setReaction(chatId, msg.message_id, null);
+      }
     }
   }
 
@@ -491,6 +864,7 @@ export class TelegramChannel implements Channel {
 
   async start(handlers: ChannelHandlers): Promise<void> {
     if (this.abortController) return;
+    this.stopped = false;
     this.handlers = handlers;
     this.abortController = new AbortController();
     void this.apiCall("setMyCommands", { commands: TELEGRAM_COMMANDS }).catch(() => {});
@@ -504,7 +878,7 @@ export class TelegramChannel implements Channel {
         const updates = await this.apiCall<TelegramUpdate[]>(
           "getUpdates",
           {
-            offset: this.getOffset(),
+            offset: Math.max(this.pollOffset, this.getOffset()),
             timeout: this.pollTimeoutSeconds,
             allowed_updates: ["message", "callback_query"],
           },
@@ -514,7 +888,8 @@ export class TelegramChannel implements Channel {
         for (const update of updates) {
           if (signal.aborted) break;
           if (this.handlers) {
-            await this.handleUpdate(update, this.handlers);
+            const task = this.handleUpdate(update, this.handlers).catch(() => {});
+            this.trackPendingSubmit(task);
           }
         }
       } catch {
@@ -525,13 +900,32 @@ export class TelegramChannel implements Channel {
     }
   }
 
-  async stop(): Promise<void> {
-    if (!this.abortController) return;
-    this.abortController.abort();
-    this.abortController = null;
+  /**
+   * Stops fetching new updates from Telegram and flushes any already-buffered
+   * messages to the durable inbox while keeping outbound reply delivery open.
+   */
+  async stopPolling(): Promise<void> {
+    if (this.abortController) {
+      this.abortController.abort();
+      this.abortController = null;
+    }
     if (this.loopPromise) {
       await this.loopPromise.catch(() => {});
       this.loopPromise = null;
     }
+    await this.flushPending();
+  }
+
+  /** Waits for all in-flight submitted reply deliveries to finish. */
+  async waitForReplies(): Promise<void> {
+    while (this.pendingReplies.size > 0) {
+      await Promise.allSettled([...this.pendingReplies]);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.stopPolling();
+    this.clearAllTyping();
   }
 }

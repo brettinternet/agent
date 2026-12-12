@@ -16,8 +16,17 @@ export interface ApprovalDecisionEvent {
   chatId: string;
 }
 
+export interface SubmittedReply {
+  answerId?: string | number;
+  text: string | null;
+}
+
+export interface SubmittedMessage {
+  wait(): Promise<SubmittedReply | null>;
+}
+
 export interface ChannelHandlers {
-  onMessage(message: IncomingMessage): Promise<string | null>;
+  onMessage(message: IncomingMessage): Promise<string | SubmittedMessage | null>;
   onApprovalDecision(event: ApprovalDecisionEvent): Promise<string>;
   onSlashCommand?(command: string, args: string, message: IncomingMessage): Promise<string | null>;
 }
