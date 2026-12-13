@@ -1,0 +1,26 @@
+---
+id: BL-1
+title: Improve calendar creation and Telegram approval performance and ergonomics
+status: todo
+type: feature
+priority: high
+created: 2026-12-13T17:51:13Z
+updated: 2026-12-13T17:51:13Z
+---
+
+Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.
+
+## Acceptance criteria
+
+- [ ] policy.allow_calendars config option auto-allows calendar_create for allowlisted calendars (case-insensitive) via PolicyGate while keeping other calendars Tier-2 gated
+- [ ] Telegram approval button taps immediately call answerCallbackQuery and editMessageText (clearing buttons with in-progress feedback) before awaiting execution, then update the card with the final outcome
+- [ ] calendar_create prefers EventKit (with Calendar.app fallback), supports batch creation via events[] alongside single-event parameters, and deduplicates against existing events (title + start + end) in the target calendar
+- [ ] Bulk approval is supported via /approve all, /deny all, and inline Approve All / Deny All controls when multiple approvals are pending; approved tool calls execute directly in host code (consuming the SHA-256 bound grant once and recording a passive conversation entry) without an extra LLM round-trip
+- [ ] Tests cover allow_calendars, batch/dedup calendar_create, immediate Telegram callback ack, bulk approval, and direct host execution; README.md and config examples document the new options
+
+## Definition of done
+
+- [ ] task ci passes on the final commit
+- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [ ] No test was deleted, skipped, or weakened
+- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
