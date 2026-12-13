@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: high
 created: 2026-12-13T17:51:13Z
-updated: 2026-12-13T18:02:57Z
+updated: 2026-12-13T18:03:04Z
 ---
 
 Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.
@@ -16,7 +16,8 @@ Speed up and streamline Telegram tool approvals and Apple Calendar writes, espec
   Evidence: Added policy.allow_calendars to AgentConfigSchema, agent.yaml, agent.example.yaml, PolicyGate.evaluate, and system_info; verified via task ci (151 pass, including gate.test.ts and config.test.ts).
 - [x] Telegram approval button taps immediately call answerCallbackQuery and editMessageText (clearing buttons with in-progress feedback) before awaiting execution, then update the card with the final outcome
   Evidence: Updated TelegramChannel.handleCallbackQuery to call answerCallbackQuery and editMessageText (clearing buttons with in-progress text) before awaiting onApprovalDecision, then updating with the final outcome; verified via task ci (telegram.test.ts).
-- [ ] calendar_create prefers EventKit (with Calendar.app fallback), supports batch creation via events[] alongside single-event parameters, and deduplicates against existing events (title + start + end) in the target calendar
+- [x] calendar_create prefers EventKit (with Calendar.app fallback), supports batch creation via events[] alongside single-event parameters, and deduplicates against existing events (title + start + end) in the target calendar
+  Evidence: Upgraded JXA_CALENDAR_CREATE to use EventKit EKEventStore/EKEvent with single commit and Calendar.app fallback, added events[] batch mode and title+start+end deduplication; verified via task ci (macos/tools.test.ts) and read-only osascript EventKit selector check.
 - [ ] Bulk approval is supported via /approve all, /deny all, and inline Approve All / Deny All controls when multiple approvals are pending; approved tool calls execute directly in host code (consuming the SHA-256 bound grant once and recording a passive conversation entry) without an extra LLM round-trip
 - [ ] Tests cover allow_calendars, batch/dedup calendar_create, immediate Telegram callback ack, bulk approval, and direct host execution; README.md and config examples document the new options
 
