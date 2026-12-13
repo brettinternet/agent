@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T18:42:36Z
+updated: 2026-12-13T18:53:20Z
 ---
 
 ### Problem
@@ -32,9 +32,9 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
   - Support `WATCH_INGEST_TOKENS` (`host:token,...`) parsed with SHA-256 constant-time matching (mirroring `parseInboxTokens` in `src/inbox/server.ts`). When authenticated with a per-host token, enforce `parsed.data.host === credential.host` so one host can never spoof another.
   - Retain backward compatibility with single `WATCH_INGEST_TOKEN` for local `scripts/watch-pull.ts`.
 - **SSH pull preference for scrubbed exports & remote consumer lease renewal (`scripts/watch-pull.ts`, `src/config.ts`)**:
-  - Extend `watch.pull_sources[]` entries with optional `lease_ttl_seconds` (e.g. `900`, `0` disables) and `passthrough_priority` (default `"emergency"`).
-  - When pulling over SSH, read `.state/relay-inbox.json` if present, falling back to `.state/inbox.json` (pairs with `../watch` BL-29 and BL-32).
-  - After a successful ingest into local `agent`, when `lease_ttl_seconds > 0`, renew the remote host's consumer lease over SSH by invoking the remote host's lease command (`bun src/lease.ts renew --ttl <N>s --passthrough <prio>` or safe argv-only script writing `.state/consumer-lease.json` atomically with mode `0600`). The remote host learns only that a consumer lease is active until `expires_at` — zero hub URL, zero tokens, zero peer knowledge.
+  - Extend `watch.pull_sources[]` entries with optional `lease_ttl_seconds` (e.g. `900`, `0` disables), `passthrough_priority` (default `"emergency"`), and optional `bun_bin` (override for non-interactive SSH hosts with minimal `PATH`).
+  - When pulling over SSH, prefer `.state/relay-inbox.json` and `.state/relay-followups.json` when present, falling back to `.state/inbox.json` and `.state/followups.json` on standard hosts (pairs with `../watch` BL-29 and BL-32).
+  - After a successful ingest into local `agent`, when `lease_ttl_seconds > 0`, renew the remote host's consumer lease over SSH using the exact pinned contract: run `<bun> src/lease.ts renew --ttl <N>s --passthrough <prio> --consumer agent` inside the remote repo path (resolving `<bun>` from `bun_bin`, else `PATH`, `$HOME/.local/share/mise/shims/bun`, `$HOME/.bun/bin/bun`, `/opt/homebrew/bin/bun`). The remote `.state/consumer-lease.json` (`0600`) uses `{ version: 1, consumer, renewed_at, expires_at, passthrough_priority }`; the remote host learns zero hub URL, zero tokens, and zero peer info.
 - **Durable unacknowledged escalation timers (Pi Durable — `src/channels/escalation.ts`, `src/service.ts`, `src/main.ts`, `src/channels/commands.ts`)**:
   - Add a durable escalation task mirroring `src/reminders.ts` (`defineDoc` + `defineTask` + `runtime.sleep`) configured under `channels.tell.escalation` (`enabled`, `high_delay_minutes`, `emergency_delay_minutes`).
   - When a proactive `high` or `emergency` Telegram alert is delivered, record an open escalation with a unique `pushover_tag` (`agent-<shortId>`) and sleep until its deadline.
