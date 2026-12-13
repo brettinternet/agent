@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:41:30Z
+updated: 2026-12-13T19:41:37Z
 ---
 
 ### Problem
@@ -51,7 +51,8 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
+- [x] task ci passes on the final commit
+  Evidence: task ci passed on final commit 375fb36 (betterleaks, biome, shellcheck, prettier, typecheck, check:public, 193/193 tests)
 - [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
