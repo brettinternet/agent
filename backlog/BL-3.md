@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:16:52Z
+updated: 2026-12-13T19:17:00Z
 ---
 
 ### Problem
@@ -49,7 +49,8 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
 
 - [x] WatchStore.ingest returns idempotent newItems, escalatedItems, and newFollowups without re-waking on repeated snapshot pulls
   Evidence: bun test src/watch/ingest.test.ts: passed (WatchStore.ingest delta idempotency test verifies newItems, escalatedItems, newFollowups, expired-item suppression, and zero re-wakes on repeat snapshots).
-- [ ] Watch ingest supports per-host WATCH_INGEST_TOKENS (binding authenticated host to payload.host via constant-time SHA-256 matching) while preserving single WATCH_INGEST_TOKEN compatibility
+- [x] Watch ingest supports per-host WATCH_INGEST_TOKENS (binding authenticated host to payload.host via constant-time SHA-256 matching) while preserving single WATCH_INGEST_TOKEN compatibility
+  Evidence: bun test src/watch/ingest.test.ts: passed (per-host WATCH_INGEST_TOKENS SHA-256 constant-time matching rejects cross-host spoofing with 403 host_mismatch while keeping WATCH_INGEST_TOKEN compatible).
 - [ ] Opt-in watch.proactive_triage submits qualifying deltas inside escaped untrusted tags, honors NO_REPLY, and delivers non-silent replies to Telegram
 - [ ] scripts/watch-pull.ts prefers .state/relay-inbox.json and .state/relay-followups.json (falling back to inbox.json/followups.json on standard hosts) and renews the remote lease over SSH via `bun src/lease.ts renew --ttl <N>s --passthrough <prio> --consumer agent` (handling minimal SSH PATH) when lease_ttl_seconds is configured
 - [ ] Durable Pi escalation timers escalate unacknowledged high/emergency proactive Telegram alerts via Tell after configured delays, cancel on user reply/approval//ack, and call TellNotifier.cancelPushoverTag when an active critical alert is acknowledged
