@@ -1,13 +1,13 @@
 ---
 id: BL-3
 title: Make watch ingest event-driven with per-host auth, SSH consumer leases, and durable escalation timers
-status: todo
+status: in-progress
 type: feature
 priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T18:53:30Z
+updated: 2026-12-13T19:06:56Z
 ---
 
 ### Problem
