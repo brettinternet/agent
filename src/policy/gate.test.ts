@@ -584,4 +584,120 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("enforces restricted host trust profiles across herdr_read, MCP writes, and external_observed memory_save", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, basePolicy, {
+        hostTrustProfiles: new Map([
+          ["work-phi", "restricted"],
+          ["lab-phi", "restricted"],
+          ["work-a", "standard"],
+        ]),
+        herdrRestrictedReadRoots: {
+          "lab-phi": ["/srv/public"],
+        },
+        mcpServers: {
+          work_phi: {
+            enabled: true,
+            host: "work-phi",
+            delegation: "bounded_auto",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "draft_stage", "slack_mark_read", "draft_send"],
+            approve_tools: ["draft_send"],
+          },
+        },
+      });
+
+      // herdr_read hard-denied on restricted machine with no restricted_read_roots allowlist.
+      const denyHerdr = gate.evaluate("herdr_read", { target: "w1:p1", machine: "work-phi" });
+      expect(denyHerdr.tier).toBe("deny");
+
+      // herdr_read passes PolicyGate when machine has restricted_read_roots (enforced by HerdrClient cwd check) or is standard.
+      expect(gate.evaluate("herdr_read", { target: "w1:p1", machine: "lab-phi" })).toEqual({
+        tier: "allow",
+      });
+      expect(gate.evaluate("herdr_read", { target: "w1:p1", machine: "work-a" })).toEqual({
+        tier: "allow",
+      });
+
+      // Restricted MCP server: reads allowed; mutating tools denied by default even under bounded_auto;
+      // explicitly listed approve_tools require Tier-2 approval with restricted host badge.
+      expect(gate.evaluate("mcp_work_phi_watch_status", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_work_phi_draft_stage", {}).tier).toBe("deny");
+      expect(gate.evaluate("mcp_work_phi_slack_mark_read", {}).tier).toBe("deny");
+      const approveSend = gate.evaluate("mcp_work_phi_draft_send", {
+        draft_id: "d1",
+        text: "De-identified update",
+      });
+      expect(approveSend.tier).toBe("approve");
+      if (approveSend.tier === "approve") {
+        expect(approveSend.summary).toContain("[host: work-phi | restricted] draft_send");
+      }
+
+      // memory_save: blocks external_observed from restricted host via tenant, tags, source_ref, or turn sourceHost.
+      expect(
+        gate.evaluate("memory_save", {
+          kind: "fact",
+          provenance: "external_observed",
+          tenant: "work-phi",
+          title: "Observed",
+          body: "Snippet",
+        }).tier,
+      ).toBe("deny");
+      expect(
+        gate.evaluate("memory_save", {
+          kind: "fact",
+          provenance: "external_observed",
+          tags: ["work-phi"],
+          title: "Observed",
+          body: "Snippet",
+        }).tier,
+      ).toBe("deny");
+      expect(
+        gate.evaluate("memory_save", {
+          kind: "fact",
+          provenance: "external_observed",
+          source_ref: "watch:work-phi:slack-1",
+          title: "Observed",
+          body: "Snippet",
+        }).tier,
+      ).toBe("deny");
+      expect(
+        gate.evaluate(
+          "memory_save",
+          {
+            kind: "fact",
+            provenance: "external_observed",
+            title: "Observed",
+            body: "Snippet",
+          },
+          { sourceHost: "work-phi" },
+        ).tier,
+      ).toBe("deny");
+
+      // user_stated memories for restricted hosts and external_observed for standard hosts are allowed.
+      expect(
+        gate.evaluate("memory_save", {
+          kind: "fact",
+          provenance: "user_stated",
+          tenant: "work-phi",
+          title: "Operator note",
+          body: "User explicitly stated this.",
+        }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("memory_save", {
+          kind: "fact",
+          provenance: "external_observed",
+          tenant: "work-a",
+          title: "Standard host note",
+          body: "Allowed for standard host.",
+        }),
+      ).toEqual({ tier: "allow" });
+    } finally {
+      db.close();
+    }
+  });
 });

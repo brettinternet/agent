@@ -355,6 +355,10 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
             allowReminderLists: ["Agent"],
             allowNoteFolders: ["Agent"],
           },
+          hostTrustProfiles: [
+            { host: "work-a", trustProfile: "standard", sources: ["watch:pull"] },
+            { host: "work-phi", trustProfile: "restricted", sources: ["hosts", "herdr"] },
+          ],
           channels: { telegram: true, telegramVoice: true, telegramMedia: true, tell: true },
           integrations: {
             macos: {
@@ -372,6 +376,7 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
               ingestEnabled: true,
               pullSourceCount: 2,
               retentionDays: 14,
+              restrictedRetentionDays: 2,
             },
             herdr: {
               enabled: true,
@@ -379,7 +384,8 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
               defaultWorktree: true,
               ignoreFocused: true,
               allowedKinds: ["pi", "claude"],
-              allowedMachineCount: 0,
+              allowedMachineCount: 1,
+              restrictedReadRootCount: 1,
             },
             repos: {
               enabled: true,
@@ -394,7 +400,16 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
               outdatedPackages: false,
               allowedLaunchdLabels: ["com.local.agent"],
             },
-            mcpServers: [{ name: "watch", allowTools: ["status"], requireApproval: [] }],
+            mcpServers: [
+              { name: "watch", allowTools: ["status"], requireApproval: [] },
+              {
+                name: "work_phi",
+                host: "work-phi",
+                trustProfile: "restricted",
+                allowTools: ["watch_status", "draft_send"],
+                requireApproval: ["draft_send"],
+              },
+            ],
           },
         }),
       },
@@ -404,7 +419,13 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
     expect(text).toContain("Model: openrouter/example/model (thinking=minimal)");
     expect(text).toContain("Policy deny: imessage_send");
     expect(text).toContain("Policy approve: system_action");
+    expect(text).toContain(
+      "Host trust profiles: work-a=standard (watch:pull); work-phi=restricted (hosts, herdr)",
+    );
+    expect(text).toContain("restricted_retention_days=2");
+    expect(text).toContain("restricted_read_roots=1");
     expect(text).toContain("self_repo=~/dev/example/agent");
     expect(text).toContain("- watch: allow=[status]");
+    expect(text).toContain("- work_phi [restricted]: allow=[watch_status, draft_send]");
   });
 });

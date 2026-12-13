@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deepMerge, loadConfig } from "./config.ts";
+import { deepMerge, listHostTrustProfiles, loadConfig, resolveHostTrustProfile } from "./config.ts";
 
 describe("config loading and merging", () => {
   it("deep-merges objects and replaces arrays from agent.local.yaml", async () => {
@@ -267,6 +267,108 @@ describe("config loading and merging", () => {
       const valid = loadConfig(dir, {});
       expect(valid.skills.allow).toEqual(["user-voice"]);
       expect(valid.skills.dirs).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports per-host trust_profile across hosts, watch pulls, MCP servers, and Herdr machines with strictest-wins validation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-trust-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "hosts:",
+          "  work-phi:",
+          "    trust_profile: restricted",
+          "watch:",
+          "  restricted_retention_days: 3",
+          "  pull_sources:",
+          "    - host: work-a",
+          "      ssh: work-a",
+          "      path: ~/dev/watch",
+          "    - host: work-phi",
+          "      ssh: work-phi",
+          "      path: ~/dev/watch",
+          "herdr:",
+          "  enabled: true",
+          "  allowed_machines:",
+          "    - work-a",
+          "    - work-phi",
+          "    - lab-phi",
+          "  machine_trust_profiles:",
+          "    lab-phi: restricted",
+          "  restricted_read_roots:",
+          "    work-phi:",
+          "      - ~/public",
+          "mcp:",
+          "  servers:",
+          "    work_phi:",
+          "      enabled: true",
+          "      host: work-phi",
+          "      command: [echo]",
+          "      allow_tools: [watch_status, draft_send]",
+          "      approve_tools: [draft_send]",
+        ].join("\n"),
+      );
+
+      const cfg = loadConfig(dir, {});
+      expect(cfg.watch.restricted_retention_days).toBe(3);
+      expect(resolveHostTrustProfile(cfg, "work-a")).toBe("standard");
+      expect(resolveHostTrustProfile(cfg, "work-phi")).toBe("restricted");
+      expect(resolveHostTrustProfile(cfg, "lab-phi")).toBe("restricted");
+      expect(resolveHostTrustProfile(cfg, "unknown-host")).toBe("standard");
+
+      const profiles = listHostTrustProfiles(cfg);
+      expect(profiles.find((p) => p.host === "work-phi")).toEqual({
+        host: "work-phi",
+        trustProfile: "restricted",
+        sources: ["herdr", "hosts", "mcp:work_phi", "watch:pull"],
+      });
+
+      // Rejects auto_allow_tools on a direct restricted MCP server.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    phi:",
+          "      enabled: true",
+          "      trust_profile: restricted",
+          "      command: [echo]",
+          "      allow_tools: [slack_mark_read]",
+          "      auto_allow_tools: [slack_mark_read]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/restricted/);
+
+      // Rejects auto_allow_tools when host inherits restricted trust_profile from hosts map.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "hosts:",
+          "  work-phi:",
+          "    trust_profile: restricted",
+          "mcp:",
+          "  servers:",
+          "    phi:",
+          "      enabled: true",
+          "      host: work-phi",
+          "      command: [echo]",
+          "      allow_tools: [slack_mark_read]",
+          "      auto_allow_tools: [slack_mark_read]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/restricted/);
+
+      // Rejects traversal and relative paths in herdr.restricted_read_roots.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["herdr:", "  restricted_read_roots:", "    work-phi:", "      - ~/public/../phi"].join(
+          "\n",
+        ),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

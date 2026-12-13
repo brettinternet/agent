@@ -5,6 +5,7 @@ import {
   type McpServerConfigInput,
   McpServerConfigSchema,
   resolveLocalPath,
+  type TrustProfile,
 } from "../config.ts";
 import {
   type FetchFn,
@@ -61,6 +62,7 @@ export interface OpenMcpBridgeOptions {
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchFn;
   now?: () => number;
+  hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
 }
 
 interface PendingRpc {
@@ -139,6 +141,7 @@ export interface McpResolvedToolPolicy {
   normalizedName: string;
   serverName: string;
   host: string;
+  trustProfile: TrustProfile;
   rawToolName: string;
   classification: McpToolClassification;
   isMutating: boolean;
@@ -276,9 +279,14 @@ export function resolveMcpToolPolicy(
   serverName: string,
   cfg: McpServerConfig,
   rawToolName: string,
+  hostTrustProfile?: TrustProfile,
 ): McpResolvedToolPolicy {
   const normalizedName = normalizeMcpToolName(serverName, rawToolName);
   const host = cfg.host ?? serverName;
+  const trustProfile: TrustProfile =
+    cfg.trust_profile === "restricted" || hostTrustProfile === "restricted"
+      ? "restricted"
+      : "standard";
   const classification = classifyMcpTool(rawToolName);
   const isMutating = classification !== "read";
   const explicitApprove =
@@ -293,6 +301,7 @@ export function resolveMcpToolPolicy(
         normalizedName,
         serverName,
         host,
+        trustProfile,
         rawToolName,
         classification,
         isMutating,
@@ -304,6 +313,7 @@ export function resolveMcpToolPolicy(
       normalizedName,
       serverName,
       host,
+      trustProfile,
       rawToolName,
       classification,
       isMutating,
@@ -317,6 +327,7 @@ export function resolveMcpToolPolicy(
         normalizedName,
         serverName,
         host,
+        trustProfile,
         rawToolName,
         classification,
         isMutating,
@@ -324,14 +335,68 @@ export function resolveMcpToolPolicy(
         denyReason: `MCP tool ${rawToolName} on host ${host} is blocked by delegation rung "prepare" (read + draft_stage only).`,
       };
     }
+    if (trustProfile === "restricted" && isMutating) {
+      if (explicitApprove) {
+        return {
+          normalizedName,
+          serverName,
+          host,
+          trustProfile,
+          rawToolName,
+          classification,
+          isMutating,
+          tier: "approve",
+        };
+      }
+      return {
+        normalizedName,
+        serverName,
+        host,
+        trustProfile,
+        rawToolName,
+        classification,
+        isMutating,
+        tier: "deny",
+        denyReason: `MCP mutating tool ${rawToolName} on restricted host ${host} is denied by default (list in approve_tools for Tier-2 approval).`,
+      };
+    }
     return {
       normalizedName,
       serverName,
       host,
+      trustProfile,
       rawToolName,
       classification,
       isMutating,
       tier: explicitApprove ? "approve" : "allow",
+    };
+  }
+
+  // Restricted host policy: default-deny mutating MCP tools unless explicitly listed in
+  // approve_tools/require_approval; never auto-allow Tier-1 external writes.
+  if (trustProfile === "restricted" && isMutating) {
+    if (explicitApprove) {
+      return {
+        normalizedName,
+        serverName,
+        host,
+        trustProfile,
+        rawToolName,
+        classification,
+        isMutating,
+        tier: "approve",
+      };
+    }
+    return {
+      normalizedName,
+      serverName,
+      host,
+      trustProfile,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: "deny",
+      denyReason: `MCP mutating tool ${rawToolName} on restricted host ${host} is denied by default (list in approve_tools for Tier-2 approval).`,
     };
   }
 
@@ -340,6 +405,7 @@ export function resolveMcpToolPolicy(
       normalizedName,
       serverName,
       host,
+      trustProfile,
       rawToolName,
       classification,
       isMutating,
@@ -353,6 +419,7 @@ export function resolveMcpToolPolicy(
       normalizedName,
       serverName,
       host,
+      trustProfile,
       rawToolName,
       classification,
       isMutating,
@@ -366,6 +433,7 @@ export function resolveMcpToolPolicy(
       normalizedName,
       serverName,
       host,
+      trustProfile,
       rawToolName,
       classification,
       isMutating,
@@ -379,6 +447,7 @@ export function resolveMcpToolPolicy(
     normalizedName,
     serverName,
     host,
+    trustProfile,
     rawToolName,
     classification,
     isMutating,
@@ -392,6 +461,7 @@ export function resolveMcpToolPolicy(
  */
 export function collectMcpToolPolicies(
   servers: Record<string, McpServerConfig | McpServerConfigInput>,
+  hostTrustProfiles?: ReadonlyMap<string, TrustProfile>,
 ): Map<string, McpResolvedToolPolicy> {
   const result = new Map<string, McpResolvedToolPolicy>();
   for (const [serverName, rawCfg] of Object.entries(servers)) {
@@ -399,8 +469,10 @@ export function collectMcpToolPolicies(
     if (!parsed.success) continue;
     const cfg = parsed.data;
     if (!cfg.enabled || cfg.allow_tools.length === 0) continue;
+    const hostKey = (cfg.host ?? serverName).trim().toLowerCase();
+    const hostTrust = hostTrustProfiles?.get(hostKey);
     for (const toolName of new Set(cfg.allow_tools)) {
-      const resolved = resolveMcpToolPolicy(serverName, cfg, toolName);
+      const resolved = resolveMcpToolPolicy(serverName, cfg, toolName, hostTrust);
       result.set(resolved.normalizedName, resolved);
     }
   }
@@ -413,9 +485,10 @@ export function collectMcpToolPolicies(
  */
 export function collectMcpApprovalTools(
   servers: Record<string, McpServerConfig | McpServerConfigInput>,
+  hostTrustProfiles?: ReadonlyMap<string, TrustProfile>,
 ): string[] {
   const result: string[] = [];
-  for (const policy of collectMcpToolPolicies(servers).values()) {
+  for (const policy of collectMcpToolPolicies(servers, hostTrustProfiles).values()) {
     if (policy.tier === "approve") {
       result.push(policy.normalizedName);
     }
@@ -1121,8 +1194,11 @@ export async function openMcpBridge(
 
     const labelPrefix = cfg.host ? `[MCP ${serverName} @ ${cfg.host}]` : `[MCP ${serverName}]`;
 
+    const hostKey = (cfg.host ?? serverName).trim().toLowerCase();
+    const hostTrust = options.hostTrustProfiles?.get(hostKey);
+
     const registerTool = (desc: McpToolDescriptor) => {
-      const resolved = resolveMcpToolPolicy(serverName, cfg, desc.name);
+      const resolved = resolveMcpToolPolicy(serverName, cfg, desc.name, hostTrust);
       const toolName = resolved.normalizedName;
       if (resolved.tier === "approve") approvalTools.push(toolName);
 

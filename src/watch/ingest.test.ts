@@ -517,4 +517,127 @@ describe("Watch multi-host ingest and consolidation", () => {
       'cd "/Users/example/watch" && "$BUN" src/lease.ts renew --ttl 600s --passthrough high --consumer agent',
     );
   });
+
+  it("fails closed in watch-pull for restricted hosts and strips signal text + shortens retention in WatchStore", () => {
+    // Restricted host inbox pull requires .state/relay-inbox.json and never falls back to .state/inbox.json.
+    const restrictedInboxArgs = buildRemoteReadArgs(
+      "work-phi",
+      "~/dev/watch",
+      "inbox",
+      "restricted",
+    );
+    expect(restrictedInboxArgs[7]).toContain('"$HOME/dev/watch/.state/relay-inbox.json"');
+    expect(restrictedInboxArgs[7]).not.toContain("/.state/inbox.json");
+    expect(restrictedInboxArgs[7]).toContain("exit 66");
+
+    // Restricted host followups pull reads only .state/relay-followups.json and never falls back to .state/followups.json.
+    const restrictedFollowupsArgs = buildRemoteReadArgs(
+      "work-phi",
+      "/opt/watch",
+      "followups",
+      "restricted",
+    );
+    expect(restrictedFollowupsArgs[7]).toContain('"/opt/watch/.state/relay-followups.json"');
+    expect(restrictedFollowupsArgs[7]).not.toContain("/.state/followups.json");
+
+    // WatchStore strips signals[].text and applies restrictedRetentionDays for restricted hosts.
+    const db = new Database(":memory:");
+    try {
+      const store = new WatchStore(db, {
+        retentionDays: 14,
+        restrictedRetentionDays: 2,
+        restrictedHosts: ["work-phi"],
+      });
+      const now = Date.now();
+      const freshAt = new Date(now - 6 * 3_600_000).toISOString(); // 6h ago (within 2d)
+      const staleForRestrictedAt = new Date(now - 4 * 86_400_000).toISOString(); // 4d ago (>2d, <14d)
+
+      const restrictedResult = store.ingest(
+        {
+          host: "work-phi",
+          sources: ["slack/ops"],
+          items: [
+            {
+              key: "phi-fresh",
+              at: freshAt,
+              priority: "high",
+              category: "incident",
+              reason: "De-identified summary only",
+              notified: false,
+              actions: [],
+              signals: [
+                {
+                  key: "s1",
+                  kind: "slack",
+                  source: "ops",
+                  channel: "#ops",
+                  author: "oncall",
+                  time: freshAt,
+                  text: "RAW SENSITIVE PREVIEW THAT MUST BE STRIPPED",
+                },
+              ],
+            },
+            {
+              key: "phi-stale",
+              at: staleForRestrictedAt,
+              priority: "normal",
+              category: "ops",
+              reason: "Older than restricted retention window",
+              notified: false,
+              actions: [],
+              signals: [],
+            },
+          ],
+          followups: [],
+        },
+        now,
+      );
+
+      // Stale item (>2d) was dropped; fresh item had signals[].text stripped in both delta and SQLite.
+      expect(restrictedResult.itemsStored).toBe(1);
+      expect(restrictedResult.newItems.map((i) => i.key)).toEqual(["phi-fresh"]);
+      expect(restrictedResult.newItems[0]?.signals[0]?.text).toBeUndefined();
+
+      const storedPhi = store.queryItems({ host: "work-phi", days: 14 });
+      expect(storedPhi.map((i) => i.key)).toEqual(["phi-fresh"]);
+      expect(storedPhi[0]?.signals[0]?.text).toBeUndefined();
+      expect(JSON.stringify(storedPhi)).not.toContain("RAW SENSITIVE PREVIEW");
+
+      // Standard host retains 4-day-old item and preserves signal text preview.
+      const standardResult = store.ingest(
+        {
+          host: "work-a",
+          sources: ["slack/dev"],
+          items: [
+            {
+              key: "std-4d",
+              at: staleForRestrictedAt,
+              priority: "normal",
+              category: "dev",
+              reason: "Within standard 14d retention",
+              notified: false,
+              actions: [],
+              signals: [
+                {
+                  key: "s2",
+                  kind: "slack",
+                  source: "dev",
+                  channel: "#dev",
+                  author: "alice",
+                  time: staleForRestrictedAt,
+                  text: "Standard preview preserved",
+                },
+              ],
+            },
+          ],
+          followups: [],
+        },
+        now,
+      );
+      expect(standardResult.itemsStored).toBe(1);
+      expect(standardResult.newItems[0]?.signals[0]?.text).toBe("Standard preview preserved");
+    } finally {
+      db.close();
+    }
+  });
 });

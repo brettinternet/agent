@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, relative, resolve } from "node:path";
-import type { AgentConfig } from "../config.ts";
+import type { AgentConfig, TrustProfile } from "../config.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 
 export type HerdrAgentKind = "pi" | "claude" | "codex";
@@ -168,21 +168,99 @@ export async function assertAllowedCwd(
   throw new Error(`Directory is outside configured herdr.allowed_roots: ${cwd}`);
 }
 
+function normalizeRemotePosixPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  if (!trimmed.startsWith("/") && !trimmed.startsWith("~/")) return null;
+  const segments = trimmed.split("/");
+  if (segments.includes("..")) return null;
+  const prefix = trimmed.startsWith("~/") ? "~/" : "/";
+  const rest = trimmed
+    .slice(prefix.length)
+    .split("/")
+    .filter((s) => s.length > 0 && s !== ".");
+  if (prefix === "/") {
+    return rest.length === 0 ? "/" : `/${rest.join("/")}`;
+  }
+  return rest.length === 0 ? "~" : `~/${rest.join("/")}`;
+}
+
+/**
+ * Checks whether a remote Herdr pane `cwd` falls strictly inside at least one
+ * explicitly configured `herdr.restricted_read_roots` allowlist entry.
+ * Fails closed when `allowedRoots` is empty, `cwd` is missing, or either contains `..`.
+ */
+export function isRemoteCwdAllowed(
+  cwd: string | null | undefined,
+  allowedRoots: readonly string[],
+): boolean {
+  if (!cwd || allowedRoots.length === 0) return false;
+  const normCwd = normalizeRemotePosixPath(cwd);
+  if (!normCwd) return false;
+  for (const rootRaw of allowedRoots) {
+    const normRoot = normalizeRemotePosixPath(rootRaw);
+    if (!normRoot) continue;
+    if (normRoot === "/") return normCwd.startsWith("/");
+    if (normCwd === normRoot || normCwd.startsWith(`${normRoot}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type HerdrClientConfig = Omit<
+  AgentConfig["herdr"],
+  "machine_trust_profiles" | "restricted_read_roots"
+> &
+  Partial<Pick<AgentConfig["herdr"], "machine_trust_profiles" | "restricted_read_roots">>;
+
+export interface HerdrClientOptions {
+  hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+}
+
 /**
  * Argv-only Herdr CLI client targeting an explicit session (and optional allowlisted SSH machine).
  * Never inherits ambient HERDR_* pane context and never invokes a shell.
  */
 export class HerdrClient {
-  private readonly config: AgentConfig["herdr"];
+  private readonly config: HerdrClientConfig;
   private readonly runner: CommandRunner;
   private readonly allowedMachines: ReadonlySet<string>;
   private readonly allowedKinds: ReadonlySet<HerdrAgentKind>;
+  private readonly restrictedMachines: ReadonlySet<string>;
+  private readonly restrictedReadRoots: ReadonlyMap<string, readonly string[]>;
 
-  constructor(config: AgentConfig["herdr"], runner: CommandRunner = bunCommandRunner) {
+  constructor(
+    config: HerdrClientConfig,
+    runner: CommandRunner = bunCommandRunner,
+    options: HerdrClientOptions = {},
+  ) {
     this.config = config;
     this.runner = runner;
     this.allowedMachines = new Set(config.allowed_machines);
     this.allowedKinds = new Set(config.allowed_kinds);
+    const restricted = new Set<string>();
+    for (const [machine, profile] of Object.entries(config.machine_trust_profiles ?? {})) {
+      if (profile === "restricted") restricted.add(machine.trim().toLowerCase());
+    }
+    for (const [host, profile] of options.hostTrustProfiles ?? []) {
+      if (profile === "restricted") restricted.add(host.trim().toLowerCase());
+    }
+    this.restrictedMachines = restricted;
+    const rootsMap = new Map<string, readonly string[]>();
+    for (const [machine, roots] of Object.entries(config.restricted_read_roots ?? {})) {
+      rootsMap.set(machine.trim().toLowerCase(), roots);
+    }
+    this.restrictedReadRoots = rootsMap;
+  }
+
+  isRestrictedMachine(machine?: string): boolean {
+    const key = machine?.trim().toLowerCase();
+    return Boolean(key && this.restrictedMachines.has(key));
+  }
+
+  getRestrictedReadRoots(machine: string): readonly string[] {
+    return this.restrictedReadRoots.get(machine.trim().toLowerCase()) ?? [];
   }
 
   assertAllowedMachine(machine?: string): string {
@@ -285,13 +363,39 @@ export class HerdrClient {
     const trimmed = target.trim();
     const isPaneId = HERDR_ID_RE.test(trimmed);
     const safeTarget = isPaneId ? assertValidHerdrId(trimmed) : assertValidAgentName(trimmed);
+    const allowedMachine = this.assertAllowedMachine(options.machine);
+
+    if (allowedMachine && this.isRestrictedMachine(allowedMachine)) {
+      const readRoots = this.getRestrictedReadRoots(allowedMachine);
+      if (readRoots.length === 0) {
+        throw new Error(
+          `herdr_read is hard-denied on restricted machine "${allowedMachine}" (no herdr.restricted_read_roots allowlist configured)`,
+        );
+      }
+      let targetCwd: string | null | undefined;
+      if (isPaneId) {
+        const snap = await this.snapshot(allowedMachine);
+        const pane = snap.panes.find((p) => p.pane_id === safeTarget);
+        if (!pane) throw new Error(`Herdr pane not found on ${allowedMachine}: ${safeTarget}`);
+        targetCwd = pane.foreground_cwd ?? pane.cwd;
+      } else {
+        const agent = await this.getAgent(safeTarget, allowedMachine);
+        targetCwd = agent.foreground_cwd ?? agent.cwd;
+      }
+      if (!isRemoteCwdAllowed(targetCwd, readRoots)) {
+        throw new Error(
+          `herdr_read denied on restricted machine "${allowedMachine}": pane cwd "${targetCwd ?? "(unknown)"}" is outside herdr.restricted_read_roots`,
+        );
+      }
+    }
+
     const lines = Math.min(Math.max(options.lines ?? 80, 1), 200);
     const source = options.source ?? "recent-unwrapped";
     const subcommand = isPaneId ? ["pane", "read"] : ["agent", "read"];
     const res = await this.callJson<{
       read?: { pane_id: string; text: string; truncated?: boolean };
     }>([...subcommand, safeTarget, "--source", source, "--lines", String(lines)], {
-      machine: options.machine,
+      machine: allowedMachine || undefined,
     });
     const read = res.read;
     if (!read) throw new Error(`Unable to read target: ${safeTarget}`);

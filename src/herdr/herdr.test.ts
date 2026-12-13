@@ -177,6 +177,147 @@ describe("HerdrClient security boundaries and supervision flows", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("hard-denies herdr_read on restricted machines unless pane cwd resolves inside restricted_read_roots", async () => {
+    const calls: string[][] = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        calls.push([...argv]);
+        const joined = argv.join(" ");
+        if (joined.includes("api snapshot")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                snapshot: {
+                  workspaces: [],
+                  tabs: [],
+                  panes: [
+                    {
+                      pane_id: "w1:p1",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      cwd: "/srv/public/docs",
+                      focused: false,
+                    },
+                    {
+                      pane_id: "w1:p2",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      cwd: "/srv/phi/records",
+                      focused: false,
+                    },
+                    {
+                      pane_id: "w1:p3",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      cwd: "/srv/public",
+                      foreground_cwd: "/srv/phi/secret",
+                      focused: false,
+                    },
+                  ],
+                  agents: [],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("agent get safe-worker")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  name: "safe-worker",
+                  agent_status: "idle",
+                  pane_id: "w1:p1",
+                  tab_id: "w1:t1",
+                  workspace_id: "w1",
+                  cwd: "/srv/public/app",
+                  focused: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("agent get sensitive-worker")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  name: "sensitive-worker",
+                  agent_status: "idle",
+                  pane_id: "w1:p2",
+                  tab_id: "w1:t1",
+                  workspace_id: "w1",
+                  cwd: "/srv/phi/intake",
+                  focused: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("pane read") || joined.includes("agent read")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: { read: { pane_id: "w1:p1", text: "ok", truncated: false } },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+      },
+    };
+
+    // 1. Restricted machine with empty restricted_read_roots hard-denies without invoking Herdr CLI.
+    const denyAllClient = new HerdrClient(
+      {
+        ...baseHerdrConfig([]),
+        allowed_machines: ["work-phi"],
+        machine_trust_profiles: { "work-phi": "restricted" },
+      },
+      runner,
+    );
+    await expect(denyAllClient.readTarget("w1:p1", { machine: "work-phi" })).rejects.toThrow(
+      /hard-denied on restricted machine/,
+    );
+    expect(calls.length).toBe(0);
+
+    // 2. Restricted machine with explicit restricted_read_roots allows only panes inside the allowlist.
+    const scopedClient = new HerdrClient(
+      {
+        ...baseHerdrConfig([]),
+        allowed_machines: ["work-phi"],
+        restricted_read_roots: { "work-phi": ["/srv/public"] },
+      },
+      runner,
+      { hostTrustProfiles: new Map([["work-phi", "restricted"]]) },
+    );
+
+    const allowedPane = await scopedClient.readTarget("w1:p1", { machine: "work-phi" });
+    expect(allowedPane.text).toBe("ok");
+
+    const allowedAgent = await scopedClient.readTarget("safe-worker", { machine: "work-phi" });
+    expect(allowedAgent.text).toBe("ok");
+
+    // Outside allowlist -> denied before pane read.
+    await expect(scopedClient.readTarget("w1:p2", { machine: "work-phi" })).rejects.toThrow(
+      /outside herdr\.restricted_read_roots/,
+    );
+    // foreground_cwd outside allowlist -> denied even though initial cwd was inside.
+    await expect(scopedClient.readTarget("w1:p3", { machine: "work-phi" })).rejects.toThrow(
+      /outside herdr\.restricted_read_roots/,
+    );
+    // Agent outside allowlist -> denied before agent read.
+    await expect(
+      scopedClient.readTarget("sensitive-worker", { machine: "work-phi" }),
+    ).rejects.toThrow(/outside herdr\.restricted_read_roots/);
+  });
 });
 
 describe("HerdrWatcher socket supervision", () => {

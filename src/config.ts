@@ -107,6 +107,15 @@ export const McpAuthConfigSchema = z.discriminatedUnion("type", [
 
 export type McpAuthConfig = z.infer<typeof McpAuthConfigSchema>;
 
+export const TRUST_PROFILES = ["standard", "restricted"] as const;
+export type TrustProfile = (typeof TRUST_PROFILES)[number];
+export const TrustProfileSchema = z.enum(TRUST_PROFILES);
+
+export const HostConfigSchema = z.object({
+  trust_profile: TrustProfileSchema.default("standard"),
+});
+export type HostConfig = z.infer<typeof HostConfigSchema>;
+
 export const MCP_DELEGATION_RUNGS = ["observe", "prepare", "approve", "bounded_auto"] as const;
 export type McpDelegationRung = (typeof MCP_DELEGATION_RUNGS)[number];
 
@@ -127,6 +136,7 @@ export const McpServerConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
     host: z.string().regex(MCP_HOST_RE, "invalid MCP host label").optional(),
+    trust_profile: TrustProfileSchema.optional(),
     delegation: McpDelegationRungSchema.optional(),
     lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
@@ -168,6 +178,14 @@ export const McpServerConfigSchema = z
         code: "custom",
         path: ["auto_allow_tools"],
         message: 'delegation "observe" (Rung 0) is read-only and cannot set auto_allow_tools',
+      });
+    }
+    if (val.trust_profile === "restricted" && val.auto_allow_tools.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["auto_allow_tools"],
+        message:
+          'trust_profile "restricted" disallows Tier-1 auto_allow_tools; use approve_tools instead',
       });
     }
     for (let i = 0; i < val.auto_allow_tools.length; i++) {
@@ -341,6 +359,7 @@ export const WatchPullSourceSchema = z.object({
     .regex(/^(?:~\/|\/)?[a-zA-Z0-9][a-zA-Z0-9/._-]*$/, "invalid bun_bin path")
     .refine((p) => !p.includes(".."), "bun_bin must not contain '..'")
     .optional(),
+  trust_profile: TrustProfileSchema.optional(),
 });
 
 export type WatchPullSourceConfig = z.infer<typeof WatchPullSourceSchema>;
@@ -353,54 +372,79 @@ export const TellEscalationConfigSchema = z.object({
 
 export type TellEscalationConfig = z.infer<typeof TellEscalationConfigSchema>;
 
-export const AgentConfigSchema = z.object({
-  model: z
-    .object({
-      provider: z.enum(SUPPORTED_PROVIDERS).default("faux"),
-      id: z.string().min(1).optional(),
-      thinking: ThinkingSchema.optional(),
-      deep: z
-        .object({
-          provider: z.enum(SUPPORTED_PROVIDERS).optional(),
-          id: z.string().min(1).optional(),
-          thinking: ThinkingSchema.optional(),
-        })
-        .optional(),
-    })
-    .default({ provider: "faux" }),
-  tools: z
-    .object({
-      lazy_loading: z.boolean().default(false),
-    })
-    .default({ lazy_loading: false }),
-  context: z
-    .object({
-      max_tokens: z.number().int().min(0).max(500_000).default(60_000),
-      keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
-      idle_reset_hours: z.number().min(0).max(168).default(8),
-    })
-    .default({
-      max_tokens: 60_000,
-      keep_recent_tokens: 12_000,
-      idle_reset_hours: 8,
-    }),
-  memory: z
-    .object({
-      core_files: z
-        .array(z.string().regex(/^[a-zA-Z0-9._-]+\.md$/))
-        .default(["profile.md", "preferences.md", "projects.md", "people.md"]),
-      max_core_chars: z.number().int().positive().max(32_000).default(4000),
-    })
-    .default({
-      core_files: ["profile.md", "preferences.md", "projects.md", "people.md"],
-      max_core_chars: 4000,
-    }),
-  policy: z
-    .object({
-      deny: z.array(z.string().min(1)).default([]),
-      approve: z
-        .array(z.string().min(1))
-        .default([
+export const AgentConfigSchema = z
+  .object({
+    hosts: z
+      .record(z.string().regex(MCP_HOST_RE, "invalid host label"), HostConfigSchema)
+      .default({}),
+    model: z
+      .object({
+        provider: z.enum(SUPPORTED_PROVIDERS).default("faux"),
+        id: z.string().min(1).optional(),
+        thinking: ThinkingSchema.optional(),
+        deep: z
+          .object({
+            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
+            id: z.string().min(1).optional(),
+            thinking: ThinkingSchema.optional(),
+          })
+          .optional(),
+      })
+      .default({ provider: "faux" }),
+    tools: z
+      .object({
+        lazy_loading: z.boolean().default(false),
+      })
+      .default({ lazy_loading: false }),
+    context: z
+      .object({
+        max_tokens: z.number().int().min(0).max(500_000).default(60_000),
+        keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
+        idle_reset_hours: z.number().min(0).max(168).default(8),
+      })
+      .default({
+        max_tokens: 60_000,
+        keep_recent_tokens: 12_000,
+        idle_reset_hours: 8,
+      }),
+    memory: z
+      .object({
+        core_files: z
+          .array(z.string().regex(/^[a-zA-Z0-9._-]+\.md$/))
+          .default(["profile.md", "preferences.md", "projects.md", "people.md"]),
+        max_core_chars: z.number().int().positive().max(32_000).default(4000),
+      })
+      .default({
+        core_files: ["profile.md", "preferences.md", "projects.md", "people.md"],
+        max_core_chars: 4000,
+      }),
+    policy: z
+      .object({
+        deny: z.array(z.string().min(1)).default([]),
+        approve: z
+          .array(z.string().min(1))
+          .default([
+            "imessage_send",
+            "calendar_create",
+            "calendar_update",
+            "calendar_delete",
+            "notes_append",
+            "reminders_add",
+            "reminders_complete",
+            "herdr_agent_start",
+            "herdr_agent_prompt",
+            "herdr_pane_close",
+            "system_action",
+            "schedule_create",
+            "schedule_update",
+          ]),
+        allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
+        allow_note_folders: z.array(z.string().min(1)).default([]),
+        allow_calendars: z.array(z.string().min(1)).default([]),
+      })
+      .default({
+        deny: [],
+        approve: [
           "imessage_send",
           "calendar_create",
           "calendar_update",
@@ -414,78 +458,104 @@ export const AgentConfigSchema = z.object({
           "system_action",
           "schedule_create",
           "schedule_update",
-        ]),
-      allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
-      allow_note_folders: z.array(z.string().min(1)).default([]),
-      allow_calendars: z.array(z.string().min(1)).default([]),
-    })
-    .default({
-      deny: [],
-      approve: [
-        "imessage_send",
-        "calendar_create",
-        "calendar_update",
-        "calendar_delete",
-        "notes_append",
-        "reminders_add",
-        "reminders_complete",
-        "herdr_agent_start",
-        "herdr_agent_prompt",
-        "herdr_pane_close",
-        "system_action",
-        "schedule_create",
-        "schedule_update",
-      ],
-      allow_reminder_lists: ["Agent", "Watch"],
-      allow_note_folders: [],
-      allow_calendars: [],
-    }),
-  watch: z
-    .object({
-      local_path: z.string().default(""),
-      ingest_enabled: z.boolean().default(false),
-      ingest_bind: z.string().min(1).default("127.0.0.1"),
-      ingest_port: z.number().int().min(1).max(65535).default(8765),
-      retention_days: z.number().int().min(1).max(365).default(14),
-      proactive_triage: z.boolean().default(false),
-      proactive_min_priority: z
-        .enum(["none", "low", "normal", "high", "emergency"])
-        .default("normal"),
-      pull_sources: z.array(WatchPullSourceSchema).default([]),
-    })
-    .default({
-      local_path: "",
-      ingest_enabled: false,
-      ingest_bind: "127.0.0.1",
-      ingest_port: 8765,
-      retention_days: 14,
-      proactive_triage: false,
-      proactive_min_priority: "normal",
-      pull_sources: [],
-    }),
-  channels: z
-    .object({
-      telegram: z
-        .object({
-          enabled: z.boolean().default(false),
-          poll_timeout_seconds: z.number().int().min(1).max(60).default(30),
-          debounce_ms: z.number().int().min(0).max(10_000).default(1200),
-          adaptive_debounce: z.boolean().default(false),
-          when_busy: z.enum(["steer", "followUp"]).default("steer"),
-          voice: TelegramVoiceConfigSchema.default({
-            enabled: true,
-            provider: "auto",
-            mlx_model: "mlx-community/whisper-small.en-mlx",
-            openai_model: "gpt-4o-mini-transcribe",
-            allow_cloud_fallback: false,
+        ],
+        allow_reminder_lists: ["Agent", "Watch"],
+        allow_note_folders: [],
+        allow_calendars: [],
+      }),
+    watch: z
+      .object({
+        local_path: z.string().default(""),
+        ingest_enabled: z.boolean().default(false),
+        ingest_bind: z.string().min(1).default("127.0.0.1"),
+        ingest_port: z.number().int().min(1).max(65535).default(8765),
+        retention_days: z.number().int().min(1).max(365).default(14),
+        restricted_retention_days: z.number().int().min(1).max(365).default(2),
+        proactive_triage: z.boolean().default(false),
+        proactive_min_priority: z
+          .enum(["none", "low", "normal", "high", "emergency"])
+          .default("normal"),
+        pull_sources: z.array(WatchPullSourceSchema).default([]),
+      })
+      .default({
+        local_path: "",
+        ingest_enabled: false,
+        ingest_bind: "127.0.0.1",
+        ingest_port: 8765,
+        retention_days: 14,
+        restricted_retention_days: 2,
+        proactive_triage: false,
+        proactive_min_priority: "normal",
+        pull_sources: [],
+      }),
+    channels: z
+      .object({
+        telegram: z
+          .object({
+            enabled: z.boolean().default(false),
+            poll_timeout_seconds: z.number().int().min(1).max(60).default(30),
+            debounce_ms: z.number().int().min(0).max(10_000).default(1200),
+            adaptive_debounce: z.boolean().default(false),
+            when_busy: z.enum(["steer", "followUp"]).default("steer"),
+            voice: TelegramVoiceConfigSchema.default({
+              enabled: true,
+              provider: "auto",
+              mlx_model: "mlx-community/whisper-small.en-mlx",
+              openai_model: "gpt-4o-mini-transcribe",
+              allow_cloud_fallback: false,
+            }),
+            media: TelegramMediaConfigSchema.default({
+              enabled: true,
+              max_download_mb: 20,
+              max_images_per_message: 8,
+            }),
+          })
+          .default({
+            enabled: false,
+            poll_timeout_seconds: 30,
+            debounce_ms: 1200,
+            adaptive_debounce: false,
+            when_busy: "steer",
+            voice: {
+              enabled: true,
+              provider: "auto",
+              mlx_model: "mlx-community/whisper-small.en-mlx",
+              openai_model: "gpt-4o-mini-transcribe",
+              allow_cloud_fallback: false,
+            },
+            media: {
+              enabled: true,
+              max_download_mb: 20,
+              max_images_per_message: 8,
+            },
           }),
-          media: TelegramMediaConfigSchema.default({
+        tell: z
+          .object({
+            enabled: z.boolean().default(true),
+            default_level: z
+              .enum(["low", "normal", "high", "critical", "urgent"])
+              .transform((level): "low" | "normal" | "high" | "critical" =>
+                level === "urgent" ? "critical" : level,
+              )
+              .default("normal"),
+            escalation: TellEscalationConfigSchema.default({
+              enabled: false,
+              high_delay_minutes: 15,
+              emergency_delay_minutes: 5,
+            }),
+          })
+          .default({
             enabled: true,
-            max_download_mb: 20,
-            max_images_per_message: 8,
+            default_level: "normal",
+            escalation: {
+              enabled: false,
+              high_delay_minutes: 15,
+              emergency_delay_minutes: 5,
+            },
           }),
-        })
-        .default({
+      })
+      .default({
+        telegram: {
           enabled: false,
           poll_timeout_seconds: 30,
           debounce_ms: 1200,
@@ -503,23 +573,8 @@ export const AgentConfigSchema = z.object({
             max_download_mb: 20,
             max_images_per_message: 8,
           },
-        }),
-      tell: z
-        .object({
-          enabled: z.boolean().default(true),
-          default_level: z
-            .enum(["low", "normal", "high", "critical", "urgent"])
-            .transform((level): "low" | "normal" | "high" | "critical" =>
-              level === "urgent" ? "critical" : level,
-            )
-            .default("normal"),
-          escalation: TellEscalationConfigSchema.default({
-            enabled: false,
-            high_delay_minutes: 15,
-            emergency_delay_minutes: 5,
-          }),
-        })
-        .default({
+        },
+        tell: {
           enabled: true,
           default_level: "normal",
           escalation: {
@@ -527,131 +582,232 @@ export const AgentConfigSchema = z.object({
             high_delay_minutes: 15,
             emergency_delay_minutes: 5,
           },
-        }),
-    })
-    .default({
-      telegram: {
+        },
+      }),
+    macos: z
+      .object({
+        app_name: z
+          .string()
+          .min(1)
+          .max(64)
+          .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
+          .refine((name) => !name.includes(".."), "app_name must not contain '..'")
+          .default("Personal Agent"),
+        calendar: z.boolean().default(true),
+        reminders: z.boolean().default(true),
+        contacts: z.boolean().default(true),
+        notes: z.boolean().default(true),
+        mail: z.boolean().default(false),
+        imessage_read: z.boolean().default(false),
+        imessage_send: z.boolean().default(false),
+        notes_vault_dir: z.string().default(""),
+      })
+      .default({
+        app_name: "Personal Agent",
+        calendar: true,
+        reminders: true,
+        contacts: true,
+        notes: true,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+        notes_vault_dir: "",
+      }),
+    herdr: z
+      .object({
+        enabled: z.boolean().default(false),
+        session: z
+          .string()
+          .min(1)
+          .max(64)
+          .regex(/^[a-zA-Z0-9._-]+$/)
+          .default("default"),
+        allowed_machines: z.array(z.string().min(1).max(64)).default([]),
+        machine_trust_profiles: z
+          .record(z.string().regex(MCP_HOST_RE, "invalid Herdr machine label"), TrustProfileSchema)
+          .default({}),
+        restricted_read_roots: z
+          .record(
+            z.string().regex(MCP_HOST_RE, "invalid Herdr machine label"),
+            z
+              .array(
+                z
+                  .string()
+                  .min(1)
+                  .max(256)
+                  .regex(
+                    /^(?:~\/|\/)[^\0]*$/,
+                    "restricted_read_roots entry must be an absolute or ~/ path",
+                  )
+                  .refine(
+                    (p) => !p.includes(".."),
+                    "restricted_read_roots entry must not contain '..'",
+                  ),
+              )
+              .max(32),
+          )
+          .default({}),
+        allowed_roots: z.array(z.string().min(1)).default([]),
+        allowed_kinds: z
+          .array(z.enum(["pi", "claude", "codex"]))
+          .default(["pi", "claude", "codex"]),
+        default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
+        default_worktree: z.boolean().default(true),
+        ignore_focused: z.boolean().default(true),
+      })
+      .default({
         enabled: false,
-        poll_timeout_seconds: 30,
-        debounce_ms: 1200,
-        adaptive_debounce: false,
-        when_busy: "steer",
-        voice: {
-          enabled: true,
-          provider: "auto",
-          mlx_model: "mlx-community/whisper-small.en-mlx",
-          openai_model: "gpt-4o-mini-transcribe",
-          allow_cloud_fallback: false,
-        },
-        media: {
-          enabled: true,
-          max_download_mb: 20,
-          max_images_per_message: 8,
-        },
-      },
-      tell: {
-        enabled: true,
-        default_level: "normal",
-        escalation: {
-          enabled: false,
-          high_delay_minutes: 15,
-          emergency_delay_minutes: 5,
-        },
-      },
+        session: "default",
+        allowed_machines: [],
+        machine_trust_profiles: {},
+        restricted_read_roots: {},
+        allowed_roots: [],
+        allowed_kinds: ["pi", "claude", "codex"],
+        default_kind: "pi",
+        default_worktree: true,
+        ignore_focused: true,
+      }),
+    web: WebConfigSchema.default({
+      search_enabled: true,
+      fetch_enabled: true,
+      search_model: "openai/gpt-4o-mini",
     }),
-  macos: z
-    .object({
-      app_name: z
-        .string()
-        .min(1)
-        .max(64)
-        .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
-        .refine((name) => !name.includes(".."), "app_name must not contain '..'")
-        .default("Personal Agent"),
-      calendar: z.boolean().default(true),
-      reminders: z.boolean().default(true),
-      contacts: z.boolean().default(true),
-      notes: z.boolean().default(true),
-      mail: z.boolean().default(false),
-      imessage_read: z.boolean().default(false),
-      imessage_send: z.boolean().default(false),
-      notes_vault_dir: z.string().default(""),
-    })
-    .default({
-      app_name: "Personal Agent",
-      calendar: true,
-      reminders: true,
-      contacts: true,
-      notes: true,
-      mail: false,
-      imessage_read: false,
-      imessage_send: false,
-      notes_vault_dir: "",
-    }),
-  herdr: z
-    .object({
-      enabled: z.boolean().default(false),
-      session: z
-        .string()
-        .min(1)
-        .max(64)
-        .regex(/^[a-zA-Z0-9._-]+$/)
-        .default("default"),
-      allowed_machines: z.array(z.string().min(1).max(64)).default([]),
-      allowed_roots: z.array(z.string().min(1)).default([]),
-      allowed_kinds: z.array(z.enum(["pi", "claude", "codex"])).default(["pi", "claude", "codex"]),
-      default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
-      default_worktree: z.boolean().default(true),
-      ignore_focused: z.boolean().default(true),
-    })
-    .default({
+    mcp: z
+      .object({
+        servers: z
+          .record(z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/), McpServerConfigSchema)
+          .default({}),
+      })
+      .default({ servers: {} }),
+    inbox: InboxConfigSchema.default({
       enabled: false,
-      session: "default",
-      allowed_machines: [],
-      allowed_roots: [],
-      allowed_kinds: ["pi", "claude", "codex"],
-      default_kind: "pi",
-      default_worktree: true,
-      ignore_focused: true,
+      bind: "127.0.0.1",
+      port: 8766,
+      rate_limit_per_minute: 10,
+      retention_days: 30,
     }),
-  web: WebConfigSchema.default({
-    search_enabled: true,
-    fetch_enabled: true,
-    search_model: "openai/gpt-4o-mini",
-  }),
-  mcp: z
-    .object({
-      servers: z
-        .record(z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/), McpServerConfigSchema)
-        .default({}),
-    })
-    .default({ servers: {} }),
-  inbox: InboxConfigSchema.default({
-    enabled: false,
-    bind: "127.0.0.1",
-    port: 8766,
-    rate_limit_per_minute: 10,
-    retention_days: 30,
-  }),
-  system: SystemConfigSchema.default({
-    enabled: true,
-    outdated_packages: false,
-    allow_actions: false,
-    allowed_launchd_labels: ["com.local.agent"],
-    disk_paths: ["/"],
-  }),
-  repos: ReposConfigSchema.default({
-    enabled: false,
-    allowed_roots: [],
-  }),
-  skills: SkillsConfigSchema.default({
-    dirs: [],
-    allow: [],
-    max_chars: 12_000,
-  }),
-});
+    system: SystemConfigSchema.default({
+      enabled: true,
+      outdated_packages: false,
+      allow_actions: false,
+      allowed_launchd_labels: ["com.local.agent"],
+      disk_paths: ["/"],
+    }),
+    repos: ReposConfigSchema.default({
+      enabled: false,
+      allowed_roots: [],
+    }),
+    skills: SkillsConfigSchema.default({
+      dirs: [],
+      allow: [],
+      max_chars: 12_000,
+    }),
+  })
+  .superRefine((val, ctx) => {
+    const profiles = collectHostTrustProfiles(val);
+    for (const [serverName, srv] of Object.entries(val.mcp.servers)) {
+      const hostKey = (srv.host ?? serverName).trim().toLowerCase();
+      if (profiles.get(hostKey) === "restricted" && srv.auto_allow_tools.length > 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["mcp", "servers", serverName, "auto_allow_tools"],
+          message: `host "${srv.host ?? serverName}" has trust_profile "restricted" and cannot set auto_allow_tools`,
+        });
+      }
+    }
+  });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
+
+export interface ResolvedHostTrustProfile {
+  host: string;
+  trustProfile: TrustProfile;
+  sources: string[];
+}
+
+type HostTrustConfigSlice = Pick<AgentConfig, "hosts" | "watch" | "mcp" | "herdr">;
+
+/**
+ * Resolves effective per-host trust profiles across `hosts`, `watch.pull_sources`,
+ * `mcp.servers`, and `herdr` machines using strictest-wins (fail-closed) semantics:
+ * any `"restricted"` declaration for a host label wins over `"standard"`.
+ */
+export function listHostTrustProfiles(config: HostTrustConfigSlice): ResolvedHostTrustProfile[] {
+  const entries = new Map<
+    string,
+    { host: string; trustProfile: TrustProfile; sources: Set<string> }
+  >();
+
+  const record = (rawHost: string, profile: TrustProfile | undefined, source: string) => {
+    const trimmed = rawHost.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    const effective: TrustProfile = profile === "restricted" ? "restricted" : "standard";
+    const existing = entries.get(key);
+    if (!existing) {
+      entries.set(key, {
+        host: trimmed,
+        trustProfile: effective,
+        sources: new Set([source]),
+      });
+      return;
+    }
+    if (effective === "restricted") {
+      existing.trustProfile = "restricted";
+    }
+    existing.sources.add(source);
+  };
+
+  for (const [host, cfg] of Object.entries(config.hosts)) {
+    record(host, cfg.trust_profile, "hosts");
+  }
+  for (const src of config.watch.pull_sources) {
+    record(src.host, src.trust_profile, "watch:pull");
+  }
+  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+    if (!srv.enabled && srv.trust_profile !== "restricted") continue;
+    record(srv.host ?? serverName, srv.trust_profile, `mcp:${serverName}`);
+  }
+  for (const machine of config.herdr.allowed_machines) {
+    record(machine, config.herdr.machine_trust_profiles[machine], "herdr");
+  }
+  for (const [machine, profile] of Object.entries(config.herdr.machine_trust_profiles)) {
+    record(machine, profile, "herdr");
+  }
+
+  return [...entries.values()]
+    .map((entry) => ({
+      host: entry.host,
+      trustProfile: entry.trustProfile,
+      sources: [...entry.sources].sort(),
+    }))
+    .sort((a, b) => a.host.localeCompare(b.host));
+}
+
+export function collectHostTrustProfiles(config: HostTrustConfigSlice): Map<string, TrustProfile> {
+  const map = new Map<string, TrustProfile>();
+  for (const entry of listHostTrustProfiles(config)) {
+    map.set(entry.host.toLowerCase(), entry.trustProfile);
+  }
+  return map;
+}
+
+export function collectRestrictedHosts(config: HostTrustConfigSlice): Set<string> {
+  const set = new Set<string>();
+  for (const [host, profile] of collectHostTrustProfiles(config)) {
+    if (profile === "restricted") set.add(host);
+  }
+  return set;
+}
+
+export function resolveHostTrustProfile(
+  config: HostTrustConfigSlice,
+  host: string | undefined,
+): TrustProfile {
+  const key = host?.trim().toLowerCase();
+  if (!key) return "standard";
+  return collectHostTrustProfiles(config).get(key) ?? "standard";
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
