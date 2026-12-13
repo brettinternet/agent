@@ -516,6 +516,16 @@ describe("Watch multi-host ingest and consolidation", () => {
     expect(explicitArgs?.[7]).toContain(
       'cd "/Users/example/watch" && "$BUN" src/lease.ts renew --ttl 600s --passthrough high --consumer agent',
     );
+
+    // Every generated SSH shell command must parse cleanly under POSIX sh (and zsh when installed).
+    const shells = ["/bin/sh", ...(Bun.which("zsh") ? [Bun.which("zsh") as string] : [])];
+    for (const cmd of [inboxArgs[7], followupsArgs[7], autoArgs?.[7], explicitArgs?.[7]]) {
+      expect(cmd).toBeDefined();
+      for (const sh of shells) {
+        const res = Bun.spawnSync([sh, "-n", "-c", cmd as string]);
+        expect(res.exitCode).toBe(0);
+      }
+    }
   });
 
   it("fails closed in watch-pull for restricted hosts and strips signal text + shortens retention in WatchStore", () => {

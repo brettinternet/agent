@@ -90,9 +90,7 @@ export function buildLeaseRenewArgs(
   } else {
     resolveBun = [
       "BUN=$(command -v bun 2>/dev/null || true)",
-      'for c in "$HOME/.local/share/mise/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun"; do',
-      'if [ -z "$BUN" ] && [ -x "$c" ]; then BUN="$c"; fi;',
-      "done",
+      'for c in "$HOME/.local/share/mise/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun"; do if [ -z "$BUN" ] && [ -x "$c" ]; then BUN="$c"; fi; done',
       'if [ -z "$BUN" ]; then echo "bun not found on remote host" >&2; exit 127; fi',
     ].join("; ");
   }
