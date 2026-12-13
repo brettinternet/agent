@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:17:29Z
+updated: 2026-12-13T19:17:37Z
 ---
 
 ### Problem
@@ -62,7 +62,8 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
+- [x] task ci passes on the final commit
+  Evidence: task ci: passed cleanly with 0 warnings and 184/184 tests passing on final commit 0a9fe82.
 - [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
