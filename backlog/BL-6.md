@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T18:53:48Z
+updated: 2026-12-13T18:53:57Z
 ---
 
 ### Problem
@@ -35,7 +35,7 @@ However, `agent` still sends context to its configured cloud LLM provider, store
 ## Acceptance criteria
 
 - [ ] Config supports trust_profile: standard | restricted per remote host across watch pulls, MCP servers, and Herdr machines
-- [ ] scripts/watch-pull.ts fails closed for restricted hosts by requiring .state/relay-inbox.json and never falling back to raw .state/inbox.json
+- [ ] scripts/watch-pull.ts fails closed for restricted hosts by reading only .state/relay-inbox.json and .state/relay-followups.json and never falling back to raw .state/inbox.json or .state/followups.json
 - [ ] PolicyGate / Herdr hard-deny herdr_read on restricted machines unless the pane cwd is inside an explicitly configured non-sensitive allowlist, and disallow Tier-1 auto-allowed external writes on restricted hosts
 - [ ] WatchStore strips raw signal text previews (or applies short retention) for restricted hosts and blocks auto-persisting external_observed memories from restricted hosts
 - [ ] task doctor and system_info report host trust profiles; tests cover every restricted-host denial path; task ci passes
