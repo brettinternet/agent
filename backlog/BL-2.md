@@ -1,12 +1,12 @@
 ---
 id: BL-2
 title: Fix Tell level contract and add rich notification options and Pushover cancel
-status: todo
+status: in-progress
 type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T18:41:38Z
+updated: 2026-12-13T18:57:36Z
 ---
 
 ### Problem
