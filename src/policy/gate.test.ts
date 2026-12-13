@@ -514,6 +514,19 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(classifyMcpTool("calendar_agenda")).toBe("read");
       expect(classifyMcpTool("noon_run_job")).toBe("write");
       expect(classifyMcpTool("draft_discard")).toBe("write");
+
+      // PascalCase / camelCase MCP tool names tokenize on case boundaries.
+      expect(classifyMcpTool("GetAccounts")).toBe("read");
+      expect(classifyMcpTool("GetTransactionChangeHistory")).toBe("read");
+      expect(classifyMcpTool("ListRules")).toBe("read");
+      expect(classifyMcpTool("PreviewRule")).toBe("read");
+      expect(classifyMcpTool("ListSavedTransactionFilters")).toBe("read");
+      expect(classifyMcpTool("CreateTransaction")).toBe("write");
+      expect(classifyMcpTool("SetBudgetAmount")).toBe("write");
+      expect(classifyMcpTool("MoveBudgetAmount")).toBe("write");
+      expect(classifyMcpTool("AllocateToGoal")).toBe("write");
+      expect(classifyMcpTool("RevertTransactionChangeBatch")).toBe("write");
+      expect(classifyMcpTool("SaveReport")).toBe("write");
     } finally {
       db.close();
     }
