@@ -17,6 +17,7 @@ const CORE_TOOL_NAMES = new Set([
   "reminder_schedule",
   "web_search",
   "web_fetch",
+  "skill_read",
   "enable_tools",
   "run_deep_task",
   "deep_task_status",

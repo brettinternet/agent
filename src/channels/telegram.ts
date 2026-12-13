@@ -15,12 +15,13 @@ import {
   type MediaProcessorDeps,
   prepareImageAttachment,
 } from "./media.ts";
-import { markdownToTelegramHtml } from "./telegram-format.ts";
+import { markdownToTelegramHtml, splitTelegramMessages } from "./telegram-format.ts";
 import type { Channel, ChannelHandlers, IncomingMessage, SubmittedMessage } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
 const MAX_TELEGRAM_HTML = 4096;
 const MAX_TELEGRAM_CAPTION = 1024;
+const MAX_TELEGRAM_COPY_BUTTON = 256;
 const TYPING_REFRESH_MS = 4000;
 const MAX_COALESCED_CHARS = 15_000;
 const MAX_COALESCED_MESSAGES = 20;
@@ -533,32 +534,69 @@ export class TelegramChannel implements Channel {
 
   async sendText(chatId: string, text: string, options?: { entryId?: number }): Promise<void> {
     const entryId = options?.entryId;
-    for (const chunk of chunkTelegramText(text)) {
-      let sent: { message_id?: number } | undefined;
-      const html = markdownToTelegramHtml(chunk);
-      if (html && html.length <= MAX_TELEGRAM_HTML) {
-        try {
-          sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
-            chat_id: chatId,
-            text: html,
-            parse_mode: "HTML",
-            disable_web_page_preview: true,
-          });
-          if (typeof entryId === "number" && typeof sent?.message_id === "number") {
-            this.recordMessageEntry(chatId, sent.message_id, entryId);
-          }
-          continue;
-        } catch {
-          // Fall back to plain text if Telegram rejects HTML entities/tags.
-        }
-      }
-      sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
-        chat_id: chatId,
-        text: chunk,
-        disable_web_page_preview: true,
-      });
+    const recordEntry = (sent: { message_id?: number } | undefined) => {
       if (typeof entryId === "number" && typeof sent?.message_id === "number") {
         this.recordMessageEntry(chatId, sent.message_id, entryId);
+      }
+    };
+
+    for (const segment of splitTelegramMessages(text)) {
+      const chunks = chunkTelegramText(segment.text);
+      if (segment.kind === "copy") {
+        const useCopyButton =
+          chunks.length === 1 &&
+          (chunks[0]?.length ?? 0) > 0 &&
+          (chunks[0]?.length ?? 0) <= MAX_TELEGRAM_COPY_BUTTON;
+        for (const chunk of chunks) {
+          if (useCopyButton) {
+            try {
+              const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+                chat_id: chatId,
+                text: chunk,
+                disable_web_page_preview: true,
+                reply_markup: {
+                  inline_keyboard: [[{ text: "Copy", copy_text: { text: chunk } }]],
+                },
+              });
+              recordEntry(sent);
+              continue;
+            } catch {
+              // Fall back to plain message without inline copy button if Telegram rejects copy_text.
+            }
+          }
+          const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+            chat_id: chatId,
+            text: chunk,
+            disable_web_page_preview: true,
+          });
+          recordEntry(sent);
+        }
+        continue;
+      }
+
+      for (const chunk of chunks) {
+        let sent: { message_id?: number } | undefined;
+        const html = markdownToTelegramHtml(chunk);
+        if (html && html.length <= MAX_TELEGRAM_HTML) {
+          try {
+            sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+              chat_id: chatId,
+              text: html,
+              parse_mode: "HTML",
+              disable_web_page_preview: true,
+            });
+            recordEntry(sent);
+            continue;
+          } catch {
+            // Fall back to plain text if Telegram rejects HTML entities/tags.
+          }
+        }
+        sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+          chat_id: chatId,
+          text: chunk,
+          disable_web_page_preview: true,
+        });
+        recordEntry(sent);
       }
     }
   }

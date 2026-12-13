@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { markdownToTelegramHtml } from "./telegram-format.ts";
+import { markdownToTelegramHtml, splitTelegramMessages, stripCopyTags } from "./telegram-format.ts";
 
 describe("markdownToTelegramHtml", () => {
   it("converts headings, bold, italic, spoilers, bullets, quotes, code, and safe links cleanly", () => {
@@ -74,5 +74,44 @@ describe("markdownToTelegramHtml", () => {
     expect(markdownToTelegramHtml("[**Docs**](https://example.com/*v1*)")).toBe(
       '<a href="https://example.com/*v1*"><b>Docs</b></a>',
     );
+  });
+});
+
+describe("splitTelegramMessages and stripCopyTags", () => {
+  it("splits commentary and <copy> blocks into ordered segments and drops empty blocks", () => {
+    const reply = [
+      "Here is a draft reply:",
+      "",
+      "<copy>",
+      "Does `session/heartbeat/` have a backend endpoint? I think I only saw it in a closed PR.",
+      "</copy>",
+      "",
+      "<copy>   </copy>",
+      "",
+      "Want a shorter version?",
+      "",
+      "<copy>Short version.</copy>",
+    ].join("\n");
+
+    expect(splitTelegramMessages(reply)).toEqual([
+      { kind: "markdown", text: "Here is a draft reply:" },
+      {
+        kind: "copy",
+        text: "Does `session/heartbeat/` have a backend endpoint? I think I only saw it in a closed PR.",
+      },
+      { kind: "markdown", text: "Want a shorter version?" },
+      { kind: "copy", text: "Short version." },
+    ]);
+  });
+
+  it("ignores <copy> tags inside fenced code blocks", () => {
+    const reply = ["Example:", "```html", "<copy>literal</copy>", "```"].join("\n");
+    expect(splitTelegramMessages(reply)).toEqual([{ kind: "markdown", text: reply }]);
+    expect(stripCopyTags(reply)).toBe(reply);
+  });
+
+  it("strips <copy> tags cleanly for non-Telegram channels", () => {
+    const reply = "Draft:\n<copy>Hello team.</copy>\nLet me know.";
+    expect(stripCopyTags(reply)).toBe("Draft:\n\nHello team.\n\nLet me know.");
   });
 });

@@ -8,6 +8,77 @@
 const EXPANDABLE_QUOTE_LINES = 4;
 const EXPANDABLE_QUOTE_CHARS = 240;
 
+export interface TelegramSegment {
+  readonly kind: "markdown" | "copy";
+  readonly text: string;
+}
+
+const FENCED_CODE_RE = /```[a-zA-Z0-9_+-]*[ \t]*\n[\s\S]*?```/g;
+const COPY_BLOCK_RE = /<copy>([\s\S]*?)<\/copy>/gi;
+
+function maskFencedCode(text: string): { masked: string; restore: (input: string) => string } {
+  const blocks: string[] = [];
+  const masked = text.replace(FENCED_CODE_RE, (match) => {
+    const token = `\uE002CODE${blocks.length}\uE003`;
+    blocks.push(match);
+    return token;
+  });
+  return {
+    masked,
+    restore: (input: string) =>
+      input.replace(/\uE002CODE(\d+)\uE003/g, (_m, idx: string) => blocks[Number(idx)] ?? ""),
+  };
+}
+
+/**
+ * Splits a reply containing `<copy>...</copy>` blocks into ordered Telegram segments.
+ * Commentary outside `<copy>` stays `markdown`; each `<copy>` body becomes a standalone
+ * `copy` segment sent as its own message so mobile users can long-press to copy it cleanly.
+ * `<copy>` tags inside fenced code blocks are ignored.
+ */
+export function splitTelegramMessages(text: string): TelegramSegment[] {
+  const normalized = text.replace(/\r\n/g, "\n");
+  if (!normalized.trim()) return [];
+
+  const { masked, restore } = maskFencedCode(normalized);
+  const segments: TelegramSegment[] = [];
+  let lastIndex = 0;
+
+  COPY_BLOCK_RE.lastIndex = 0;
+  for (let match = COPY_BLOCK_RE.exec(masked); match !== null; match = COPY_BLOCK_RE.exec(masked)) {
+    const before = restore(masked.slice(lastIndex, match.index)).trim();
+    if (before) {
+      segments.push({ kind: "markdown", text: before });
+    }
+    const copyBody = restore(match[1] ?? "").trim();
+    if (copyBody) {
+      segments.push({ kind: "copy", text: copyBody });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  const tail = restore(masked.slice(lastIndex)).trim();
+  if (tail) {
+    segments.push({ kind: "markdown", text: tail });
+  }
+
+  return segments;
+}
+
+/** Strips `<copy>`/`</copy>` wrappers for non-Telegram channels while preserving fenced code blocks. */
+export function stripCopyTags(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n");
+  if (!/<copy>/i.test(normalized)) return text;
+  const { masked, restore } = maskFencedCode(normalized);
+  const stripped = masked.replace(COPY_BLOCK_RE, (_m, body: string) => {
+    const trimmed = body.trim();
+    return trimmed ? `\n\n${trimmed}\n\n` : "";
+  });
+  return restore(stripped)
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function escapeHtml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }

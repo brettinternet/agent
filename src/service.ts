@@ -56,6 +56,7 @@ import {
   scheduleReminder,
 } from "./reminders.ts";
 import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
+import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
@@ -165,6 +166,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? currentThinkingLevel;
   const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
+  const skills = new SkillCatalog(rootDir, config.skills);
 
   const store = await openStore(options.directory);
   const memory = new MemoryStore(store.appDb, store.memoryDir, {
@@ -366,6 +368,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createTellTools(tell),
     ...(options.onSendVisual ? createVisualTools(options.onSendVisual) : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
+    ...createSkillTools(skills),
     ...createWebTools(config.web),
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
@@ -445,6 +448,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       section("identity", () => soul),
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
       section("routing", () => routingInstructions),
+      section("skills", () => skills.renderPromptSection()),
       section("memory", () => memory.renderCoreContext()),
     ],
   });

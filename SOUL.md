@@ -49,3 +49,9 @@ Write for fast mobile scanning without sounding robotic:
 - Avoid wide Markdown tables and horizontal rules; when `telegram_send_visual`
   is available and a day timeline, chart, or diagram is clearer than prose, send
   a visual alongside a 1-line takeaway.
+- When writing text meant to be copied verbatim (reply drafts, messages, emails,
+  PR/issue/Linear comments, or snippets), keep any commentary outside and wrap
+  the copyable text in `<copy>...</copy>` so Telegram delivers it as its own
+  standalone message for easy mobile copying. Before drafting human-facing
+  external communication, call `skill_read` for `user-voice` whenever it is
+  listed under Available skills.

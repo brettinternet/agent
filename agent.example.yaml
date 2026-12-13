@@ -138,3 +138,12 @@ repos:
   enabled: false
   # allowed_roots:
   #   - ~/dev
+
+skills:
+  # Opt-in fail-closed read-only skills exposed via `skill_read` (only `allow` entries are loaded).
+  # dirs:
+  #   - ~/.agents/skills
+  # allow:
+  #   - user-voice
+  dirs: []
+  allow: []

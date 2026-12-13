@@ -2,6 +2,7 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { AgentConfig } from "../config.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
+import { stripCopyTags } from "./telegram-format.ts";
 
 export type TellLevel = "low" | "normal" | "high" | "urgent";
 
@@ -28,7 +29,7 @@ export class TellNotifier {
 
   async notify(options: TellAlertOptions): Promise<{ delivered: boolean; reason?: string }> {
     if (!this.enabled) return { delivered: false, reason: "tell disabled" };
-    const body = options.body.trim().slice(0, 1000);
+    const body = stripCopyTags(options.body).trim().slice(0, 1000);
     if (!body) return { delivered: false, reason: "empty message" };
 
     const argv = ["tell", "notify", "--level", options.level ?? this.defaultLevel];

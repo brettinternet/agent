@@ -163,3 +163,10 @@ repos:
   # Inherits `herdr.allowed_roots` when `allowed_roots` is empty; fail-closed if no roots exist.
   enabled: false
   allowed_roots: []
+
+skills:
+  # Opt-in fail-closed read-only `SKILL.md` loader exposed via `skill_read`.
+  # Only directory names explicitly listed in `allow` are discovered or readable.
+  dirs: []
+  allow: []
+  max_chars: 12000

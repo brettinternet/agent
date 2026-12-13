@@ -148,4 +148,22 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects path traversal and unsafe names in skills.allow", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-skills-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [../secret]\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [a/b]\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [user-voice]\n");
+      const valid = loadConfig(dir, {});
+      expect(valid.skills.allow).toEqual(["user-voice"]);
+      expect(valid.skills.dirs).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -186,6 +186,61 @@ describe("TelegramChannel", () => {
     }
   });
 
+  it("sends <copy> blocks as standalone plain-text messages with copy_text button when <=256 chars", async () => {
+    const db = new Database(":memory:");
+    try {
+      const sent: Array<Record<string, unknown>> = [];
+      let nextMsgId = 100;
+      let rejectCopyButton = false;
+      const channel = new TelegramChannel({
+        token: "synthetic-token",
+        allowedUsers: ["1001"],
+        db,
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          sent.push(body);
+          if (rejectCopyButton && body.reply_markup) {
+            return new Response(JSON.stringify({ ok: false, description: "Bad Request" }), {
+              status: 400,
+            });
+          }
+          nextMsgId += 1;
+          return new Response(JSON.stringify({ ok: true, result: { message_id: nextMsgId } }), {
+            status: 200,
+          });
+        },
+      });
+
+      const shortDraft = "Does `session/heartbeat/` have a backend endpoint?";
+      await channel.sendText("1001", `**Draft:**\n<copy>${shortDraft}</copy>`, { entryId: 42 });
+
+      expect(sent.length).toBe(2);
+      expect(sent[0]?.parse_mode).toBe("HTML");
+      expect(sent[0]?.text).toBe("<b>Draft:</b>");
+      expect(sent[1]?.parse_mode).toBeUndefined();
+      expect(sent[1]?.text).toBe(shortDraft);
+      expect(sent[1]?.reply_markup).toEqual({
+        inline_keyboard: [[{ text: "Copy", copy_text: { text: shortDraft } }]],
+      });
+
+      // Long copy block (>256 chars) omits copy_text button
+      const longDraft = "x".repeat(300);
+      await channel.sendText("1001", `<copy>${longDraft}</copy>`);
+      expect(sent[2]?.parse_mode).toBeUndefined();
+      expect(sent[2]?.text).toBe(longDraft);
+      expect(sent[2]?.reply_markup).toBeUndefined();
+
+      // Falls back cleanly if Telegram rejects copy_text button
+      rejectCopyButton = true;
+      await channel.sendText("1001", "<copy>Fallback copy</copy>");
+      expect(sent[3]?.reply_markup).toBeDefined();
+      expect(sent[4]?.reply_markup).toBeUndefined();
+      expect(sent[4]?.text).toBe("Fallback copy");
+    } finally {
+      db.close();
+    }
+  });
+
   it("uploads PNG visuals via sendPhoto multipart with HTML caption", async () => {
     const db = new Database(":memory:");
     try {
