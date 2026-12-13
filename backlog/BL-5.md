@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:41:15Z
+updated: 2026-12-13T19:41:23Z
 ---
 
 ### Problem
@@ -44,7 +44,8 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
   Evidence: bun test src/config.test.ts src/policy/gate.test.ts & task ci (193/193 pass): verified delegation rungs 0-3 (observe/prepare/approve/bounded_auto), auto_allow_tools validation, and fail-closed Tier-2 gating on write/unclassified remote MCP tools
 - [x] Cross-host mutation guard forces Tier-2 approval with an explicit CROSS-HOST WARNING banner whenever a turn triggered by watch/inbox events from host X attempts a write on host Y
   Evidence: bun test src/policy/gate.test.ts src/tests/service.test.ts & task ci (193/193 pass): verified CROSS-HOST WARNING (source: work-a -> target: work-b) Tier-2 escalation for watch-delta and inbox turns across hosts
-- [ ] MemoryStore supports optional tenant provenance metadata (with backward-compatible SQLite migration) and runtime safety instructions enforce cross-company isolation
+- [x] MemoryStore supports optional tenant provenance metadata (with backward-compatible SQLite migration) and runtime safety instructions enforce cross-company isolation
+  Evidence: bun test src/memory/store.test.ts src/tests/service.test.ts & task ci (193/193 pass): verified nullable tenant column, backward-compatible SQLite ALTER TABLE migration, tenant search isolation, and RUNTIME_SAFETY_INSTRUCTIONS cross-company isolation
 - [ ] Tests cover approval formatting, canonical-arg tamper rejection, cross-host escalation guard, and tenant memory tagging; docs updated; task ci passes
 
 ## Definition of done
