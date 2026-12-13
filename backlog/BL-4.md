@@ -7,7 +7,7 @@ priority: high
 labels: [mcp, herdr, multi-host, phase-2]
 blocked_by: [BL-3]
 created: 2026-12-13T18:42:43Z
-updated: 2026-12-13T19:27:52Z
+updated: 2026-12-13T19:28:00Z
 ---
 
 ### Problem
@@ -48,7 +48,8 @@ Today:
 
 - [x] Stdio MCP clients in src/mcp/bridge.ts support lazy start and transparent reconnect after process exit/SSH drop without leaking child processes or deadlocking pending RPCs
   Evidence: bun test src/mcp/bridge.test.ts (5 pass, 0 fail): verified lazy stdio start, immediate pending RPC rejection on abrupt exit, transparent respawn on next callTool, and process reaping on close().
-- [ ] McpServerConfigSchema supports optional host provenance label and per-server approve_tools integrated into PolicyGate Tier-2 approval enforcement
+- [x] McpServerConfigSchema supports optional host provenance label and per-server approve_tools integrated into PolicyGate Tier-2 approval enforcement
+  Evidence: bun test src/config.test.ts src/policy/gate.test.ts (14 pass, 0 fail): verified McpServerConfigSchema host provenance label, fail-closed approve_tools validation against allow_tools, provenance tagging in openMcpBridge, and PolicyGate Tier-2 gating of mcp_<server>_<tool>.
 - [ ] HerdrWatcher persists (machine, name) watches in SQLite, validates machine against herdr.allowed_machines, supervises remote machines with offline backoff, and includes machine identity in alert events
 - [ ] Herdr watch alerts use Telegram + Phase 1 escalation policy instead of unconditional duplicate Telegram+Tell alerts on routine transitions
 - [ ] Tests cover stdio MCP reconnect/teardown, per-server approve_tools PolicyGate gating, and multi-machine HerdrWatcher state/backoff; agent.example.yaml and docs/architecture.md document the home-server SSH MCP setup; task ci passes
