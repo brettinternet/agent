@@ -9,6 +9,7 @@ import { formatTimeHeader, IDLE_ROLLOVER_HANDOFF } from "../context.ts";
 import type { DeepJobCompletion } from "../deep-worker.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { readConversationHistory, recallConversationHistory } from "../memory/tools.ts";
+import { type ReminderFiredEvent, RemindersDoc } from "../reminders.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "./test-support.ts";
 
@@ -544,6 +545,64 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
+  it("suppresses NO_REPLY follow-ups, delivers active replies, and cancels scheduled follow-ups via reminder_cancel", async () => {
+    const directory = await testDirectory();
+    const delivered: ReminderFiredEvent[] = [];
+    const f = fake([
+      // Turn 1: reminder rem-silent fires -> agent checks context and decides NO_REPLY.
+      fauxAssistantMessage("NO_REPLY"),
+      // Turn 2: reminder rem-active fires -> agent sends concise follow-up.
+      fauxAssistantMessage("Still waiting on the vendor reply."),
+      // Turn 3: user asks to cancel rem-cancel -> enable reminders group, cancel it, confirm.
+      fauxAssistantMessage(fauxToolCall("enable_tools", { groups: ["reminders"] }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage(fauxToolCall("reminder_cancel", { id: "rem-cancel" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Cancelled."),
+    ]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({
+        tools: { lazy_loading: true },
+        channels: { tell: { enabled: false } },
+      }),
+      onReminderFired: async (r) => {
+        delivered.push(r);
+        return true;
+      },
+    });
+    try {
+      const now = Date.now();
+      const silentRec = await service.remind(now + 20, "Check if task A is done", "rem-silent");
+      await service.harness.waitForTask(silentRec.taskId, context);
+
+      const activeRec = await service.remind(now + 40, "Check vendor email", "rem-active");
+      await service.harness.waitForTask(activeRec.taskId, context);
+
+      const cancelRec = await service.remind(now + 300, "Should never fire", "rem-cancel");
+      const cancelReply = await service.ask("cancel-1", "Cancel rem-cancel");
+      expect(cancelReply).toBe("Cancelled.");
+      await service.harness.waitForTask(cancelRec.taskId, context);
+
+      const doc = await service.harness.snapshot(RemindersDoc, service.root.id, context);
+      expect(doc?.items["rem-silent"]?.status).toBe("fired");
+      expect(doc?.items["rem-active"]?.status).toBe("fired");
+      expect(doc?.items["rem-cancel"]?.status).toBe("cancelled");
+
+      expect(delivered.length).toBe(1);
+      expect(delivered[0]?.id).toBe("rem-active");
+      expect(delivered[0]?.reply).toBe("Still waiting on the vendor reply.");
+      expect(delivered[0]?.answerId).toBeGreaterThan(0);
+    } finally {
+      await service.close();
+    }
+  });
+
   it("annotates time gaps, skips idle rollover while approvals are pending, and resets cleanly after idle gap", async () => {
     const directory = await testDirectory();
     let clock = Date.UTC(2026, 3, 21, 16, 0, 0); // 2026-04-21 16:00 UTC
@@ -719,6 +778,10 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(initialTools).toContain("memory_search");
       expect(initialTools).toContain("history_recall");
       expect(initialTools).toContain("history_read");
+      expect(initialTools).toContain("reminders_add");
+      expect(initialTools).toContain("reminders_list");
+      expect(initialTools).toContain("reminder_schedule");
+      expect(initialTools).not.toContain("reminder_cancel");
       expect(initialTools).not.toContain("imessage_send");
       expect(initialTools).not.toContain("watch_sources");
 

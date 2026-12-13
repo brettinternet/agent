@@ -28,6 +28,12 @@ async function main() {
     deepModel: deep.model,
     deepThinkingLevel: deep.thinkingLevel,
     config,
+    onReminderFired: async (rem) => {
+      const chatId = telegram?.getLastChatId();
+      if (!telegram || !chatId) return false;
+      await telegram.sendText(chatId, rem.reply, { entryId: rem.answerId });
+      return true;
+    },
     onDeepJobComplete: async (completion) => {
       const chatId = telegram?.getLastChatId();
       if (!telegram || !chatId) return;

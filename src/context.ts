@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import {
   calculateContextTokens,
   estimateMessageTokens,
@@ -82,6 +82,23 @@ export function formatTimeHeader(
     return `[${stamp} — ${formatCompactDuration(elapsed)} since last message]`;
   }
   return `[${stamp}]`;
+}
+
+/** Extracts joined non-empty assistant text blocks from an AssistantEntry. */
+export function extractAssistantText(
+  entry: { readonly model?: readonly Message[] } | undefined,
+): string | null {
+  if (!entry?.model) return null;
+  const parts: string[] = [];
+  for (const msg of entry.model) {
+    if (msg.role !== "assistant") continue;
+    for (const block of msg.content) {
+      if (block.type === "text" && block.text.trim()) {
+        parts.push(block.text.trim());
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join("\n\n") : null;
 }
 
 /** Estimates active context tokens, user turns, and last user timestamp from a Pi Durable ContextView. */

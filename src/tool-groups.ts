@@ -12,6 +12,8 @@ const CORE_TOOL_NAMES = new Set([
   "history_recall",
   "history_read",
   "calendar_agenda",
+  "reminders_list",
+  "reminders_add",
   "reminder_schedule",
   "web_search",
   "web_fetch",
@@ -32,8 +34,8 @@ const STATIC_GROUPS: ReadonlyArray<{
   },
   {
     id: "reminders",
-    summary: "List durable reminders and read/add/complete Apple Reminders",
-    tools: ["reminder_list", "reminders_list", "reminders_add", "reminders_complete"],
+    summary: "List/cancel durable agent follow-ups and complete Apple Reminders",
+    tools: ["reminder_list", "reminder_cancel", "reminders_complete"],
   },
   {
     id: "calendar",

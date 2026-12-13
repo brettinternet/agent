@@ -595,7 +595,7 @@ export function createMacosTools(options: MacosToolsOptions) {
       defineTool({
         name: "reminders_add",
         description:
-          "Add a reminder to an Apple Reminders list. Allowlisted lists execute immediately; other lists require approval.",
+          "Add a personal reminder or to-do to an Apple Reminders list (default destination for 'remind me to...' tasks). Allowlisted lists execute immediately; other lists require approval.",
         parameters: Type.Object(
           {
             list: Type.String({ minLength: 1, maxLength: 128 }),

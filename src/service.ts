@@ -3,7 +3,6 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
   type CredentialStore,
   getSupportedThinkingLevels,
-  type Message,
   type Models,
   type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
@@ -27,6 +26,7 @@ import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath }
 import {
   type ContextStats,
   estimateContextStats,
+  extractAssistantText,
   formatTimeHeader,
   IDLE_ROLLOVER_HANDOFF,
 } from "./context.ts";
@@ -157,22 +157,6 @@ export interface AgentService {
   close(): Promise<void>;
 }
 
-function extractAssistantText(
-  entry: { readonly model?: readonly Message[] } | undefined,
-): string | null {
-  if (!entry?.model) return null;
-  const parts: string[] = [];
-  for (const msg of entry.model) {
-    if (msg.role !== "assistant") continue;
-    for (const block of msg.content) {
-      if (block.type === "text" && block.text.trim()) {
-        parts.push(block.text.trim());
-      }
-    }
-  }
-  return parts.length > 0 ? parts.join("\n\n") : null;
-}
-
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
   const rootDir = options.rootDir ?? process.cwd();
   const config = options.config ?? AgentConfigSchema.parse({});
@@ -210,9 +194,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
   const reminderTask = createReminderTask(async (rem) => {
     if (options.onReminderFired) {
-      await options.onReminderFired(rem);
-    } else if (config.channels.tell.enabled) {
-      await tell.notify({ title: "Reminder", body: rem.text, level: "normal" });
+      const delivered = await options.onReminderFired(rem);
+      if (delivered !== false) return;
+    }
+    if (config.channels.tell.enabled) {
+      await tell.notify({ title: "Follow-up", body: rem.reply, level: "normal" });
     }
   });
 
@@ -228,6 +214,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   }
 
   let rootRef: Conversation | null = null;
+  let harnessRef: Harness | null = null;
   let closing = false;
   let extensionRef: ReturnType<typeof defineExtension> | null = null;
   let allToolsRef: readonly ToolRegistration[] = [];
@@ -347,7 +334,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
   const baseTools = [
     ...createMemoryTools(memory),
-    ...createReminderTools(reminderTask),
+    ...createReminderTools(reminderTask, {
+      abortTask: (taskId, ctx) => {
+        if (!harnessRef) throw new Error("Agent harness not initialized");
+        return harnessRef.abortTask(taskId, ctx);
+      },
+    }),
     ...createWatchTools(watch),
     ...createCalendarAgendaTool({
       macosCalendarEnabled: config.macos.calendar,
@@ -484,6 +476,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       context,
     );
+    harnessRef = harness;
   } catch (error) {
     await mcpBridge.close();
     await store.storage.close(context);
