@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runGitInspection } from "./git-inspect.ts";
+import { resolveSelfRepoDisplayPath, runGitInspection } from "./git-inspect.ts";
 
 const tempDirs: string[] = [];
 
@@ -124,6 +124,53 @@ describe("git_inspect brokered security and read-only inspection", () => {
       roots,
     );
     expect(found).toContain("feat: initial acme app");
+
+    // 5b. list_files and grep filter sensitive tracked files and block sensitive path prefixes.
+    const filesAll = await runGitInspection(
+      { action: "list_files", repository: "acme-app" },
+      roots,
+    );
+    expect(filesAll).toContain("src/app.ts");
+    expect(filesAll).not.toContain(".env");
+    expect(filesAll).not.toContain("private.pem");
+
+    const filesPrefix = await runGitInspection(
+      { action: "list_files", repository: "acme-app", path: "src" },
+      roots,
+    );
+    expect(filesPrefix).toContain("src/app.ts");
+
+    await expect(
+      runGitInspection({ action: "list_files", repository: "acme-app", path: ".env" }, roots),
+    ).rejects.toThrow(/sensitive/i);
+
+    const grepHit = await runGitInspection(
+      { action: "grep", repository: "acme-app", query: "version" },
+      roots,
+    );
+    expect(grepHit).toContain("src/app.ts:1: export const version = 1;");
+
+    const grepSecret = await runGitInspection(
+      { action: "grep", repository: "acme-app", query: "super-secret-value" },
+      roots,
+    );
+    expect(grepSecret).toContain('No matches for "super-secret-value"');
+
+    const grepMiss = await runGitInspection(
+      { action: "grep", repository: "acme-app", query: "definitely-not-present" },
+      roots,
+    );
+    expect(grepMiss).toContain('No matches for "definitely-not-present"');
+
+    await expect(
+      runGitInspection(
+        { action: "grep", repository: "acme-app", query: "API_KEY", path: ".env" },
+        roots,
+      ),
+    ).rejects.toThrow(/sensitive/i);
+
+    expect(resolveSelfRepoDisplayPath(repo, roots)).toContain("acme-app");
+    expect(resolveSelfRepoDisplayPath(join(outside, "secret-repo"), roots)).toBeNull();
 
     // 6. Enclosing repo refusal, symlink escape, outside root, and unsafe revisions are blocked.
     await expect(

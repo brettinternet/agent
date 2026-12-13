@@ -636,7 +636,7 @@ describe("AgentService core durability, security, and approval gates", () => {
   it("supports /new, /compact, and proactive background compaction above context.max_tokens", async () => {
     const directory = await testDirectory();
     const config = AgentConfigSchema.parse({
-      context: { max_tokens: 6_000, keep_recent_tokens: 5_000, idle_reset_hours: 0 },
+      context: { max_tokens: 8_000, keep_recent_tokens: 6_000, idle_reset_hours: 0 },
     });
     const f = fake(Array.from({ length: 20 }, answer));
     const service = await openService({

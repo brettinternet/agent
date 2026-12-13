@@ -48,6 +48,8 @@ export const GIT_INSPECT_ACTIONS = [
   "tags",
   "log",
   "diff",
+  "list_files",
+  "grep",
   "show_file",
   "blame",
   "file_history",
@@ -158,7 +160,7 @@ function validateRevision(value: string | undefined, fallback = "HEAD"): string 
 
 function validateQuery(value: string | undefined): string {
   const selected = value?.trim();
-  if (!selected) throw new Error("query is required for search_commits");
+  if (!selected) throw new Error("query is required for this git_inspect action");
   if (selected.length > 200 || /[\0\r\n]/.test(selected)) {
     throw new Error("query must be a single line of at most 200 characters");
   }
@@ -278,6 +280,16 @@ function resolveRepoFilePath(filePath: string | undefined, repo: string, root: s
     throw new Error("access to sensitive repository paths is blocked");
   }
   return normalized.replaceAll("\\", "/");
+}
+
+function resolveOptionalRepoPath(
+  filePath: string | undefined,
+  repo: string,
+  root: string,
+): string | null {
+  const trimmed = filePath?.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed === ".") return null;
+  return resolveRepoFilePath(trimmed, repo, root);
 }
 
 function isSensitiveGitPath(filePath: string, repo: string, root: string): boolean {
@@ -412,6 +424,61 @@ function formatRepoDisplayPath(repoPath: string): string {
   return repoPath;
 }
 
+/** Returns the display path for `rootDir` when it is a Git repository inside `allowedRoots`. */
+export function resolveSelfRepoDisplayPath(
+  rootDir: string,
+  allowedRoots: readonly string[],
+): string | null {
+  const roots = canonicalAllowedRoots(allowedRoots);
+  if (roots.length === 0) return null;
+  let canonical: string;
+  try {
+    canonical = realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+  if (!existsSync(join(canonical, ".git"))) return null;
+  const matched = roots.some((root) => isPathInsideRoot(canonical, root));
+  return matched ? formatRepoDisplayPath(canonical) : null;
+}
+
+function formatGrepMatches(
+  output: string,
+  rev: string,
+  repo: string,
+  root: string,
+  limit: number,
+): string {
+  const prefix = `${rev}:`;
+  const lines = output.split("\n").filter(Boolean);
+  const matches: string[] = [];
+  let totalVisible = 0;
+
+  for (const line of lines) {
+    const firstSep = line.indexOf("\0");
+    if (firstSep < 0) continue;
+    const secondSep = line.indexOf("\0", firstSep + 1);
+    if (secondSep < 0) continue;
+    const rawFile = line.slice(0, firstSep);
+    const filePath = rawFile.startsWith(prefix) ? rawFile.slice(prefix.length) : rawFile;
+    if (!filePath || isSensitiveGitPath(filePath, repo, root)) continue;
+    totalVisible += 1;
+    if (matches.length < limit) {
+      const lineNum = line.slice(firstSep + 1, secondSep);
+      const text = line.slice(secondSep + 1).trimEnd();
+      const snippet = text.length > 240 ? `${text.slice(0, 240)}...` : text;
+      matches.push(`${filePath}:${lineNum}: ${snippet}`);
+    }
+  }
+
+  if (totalVisible === 0) return "";
+  const header =
+    totalVisible > matches.length
+      ? `Matches (showing ${matches.length} of ${totalVisible}):`
+      : `Matches (${totalVisible}):`;
+  return `${header}\n${matches.join("\n")}`;
+}
+
 export async function runGitInspection(
   input: GitInspectInput,
   allowedRoots: readonly string[],
@@ -427,7 +494,7 @@ export async function runGitInspection(
   }
 
   const { repo, root } = await resolveAllowedRepoRoot(input.repository, allowedRoots, runner);
-  const limit = boundedInt(input.limit, 15, 1, 100, "limit");
+  const limit = boundedInt(input.limit, 15, 1, 200, "limit");
 
   switch (input.action) {
     case "overview": {
@@ -741,6 +808,48 @@ export async function runGitInspection(
       return truncateOutput(formatHotspots(out, repo, root, limit, days));
     }
 
+    case "list_files": {
+      const maxFiles = boundedInt(input.limit, 100, 1, 200, "limit");
+      const pathPrefix = resolveOptionalRepoPath(input.path, repo, root);
+      const args = input.revision
+        ? ["ls-tree", "-r", "--name-only", "-z", validateRevision(input.revision)]
+        : ["ls-files", "-z"];
+      if (pathPrefix) args.push("--", literalPathspec(pathPrefix));
+      const out = await runGit(runner, repo, args);
+      const visible = out
+        .split("\0")
+        .filter((f) => Boolean(f) && !isSensitiveGitPath(f, repo, root));
+      if (visible.length === 0) {
+        return pathPrefix ? `No tracked files under "${pathPrefix}".` : "No tracked files found.";
+      }
+      const shown = visible.slice(0, maxFiles);
+      const header =
+        visible.length > shown.length
+          ? `Tracked files (showing ${shown.length} of ${visible.length}):`
+          : `Tracked files (${visible.length}):`;
+      return truncateOutput(`${header}\n${shown.join("\n")}`);
+    }
+
+    case "grep": {
+      const query = validateQuery(input.query);
+      const rev = validateRevision(input.revision);
+      const maxMatches = boundedInt(input.limit, 30, 1, 200, "limit");
+      const pathPrefix = resolveOptionalRepoPath(input.path, repo, root);
+      const args = ["grep", "-F", "-i", "-I", "-n", "-z", "--max-count=5", "-e", query, rev];
+      if (pathPrefix) args.push("--", literalPathspec(pathPrefix));
+      const res = await rawGit(runner, repo, args);
+      if (res.exitCode === 1) {
+        return `No matches for "${query}".`;
+      }
+      if (res.exitCode !== 0) {
+        const detail =
+          res.stderr.trim() || res.stdout.trim() || `git grep exited with code ${res.exitCode}`;
+        throw new Error(detail);
+      }
+      const formatted = formatGrepMatches(res.stdout, rev, repo, root, maxMatches);
+      return truncateOutput(formatted || `No matches for "${query}".`);
+    }
+
     case "stats": {
       const out = await runGit(runner, repo, ["ls-files", "-z"]);
       return truncateOutput(formatStats(out, repo, root));
@@ -757,7 +866,7 @@ export function createGitInspectTools(
   const gitInspect = defineTool({
     name: "git_inspect",
     description:
-      "Read-only brokered Git inspection inside allowed_roots (no shell/hooks; sensitive paths blocked). Use action='list_repos' to find repos; pass repository + action (and 'path' for single-file diff, show_file, blame, file_history).",
+      "Read-only brokered Git inspection inside allowed_roots (no shell/hooks; sensitive paths blocked). Use 'list_repos' to find repos; pass repository + action ('list_files', 'grep', 'show_file', 'overview', 'status', 'log', 'diff', 'blame', 'file_history', 'commit_details', 'search_commits', 'hotspots', 'stats').",
     parameters: Type.Object(
       {
         action: StringEnum(GIT_INSPECT_ACTIONS),
@@ -769,7 +878,7 @@ export function createGitInspectTools(
         query: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
         start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
         end_line: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
         days: Type.Optional(Type.Integer({ minimum: 1, maximum: 3650 })),
         staged: Type.Optional(Type.Boolean()),
       },

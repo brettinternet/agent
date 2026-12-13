@@ -49,6 +49,7 @@ export const SYSTEM_INFO_ACTIONS = [
   "outdated_packages",
   "launchd_services",
   "service_health",
+  "service_config",
 ] as const;
 
 export type SystemInfoAction = (typeof SYSTEM_INFO_ACTIONS)[number];
@@ -84,6 +85,70 @@ export interface KeepAwakeHandle {
   stop(): void;
 }
 
+export interface ServiceConfigSummary {
+  model: { provider: string; modelId: string; thinking: string };
+  deepModel: { provider: string; modelId: string; thinking: string };
+  tools: { lazyLoading: boolean; coreTools: readonly string[]; groups: readonly string[] };
+  context: { maxTokens: number; keepRecentTokens: number; idleResetHours: number };
+  memory: { coreFiles: readonly string[]; maxCoreChars: number };
+  policy: {
+    deny: readonly string[];
+    approve: readonly string[];
+    allowReminderLists: readonly string[];
+    allowNoteFolders: readonly string[];
+  };
+  channels: {
+    telegram: boolean;
+    telegramVoice: boolean;
+    telegramMedia: boolean;
+    tell: boolean;
+  };
+  integrations: {
+    macos: {
+      calendar: boolean;
+      reminders: boolean;
+      contacts: boolean;
+      notes: boolean;
+      mail: boolean;
+      imessageRead: boolean;
+      imessageSend: boolean;
+      notesVault: boolean;
+    };
+    watch: {
+      localEnabled: boolean;
+      ingestEnabled: boolean;
+      pullSourceCount: number;
+      retentionDays: number;
+    };
+    herdr: {
+      enabled: boolean;
+      defaultKind: string;
+      defaultWorktree: boolean;
+      ignoreFocused: boolean;
+      allowedKinds: readonly string[];
+      allowedMachineCount: number;
+    };
+    repos: {
+      enabled: boolean;
+      allowedRootCount: number;
+      selfRepoPath: string | null;
+    };
+    web: { searchEnabled: boolean; fetchEnabled: boolean };
+    inbox: { enabled: boolean; retentionDays: number };
+    system: {
+      enabled: boolean;
+      allowActions: boolean;
+      outdatedPackages: boolean;
+      allowedLaunchdLabels: readonly string[];
+    };
+    mcpServers: ReadonlyArray<{
+      name: string;
+      allowTools: readonly string[];
+      requireApproval: readonly string[];
+    }>;
+  };
+}
+
 export interface SystemToolsOptions {
   config: SystemConfig;
   rootDir: string;
@@ -92,6 +157,7 @@ export interface SystemToolsOptions {
   which?: (name: string) => string | null;
   now?: () => number;
   getServiceMeta?: () => Promise<{ pendingApprovals: number; activeDeepJobs: number }>;
+  getServiceConfig?: () => ServiceConfigSummary;
   spawnKeepAwake?: (durationSeconds: number, onExit: () => void) => KeepAwakeHandle;
 }
 
@@ -716,6 +782,48 @@ async function runLinuxSystemInfo(
   }
 }
 
+export function formatServiceConfig(summary: ServiceConfigSummary): string {
+  const fmtList = (items: readonly string[]) => (items.length > 0 ? items.join(", ") : "none");
+  const macosEnabled = Object.entries(summary.integrations.macos)
+    .filter(([, enabled]) => enabled)
+    .map(([key]) => key);
+  const channelsEnabled = [
+    summary.channels.telegram
+      ? `telegram (voice=${summary.channels.telegramVoice ? "on" : "off"}, media=${summary.channels.telegramMedia ? "on" : "off"})`
+      : null,
+    summary.channels.tell ? "tell" : null,
+  ].filter(Boolean);
+
+  const lines = [
+    `Model: ${summary.model.provider}/${summary.model.modelId} (thinking=${summary.model.thinking})`,
+    `Deep model: ${summary.deepModel.provider}/${summary.deepModel.modelId} (thinking=${summary.deepModel.thinking})`,
+    `Tools: lazy_loading=${summary.tools.lazyLoading ? "on" : "off"} | core (${summary.tools.coreTools.length}): ${fmtList(summary.tools.coreTools)} | groups: ${fmtList(summary.tools.groups)}`,
+    `Context: max_tokens=${summary.context.maxTokens}, keep_recent_tokens=${summary.context.keepRecentTokens}, idle_reset_hours=${summary.context.idleResetHours}`,
+    `Memory: core_files=${fmtList(summary.memory.coreFiles)} (max_core_chars=${summary.memory.maxCoreChars})`,
+    `Policy deny: ${fmtList(summary.policy.deny)}`,
+    `Policy approve: ${fmtList(summary.policy.approve)}`,
+    `Auto-allowed reminder lists: ${fmtList(summary.policy.allowReminderLists)}`,
+    `Auto-allowed note folders: ${fmtList(summary.policy.allowNoteFolders)}`,
+    `Channels: ${channelsEnabled.length > 0 ? channelsEnabled.join(", ") : "none"}`,
+    `macOS enabled: ${fmtList(macosEnabled)}`,
+    `Watch: local=${summary.integrations.watch.localEnabled ? "on" : "off"}, ingest=${summary.integrations.watch.ingestEnabled ? "on" : "off"}, pull_sources=${summary.integrations.watch.pullSourceCount}, retention_days=${summary.integrations.watch.retentionDays}`,
+    `Herdr: ${summary.integrations.herdr.enabled ? `enabled (default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount})` : "disabled"}`,
+    `Repos: ${summary.integrations.repos.enabled ? `enabled (allowed_roots=${summary.integrations.repos.allowedRootCount}${summary.integrations.repos.selfRepoPath ? `, self_repo=${summary.integrations.repos.selfRepoPath}` : ""})` : "disabled"}`,
+    `Web: search=${summary.integrations.web.searchEnabled ? "on" : "off"}, fetch=${summary.integrations.web.fetchEnabled ? "on" : "off"}`,
+    `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,
+    `System: enabled=${summary.integrations.system.enabled}, allow_actions=${summary.integrations.system.allowActions}, outdated_packages=${summary.integrations.system.outdatedPackages}, launchd_labels=${fmtList(summary.integrations.system.allowedLaunchdLabels)}`,
+    summary.integrations.mcpServers.length > 0
+      ? `MCP servers (${summary.integrations.mcpServers.length}):\n${summary.integrations.mcpServers
+          .map(
+            (s) =>
+              `- ${s.name}: allow=[${fmtList(s.allowTools)}]${s.requireApproval.length > 0 ? `, approve=[${fmtList(s.requireApproval)}]` : ""}`,
+          )
+          .join("\n")}`
+      : "MCP servers: none",
+  ];
+  return lines.join("\n");
+}
+
 export async function runSystemInfo(
   input: SystemInfoInput,
   options: SystemToolsOptions,
@@ -735,6 +843,13 @@ export async function runSystemInfo(
   }
 
   let output: string;
+
+  if (input.action === "service_config") {
+    if (!options.getServiceConfig) {
+      return "Service configuration summary is unavailable in this context.";
+    }
+    return truncateSystemOutput(formatServiceConfig(options.getServiceConfig()));
+  }
 
   if (input.action === "service_health") {
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -1132,7 +1247,7 @@ export function createSystemTools(options: SystemToolsOptions) {
       defineTool({
         name: "system_info",
         description:
-          "Read redacted host health and environment via fixed non-shell commands. Use 'system_pressure' for an overall rollup, 'service_health' for agent self-diagnosis, 'top_processes' (basenames only, no args), 'power_assertions', 'network_status', 'listening_ports', 'bluetooth_battery', 'audio_status', 'launchd_services', 'runtime_versions', or 'outdated_packages'.",
+          "Read redacted host health and environment via fixed non-shell commands ('system_pressure', 'service_health', 'service_config', 'top_processes', 'power_assertions', 'network_status', 'listening_ports', 'bluetooth_battery', 'audio_status', 'launchd_services', 'runtime_versions', 'outdated_packages').",
         parameters: Type.Object(
           {
             action: StringEnum(SYSTEM_INFO_ACTIONS),

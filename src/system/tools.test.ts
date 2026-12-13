@@ -321,4 +321,90 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
     expect(stoppedCount).toBe(1);
     expect(controller.getKeepAwakeStatus().active).toBe(false);
   });
+
+  it("returns sanitized live configuration via service_config without needing macOS subprocesses", async () => {
+    const controller = new SystemController();
+    const cfg = SystemConfigSchema.parse({});
+
+    const unavailable = await runSystemInfo(
+      { action: "service_config" },
+      { config: cfg, rootDir: process.cwd(), platform: "linux" },
+      controller,
+    );
+    expect(unavailable).toContain("unavailable");
+
+    const text = await runSystemInfo(
+      { action: "service_config" },
+      {
+        config: cfg,
+        rootDir: process.cwd(),
+        platform: "linux",
+        getServiceConfig: () => ({
+          model: { provider: "openrouter", modelId: "example/model", thinking: "minimal" },
+          deepModel: { provider: "openrouter", modelId: "example/model", thinking: "high" },
+          tools: {
+            lazyLoading: true,
+            coreTools: ["memory_search", "enable_tools"],
+            groups: ["system", "repos"],
+          },
+          context: { maxTokens: 35000, keepRecentTokens: 12000, idleResetHours: 8 },
+          memory: { coreFiles: ["profile.md"], maxCoreChars: 4000 },
+          policy: {
+            deny: ["imessage_send"],
+            approve: ["system_action"],
+            allowReminderLists: ["Agent"],
+            allowNoteFolders: ["Agent"],
+          },
+          channels: { telegram: true, telegramVoice: true, telegramMedia: true, tell: true },
+          integrations: {
+            macos: {
+              calendar: true,
+              reminders: true,
+              contacts: false,
+              notes: true,
+              mail: false,
+              imessageRead: false,
+              imessageSend: false,
+              notesVault: false,
+            },
+            watch: {
+              localEnabled: true,
+              ingestEnabled: true,
+              pullSourceCount: 2,
+              retentionDays: 14,
+            },
+            herdr: {
+              enabled: true,
+              defaultKind: "pi",
+              defaultWorktree: true,
+              ignoreFocused: true,
+              allowedKinds: ["pi", "claude"],
+              allowedMachineCount: 0,
+            },
+            repos: {
+              enabled: true,
+              allowedRootCount: 1,
+              selfRepoPath: "~/dev/example/agent",
+            },
+            web: { searchEnabled: true, fetchEnabled: true },
+            inbox: { enabled: true, retentionDays: 30 },
+            system: {
+              enabled: true,
+              allowActions: true,
+              outdatedPackages: false,
+              allowedLaunchdLabels: ["com.local.agent"],
+            },
+            mcpServers: [{ name: "watch", allowTools: ["status"], requireApproval: [] }],
+          },
+        }),
+      },
+      controller,
+    );
+
+    expect(text).toContain("Model: openrouter/example/model (thinking=minimal)");
+    expect(text).toContain("Policy deny: imessage_send");
+    expect(text).toContain("Policy approve: system_action");
+    expect(text).toContain("self_repo=~/dev/example/agent");
+    expect(text).toContain("- watch: allow=[status]");
+  });
 });

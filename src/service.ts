@@ -55,10 +55,10 @@ import {
   type ReminderNotifyFn,
   scheduleReminder,
 } from "./reminders.ts";
-import { createGitInspectTools } from "./repos/git-inspect.ts";
+import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
-import { buildToolCatalog, createEnableToolsTool } from "./tool-groups.ts";
+import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
 import { createCalendarAgendaTool } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
@@ -231,6 +231,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let closing = false;
   let extensionRef: ReturnType<typeof defineExtension> | null = null;
   let allToolsRef: readonly ToolRegistration[] = [];
+  let catalogRef: ToolCatalog | null = null;
+
+  const repoAllowedRoots = config.repos.enabled
+    ? config.repos.allowed_roots.length > 0
+      ? config.repos.allowed_roots
+      : config.herdr.allowed_roots
+    : [];
+  const effectiveApproveTools = [
+    ...new Set([...config.policy.approve, ...mcpBridge.approvalTools]),
+  ];
 
   const systemTools = createSystemTools({
     config: config.system,
@@ -243,12 +253,97 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         ? (await listDeepJobs(rootRef)).filter((j) => j.status === "running").length
         : 0,
     }),
+    getServiceConfig: () => ({
+      model: {
+        provider: options.model.provider,
+        modelId: options.model.modelId,
+        thinking: currentThinkingLevel,
+      },
+      deepModel: {
+        provider: deepModel.provider,
+        modelId: deepModel.modelId,
+        thinking: deepThinkingLevel,
+      },
+      tools: {
+        lazyLoading: config.tools.lazy_loading,
+        coreTools: catalogRef?.coreTools ?? [],
+        groups: catalogRef?.groups.map((g) => g.id) ?? [],
+      },
+      context: {
+        maxTokens: config.context.max_tokens,
+        keepRecentTokens: config.context.keep_recent_tokens,
+        idleResetHours: config.context.idle_reset_hours,
+      },
+      memory: {
+        coreFiles: config.memory.core_files,
+        maxCoreChars: config.memory.max_core_chars,
+      },
+      policy: {
+        deny: config.policy.deny,
+        approve: effectiveApproveTools,
+        allowReminderLists: config.policy.allow_reminder_lists,
+        allowNoteFolders: config.policy.allow_note_folders,
+      },
+      channels: {
+        telegram: config.channels.telegram.enabled,
+        telegramVoice: config.channels.telegram.voice.enabled,
+        telegramMedia: config.channels.telegram.media.enabled,
+        tell: config.channels.tell.enabled,
+      },
+      integrations: {
+        macos: {
+          calendar: config.macos.calendar,
+          reminders: config.macos.reminders,
+          contacts: config.macos.contacts,
+          notes: config.macos.notes,
+          mail: config.macos.mail,
+          imessageRead: config.macos.imessage_read,
+          imessageSend: config.macos.imessage_send,
+          notesVault: Boolean(notesVaultDir),
+        },
+        watch: {
+          localEnabled: Boolean(localWatchPath),
+          ingestEnabled: config.watch.ingest_enabled,
+          pullSourceCount: config.watch.pull_sources.length,
+          retentionDays: config.watch.retention_days,
+        },
+        herdr: {
+          enabled: config.herdr.enabled,
+          defaultKind: config.herdr.default_kind,
+          defaultWorktree: config.herdr.default_worktree,
+          ignoreFocused: config.herdr.ignore_focused,
+          allowedKinds: config.herdr.allowed_kinds,
+          allowedMachineCount: config.herdr.allowed_machines.length,
+        },
+        repos: {
+          enabled: config.repos.enabled,
+          allowedRootCount: repoAllowedRoots.length,
+          selfRepoPath: resolveSelfRepoDisplayPath(rootDir, repoAllowedRoots),
+        },
+        web: {
+          searchEnabled: config.web.search_enabled,
+          fetchEnabled: config.web.fetch_enabled,
+        },
+        inbox: {
+          enabled: config.inbox.enabled,
+          retentionDays: config.inbox.retention_days,
+        },
+        system: {
+          enabled: config.system.enabled,
+          allowActions: config.system.allow_actions,
+          outdatedPackages: config.system.outdated_packages,
+          allowedLaunchdLabels: config.system.allowed_launchd_labels,
+        },
+        mcpServers: Object.entries(config.mcp.servers)
+          .filter(([, srv]) => srv.enabled)
+          .map(([name, srv]) => ({
+            name,
+            allowTools: srv.allow_tools,
+            requireApproval: srv.require_approval,
+          })),
+      },
+    }),
   });
-  const repoAllowedRoots = config.repos.enabled
-    ? config.repos.allowed_roots.length > 0
-      ? config.repos.allowed_roots
-      : config.herdr.allowed_roots
-    : [];
 
   const baseTools = [
     ...createMemoryTools(memory),
@@ -280,6 +375,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     [...baseTools.map((t) => t.name), "enable_tools", "run_deep_task", "deep_task_status"],
     Object.keys(config.mcp.servers),
   );
+  catalogRef = catalog;
 
   const deepWorkerTask = createDeepWorkerTask({
     deepModel,
@@ -328,6 +424,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "Prioritize fast, direct answers when a request is simple or self-contained; do not call tools unnecessarily (for example, use the message timestamp instead of calling host_time).",
       "For complex, multi-step, cross-source synthesis, or deep research requests that benefit from heavier reasoning or multiple tool rounds, call `run_deep_task` with focused `tool_groups` and reply immediately with a brief acknowledgement while it runs in the background.",
       "When a message contains multiple independent complex requests, invoke `run_deep_task` multiple times in parallel (one per independent thread) so they execute concurrently, and tell the user briefly what is running. Never wait or poll for deep tasks; results are delivered automatically.",
+      "Check your own live config/health via `system_info` (`service_config`/`service_health`) and source via `git_inspect`.",
     ];
     if (config.tools.lazy_loading) {
       lines.push(
