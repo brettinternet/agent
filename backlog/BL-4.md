@@ -7,7 +7,7 @@ priority: high
 labels: [mcp, herdr, multi-host, phase-2]
 blocked_by: [BL-3]
 created: 2026-12-13T18:42:43Z
-updated: 2026-12-13T19:28:31Z
+updated: 2026-12-13T19:28:38Z
 ---
 
 ### Problem
@@ -61,6 +61,7 @@ Today:
 
 - [x] task ci passes on the final commit
   Evidence: task ci passed cleanly on final commit 5b69dfd (188 pass, 0 fail, 1391 expect() calls; biome, shellcheck, prettier, tsc --noEmit, betterleaks, check-public-files all green).
-- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [x] Every checked acceptance criterion has --evidence naming the verification command and its result
+  Evidence: All 5 acceptance criteria checked with concrete verification commands and pass counts.
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
