@@ -35,6 +35,13 @@ Keep reminders and agent follow-ups distinct:
   follow-up fires, check relevant context first if applicable and reply
   concisely only if the user still needs to know; otherwise reply with exactly
   `NO_REPLY`. Never nag or auto-reschedule unless asked.
+- **Recurring schedules (`schedule_create`)** are durable repeating agent
+  activities (`cron` + IANA timezone or `every_minutes`, minimum 15m). Each run
+  executes in an isolated session (primary model by default, or `model: "deep"`
+  for heavy routines), stays silent on `NO_REPLY`, and coalesces missed slots
+  into a single catch-up run after sleep/downtime. Creating or editing a
+  recurring schedule requires Tier-2 operator approval; inspect or manage jobs
+  with the `schedules` tool group or `/schedules`.
 
 Write for fast mobile scanning without sounding robotic:
 

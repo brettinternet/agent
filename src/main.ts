@@ -1,6 +1,11 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
-import { handleSlashCommand } from "./channels/commands.ts";
+import {
+  buildSchedulesKeyboard,
+  executeScheduleAction,
+  formatSchedulesCommand,
+  handleSlashCommand,
+} from "./channels/commands.ts";
 import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
@@ -32,6 +37,20 @@ async function main() {
       const chatId = telegram?.getLastChatId();
       if (!telegram || !chatId) return false;
       await telegram.sendText(chatId, rem.reply, { entryId: rem.answerId });
+      return true;
+    },
+    onScheduleRun: async (event) => {
+      const chatId = telegram?.getLastChatId();
+      if (!telegram || !chatId) return false;
+      let body: string;
+      if (event.outcome === "delivered" && event.reply) {
+        body = `**${event.label}**\n\n${event.reply}`;
+      } else if (event.autoPaused) {
+        body = `**${event.label}** (\`${event.id}\`) was auto-paused after consecutive failures.\nLast error: ${event.error ?? "unknown error"}`;
+      } else {
+        body = `**${event.label}** (\`${event.id}\`) failed: ${event.error ?? "unknown error"}`;
+      }
+      await telegram.sendText(chatId, body);
       return true;
     },
     onDeepJobComplete: async (completion) => {
@@ -159,7 +178,19 @@ async function main() {
         }
         return res.message;
       },
-      onSlashCommand: (command, args) => handleSlashCommand(service, command, args),
+      onScheduleAction: (event) => executeScheduleAction(service, event.action, event.scheduleId),
+      onSlashCommand: async (command, args) => {
+        if (command === "schedules" && (!args.trim() || args.trim().toLowerCase() === "all")) {
+          const includeInactive = args.trim().toLowerCase() === "all";
+          const schedules = await service.listSchedules(includeInactive);
+          const keyboard = buildSchedulesKeyboard(schedules);
+          return {
+            text: formatSchedulesCommand(schedules),
+            ...(keyboard.length > 0 ? { inlineKeyboard: keyboard } : {}),
+          };
+        }
+        return handleSlashCommand(service, command, args);
+      },
     });
   } else {
     service.policy.setApprovalRequestHandler(async (approval) => {

@@ -57,6 +57,21 @@ import {
   scheduleReminder,
 } from "./reminders.ts";
 import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
+import {
+  type CreateScheduleInput,
+  createSchedule,
+  createScheduleTask,
+  createScheduleTools,
+  deleteSchedule,
+  listSchedules,
+  pauseSchedule,
+  resumeSchedule,
+  runScheduleNow,
+  type ScheduleRecord,
+  type ScheduleRunHandler,
+  type UpdateScheduleInput,
+  updateSchedule,
+} from "./schedules/schedules.ts";
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
@@ -89,9 +104,11 @@ export interface OpenServiceOptions {
   chatDbPath?: string;
   onApprovalRequested?: ApprovalRequestHandler;
   onReminderFired?: ReminderNotifyFn;
+  onScheduleRun?: ScheduleRunHandler;
   onDeepJobComplete?: DeepJobCompleteHandler;
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
+  scheduleMinIntervalMinutes?: number;
   now?: () => number;
 }
 
@@ -189,6 +206,16 @@ function formatDirectApprovalReply(toolName: string, summary: string, rawOutput:
       if (toolName === "notes_append" && parsed.title) {
         return `Updated Apple Note **${String(parsed.title)}** in **${String(parsed.folder ?? "Notes")}**.`;
       }
+      if (toolName === "schedule_create" && parsed.created === true) {
+        const nextIso =
+          typeof parsed.next_run_iso === "string" ? ` · next run \`${parsed.next_run_iso}\`` : "";
+        return `Created recurring schedule **${String(parsed.label ?? "?")}** (\`${String(parsed.id ?? "?")}\`, ${String(parsed.schedule_display ?? "?")})${nextIso}.`;
+      }
+      if (toolName === "schedule_update" && parsed.updated === true) {
+        const nextIso =
+          typeof parsed.next_run_iso === "string" ? ` · next run \`${parsed.next_run_iso}\`` : "";
+        return `Updated recurring schedule **${String(parsed.label ?? "?")}** (\`${String(parsed.id ?? "?")}\`, ${String(parsed.schedule_display ?? "?")})${nextIso}.`;
+      }
     } catch {
       // Fall through to plain output preview.
     }
@@ -235,6 +262,13 @@ export interface AgentService {
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
   resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
+  createSchedule(input: CreateScheduleInput): Promise<ScheduleRecord>;
+  updateSchedule(id: string, patch: UpdateScheduleInput): Promise<ScheduleRecord>;
+  listSchedules(includeInactive?: boolean): Promise<ScheduleRecord[]>;
+  pauseSchedule(id: string): Promise<ScheduleRecord>;
+  resumeSchedule(id: string): Promise<ScheduleRecord>;
+  deleteSchedule(id: string): Promise<ScheduleRecord>;
+  runScheduleNow(id: string): ReturnType<typeof runScheduleNow>;
   stop(background?: boolean): Promise<void>;
   usage(): ReturnType<Harness["usage"]>;
   close(): Promise<void>;
@@ -327,6 +361,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       pendingApprovals: policy.listPending().length,
       activeDeepJobs: rootRef
         ? (await listDeepJobs(rootRef)).filter((j) => j.status === "running").length
+        : 0,
+      activeSchedules: rootRef
+        ? (await listSchedules(rootRef)).filter((s) => s.status === "active").length
         : 0,
     }),
     getServiceConfig: () => ({
@@ -458,11 +495,104 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
 
+  const scheduleToolNames = [
+    "schedule_create",
+    "schedule_update",
+    "schedule_list",
+    "schedule_pause",
+    "schedule_resume",
+    "schedule_delete",
+    "schedule_run_now",
+  ];
   const catalog = buildToolCatalog(
-    [...baseTools.map((t) => t.name), "enable_tools", "run_deep_task", "deep_task_status"],
+    [
+      ...baseTools.map((t) => t.name),
+      ...scheduleToolNames,
+      "enable_tools",
+      "run_deep_task",
+      "deep_task_status",
+    ],
     Object.keys(config.mcp.servers),
   );
   catalogRef = catalog;
+
+  const scheduleTask = createScheduleTask({
+    getPrimaryModel: () => ({ model: options.model, thinkingLevel: currentThinkingLevel }),
+    deepModel,
+    deepThinkingLevel,
+    catalog,
+    getAgentBindings: () => {
+      if (!extensionRef) throw new Error("Agent extension not initialized");
+      return { extension: extensionRef, tools: allToolsRef };
+    },
+    onRunComplete: async (event) => {
+      if (options.onScheduleRun) {
+        const delivered = await options.onScheduleRun(event);
+        if (delivered !== false) return;
+      }
+      if (config.channels.tell.enabled) {
+        const body =
+          event.outcome === "delivered" && event.reply
+            ? event.reply
+            : event.autoPaused
+              ? `Auto-paused after consecutive failures: ${event.error ?? "unknown error"}`
+              : `Failed: ${event.error ?? "unknown error"}`;
+        await tell.notify({
+          title: `Schedule: ${event.label}`,
+          body,
+          level: event.autoPaused ? "high" : "normal",
+        });
+      }
+    },
+    recordPassiveResult: async ({
+      scheduleId,
+      label,
+      runSeq,
+      outcome,
+      autoPaused,
+      summary,
+      timestamp,
+    }) => {
+      if (!rootRef || closing) return;
+      const prefix = autoPaused
+        ? `[Recurring schedule auto-paused: "${label}" (${scheduleId}) — alert already delivered to user]`
+        : outcome === "delivered"
+          ? `[Recurring schedule ran: "${label}" (${scheduleId}, run #${runSeq}) — result already delivered to user]`
+          : `[Recurring schedule failed: "${label}" (${scheduleId}, run #${runSeq}) — error already delivered to user]`;
+      await rootRef.submit(
+        {
+          type: "write",
+          requestId: `schedule-result:${scheduleId}:${runSeq}`,
+          entry: {
+            kind: "agent.schedule_result",
+            model: [{ role: "user", content: `${prefix}\n${summary}`, timestamp }],
+          },
+        },
+        context,
+      );
+    },
+  });
+
+  const scheduleMutationOptions = {
+    now: nowFn,
+    minIntervalMinutes: options.scheduleMinIntervalMinutes,
+    abortTask: (
+      taskId: Parameters<Harness["abortTask"]>[0],
+      ctx: Parameters<Harness["abortTask"]>[1],
+    ) => {
+      if (!harnessRef) throw new Error("Agent harness not initialized");
+      return harnessRef.abortTask(taskId, ctx);
+    },
+  };
+
+  const scheduleTools = createScheduleTools(scheduleTask, {
+    getRoot: () => {
+      if (!rootRef) throw new Error("Agent root conversation not initialized");
+      return rootRef;
+    },
+    catalog,
+    ...scheduleMutationOptions,
+  });
 
   const deepWorkerTask = createDeepWorkerTask({
     deepModel,
@@ -499,7 +629,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     thinkingLevel: deepThinkingLevel,
     now: nowFn,
   });
-  const allTools = [...baseTools, enableToolsTool, ...deepWorkerTools];
+  const allTools = [...baseTools, ...scheduleTools, enableToolsTool, ...deepWorkerTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   const coreToolSet = new Set(catalog.coreTools);
@@ -527,7 +657,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const extension = defineExtension({
     name: "agent",
     tools: allTools,
-    tasks: [reminderTask, deepWorkerTask],
+    tasks: [reminderTask, deepWorkerTask, scheduleTask],
     hooks: [policy.createHook()],
     sections: [
       section("identity", () => soul),
@@ -682,6 +812,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (
         !/^[A-Za-z0-9:_-]{1,128}$/.test(requestId) ||
         requestId.startsWith("reminder:") ||
+        requestId.startsWith("schedule-result:") ||
         requestId.startsWith("deep-result:") ||
         requestId.startsWith("approval-result:") ||
         !["followUp", "steer"].includes(whenBusy)
@@ -968,6 +1099,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resolveApproval,
       resolveAllApprovals,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
+      createSchedule: (input) => createSchedule(root, scheduleTask, input, scheduleMutationOptions),
+      updateSchedule: (id, patch) =>
+        updateSchedule(root, scheduleTask, id, patch, scheduleMutationOptions),
+      listSchedules: (includeInactive = false) => listSchedules(root, includeInactive),
+      pauseSchedule: (id) => pauseSchedule(root, id, scheduleMutationOptions),
+      resumeSchedule: (id) => resumeSchedule(root, scheduleTask, id, scheduleMutationOptions),
+      deleteSchedule: (id) => deleteSchedule(root, id, scheduleMutationOptions),
+      runScheduleNow: (id) => runScheduleNow(root, scheduleTask, id),
       stop: async (background = false) => {
         await root.abort(context, { background });
       },

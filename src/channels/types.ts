@@ -18,6 +18,23 @@ export interface ApprovalDecisionEvent {
   chatId: string;
 }
 
+export interface ScheduleActionEvent {
+  scheduleId: string;
+  action: "pause" | "resume" | "run" | "delete";
+  actorId: string;
+  chatId: string;
+}
+
+export interface InlineKeyboardButton {
+  text: string;
+  callback_data: string;
+}
+
+export interface SlashCommandReply {
+  text: string;
+  inlineKeyboard?: InlineKeyboardButton[][];
+}
+
 export interface SubmittedReply {
   entryId?: number;
   answerId?: string | number;
@@ -31,7 +48,12 @@ export interface SubmittedMessage {
 export interface ChannelHandlers {
   onMessage(message: IncomingMessage): Promise<string | SubmittedMessage | null>;
   onApprovalDecision(event: ApprovalDecisionEvent): Promise<string>;
-  onSlashCommand?(command: string, args: string, message: IncomingMessage): Promise<string | null>;
+  onScheduleAction?(event: ScheduleActionEvent): Promise<string>;
+  onSlashCommand?(
+    command: string,
+    args: string,
+    message: IncomingMessage,
+  ): Promise<string | SlashCommandReply | null>;
 }
 
 export interface Channel {

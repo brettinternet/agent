@@ -38,7 +38,16 @@ export const DEEP_WORKER_INSTRUCTIONS = [
   "If an action requires operator approval ('Approval required (appr_...)'), report the pending approval ID and summary concisely and stop.",
 ].join("\n");
 
-const WORKER_EXCLUDED_TOOLS = new Set(["run_deep_task", "deep_task_status"]);
+const WORKER_EXCLUDED_TOOLS = new Set([
+  "run_deep_task",
+  "deep_task_status",
+  "schedule_create",
+  "schedule_update",
+  "schedule_pause",
+  "schedule_resume",
+  "schedule_delete",
+  "schedule_run_now",
+]);
 const WORKER_BASE_CORE_TOOLS = [
   "memory_search",
   "calendar_agenda",
