@@ -47,8 +47,41 @@ function summarizeCall(toolName: string, args: Record<string, unknown>): string 
   switch (toolName) {
     case "imessage_send":
       return `Send iMessage to ${String(args.to ?? "?")} : "${String(args.text ?? "").slice(0, 160)}"`;
-    case "calendar_create":
-      return `Create calendar event "${String(args.title ?? "?")}" (${String(args.start_iso ?? "?")} → ${String(args.end_iso ?? "?")})`;
+    case "calendar_create": {
+      const topCal = typeof args.calendar === "string" ? args.calendar.trim() : "";
+      if (Array.isArray(args.events) && args.events.length > 0) {
+        const items = args.events.filter(
+          (item): item is Record<string, unknown> =>
+            typeof item === "object" && item !== null && !Array.isArray(item),
+        );
+        const calendars = new Set(
+          items
+            .map((item) =>
+              typeof item.calendar === "string" && item.calendar.trim()
+                ? item.calendar.trim()
+                : topCal,
+            )
+            .filter(Boolean),
+        );
+        const calLabel =
+          calendars.size === 1
+            ? ` in "${[...calendars][0]}"`
+            : calendars.size > 1
+              ? ` across ${calendars.size} calendars`
+              : "";
+        const preview = items
+          .slice(0, 4)
+          .map(
+            (item) =>
+              `"${String(item.title ?? "?").slice(0, 48)}" (${String(item.start_iso ?? "?")})`,
+          )
+          .join(", ");
+        const extra = items.length > 4 ? ` (+${items.length - 4} more)` : "";
+        return `Create ${items.length} calendar event${items.length === 1 ? "" : "s"}${calLabel}: ${preview}${extra}`;
+      }
+      const calSuffix = topCal ? ` in "${topCal}"` : "";
+      return `Create calendar event "${String(args.title ?? "?")}"${calSuffix} (${String(args.start_iso ?? "?")} → ${String(args.end_iso ?? "?")})`;
+    }
     case "reminders_add":
       return `Add reminder in "${String(args.list ?? "default")}": ${String(args.title ?? "?")}`;
     case "reminders_complete":
@@ -129,6 +162,7 @@ export class PolicyGate {
   private readonly approveSet: ReadonlySet<string>;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
+  private readonly allowCalendars: ReadonlySet<string>;
   private readonly ttlMs: number;
   private onRequest?: ApprovalRequestHandler;
 
@@ -140,8 +174,13 @@ export class PolicyGate {
     this.db = db;
     this.denySet = new Set(policy.deny);
     this.approveSet = new Set(policy.approve);
-    this.allowReminderLists = new Set(policy.allow_reminder_lists.map((s) => s.toLowerCase()));
-    this.allowNoteFolders = new Set(policy.allow_note_folders.map((s) => s.toLowerCase()));
+    this.allowReminderLists = new Set(
+      policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
+    );
+    this.allowNoteFolders = new Set(policy.allow_note_folders.map((s) => s.trim().toLowerCase()));
+    this.allowCalendars = new Set(
+      (policy.allow_calendars ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    );
     this.ttlMs = options.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
     this.onRequest = options.onApprovalRequested;
     this.initSchema();
@@ -186,6 +225,28 @@ export class PolicyGate {
     if (toolName === "notes_append") {
       const folder = typeof rawArgs.folder === "string" ? rawArgs.folder.trim().toLowerCase() : "";
       if (folder && this.allowNoteFolders.has(folder)) {
+        return { tier: "allow" };
+      }
+    }
+    if (toolName === "calendar_create" && this.allowCalendars.size > 0) {
+      const topCal =
+        typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
+      if (Array.isArray(rawArgs.events)) {
+        if (
+          rawArgs.events.length > 0 &&
+          rawArgs.events.every((item) => {
+            if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+            const itemCal = (item as Record<string, unknown>).calendar;
+            const resolved =
+              typeof itemCal === "string" && itemCal.trim().length > 0
+                ? itemCal.trim().toLowerCase()
+                : topCal;
+            return Boolean(resolved) && this.allowCalendars.has(resolved);
+          })
+        ) {
+          return { tier: "allow" };
+        }
+      } else if (topCal && this.allowCalendars.has(topCal)) {
         return { tier: "allow" };
       }
     }

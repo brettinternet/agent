@@ -17,6 +17,7 @@ describe("config loading and merging", () => {
           "policy:",
           "  approve: [imessage_send, calendar_create]",
           "  allow_reminder_lists: [Agent, Watch]",
+          "  allow_calendars: []",
           "macos:",
           "  calendar: true",
           "  mail: false",
@@ -29,6 +30,7 @@ describe("config loading and merging", () => {
           "  provider: anthropic",
           "policy:",
           "  allow_reminder_lists: [Personal]",
+          "  allow_calendars: [Personal]",
           "macos:",
           "  mail: true",
         ].join("\n"),
@@ -38,6 +40,7 @@ describe("config loading and merging", () => {
       expect(cfg.model.thinking).toBe("off");
       expect(cfg.policy.approve).toEqual(["imessage_send", "calendar_create"]);
       expect(cfg.policy.allow_reminder_lists).toEqual(["Personal"]);
+      expect(cfg.policy.allow_calendars).toEqual(["Personal"]);
       expect(cfg.macos.calendar).toBe(true);
       expect(cfg.macos.mail).toBe(true);
     } finally {

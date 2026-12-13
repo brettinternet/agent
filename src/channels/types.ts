@@ -39,5 +39,9 @@ export interface Channel {
   start(handlers: ChannelHandlers): Promise<void>;
   stop(): Promise<void>;
   sendText(chatId: string, text: string): Promise<void>;
-  sendApprovalPrompt(approval: ApprovalRecord, chatId?: string): Promise<void>;
+  sendApprovalPrompt(
+    approval: ApprovalRecord,
+    chatId?: string,
+    options?: { pendingCount?: number },
+  ): Promise<void>;
 }

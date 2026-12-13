@@ -5,6 +5,7 @@ import {
   getSupportedThinkingLevels,
   type Models,
   type ModelThinkingLevel,
+  validateToolArguments,
 } from "@earendil-works/pi-ai";
 import {
   AgentDoc,
@@ -113,6 +114,81 @@ export interface CompactResult {
   afterTokens: number;
 }
 
+export interface ResolveApprovalResult {
+  ok: boolean;
+  message: string;
+  reply?: string | null;
+}
+
+export interface ResolveAllApprovalsResult {
+  ok: boolean;
+  count: number;
+  message: string;
+  reply?: string | null;
+  resolvedIds: string[];
+}
+
+function extractToolResultText(result: {
+  content?: ReadonlyArray<{ type: string; text?: string }>;
+}): string {
+  return (result.content ?? [])
+    .filter(
+      (part): part is { type: "text"; text: string } =>
+        part.type === "text" && typeof part.text === "string",
+    )
+    .map((part) => part.text.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+function formatDirectApprovalReply(toolName: string, summary: string, rawOutput: string): string {
+  const trimmed = rawOutput.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (toolName === "calendar_create") {
+        if (typeof parsed.created_count === "number") {
+          const created = Array.isArray(parsed.created)
+            ? (parsed.created as Array<{ title?: string; calendar?: string }>)
+            : [];
+          const skippedCount = typeof parsed.skipped_count === "number" ? parsed.skipped_count : 0;
+          const cal = created[0]?.calendar ? ` in **${created[0].calendar}**` : "";
+          const header = `Created ${parsed.created_count} event${parsed.created_count === 1 ? "" : "s"}${cal}${skippedCount > 0 ? ` (${skippedCount} duplicate${skippedCount === 1 ? "" : "s"} skipped)` : ""}.`;
+          if (created.length === 0) return header;
+          const preview = created
+            .slice(0, 10)
+            .map((e) => `- ${e.title ?? "(untitled)"}`)
+            .join("\n");
+          const more = created.length > 10 ? `\n- … (+${created.length - 10} more)` : "";
+          return `${header}\n${preview}${more}`;
+        }
+        if (parsed.skipped_duplicate === true) {
+          return `Skipped duplicate event **${String(parsed.title ?? "?")}** in **${String(parsed.calendar ?? "default")}**.`;
+        }
+        if (parsed.created === true) {
+          return `Added **${String(parsed.title ?? "?")}** to **${String(parsed.calendar ?? "default")}** (${String(parsed.start ?? "?")} → ${String(parsed.end ?? "?")}).`;
+        }
+      }
+      if (toolName === "imessage_send" && parsed.sent === true) {
+        return `Sent iMessage to ${String(parsed.to ?? "?")}.`;
+      }
+      if (toolName === "reminders_add" && parsed.title) {
+        return `Added reminder **${String(parsed.title)}** to **${String(parsed.list ?? "default")}**.`;
+      }
+      if (toolName === "reminders_complete" && parsed.completed === true) {
+        return `Completed reminder ${String(parsed.id ?? "?")} in **${String(parsed.list ?? "default")}**.`;
+      }
+      if (toolName === "notes_append" && parsed.title) {
+        return `Updated Apple Note **${String(parsed.title)}** in **${String(parsed.folder ?? "Notes")}**.`;
+      }
+    } catch {
+      // Fall through to plain output preview.
+    }
+  }
+  if (!trimmed) return `Done: ${summary}`;
+  return trimmed.length > 500 ? `${trimmed.slice(0, 499)}…` : trimmed;
+}
+
 export interface AgentService {
   readonly harness: Harness;
   readonly root: Conversation;
@@ -148,10 +224,8 @@ export interface AgentService {
   contextStats(): Promise<ContextStats>;
   resetContext(handoff?: string): Promise<void>;
   compactContext(instructions?: string): Promise<CompactResult>;
-  resolveApproval(
-    id: string,
-    decision: "approved" | "denied",
-  ): Promise<{ ok: boolean; message: string; reply?: string | null }>;
+  resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
+  resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
   stop(background?: boolean): Promise<void>;
   usage(): ReturnType<Harness["usage"]>;
@@ -277,6 +351,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         approve: effectiveApproveTools,
         allowReminderLists: config.policy.allow_reminder_lists,
         allowNoteFolders: config.policy.allow_note_folders,
+        allowCalendars: config.policy.allow_calendars,
       },
       channels: {
         telegram: config.channels.telegram.enabled,
@@ -359,6 +434,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createMacosTools({
       config: config.macos,
       allowReminderLists: config.policy.allow_reminder_lists,
+      allowCalendars: config.policy.allow_calendars,
       notesVaultDir,
       chatDbPath: options.chatDbPath,
       runner: options.runner,
@@ -417,6 +493,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   });
   const allTools = [...baseTools, enableToolsTool, ...deepWorkerTools];
   allToolsRef = allTools;
+  const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   const coreToolSet = new Set(catalog.coreTools);
   const rootTools = config.tools.lazy_loading
     ? allTools.filter((t) => coreToolSet.has(t.name))
@@ -598,6 +675,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         !/^[A-Za-z0-9:_-]{1,128}$/.test(requestId) ||
         requestId.startsWith("reminder:") ||
         requestId.startsWith("deep-result:") ||
+        requestId.startsWith("approval-result:") ||
         !["followUp", "steer"].includes(whenBusy)
       ) {
         throw new Error("Invalid input");
@@ -662,6 +740,193 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return (await waitForReply(submission))?.text ?? null;
     }
 
+    async function resolveApproval(
+      id: string,
+      decision: "approved" | "denied",
+    ): Promise<ResolveApprovalResult> {
+      const resolved = policy.resolve(id, decision);
+      if (!resolved) {
+        return { ok: false, message: `Approval ${id} is not pending or has expired.` };
+      }
+      if (decision === "denied") {
+        return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
+      }
+
+      const tool = allToolsByName.get(resolved.toolName);
+      if (!tool) {
+        return {
+          ok: false,
+          message: `Approved ${id}, but tool ${resolved.toolName} is not registered on this host.`,
+        };
+      }
+
+      // Execute standalone tools directly in host code (zero LLM round-trips) while still
+      // enforcing schema validation, deny policy, single-use SHA-256 grant consumption,
+      // and durable passive transcript logging.
+      if (tool.execute.length <= 1) {
+        let parsedArgs: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(resolved.argsJson) as unknown;
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            throw new Error("Approval arguments must be a JSON object");
+          }
+          parsedArgs = parsed as Record<string, unknown>;
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          return { ok: false, message: `Invalid stored arguments for ${id}: ${msg}` };
+        }
+
+        const policyCheck = policy.evaluate(resolved.toolName, parsedArgs);
+        if (policyCheck.tier === "deny") {
+          return { ok: false, message: policyCheck.reason };
+        }
+
+        let validatedArgs: unknown;
+        try {
+          const prepared = tool.prepareArguments ? tool.prepareArguments(parsedArgs) : parsedArgs;
+          validatedArgs = validateToolArguments(tool, {
+            type: "toolCall",
+            id: resolved.id,
+            name: tool.name,
+            arguments: prepared as never,
+          });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          return { ok: false, message: `Validation failed for ${id}: ${msg}` };
+        }
+
+        const consumed = policy.consumeApproved(resolved.toolName, parsedArgs);
+        if (!consumed) {
+          return {
+            ok: false,
+            message: `Approval ${id} could not be consumed (expired or already used).`,
+          };
+        }
+
+        try {
+          const result = await tool.execute(validatedArgs as never, undefined as never, context);
+          const rawOutput = extractToolResultText(result);
+          const reply = formatDirectApprovalReply(resolved.toolName, resolved.summary, rawOutput);
+          const passiveBody = rawOutput.length > 2000 ? `${rawOutput.slice(0, 1999)}…` : rawOutput;
+          await root.submit(
+            {
+              type: "write",
+              requestId: `approval-result:${resolved.id}`,
+              entry: {
+                kind: "agent.approval_result",
+                model: [
+                  {
+                    role: "user",
+                    content: `[Operator approved and host executed ${resolved.id} (${resolved.toolName}): ${resolved.summary} — result already delivered to user]\n${passiveBody || "(empty result)"}`,
+                    timestamp: nowFn(),
+                  },
+                ],
+              },
+            },
+            context,
+          );
+          return {
+            ok: true,
+            message: `Approved ${id} (${resolved.toolName}).`,
+            reply,
+          };
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          await root
+            .submit(
+              {
+                type: "write",
+                requestId: `approval-result:${resolved.id}`,
+                entry: {
+                  kind: "agent.approval_result",
+                  model: [
+                    {
+                      role: "user",
+                      content: `[Operator approved ${resolved.id} (${resolved.toolName}), but direct host execution failed: ${errMsg}]`,
+                      timestamp: nowFn(),
+                    },
+                  ],
+                },
+              },
+              context,
+            )
+            .catch(() => {});
+          return {
+            ok: false,
+            message: `Approved ${id} (${resolved.toolName}), but execution failed: ${errMsg}`,
+            reply: `Failed (${resolved.toolName}): ${errMsg}`,
+          };
+        }
+      }
+
+      // Fallback for tools requiring Harness ToolExecutionApi (e.g. reminder/deep/history tasks).
+      if (config.tools.lazy_loading) {
+        await root.commit(async (tx) => {
+          const state = await tx.doc(AgentDoc, root.id);
+          if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
+            state.tools.push(resolved.toolName);
+          }
+        }, context);
+      }
+      const reply = await ask(
+        `approval:${id}`,
+        `Operator approved ${id}: ${resolved.toolName} with exact arguments ${resolved.argsJson}. Execute that exact tool call now and report the result briefly.`,
+      );
+      return {
+        ok: true,
+        message: `Approved ${id} (${resolved.toolName}).`,
+        reply,
+      };
+    }
+
+    async function resolveAllApprovals(
+      decision: "approved" | "denied",
+    ): Promise<ResolveAllApprovalsResult> {
+      const pending = policy.listPending();
+      if (pending.length === 0) {
+        return { ok: false, count: 0, message: "No pending approvals.", resolvedIds: [] };
+      }
+      const resolvedIds: string[] = [];
+      const replyLines: string[] = [];
+      let succeeded = 0;
+      let failed = 0;
+      for (const item of pending) {
+        const res = await resolveApproval(item.id, decision);
+        if (res.ok) {
+          succeeded += 1;
+          resolvedIds.push(item.id);
+        } else {
+          failed += 1;
+          // Still track as resolved if it was approved and attempted (consumed/denied).
+          if (policy.get(item.id)?.status !== "pending") {
+            resolvedIds.push(item.id);
+          }
+        }
+        if (decision === "approved") {
+          replyLines.push(`- ${res.reply ?? res.message}`);
+        }
+      }
+      if (decision === "denied") {
+        return {
+          ok: failed === 0,
+          count: resolvedIds.length,
+          message: `Denied ${resolvedIds.length} approval${resolvedIds.length === 1 ? "" : "s"}.`,
+          resolvedIds,
+        };
+      }
+      const message =
+        failed === 0
+          ? `Approved and ran ${succeeded} approval${succeeded === 1 ? "" : "s"}.`
+          : `Approved ${pending.length} approvals (${succeeded} succeeded, ${failed} failed).`;
+      return {
+        ok: failed === 0,
+        count: resolvedIds.length,
+        message,
+        reply: replyLines.length > 0 ? replyLines.join("\n") : null,
+        resolvedIds,
+      };
+    }
+
     return {
       harness,
       root,
@@ -692,32 +957,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       contextStats,
       resetContext,
       compactContext,
-      async resolveApproval(id, decision) {
-        const resolved = policy.resolve(id, decision);
-        if (!resolved) {
-          return { ok: false, message: `Approval ${id} is not pending or has expired.` };
-        }
-        if (decision === "denied") {
-          return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
-        }
-        if (config.tools.lazy_loading) {
-          await root.commit(async (tx) => {
-            const state = await tx.doc(AgentDoc, root.id);
-            if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
-              state.tools.push(resolved.toolName);
-            }
-          }, context);
-        }
-        const reply = await ask(
-          `approval:${id}`,
-          `Operator approved ${id}: ${resolved.toolName} with exact arguments ${resolved.argsJson}. Execute that exact tool call now and report the result briefly.`,
-        );
-        return {
-          ok: true,
-          message: `Approved ${id} (${resolved.toolName}).`,
-          reply,
-        };
-      },
+      resolveApproval,
+      resolveAllApprovals,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
       stop: async (background = false) => {
         await root.abort(context, { background });

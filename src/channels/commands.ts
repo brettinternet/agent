@@ -200,7 +200,12 @@ export function formatApprovalsCommand(
     lines.push(`- \`${approval.id}\` · ${expiryLabel}`);
     lines.push(`  ${approval.summary}`);
   }
-  lines.push("", "Reply `/approve <id>` or `/deny <id>`.");
+  lines.push(
+    "",
+    pending.length > 1
+      ? "Reply `/approve <id>`, `/deny <id>`, `/approve all`, or `/deny all`."
+      : "Reply `/approve <id>` or `/deny <id>`.",
+  );
   return lines.join("\n");
 }
 
@@ -279,13 +284,21 @@ export async function handleSlashCommand(
     case "approvals":
       return formatApprovalsCommand(service.policy.listPending());
     case "approve": {
-      if (!args) return "Usage: `/approve <id>`";
-      const res = await service.resolveApproval(args, "approved");
+      const target = args.trim();
+      if (!target) return "Usage: `/approve <id|all>`";
+      const res =
+        target.toLowerCase() === "all"
+          ? await service.resolveAllApprovals("approved")
+          : await service.resolveApproval(target, "approved");
       return res.reply ? `${res.message}\n\n${res.reply}` : res.message;
     }
     case "deny": {
-      if (!args) return "Usage: `/deny <id>`";
-      const res = await service.resolveApproval(args, "denied");
+      const target = args.trim();
+      if (!target) return "Usage: `/deny <id|all>`";
+      const res =
+        target.toLowerCase() === "all"
+          ? await service.resolveAllApprovals("denied")
+          : await service.resolveApproval(target, "denied");
       return res.message;
     }
     default:

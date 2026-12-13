@@ -124,7 +124,8 @@ async function main() {
     });
 
     service.policy.setApprovalRequestHandler(async (approval) => {
-      await telegram?.sendApprovalPrompt(approval);
+      const pendingCount = service.policy.listPending().length;
+      await telegram?.sendApprovalPrompt(approval, undefined, { pendingCount });
       await service.tell.notify({
         title: "Agent approval needed",
         body: approval.summary,
@@ -149,7 +150,10 @@ async function main() {
         };
       },
       onApprovalDecision: async (event) => {
-        const res = await service.resolveApproval(event.approvalId, event.decision);
+        const res =
+          event.approvalId === "all"
+            ? await service.resolveAllApprovals(event.decision)
+            : await service.resolveApproval(event.approvalId, event.decision);
         if (res.reply) {
           await telegram?.sendText(event.chatId, res.reply);
         }
@@ -284,10 +288,11 @@ async function main() {
               case "approve":
               case "deny": {
                 if (typeof command.id !== "string") throw new Error("Invalid approval id");
-                const res = await service.resolveApproval(
-                  command.id,
-                  command.op === "approve" ? "approved" : "denied",
-                );
+                const decision = command.op === "approve" ? "approved" : "denied";
+                const res =
+                  command.id.trim().toLowerCase() === "all"
+                    ? await service.resolveAllApprovals(decision)
+                    : await service.resolveApproval(command.id, decision);
                 report({ status: res.ok ? command.op : "rejected", id: command.id });
                 break;
               }

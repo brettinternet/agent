@@ -1083,4 +1083,116 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("acknowledges Telegram approval taps immediately before awaiting execution and supports Approve All bulk controls", async () => {
+    const db = new Database(":memory:");
+    const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    let nextMessageId = 100;
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      fetchImpl: async (url, init) => {
+        const method = url.split("/").pop() ?? "";
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        apiCalls.push({ method, body });
+        const result = method === "sendMessage" ? { message_id: nextMessageId++ } : true;
+        return new Response(JSON.stringify({ ok: true, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    try {
+      const baseApproval = {
+        toolName: "calendar_create",
+        argsJson: "{}",
+        argsHash: "hash",
+        status: "pending" as const,
+        createdAt: 1_700_000_000_000,
+        expiresAt: 1_700_000_900_000,
+        resolvedAt: null,
+      };
+
+      // Single pending approval renders only Approve/Deny; second renders Approve All (2) / Deny All (2).
+      await channel.sendApprovalPrompt(
+        { ...baseApproval, id: "appr_1", summary: "Create event A" },
+        "1001",
+        { pendingCount: 1 },
+      );
+      await channel.sendApprovalPrompt(
+        { ...baseApproval, id: "appr_2", summary: "Create event B" },
+        "1001",
+        { pendingCount: 2 },
+      );
+
+      const firstMarkup = apiCalls[0]?.body.reply_markup as
+        | { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+        | undefined;
+      expect(firstMarkup?.inline_keyboard.length).toBe(1);
+
+      const secondMarkup = apiCalls[1]?.body.reply_markup as
+        | { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+        | undefined;
+      expect(secondMarkup?.inline_keyboard.length).toBe(2);
+      expect(secondMarkup?.inline_keyboard[1]).toEqual([
+        { text: "Approve All (2)", callback_data: "appr:approve:all" },
+        { text: "Deny All (2)", callback_data: "appr:deny:all" },
+      ]);
+
+      // Verify immediate answerCallbackQuery + in-progress editMessageText happen BEFORE onApprovalDecision resolves.
+      apiCalls.length = 0;
+      let releaseDecision!: (value: string) => void;
+      const decisionGate = new Promise<string>((resolve) => {
+        releaseDecision = resolve;
+      });
+      const events: Array<{ approvalId: string; decision: string }> = [];
+
+      const updatePromise = channel.handleUpdate(
+        {
+          update_id: 700,
+          callback_query: {
+            id: "cb-all",
+            from: { id: 1001 },
+            message: {
+              message_id: 101,
+              chat: { id: 1001, type: "private" },
+              date: 1_700_000_010,
+              text: "Approval needed (appr_2):\nCreate event B",
+            },
+            data: "appr:approve:all",
+          },
+        },
+        {
+          onMessage: async () => null,
+          onApprovalDecision: async (event) => {
+            events.push({ approvalId: event.approvalId, decision: event.decision });
+            // By the time onApprovalDecision starts, answerCallbackQuery and the in-progress edit MUST already be sent.
+            expect(apiCalls.map((c) => c.method)).toEqual([
+              "answerCallbackQuery",
+              "editMessageText",
+            ]);
+            expect(String(apiCalls[1]?.body.text ?? "")).toContain("⏳ Approving all…");
+            expect(apiCalls[1]?.body.reply_markup).toBeUndefined();
+            return decisionGate;
+          },
+        },
+      );
+
+      releaseDecision("Approved and ran 2 approvals.");
+      await updatePromise;
+
+      expect(events).toEqual([{ approvalId: "all", decision: "approved" }]);
+      // Final edit updates the tapped card AND clears stale buttons on the other tracked card (message 100).
+      const edits = apiCalls.filter((c) => c.method === "editMessageText");
+      expect(edits.length).toBe(3);
+      expect(edits[1]?.body.message_id).toBe(101);
+      expect(String(edits[1]?.body.text ?? "")).toContain("→ Approved and ran 2 approvals.");
+      expect(edits[2]?.body.message_id).toBe(100);
+      expect(String(edits[2]?.body.text ?? "")).toContain("→ Resolved via Approve All");
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });

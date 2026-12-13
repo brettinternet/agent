@@ -54,6 +54,8 @@ policy:
     - Watch
   # Apple Notes folders where the assistant may append without asking.
   allow_note_folders: []
+  # Apple Calendar names where the assistant may create events without asking.
+  allow_calendars: []
 
 watch:
   # Optional path to a local ../watch checkout for fallback read-only state inspection.

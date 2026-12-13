@@ -49,7 +49,7 @@ async function chat() {
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   process.stdout.write(
-    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel}; deep=${deep.model.provider}/${deep.model.modelId}, thinking=${deep.thinkingLevel})\nCommands: /status, /deep <goal>, /think [level], /attach <path> [prompt], /new, /compact, /approvals, /approve <id>, /deny <id>, /usage, /stop, /quit\n\n`,
+    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel}; deep=${deep.model.provider}/${deep.model.modelId}, thinking=${deep.thinkingLevel})\nCommands: /status, /deep <goal>, /think [level], /attach <path> [prompt], /new, /compact, /approvals, /approve <id|all>, /deny <id|all>, /usage, /stop, /quit\n\n`,
   );
 
   try {

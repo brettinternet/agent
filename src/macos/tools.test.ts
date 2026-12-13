@@ -114,4 +114,185 @@ describe("macOS host tools safety and boundaries", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports EventKit-backed single and batch calendar_create with deduplication and input validation", async () => {
+    const calls: string[][] = [];
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        calls.push([...argv]);
+        const payload = JSON.parse(argv[6] ?? "{}") as {
+          events: Array<{ calendar?: string; title: string; startIso: string; endIso: string }>;
+          deduplicate: boolean;
+        };
+        const first = payload.events[0];
+        const second = payload.events[1];
+        if (payload.events.length === 1 && first) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              backend: "eventkit",
+              created_count: 1,
+              skipped_count: 0,
+              created: [
+                {
+                  calendar: first.calendar ?? "Personal",
+                  title: first.title,
+                  start: first.startIso,
+                  end: first.endIso,
+                },
+              ],
+              skipped: [],
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            backend: "eventkit",
+            created_count: 1,
+            skipped_count: 1,
+            created: first
+              ? [
+                  {
+                    calendar: first.calendar ?? "Personal",
+                    title: first.title,
+                    start: first.startIso,
+                    end: first.endIso,
+                  },
+                ]
+              : [],
+            skipped: second
+              ? [
+                  {
+                    calendar: second.calendar ?? "Personal",
+                    title: second.title,
+                    start: second.startIso,
+                    end: second.endIso,
+                    reason: "duplicate",
+                  },
+                ]
+              : [],
+          }),
+          stderr: "",
+        };
+      },
+    };
+
+    const tools = createMacosTools({
+      config: {
+        app_name: "Personal Agent",
+        calendar: true,
+        reminders: false,
+        contacts: false,
+        notes: false,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+        notes_vault_dir: "",
+      },
+      allowCalendars: ["Personal"],
+      runner: mockRunner,
+    });
+    const createTool = tools.find((t) => t.name === "calendar_create");
+    expect(createTool).toBeDefined();
+    if (!createTool) return;
+    expect(createTool.description).toContain("Allowlisted calendars");
+    expect(createTool.description).toContain("Personal");
+
+    // Single-event call returns backwards-compatible single-event shape and defaults deduplicate=true.
+    const singleRes = await createTool.execute(
+      {
+        calendar: "Personal",
+        title: "Dentist",
+        start_iso: "2026-06-01T15:00:00Z",
+        end_iso: "2026-06-01T16:00:00Z",
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    const singleFirst = singleRes.content?.[0];
+    expect(JSON.parse(singleFirst?.type === "text" ? singleFirst.text : "{}")).toEqual({
+      created: true,
+      calendar: "Personal",
+      title: "Dentist",
+      start: "2026-06-01T15:00:00.000Z",
+      end: "2026-06-01T16:00:00.000Z",
+    });
+    expect(calls[0]?.[4]).toContain("EKEventStore");
+    expect(JSON.parse(calls[0]?.[6] ?? "{}")).toEqual({
+      deduplicate: true,
+      events: [
+        {
+          title: "Dentist",
+          startIso: "2026-06-01T15:00:00.000Z",
+          endIso: "2026-06-01T16:00:00.000Z",
+          calendar: "Personal",
+        },
+      ],
+    });
+
+    // Batch call inherits top-level calendar, passes deduplicate=false when specified, and returns counts.
+    const batchRes = await createTool.execute(
+      {
+        calendar: "Personal",
+        deduplicate: false,
+        events: [
+          {
+            title: "Standup",
+            start_iso: "2026-06-02T15:00:00Z",
+            end_iso: "2026-06-02T15:30:00Z",
+          },
+          {
+            title: "Retro",
+            start_iso: "2026-06-02T16:00:00Z",
+            end_iso: "2026-06-02T17:00:00Z",
+          },
+        ],
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(JSON.parse(calls[1]?.[6] ?? "{}")).toMatchObject({
+      deduplicate: false,
+      events: [
+        { title: "Standup", calendar: "Personal" },
+        { title: "Retro", calendar: "Personal" },
+      ],
+    });
+    const batchFirst = batchRes.content?.[0];
+    const batchOut = JSON.parse(batchFirst?.type === "text" ? batchFirst.text : "{}");
+    expect(batchOut.created_count).toBe(1);
+    expect(batchOut.skipped_count).toBe(1);
+
+    // Rejects mixing single-event fields with events[] and rejects inverted timestamps.
+    await expect(
+      createTool.execute(
+        {
+          title: "Conflict",
+          events: [
+            {
+              title: "A",
+              start_iso: "2026-06-02T15:00:00Z",
+              end_iso: "2026-06-02T15:30:00Z",
+            },
+          ],
+        } as never,
+        {} as never,
+        {} as never,
+      ),
+    ).rejects.toThrow(/not both/);
+
+    await expect(
+      createTool.execute(
+        {
+          title: "Backwards",
+          start_iso: "2026-06-02T16:00:00Z",
+          end_iso: "2026-06-02T15:00:00Z",
+        } as never,
+        {} as never,
+        {} as never,
+      ),
+    ).rejects.toThrow(/Invalid event start\/end/);
+  });
 });

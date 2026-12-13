@@ -316,6 +316,7 @@ export const AgentConfigSchema = z.object({
         ]),
       allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
       allow_note_folders: z.array(z.string().min(1)).default([]),
+      allow_calendars: z.array(z.string().min(1)).default([]),
     })
     .default({
       deny: [],
@@ -332,6 +333,7 @@ export const AgentConfigSchema = z.object({
       ],
       allow_reminder_lists: ["Agent", "Watch"],
       allow_note_folders: [],
+      allow_calendars: [],
     }),
   watch: z
     .object({

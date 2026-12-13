@@ -154,5 +154,35 @@ describe("Telegram slash command formatting", () => {
     expect(html).toContain(
       "Reply <code>/approve &lt;id&gt;</code> or <code>/deny &lt;id&gt;</code>.",
     );
+
+    const multiMd = formatApprovalsCommand(
+      [
+        {
+          id: "appr_1",
+          toolName: "calendar_create",
+          argsJson: "{}",
+          argsHash: "h1",
+          summary: "Create event 1",
+          status: "pending",
+          createdAt: NOW - 60_000,
+          expiresAt: NOW + 10 * 60_000,
+          resolvedAt: null,
+        },
+        {
+          id: "appr_2",
+          toolName: "calendar_create",
+          argsJson: "{}",
+          argsHash: "h2",
+          summary: "Create event 2",
+          status: "pending",
+          createdAt: NOW - 30_000,
+          expiresAt: NOW + 10 * 60_000,
+          resolvedAt: null,
+        },
+      ],
+      NOW,
+    );
+    expect(multiMd).toContain("`/approve all`");
+    expect(multiMd).toContain("`/deny all`");
   });
 });

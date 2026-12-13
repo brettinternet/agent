@@ -44,8 +44,12 @@ structural boundaries enforce safety:
    `argv`, never shell or source interpolation.
 2. **Host-enforced Tier-2 approval binding:** External writes require a durable
    approval row bound to `SHA-256(toolName + canonicalJson(args))`, consumed
-   atomically on first use. A prompt injection cannot alter recipients or
-   message bodies after approval.
+   atomically on first use. Approved standalone tools execute directly in host
+   code after schema validation (avoiding an extra LLM round-trip) and write a
+   passive result entry to the conversation transcript. A prompt injection
+   cannot alter recipients or message bodies after approval. Explicit personal
+   allowlists (`policy.allow_reminder_lists`, `policy.allow_note_folders`,
+   `policy.allow_calendars`) optionally promote matching writes to Tier 1.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest uses constant-time bearer
    comparison, enforces a 1 MiB body cap, and binds to `127.0.0.1` by default.

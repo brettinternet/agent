@@ -403,6 +403,10 @@ export class TelegramChannel implements Channel {
   private readonly pendingSubmits = new Set<Promise<void>>();
   private readonly pendingReplies = new Set<Promise<void>>();
   private readonly sentAnswers = new Set<string>();
+  private readonly approvalMessages = new Map<
+    string,
+    { chatId: string; messageId: number; text: string }
+  >();
   private stopped = false;
 
   constructor(options: TelegramChannelOptions) {
@@ -932,21 +936,45 @@ export class TelegramChannel implements Channel {
     }
   }
 
-  async sendApprovalPrompt(approval: ApprovalRecord, chatId?: string): Promise<void> {
+  async sendApprovalPrompt(
+    approval: ApprovalRecord,
+    chatId?: string,
+    options?: { pendingCount?: number },
+  ): Promise<void> {
     const targetChat = chatId ?? this.getLastChatId();
     if (!targetChat) return;
-    await this.apiCall("sendMessage", {
+    const text = `Approval needed (${approval.id}):\n${approval.summary}`;
+    const pendingCount = options?.pendingCount ?? 1;
+    const inlineKeyboard: Array<Array<{ text: string; callback_data: string }>> = [
+      [
+        { text: "Approve", callback_data: `appr:approve:${approval.id}` },
+        { text: "Deny", callback_data: `appr:deny:${approval.id}` },
+      ],
+    ];
+    if (pendingCount >= 2) {
+      inlineKeyboard.push([
+        { text: `Approve All (${pendingCount})`, callback_data: "appr:approve:all" },
+        { text: `Deny All (${pendingCount})`, callback_data: "appr:deny:all" },
+      ]);
+    }
+    const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
       chat_id: targetChat,
-      text: `Approval needed (${approval.id}):\n${approval.summary}`,
+      text,
       reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "Approve", callback_data: `appr:approve:${approval.id}` },
-            { text: "Deny", callback_data: `appr:deny:${approval.id}` },
-          ],
-        ],
+        inline_keyboard: inlineKeyboard,
       },
     });
+    if (typeof sent?.message_id === "number") {
+      this.approvalMessages.set(approval.id, {
+        chatId: targetChat,
+        messageId: sent.message_id,
+        text,
+      });
+      if (this.approvalMessages.size > 64) {
+        const oldest = this.approvalMessages.keys().next().value;
+        if (oldest !== undefined) this.approvalMessages.delete(oldest);
+      }
+    }
   }
 
   /** Processes one Telegram update (exported for direct deterministic testing). */
@@ -1035,27 +1063,75 @@ export class TelegramChannel implements Channel {
         return;
       }
       const data = cb.data ?? "";
-      const match = /^appr:(approve|deny):([a-zA-Z0-9_-]+)$/.exec(data);
+      const match = /^appr:(approve|deny):(all|[a-zA-Z0-9_-]+)$/.exec(data);
       if (!match) return;
       const decision = match[1] === "approve" ? "approved" : "denied";
       const approvalId = match[2] ?? "";
+      const isAll = approvalId === "all";
       const chatId = cb.message ? String(cb.message.chat.id) : (this.getLastChatId() ?? actorId);
-      const outcome = await handlers.onApprovalDecision({
-        approvalId,
-        decision,
-        actorId,
-        chatId,
-      });
+      const pendingLabel =
+        decision === "approved"
+          ? isAll
+            ? "Approving all…"
+            : "Approved — running…"
+          : isAll
+            ? "Denying all…"
+            : "Denying…";
+
+      // Immediately acknowledge the tap and clear inline buttons before executing.
       await this.apiCall("answerCallbackQuery", {
         callback_query_id: cb.id,
-        text: outcome.slice(0, 180),
+        text: pendingLabel,
       }).catch(() => {});
+      const baseText = cb.message?.text ?? approvalId;
       if (cb.message) {
         await this.apiCall("editMessageText", {
           chat_id: cb.message.chat.id,
           message_id: cb.message.message_id,
-          text: `${cb.message.text ?? approvalId}\n\n→ ${outcome}`,
+          text: `${baseText}\n\n⏳ ${pendingLabel}`,
         }).catch(() => {});
+      }
+
+      let outcome: string;
+      try {
+        outcome = await handlers.onApprovalDecision({
+          approvalId,
+          decision,
+          actorId,
+          chatId,
+        });
+      } catch (error) {
+        outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
+
+      if (cb.message) {
+        await this.apiCall("editMessageText", {
+          chat_id: cb.message.chat.id,
+          message_id: cb.message.message_id,
+          text: `${baseText}\n\n→ ${outcome}`,
+        }).catch(() => {});
+      }
+
+      if (isAll) {
+        const bulkSuffix =
+          decision === "approved" ? "Resolved via Approve All" : "Resolved via Deny All";
+        for (const [trackedId, tracked] of [...this.approvalMessages.entries()]) {
+          this.approvalMessages.delete(trackedId);
+          if (
+            cb.message &&
+            String(tracked.chatId) === String(cb.message.chat.id) &&
+            tracked.messageId === cb.message.message_id
+          ) {
+            continue;
+          }
+          await this.apiCall("editMessageText", {
+            chat_id: tracked.chatId,
+            message_id: tracked.messageId,
+            text: `${tracked.text}\n\n→ ${bulkSuffix}`,
+          }).catch(() => {});
+        }
+      } else {
+        this.approvalMessages.delete(approvalId);
       }
     } finally {
       this.completeUpdate(updateId);

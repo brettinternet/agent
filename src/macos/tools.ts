@@ -110,18 +110,245 @@ export async function queryAppleCalendarEvents(
 const JXA_CALENDAR_CREATE = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
+  const items = Array.isArray(req.events) ? req.events : [req];
+  const deduplicate = req.deduplicate !== false;
+  const dedupKey = (title, startMs, endMs) =>
+    String(title || "").trim().toLowerCase() + "\\0" + Math.round(startMs / 1000) + "\\0" + Math.round(endMs / 1000);
+
+  let useEventKit = false;
+  try {
+    ObjC.import("EventKit");
+    ObjC.import("Foundation");
+    useEventKit = Number($.EKEventStore.authorizationStatusForEntityType(0)) === 3;
+  } catch (e) {}
+
+  if (useEventKit) {
+    const store = $.EKEventStore.alloc.init;
+    const allCals = store.calendarsForEntityType(0);
+    const calEntries = [];
+    for (let i = 0; i < Number(allCals.count); i++) {
+      const c = allCals.objectAtIndex(i);
+      const title = c.title ? String(ObjC.unwrap(c.title) || "") : "";
+      const calId = c.calendarIdentifier ? String(ObjC.unwrap(c.calendarIdentifier) || i) : String(i);
+      calEntries.push({
+        cal: c,
+        id: calId,
+        title,
+        lower: title.trim().toLowerCase(),
+        writable: Boolean(c.allowsContentModifications),
+      });
+    }
+    const resolveCal = (name) => {
+      if (name) {
+        const needle = String(name).trim().toLowerCase();
+        const writableMatch = calEntries.find((c) => c.lower === needle && c.writable);
+        if (writableMatch) return writableMatch;
+        const anyMatch = calEntries.find((c) => c.lower === needle);
+        if (anyMatch) throw new Error("Calendar is read-only: " + anyMatch.title);
+        const writableNames = calEntries.filter((c) => c.writable).map((c) => c.title).filter(Boolean);
+        throw new Error(
+          "Calendar not found: " + name + (writableNames.length ? ". Writable calendars: " + writableNames.join(", ") : ""),
+        );
+      }
+      const def = store.defaultCalendarForNewEvents;
+      if (def) {
+        const defId = String(ObjC.unwrap(def.calendarIdentifier) || "");
+        const matched = calEntries.find((c) => c.id === defId);
+        if (matched && matched.writable) return matched;
+      }
+      const firstWritable = calEntries.find((c) => c.writable);
+      if (!firstWritable) throw new Error("No writable calendar available");
+      return firstWritable;
+    };
+
+    const resolvedItems = items.map((item) => {
+      const startMs = Date.parse(item.startIso);
+      const endMs = Date.parse(item.endIso);
+      return { item, startMs, endMs, calEntry: resolveCal(item.calendar) };
+    });
+
+    const existingByCalId = new Map();
+    if (deduplicate) {
+      const rangesByCalId = new Map();
+      for (const r of resolvedItems) {
+        const cur = rangesByCalId.get(r.calEntry.id);
+        if (!cur) {
+          rangesByCalId.set(r.calEntry.id, { cal: r.calEntry.cal, minMs: r.startMs, maxMs: r.endMs });
+        } else {
+          if (r.startMs < cur.minMs) cur.minMs = r.startMs;
+          if (r.endMs > cur.maxMs) cur.maxMs = r.endMs;
+        }
+      }
+      for (const [calId, range] of rangesByCalId.entries()) {
+        const keys = new Set();
+        const calArr = $.NSMutableArray.array;
+        calArr.addObject(range.cal);
+        const startNs = $.NSDate.dateWithTimeIntervalSince1970((range.minMs - 60000) / 1000);
+        const endNs = $.NSDate.dateWithTimeIntervalSince1970((range.maxMs + 60000) / 1000);
+        const pred = store.predicateForEventsWithStartDateEndDateCalendars(startNs, endNs, calArr);
+        const existing = store.eventsMatchingPredicate(pred);
+        const count = Number(existing.count);
+        for (let i = 0; i < count; i++) {
+          const ev = existing.objectAtIndex(i);
+          const t = ev.title ? String(ObjC.unwrap(ev.title) || "") : "";
+          const s = ev.startDate ? Number(ev.startDate.timeIntervalSince1970) * 1000 : 0;
+          const e = ev.endDate ? Number(ev.endDate.timeIntervalSince1970) * 1000 : 0;
+          keys.add(dedupKey(t, s, e));
+        }
+        existingByCalId.set(calId, keys);
+      }
+    }
+
+    const created = [];
+    const skipped = [];
+    for (const r of resolvedItems) {
+      const key = dedupKey(r.item.title, r.startMs, r.endMs);
+      let keys = existingByCalId.get(r.calEntry.id);
+      if (!keys) {
+        keys = new Set();
+        existingByCalId.set(r.calEntry.id, keys);
+      }
+      if (deduplicate && keys.has(key)) {
+        skipped.push({
+          calendar: r.calEntry.title,
+          title: r.item.title,
+          start: r.item.startIso,
+          end: r.item.endIso,
+          reason: "duplicate",
+        });
+        continue;
+      }
+      const ev = $.EKEvent.eventWithEventStore(store);
+      ev.calendar = r.calEntry.cal;
+      ev.title = r.item.title;
+      ev.startDate = $.NSDate.dateWithTimeIntervalSince1970(r.startMs / 1000);
+      ev.endDate = $.NSDate.dateWithTimeIntervalSince1970(r.endMs / 1000);
+      if (r.item.allDay === true) ev.allDay = true;
+      if (r.item.location) ev.location = r.item.location;
+      if (r.item.notes) ev.notes = r.item.notes;
+      const errRef = Ref();
+      const saved = store.saveEventSpanCommitError(ev, 0, false, errRef);
+      if (!saved) {
+        const msg = errRef[0] ? String(ObjC.unwrap(errRef[0].localizedDescription) || "save failed") : "save failed";
+        throw new Error("EventKit save failed for \\"" + r.item.title + "\\": " + msg);
+      }
+      keys.add(key);
+      created.push({
+        calendar: r.calEntry.title,
+        title: r.item.title,
+        start: r.item.startIso,
+        end: r.item.endIso,
+      });
+    }
+
+    if (created.length > 0) {
+      const commitErr = Ref();
+      const committed = store.commit(commitErr);
+      if (!committed) {
+        const msg = commitErr[0] ? String(ObjC.unwrap(commitErr[0].localizedDescription) || "commit failed") : "commit failed";
+        throw new Error("EventKit commit failed: " + msg);
+      }
+    }
+
+    return JSON.stringify({
+      backend: "eventkit",
+      created_count: created.length,
+      skipped_count: skipped.length,
+      created,
+      skipped,
+    });
+  }
+
   const app = Application("Calendar");
-  const cal = req.calendar ? app.calendars.byName(req.calendar) : app.calendars[0];
-  if (!cal || !cal.exists()) throw new Error("Calendar not found: " + (req.calendar || "default"));
-  const ev = app.Event({
-    summary: req.title,
-    startDate: new Date(req.startIso),
-    endDate: new Date(req.endIso),
-    location: req.location || "",
-    description: req.notes || "",
+  const resolvedItems = items.map((item) => {
+    const cal = item.calendar ? app.calendars.byName(item.calendar) : app.calendars[0];
+    if (!cal || !cal.exists()) throw new Error("Calendar not found: " + (item.calendar || "default"));
+    return {
+      item,
+      startMs: Date.parse(item.startIso),
+      endMs: Date.parse(item.endIso),
+      cal,
+      calName: String(cal.name() || ""),
+    };
   });
-  cal.events.push(ev);
-  return JSON.stringify({ created: true, calendar: cal.name(), title: req.title, start: req.startIso, end: req.endIso });
+
+  const existingByCal = new Map();
+  if (deduplicate) {
+    const rangesByCal = new Map();
+    for (const r of resolvedItems) {
+      const cur = rangesByCal.get(r.calName);
+      if (!cur) {
+        rangesByCal.set(r.calName, { cal: r.cal, minMs: r.startMs, maxMs: r.endMs });
+      } else {
+        if (r.startMs < cur.minMs) cur.minMs = r.startMs;
+        if (r.endMs > cur.maxMs) cur.maxMs = r.endMs;
+      }
+    }
+    for (const [calName, range] of rangesByCal.entries()) {
+      const keys = new Set();
+      try {
+        const existing = range.cal.events.whose({
+          _and: [
+            { startDate: { _greaterThanEquals: new Date(range.minMs - 60000) } },
+            { startDate: { _lessThanEquals: new Date(range.maxMs + 60000) } },
+          ],
+        })();
+        for (const ev of existing) {
+          const t = String(ev.summary() || "");
+          const s = ev.startDate() ? ev.startDate().getTime() : 0;
+          const e = ev.endDate() ? ev.endDate().getTime() : 0;
+          keys.add(dedupKey(t, s, e));
+        }
+      } catch (e) {}
+      existingByCal.set(calName, keys);
+    }
+  }
+
+  const created = [];
+  const skipped = [];
+  for (const r of resolvedItems) {
+    const key = dedupKey(r.item.title, r.startMs, r.endMs);
+    let keys = existingByCal.get(r.calName);
+    if (!keys) {
+      keys = new Set();
+      existingByCal.set(r.calName, keys);
+    }
+    if (deduplicate && keys.has(key)) {
+      skipped.push({
+        calendar: r.calName,
+        title: r.item.title,
+        start: r.item.startIso,
+        end: r.item.endIso,
+        reason: "duplicate",
+      });
+      continue;
+    }
+    const props = {
+      summary: r.item.title,
+      startDate: new Date(r.startMs),
+      endDate: new Date(r.endMs),
+      location: r.item.location || "",
+      description: r.item.notes || "",
+    };
+    if (r.item.allDay === true) props.alldayEvent = true;
+    const ev = app.Event(props);
+    r.cal.events.push(ev);
+    keys.add(key);
+    created.push({
+      calendar: r.calName,
+      title: r.item.title,
+      start: r.item.startIso,
+      end: r.item.endIso,
+    });
+  }
+
+  return JSON.stringify({
+    backend: "calendar_app",
+    created_count: created.length,
+    skipped_count: skipped.length,
+    created,
+    skipped,
+  });
 }
 `;
 
@@ -470,6 +697,7 @@ export function queryRecentIMessages(
 export interface MacosToolsOptions {
   config: AgentConfig["macos"];
   allowReminderLists?: readonly string[];
+  allowCalendars?: readonly string[];
   notesVaultDir?: string | null;
   chatDbPath?: string;
   runner?: CommandRunner;
@@ -505,6 +733,23 @@ export function createMacosTools(options: MacosToolsOptions) {
   const tools = [hostTime];
 
   if (cfg.calendar) {
+    const allowCals = options.allowCalendars?.filter((name) => name.trim().length > 0) ?? [];
+    const calAllowHint =
+      allowCals.length > 0
+        ? ` Allowlisted calendars (no approval needed): ${allowCals.join(", ")}. Other calendars require approval.`
+        : " Subject to host approval policy.";
+    const CalendarEventInputSchema = Type.Object(
+      {
+        title: Type.String({ minLength: 1, maxLength: 200 }),
+        start_iso: Type.String({ minLength: 10, maxLength: 64 }),
+        end_iso: Type.String({ minLength: 10, maxLength: 64 }),
+        calendar: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+        location: Type.Optional(Type.String({ maxLength: 200 })),
+        notes: Type.Optional(Type.String({ maxLength: 2000 })),
+        all_day: Type.Optional(Type.Boolean()),
+      },
+      { additionalProperties: false },
+    );
     tools.push(
       defineTool({
         name: "calendar_events",
@@ -540,34 +785,121 @@ export function createMacosTools(options: MacosToolsOptions) {
       }),
       defineTool({
         name: "calendar_create",
-        description: "Create a macOS Calendar event (subject to host approval policy).",
+        description: `Create one or more macOS Calendar events via EventKit (preferring a single batched \`events\` call when adding multiple events). Deduplicates against existing events with the same title, start, and end by default.${calAllowHint}`,
         parameters: Type.Object(
           {
-            title: Type.String({ minLength: 1, maxLength: 200 }),
-            start_iso: Type.String({ minLength: 10, maxLength: 64 }),
-            end_iso: Type.String({ minLength: 10, maxLength: 64 }),
+            title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+            start_iso: Type.Optional(Type.String({ minLength: 10, maxLength: 64 })),
+            end_iso: Type.Optional(Type.String({ minLength: 10, maxLength: 64 })),
             calendar: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
             location: Type.Optional(Type.String({ maxLength: 200 })),
             notes: Type.Optional(Type.String({ maxLength: 2000 })),
+            all_day: Type.Optional(Type.Boolean()),
+            events: Type.Optional(
+              Type.Array(CalendarEventInputSchema, { minItems: 1, maxItems: 50 }),
+            ),
+            deduplicate: Type.Optional(Type.Boolean()),
           },
           { additionalProperties: false },
         ),
         replay: "unsafe",
         async execute(args) {
-          const start = Date.parse(args.start_iso);
-          const end = Date.parse(args.end_iso);
-          if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-            throw new Error("Invalid event start/end timestamps");
+          const isBatch = Array.isArray(args.events);
+          if (
+            isBatch &&
+            (args.title !== undefined || args.start_iso !== undefined || args.end_iso !== undefined)
+          ) {
+            throw new Error(
+              "Provide either events[] or single-event title/start_iso/end_iso, not both",
+            );
           }
-          const created = await runJxa(runner, JXA_CALENDAR_CREATE, {
-            title: args.title,
-            startIso: new Date(start).toISOString(),
-            endIso: new Date(end).toISOString(),
-            calendar: args.calendar,
-            location: args.location,
-            notes: args.notes,
+          const rawEvents = isBatch
+            ? (args.events ?? [])
+            : [
+                {
+                  title: args.title,
+                  start_iso: args.start_iso,
+                  end_iso: args.end_iso,
+                  calendar: args.calendar,
+                  location: args.location,
+                  notes: args.notes,
+                  all_day: args.all_day,
+                },
+              ];
+          if (rawEvents.length === 0) {
+            throw new Error("At least one calendar event is required");
+          }
+          const normalized = rawEvents.map((item) => {
+            if (
+              typeof item.title !== "string" ||
+              item.title.trim().length === 0 ||
+              typeof item.start_iso !== "string" ||
+              typeof item.end_iso !== "string"
+            ) {
+              throw new Error("Each event requires title, start_iso, and end_iso");
+            }
+            const start = Date.parse(item.start_iso);
+            const end = Date.parse(item.end_iso);
+            if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+              throw new Error(`Invalid event start/end timestamps for "${item.title}"`);
+            }
+            return {
+              title: item.title,
+              startIso: new Date(start).toISOString(),
+              endIso: new Date(end).toISOString(),
+              calendar: item.calendar ?? args.calendar,
+              location: item.location,
+              notes: item.notes,
+              allDay: item.all_day === true ? true : undefined,
+            };
           });
-          return { content: [{ type: "text", text: JSON.stringify(created) }] };
+          const deduplicate = args.deduplicate !== false;
+          const result = await runJxa<{
+            backend?: string;
+            created_count?: number;
+            skipped_count?: number;
+            created?: Array<{ calendar: string; title: string; start: string; end: string }>;
+            skipped?: Array<{
+              calendar: string;
+              title: string;
+              start: string;
+              end: string;
+              reason?: string;
+            }>;
+          }>(
+            runner,
+            JXA_CALENDAR_CREATE,
+            { events: normalized, deduplicate },
+            CALENDAR_JXA_TIMEOUT_MS,
+          );
+          if (
+            !isBatch &&
+            result &&
+            (Array.isArray(result.created) || Array.isArray(result.skipped))
+          ) {
+            if (result.created && result.created.length > 0) {
+              return {
+                content: [
+                  { type: "text", text: JSON.stringify({ created: true, ...result.created[0] }) },
+                ],
+              };
+            }
+            if (result.skipped && result.skipped.length > 0) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      created: false,
+                      skipped_duplicate: true,
+                      ...result.skipped[0],
+                    }),
+                  },
+                ],
+              };
+            }
+          }
+          return { content: [{ type: "text", text: JSON.stringify(result) }] };
         },
       }),
     );

@@ -96,6 +96,7 @@ export interface ServiceConfigSummary {
     approve: readonly string[];
     allowReminderLists: readonly string[];
     allowNoteFolders: readonly string[];
+    allowCalendars?: readonly string[];
   };
   channels: {
     telegram: boolean;
@@ -806,6 +807,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Policy approve: ${fmtList(summary.policy.approve)}`,
     `Auto-allowed reminder lists: ${fmtList(summary.policy.allowReminderLists)}`,
     `Auto-allowed note folders: ${fmtList(summary.policy.allowNoteFolders)}`,
+    `Auto-allowed calendars: ${fmtList(summary.policy.allowCalendars ?? [])}`,
     `Channels: ${channelsEnabled.length > 0 ? channelsEnabled.join(", ") : "none"}`,
     `macOS enabled: ${fmtList(macosEnabled)}`,
     `Watch: local=${summary.integrations.watch.localEnabled ? "on" : "off"}, ingest=${summary.integrations.watch.ingestEnabled ? "on" : "off"}, pull_sources=${summary.integrations.watch.pullSourceCount}, retention_days=${summary.integrations.watch.retentionDays}`,

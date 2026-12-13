@@ -5,9 +5,10 @@ import { type ApprovalRecord, hashToolInvocation, PolicyGate } from "./gate.ts";
 describe("PolicyGate 3-tier enforcement", () => {
   const basePolicy = {
     deny: ["dangerous_tool"],
-    approve: ["imessage_send", "reminders_add", "notes_append"],
+    approve: ["imessage_send", "reminders_add", "notes_append", "calendar_create"],
     allow_reminder_lists: ["Agent", "Watch"],
     allow_note_folders: ["Scratch"],
+    allow_calendars: ["Personal"],
   };
 
   it("enforces deny, conditional allow, and tamper-resistant single-use approval", () => {
@@ -117,6 +118,84 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(
         gate.consumeApproved("system_action", { action: "keep_awake", duration_minutes: 90 })?.id,
       ).toBe(pending.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("auto-allows allowlisted calendars for single and batch calendar_create and fails closed on mixed or omitted calendars", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, basePolicy);
+
+      // Single event targeting allowlisted calendar (case-insensitive) auto-allows.
+      expect(
+        gate.evaluate("calendar_create", {
+          calendar: "personal",
+          title: "Dentist",
+          start_iso: "2026-06-01T15:00:00Z",
+          end_iso: "2026-06-01T16:00:00Z",
+        }),
+      ).toEqual({ tier: "allow" });
+
+      // Single event without calendar or targeting non-allowlisted calendar stays Tier-2 gated.
+      expect(
+        gate.evaluate("calendar_create", {
+          title: "Dentist",
+          start_iso: "2026-06-01T15:00:00Z",
+          end_iso: "2026-06-01T16:00:00Z",
+        }).tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("calendar_create", {
+          calendar: "Shared",
+          title: "Team Sync",
+          start_iso: "2026-06-01T15:00:00Z",
+          end_iso: "2026-06-01T16:00:00Z",
+        }).tier,
+      ).toBe("approve");
+
+      // Batch where every event inherits or specifies an allowlisted calendar auto-allows.
+      expect(
+        gate.evaluate("calendar_create", {
+          calendar: "Personal",
+          events: [
+            {
+              title: "Standup",
+              start_iso: "2026-06-01T15:00:00Z",
+              end_iso: "2026-06-01T15:30:00Z",
+            },
+            {
+              calendar: "personal",
+              title: "Retro",
+              start_iso: "2026-06-01T16:00:00Z",
+              end_iso: "2026-06-01T17:00:00Z",
+            },
+          ],
+        }),
+      ).toEqual({ tier: "allow" });
+
+      // Mixed batch with even one non-allowlisted calendar MUST require approval.
+      const mixed = gate.evaluate("calendar_create", {
+        calendar: "Personal",
+        events: [
+          {
+            title: "Standup",
+            start_iso: "2026-06-01T15:00:00Z",
+            end_iso: "2026-06-01T15:30:00Z",
+          },
+          {
+            calendar: "Work Shared",
+            title: "All Hands",
+            start_iso: "2026-06-01T16:00:00Z",
+            end_iso: "2026-06-01T17:00:00Z",
+          },
+        ],
+      });
+      expect(mixed.tier).toBe("approve");
+      if (mixed.tier === "approve") {
+        expect(mixed.summary).toContain("Create 2 calendar events across 2 calendars");
+      }
     } finally {
       db.close();
     }

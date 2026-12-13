@@ -82,7 +82,7 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
-  it("blocks Tier-2 external writes in beforeTool until explicitly approved, then executes once", async () => {
+  it("blocks Tier-2 external writes in beforeTool until explicitly approved, then executes once directly in host code", async () => {
     const directory = await testDirectory();
     const sentCommands: string[][] = [];
     const mockRunner: CommandRunner = {
@@ -101,18 +101,13 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     });
 
+    // Only 2 model responses: approving executes directly in host code with zero extra LLM calls.
     const f = fake([
       fauxAssistantMessage(
         fauxToolCall("imessage_send", { to: "+15550199", text: "See you soon" }),
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage("Waiting for your approval before sending."),
-      // After approval, the agent invokes the exact same tool call and succeeds.
-      fauxAssistantMessage(
-        fauxToolCall("imessage_send", { to: "+15550199", text: "See you soon" }),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("Sent your iMessage."),
     ]);
 
     const service = await openService({
@@ -135,8 +130,123 @@ describe("AgentService core durability, security, and approval gates", () => {
 
       const resolved = await service.resolveApproval(approval.id, "approved");
       expect(resolved.ok).toBe(true);
-      expect(resolved.reply).toBe("Sent your iMessage.");
+      expect(resolved.reply).toBe("Sent iMessage to +15550199.");
       expect(sentCommands.length).toBe(1);
+      expect(service.policy.get(approval.id)?.status).toBe("consumed");
+
+      // Replaying the same approval ID fails closed.
+      const replay = await service.resolveApproval(approval.id, "approved");
+      expect(replay.ok).toBe(false);
+      expect(sentCommands.length).toBe(1);
+
+      // Direct execution records a passive durable entry so later turns know the action succeeded.
+      const entries = (await service.root.entries({}, 50, undefined, context)).items;
+      expect(entries.some((entry) => entry.kind === "agent.approval_result")).toBe(true);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("supports bulk /approve all and /deny all via direct host execution", async () => {
+    const directory = await testDirectory();
+    const createdTitles: string[] = [];
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        const payload = JSON.parse(argv[6] ?? "{}") as {
+          events: Array<{ calendar?: string; title: string; startIso: string; endIso: string }>;
+        };
+        for (const ev of payload.events) createdTitles.push(ev.title);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            backend: "eventkit",
+            created_count: payload.events.length,
+            skipped_count: 0,
+            created: payload.events.map((ev) => ({
+              calendar: ev.calendar ?? "Shared",
+              title: ev.title,
+              start: ev.startIso,
+              end: ev.endIso,
+            })),
+            skipped: [],
+          }),
+          stderr: "",
+        };
+      },
+    };
+    const config = AgentConfigSchema.parse({
+      macos: {
+        calendar: true,
+        reminders: false,
+        contacts: false,
+        notes: false,
+      },
+    });
+    const f = fake([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("calendar_create", {
+            calendar: "Shared",
+            title: "Event One",
+            start_iso: "2026-06-01T15:00:00Z",
+            end_iso: "2026-06-01T16:00:00Z",
+          }),
+          fauxToolCall("calendar_create", {
+            calendar: "Shared",
+            title: "Event Two",
+            start_iso: "2026-06-02T15:00:00Z",
+            end_iso: "2026-06-02T16:00:00Z",
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Sent 2 approval requests."),
+    ]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+      runner: mockRunner,
+    });
+    try {
+      await service.ask("bulk-1", "Add two events to Shared");
+      expect(service.policy.listPending().length).toBe(2);
+      expect(createdTitles).toEqual([]);
+
+      const out = await handleSlashCommand(service, "approve", "all");
+      expect(out).toContain("Approved and ran 2 approvals.");
+      expect(out).toContain("Event One");
+      expect(out).toContain("Event Two");
+      expect(createdTitles.sort()).toEqual(["Event One", "Event Two"]);
+      expect(service.policy.listPending().length).toBe(0);
+
+      // Queue two more pending approvals and verify /deny all clears them without running.
+      service.policy.requestApproval(
+        "calendar_create",
+        {
+          calendar: "Shared",
+          title: "Event Three",
+          start_iso: "2026-06-03T15:00:00Z",
+          end_iso: "2026-06-03T16:00:00Z",
+        },
+        "Create Event Three",
+      );
+      service.policy.requestApproval(
+        "calendar_create",
+        {
+          calendar: "Shared",
+          title: "Event Four",
+          start_iso: "2026-06-04T15:00:00Z",
+          end_iso: "2026-06-04T16:00:00Z",
+        },
+        "Create Event Four",
+      );
+      const denyOut = await handleSlashCommand(service, "deny", "all");
+      expect(denyOut).toBe("Denied 2 approvals.");
+      expect(service.policy.listPending().length).toBe(0);
+      expect(createdTitles.length).toBe(2);
     } finally {
       await service.close();
     }
@@ -757,11 +867,6 @@ describe("AgentService core durability, security, and approval gates", () => {
         stopReason: "toolUse",
       }),
       fauxAssistantMessage("Waiting for your approval."),
-      // Turn 2 (after /new reset + approval): imessage_send was re-attached automatically by resolveApproval.
-      fauxAssistantMessage(fauxToolCall("imessage_send", { to: "+15550100", text: "Hello lazy" }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage("Sent after approval."),
     ]);
 
     const service = await openService({
@@ -799,11 +904,12 @@ describe("AgentService core durability, security, and approval gates", () => {
       const resetTools = (await service.root.agent(context)).tools.map((t) => t.name);
       expect(resetTools).not.toContain("imessage_send");
 
-      // Approving the pending Tier-2 tool re-attaches it to root automatically and executes once.
+      // Approving the pending Tier-2 lazy tool executes directly in host code even after /new reset.
       const resolved = await service.resolveApproval(approvalId, "approved");
       expect(resolved.ok).toBe(true);
-      expect(resolved.reply).toBe("Sent after approval.");
+      expect(resolved.reply).toContain("Sent iMessage");
       expect(sentCommands.length).toBe(1);
+      expect(service.policy.get(approvalId)?.status).toBe("consumed");
     } finally {
       await service.close();
     }
