@@ -6,7 +6,7 @@ type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:05:36Z
+updated: 2026-12-13T19:05:43Z
 ---
 
 ### Problem
@@ -55,6 +55,7 @@ In addition, `TellNotifier` only passes `--level` and `--title`. To support Phas
 
 - [x] task ci passes on the final commit
   Evidence: task ci passed on commit dc8416f (betterleaks, biome, shellcheck, prettier, tsc --noEmit, check-public-files, 178/178 tests).
-- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [x] Every checked acceptance criterion has --evidence naming the verification command and its result
+  Evidence: All 5 acceptance criteria checked with concrete verification commands and pass counts.
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
