@@ -133,27 +133,294 @@ export function normalizeMcpToolName(serverName: string, toolName: string): stri
   return `mcp_${clean(serverName)}_${clean(toolName)}`;
 }
 
+export type McpToolClassification = "read" | "write" | "unknown";
+
+export interface McpResolvedToolPolicy {
+  normalizedName: string;
+  serverName: string;
+  host: string;
+  rawToolName: string;
+  classification: McpToolClassification;
+  isMutating: boolean;
+  tier: "allow" | "approve" | "deny";
+  denyReason?: string;
+}
+
+const MCP_WRITE_TOKENS = new Set([
+  "add",
+  "append",
+  "approve",
+  "archive",
+  "assign",
+  "cancel",
+  "clear",
+  "close",
+  "comment",
+  "complete",
+  "create",
+  "delete",
+  "deny",
+  "deploy",
+  "dismiss",
+  "drop",
+  "edit",
+  "exec",
+  "execute",
+  "fix",
+  "kill",
+  "mark",
+  "merge",
+  "mute",
+  "patch",
+  "pause",
+  "post",
+  "publish",
+  "purge",
+  "put",
+  "react",
+  "remediate",
+  "remove",
+  "reopen",
+  "reply",
+  "reset",
+  "restart",
+  "resume",
+  "revoke",
+  "run",
+  "send",
+  "set",
+  "snooze",
+  "stage",
+  "start",
+  "stop",
+  "submit",
+  "sync",
+  "trigger",
+  "unmute",
+  "update",
+  "write",
+]);
+
+const MCP_READ_TOKENS = new Set([
+  "agenda",
+  "blame",
+  "calendar",
+  "cat",
+  "channels",
+  "check",
+  "count",
+  "describe",
+  "diff",
+  "dump",
+  "echo",
+  "events",
+  "fetch",
+  "find",
+  "get",
+  "health",
+  "history",
+  "info",
+  "inspect",
+  "list",
+  "log",
+  "logs",
+  "owners",
+  "ping",
+  "query",
+  "read",
+  "recent",
+  "search",
+  "show",
+  "status",
+  "summary",
+  "tail",
+  "view",
+]);
+
+const PREPARE_TOOL_SUFFIXES = ["draft_stage"] as const;
+const BOUNDED_AUTO_TOOL_SUFFIXES = [
+  "slack_mark_read",
+  "followup_dismiss",
+  "followup_snooze",
+  "slack_react_item",
+] as const;
+
+function matchesToolSuffix(rawToolName: string, suffixes: readonly string[]): boolean {
+  const lower = rawToolName.toLowerCase();
+  return suffixes.some((suffix) => lower === suffix || lower.endsWith(`_${suffix}`));
+}
+
 /**
- * Collects normalized Tier-2 approval-gated MCP tool names (`mcp_<server>_<tool>`)
- * from all enabled MCP servers (`approve_tools` and legacy `require_approval`).
+ * Classifies an MCP tool name into read-only, write/mutating, or unknown.
+ * Write tokens are checked before read tokens so tools like `slack_mark_read`
+ * are classified as writes rather than read-only.
  */
-export function collectMcpApprovalTools(
+export function classifyMcpTool(rawToolName: string): McpToolClassification {
+  const tokens = rawToolName
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (tokens.some((token) => MCP_WRITE_TOKENS.has(token))) return "write";
+  if (tokens.some((token) => MCP_READ_TOKENS.has(token))) return "read";
+  return "unknown";
+}
+
+/**
+ * Resolves the effective PolicyGate tier for an allowlisted MCP tool given its
+ * server's delegation rung (`observe` | `prepare` | `approve` | `bounded_auto`),
+ * explicit `approve_tools` / `require_approval`, and explicit `auto_allow_tools`.
+ * Fails closed: write or unclassified tools default to Tier-2 approval unless
+ * explicitly auto-allowed (or hard-denied under Rung 0/1).
+ */
+export function resolveMcpToolPolicy(
+  serverName: string,
+  cfg: McpServerConfig,
+  rawToolName: string,
+): McpResolvedToolPolicy {
+  const normalizedName = normalizeMcpToolName(serverName, rawToolName);
+  const host = cfg.host ?? serverName;
+  const classification = classifyMcpTool(rawToolName);
+  const isMutating = classification !== "read";
+  const explicitApprove =
+    cfg.approve_tools.includes(rawToolName) || cfg.require_approval.includes(rawToolName);
+  const explicitAutoAllow = cfg.auto_allow_tools.includes(rawToolName);
+  const isPrepareTool = matchesToolSuffix(rawToolName, PREPARE_TOOL_SUFFIXES);
+  const isBoundedAutoTool = matchesToolSuffix(rawToolName, BOUNDED_AUTO_TOOL_SUFFIXES);
+
+  if (cfg.delegation === "observe") {
+    if (isMutating) {
+      return {
+        normalizedName,
+        serverName,
+        host,
+        rawToolName,
+        classification,
+        isMutating,
+        tier: "deny",
+        denyReason: `MCP tool ${rawToolName} on host ${host} is blocked by delegation rung "observe" (read-only).`,
+      };
+    }
+    return {
+      normalizedName,
+      serverName,
+      host,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: explicitApprove ? "approve" : "allow",
+    };
+  }
+
+  if (cfg.delegation === "prepare") {
+    if (isMutating && !isPrepareTool) {
+      return {
+        normalizedName,
+        serverName,
+        host,
+        rawToolName,
+        classification,
+        isMutating,
+        tier: "deny",
+        denyReason: `MCP tool ${rawToolName} on host ${host} is blocked by delegation rung "prepare" (read + draft_stage only).`,
+      };
+    }
+    return {
+      normalizedName,
+      serverName,
+      host,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: explicitApprove ? "approve" : "allow",
+    };
+  }
+
+  if (explicitApprove) {
+    return {
+      normalizedName,
+      serverName,
+      host,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: "approve",
+    };
+  }
+
+  if (cfg.delegation === "bounded_auto") {
+    const allowed = !isMutating || isPrepareTool || isBoundedAutoTool || explicitAutoAllow;
+    return {
+      normalizedName,
+      serverName,
+      host,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: allowed ? "allow" : "approve",
+    };
+  }
+
+  if (cfg.delegation === "approve") {
+    const allowed = !isMutating || isPrepareTool || explicitAutoAllow;
+    return {
+      normalizedName,
+      serverName,
+      host,
+      rawToolName,
+      classification,
+      isMutating,
+      tier: allowed ? "allow" : "approve",
+    };
+  }
+
+  // Default (no explicit delegation rung): fail closed on write/unknown tools unless auto-allowed.
+  const allowed = !isMutating || explicitAutoAllow;
+  return {
+    normalizedName,
+    serverName,
+    host,
+    rawToolName,
+    classification,
+    isMutating,
+    tier: allowed ? "allow" : "approve",
+  };
+}
+
+/**
+ * Collects resolved policy metadata for all enabled allowlisted MCP tools keyed
+ * by normalized tool name (`mcp_<server>_<tool>`).
+ */
+export function collectMcpToolPolicies(
   servers: Record<string, McpServerConfig | McpServerConfigInput>,
-): string[] {
-  const result = new Set<string>();
+): Map<string, McpResolvedToolPolicy> {
+  const result = new Map<string, McpResolvedToolPolicy>();
   for (const [serverName, rawCfg] of Object.entries(servers)) {
     const parsed = McpServerConfigSchema.safeParse(rawCfg);
     if (!parsed.success) continue;
     const cfg = parsed.data;
     if (!cfg.enabled || cfg.allow_tools.length === 0) continue;
-    const allowSet = new Set(cfg.allow_tools);
-    for (const toolName of [...cfg.approve_tools, ...cfg.require_approval]) {
-      if (allowSet.has(toolName)) {
-        result.add(normalizeMcpToolName(serverName, toolName));
-      }
+    for (const toolName of new Set(cfg.allow_tools)) {
+      const resolved = resolveMcpToolPolicy(serverName, cfg, toolName);
+      result.set(resolved.normalizedName, resolved);
     }
   }
-  return [...result];
+  return result;
+}
+
+/**
+ * Collects normalized Tier-2 approval-gated MCP tool names (`mcp_<server>_<tool>`)
+ * from all enabled MCP servers (including delegation-rung and fail-closed write defaults).
+ */
+export function collectMcpApprovalTools(
+  servers: Record<string, McpServerConfig | McpServerConfigInput>,
+): string[] {
+  const result: string[] = [];
+  for (const policy of collectMcpToolPolicies(servers).values()) {
+    if (policy.tier === "approve") {
+      result.push(policy.normalizedName);
+    }
+  }
+  return result;
 }
 
 function formatProvenanceOutput(
@@ -852,13 +1119,12 @@ export async function openMcpBridge(
         ? new HttpMcpClient(serverName, cfg, options)
         : new StdioMcpClient(serverName, cfg, rootDir, options);
 
-    const approvalSet = new Set([...cfg.require_approval, ...cfg.approve_tools]);
     const labelPrefix = cfg.host ? `[MCP ${serverName} @ ${cfg.host}]` : `[MCP ${serverName}]`;
 
     const registerTool = (desc: McpToolDescriptor) => {
-      const toolName = normalizeMcpToolName(serverName, desc.name);
-      const needsApproval = approvalSet.has(desc.name);
-      if (needsApproval) approvalTools.push(toolName);
+      const resolved = resolveMcpToolPolicy(serverName, cfg, desc.name);
+      const toolName = resolved.normalizedName;
+      if (resolved.tier === "approve") approvalTools.push(toolName);
 
       const rawSchema =
         desc.inputSchema && typeof desc.inputSchema === "object"
@@ -870,7 +1136,7 @@ export async function openMcpBridge(
           name: toolName,
           description: `${labelPrefix} ${desc.description ?? desc.name}`,
           parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
-          replay: needsApproval ? "unsafe" : "safe",
+          replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
           async execute(args) {
             const output = await client.callTool(desc.name, args ?? {});
             return {

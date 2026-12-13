@@ -145,11 +145,13 @@ export interface ServiceConfigSummary {
     mcpServers: ReadonlyArray<{
       name: string;
       host?: string;
+      delegation?: string;
       lazy?: boolean;
       transport?: "stdio" | "http";
       authType?: string;
       allowTools: readonly string[];
       approveTools?: readonly string[];
+      autoAllowTools?: readonly string[];
       requireApproval: readonly string[];
     }>;
   };

@@ -87,8 +87,8 @@ async function main() {
     const onWatchDelta = config.watch.proactive_triage
       ? createProactiveWatchDeltaHandler({
           minPriority: config.watch.proactive_min_priority,
-          submitAndWait: async (requestId, prompt) => {
-            const submission = await service.submit(requestId, prompt, "followUp");
+          submitAndWait: async (requestId, prompt, sourceHost) => {
+            const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
             return service.waitForReply(submission);
           },
           deliverToTelegram: async (text, answerId) => {
@@ -137,6 +137,7 @@ async function main() {
             `inbox:${event.id}`,
             formatInboxEventPrompt(event),
             "followUp",
+            { sourceHost: event.client },
           );
           const reply = await service.waitForReply(submission);
           const text = reply?.text?.trim() ?? "";
