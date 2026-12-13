@@ -87,7 +87,7 @@ async function main() {
           }
           const lastChatId = telegram?.getLastChatId();
           if (telegram && lastChatId) {
-            await telegram.sendText(lastChatId, text);
+            await telegram.sendText(lastChatId, text, { entryId: reply?.answerId });
           }
           inboxStore.markTriaged(event.id, "triaged", "replied");
         } catch (error) {

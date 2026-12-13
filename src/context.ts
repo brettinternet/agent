@@ -8,7 +8,7 @@ import { type ContextView, UserEntry } from "@earendil-works/pi-durable";
 export const DEFAULT_TIME_GAP_MS = 15 * 60 * 1000;
 
 export const IDLE_ROLLOVER_HANDOFF =
-  "Previous conversation turns were archived after an idle gap. Curated memory is loaded above; use memory_search or history_recall/history_read (enable the memory_admin tool group if needed) if the user refers to earlier conversations.";
+  "Previous conversation turns were archived after an idle gap. Curated memory is loaded above; use memory_search or history_recall/history_read if the user refers to earlier conversations.";
 
 export interface ContextStats {
   estimatedTokens: number;

@@ -9,6 +9,8 @@ export interface ToolGroupSpec {
 
 const CORE_TOOL_NAMES = new Set([
   "memory_search",
+  "history_recall",
+  "history_read",
   "calendar_agenda",
   "reminder_schedule",
   "web_search",
@@ -25,16 +27,8 @@ const STATIC_GROUPS: ReadonlyArray<{
 }> = [
   {
     id: "memory_admin",
-    summary:
-      "Save/forget durable memories, read/edit core profile files, search and read past conversation history",
-    tools: [
-      "memory_save",
-      "memory_forget",
-      "memory_read_core",
-      "memory_update_core",
-      "history_recall",
-      "history_read",
-    ],
+    summary: "Save/forget durable memories and read/edit core profile files",
+    tools: ["memory_save", "memory_forget", "memory_read_core", "memory_update_core"],
   },
   {
     id: "reminders",

@@ -92,6 +92,7 @@ export interface OpenServiceOptions {
 }
 
 export interface ReplyResult {
+  entryId: number;
   answerId: number;
   text: string | null;
 }
@@ -541,7 +542,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (settled.status !== "done" || settled.type !== "input") return null;
       const entry = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
       void maybeAutoCompact().catch(() => {});
-      return { answerId: settled.answer, text: extractAssistantText(entry) };
+      return {
+        entryId: settled.entry,
+        answerId: settled.answer,
+        text: extractAssistantText(entry),
+      };
     }
 
     async function ask(

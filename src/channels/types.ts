@@ -17,6 +17,7 @@ export interface ApprovalDecisionEvent {
 }
 
 export interface SubmittedReply {
+  entryId?: number;
   answerId?: string | number;
   text: string | null;
 }

@@ -100,6 +100,7 @@ interface TelegramMessage {
 function formatQuotedReply(
   quoted: TelegramQuotedMessage | undefined,
   currentMsgDateSec: number,
+  entryId?: number | null,
 ): string | null {
   if (!quoted) return null;
   let snippet = quoted.text?.trim() || "";
@@ -126,8 +127,15 @@ function formatQuotedReply(
   const author = quoted.from?.is_bot ? "assistant" : "your earlier message";
   const ageMs =
     typeof quoted.date === "number" ? Math.max(0, (currentMsgDateSec - quoted.date) * 1000) : 0;
-  const ageSuffix = ageMs >= DEFAULT_TIME_GAP_MS ? ` (${formatCompactDuration(ageMs)} ago)` : "";
-  return `[Replying to ${author}${ageSuffix}: "${truncated}"]`;
+  const meta: string[] = [];
+  if (ageMs >= DEFAULT_TIME_GAP_MS) {
+    meta.push(`${formatCompactDuration(ageMs)} ago`);
+  }
+  if (typeof entryId === "number" && Number.isSafeInteger(entryId) && entryId > 0) {
+    meta.push(`entry #${entryId}`);
+  }
+  const metaSuffix = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+  return `[Replying to ${author}${metaSuffix}: "${truncated}"]`;
 }
 
 interface TelegramCallbackQuery {
@@ -296,7 +304,42 @@ export class TelegramChannel implements Channel {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS telegram_message_entries (
+        chat_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        entry_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+      );
     `);
+  }
+
+  private recordMessageEntry(chatId: string, messageId: number, entryId: number): void {
+    if (
+      !Number.isSafeInteger(messageId) ||
+      messageId <= 0 ||
+      !Number.isSafeInteger(entryId) ||
+      entryId <= 0
+    ) {
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO telegram_message_entries (chat_id, message_id, entry_id, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(chat_id, message_id) DO UPDATE SET
+           entry_id = excluded.entry_id,
+           created_at = excluded.created_at`,
+      )
+      .run(chatId, messageId, entryId, Date.now());
+  }
+
+  private lookupMessageEntry(chatId: string, messageId: number): number | null {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) return null;
+    const row = this.db
+      .prepare("SELECT entry_id FROM telegram_message_entries WHERE chat_id = ? AND message_id = ?")
+      .get(chatId, messageId) as { entry_id: number } | null;
+    return row && Number.isSafeInteger(row.entry_id) && row.entry_id > 0 ? row.entry_id : null;
   }
 
   private getState(key: string): string | null {
@@ -347,27 +390,35 @@ export class TelegramChannel implements Channel {
     return payload.result as T;
   }
 
-  async sendText(chatId: string, text: string): Promise<void> {
+  async sendText(chatId: string, text: string, options?: { entryId?: number }): Promise<void> {
+    const entryId = options?.entryId;
     for (const chunk of chunkTelegramText(text)) {
+      let sent: { message_id?: number } | undefined;
       const html = markdownToTelegramHtml(chunk);
       if (html && html.length <= MAX_TELEGRAM_HTML) {
         try {
-          await this.apiCall("sendMessage", {
+          sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
             chat_id: chatId,
             text: html,
             parse_mode: "HTML",
             disable_web_page_preview: true,
           });
+          if (typeof entryId === "number" && typeof sent?.message_id === "number") {
+            this.recordMessageEntry(chatId, sent.message_id, entryId);
+          }
           continue;
         } catch {
           // Fall back to plain text if Telegram rejects HTML entities/tags.
         }
       }
-      await this.apiCall("sendMessage", {
+      sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
         chat_id: chatId,
         text: chunk,
         disable_web_page_preview: true,
       });
+      if (typeof entryId === "number" && typeof sent?.message_id === "number") {
+        this.recordMessageEntry(chatId, sent.message_id, entryId);
+      }
     }
   }
 
@@ -650,12 +701,21 @@ export class TelegramChannel implements Channel {
   ): Promise<void> {
     try {
       const reply = await submitted.wait();
-      if (!this.stopped && reply?.text) {
-        const dedupKey =
-          reply.answerId !== undefined ? `${chatId}:${String(reply.answerId)}` : null;
-        if (!dedupKey || !this.sentAnswers.has(dedupKey)) {
-          if (dedupKey) this.recordSentAnswer(dedupKey);
-          await this.sendText(chatId, reply.text);
+      if (!this.stopped && reply) {
+        if (typeof reply.entryId === "number") {
+          for (const messageId of messageIds) {
+            this.recordMessageEntry(chatId, messageId, reply.entryId);
+          }
+        }
+        if (reply.text) {
+          const dedupKey =
+            reply.answerId !== undefined ? `${chatId}:${String(reply.answerId)}` : null;
+          if (!dedupKey || !this.sentAnswers.has(dedupKey)) {
+            if (dedupKey) this.recordSentAnswer(dedupKey);
+            await this.sendText(chatId, reply.text, {
+              entryId: typeof reply.answerId === "number" ? reply.answerId : undefined,
+            });
+          }
         }
       }
     } catch {
@@ -901,7 +961,10 @@ export class TelegramChannel implements Channel {
 
       if (!text) return;
 
-      const quotedHeader = formatQuotedReply(msg.reply_to_message, msg.date);
+      const quotedEntryId = msg.reply_to_message
+        ? this.lookupMessageEntry(chatId, msg.reply_to_message.message_id)
+        : null;
+      const quotedHeader = formatQuotedReply(msg.reply_to_message, msg.date, quotedEntryId);
       if (quotedHeader) {
         text = `${quotedHeader}\n${text}`;
       }

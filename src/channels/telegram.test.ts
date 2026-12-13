@@ -660,4 +660,147 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("persists telegram_message_id -> entry_id across restarts, multi-chunk replies, and chat isolation", async () => {
+    const db = new Database(":memory:");
+    let nextSentId = 900;
+    const fetchImpl: TelegramFetch = async (url) => {
+      const method = url.split("/").pop() ?? "";
+      if (method === "sendMessage") {
+        nextSentId += 1;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: nextSentId } }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    };
+
+    const channel1 = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001", "2002"],
+      db,
+      fetchImpl,
+    });
+    const received: IncomingMessage[] = [];
+    const longReply = `${"Chunked reply body ".repeat(220)}end.`;
+    const handlers = {
+      onMessage: async (m: IncomingMessage) => {
+        received.push(m);
+        return {
+          wait: async () =>
+            received.length === 1 ? { entryId: 101, answerId: 102, text: longReply } : null,
+        };
+      },
+      onApprovalDecision: async () => "ok",
+    };
+
+    try {
+      await channel1.handleUpdate(
+        {
+          update_id: 600,
+          message: {
+            message_id: 60,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_000,
+            text: "Original question",
+          },
+        },
+        handlers,
+      );
+      await channel1.flushPending();
+      await channel1.waitForReplies();
+      // Multi-chunk reply should have sent at least 2 Telegram messages (901, 902...).
+      expect(nextSentId).toBeGreaterThanOrEqual(902);
+    } finally {
+      await channel1.stop();
+    }
+
+    // Reopen TelegramChannel on the same SQLite DB to verify persistence across restarts.
+    const channel2 = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001", "2002"],
+      db,
+      fetchImpl,
+    });
+    try {
+      // Replying to the second chunk of the assistant's reply resolves entry #102 + age.
+      await channel2.handleUpdate(
+        {
+          update_id: 601,
+          message: {
+            message_id: 61,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_000 + 7_200,
+            text: "Follow up on that",
+            reply_to_message: {
+              message_id: 902,
+              from: { id: 999, is_bot: true },
+              date: 1_700_030_000,
+              text: "Chunked reply body ...",
+            },
+          },
+        },
+        handlers,
+      );
+      await channel2.flushPending();
+      expect(received[1]?.text).toBe(
+        '[Replying to assistant (2h ago, entry #102): "Chunked reply body ..."]\nFollow up on that',
+      );
+
+      // Replying to the user's own earlier uncaptioned voice note still links to entry #101.
+      await channel2.handleUpdate(
+        {
+          update_id: 602,
+          message: {
+            message_id: 62,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_010,
+            text: "Actually change that",
+            reply_to_message: {
+              message_id: 60,
+              from: { id: 1001, is_bot: false },
+              date: 1_700_030_000,
+              voice: { file_id: "v1" },
+            },
+          },
+        },
+        handlers,
+      );
+      await channel2.flushPending();
+      expect(received[2]?.text).toBe(
+        '[Replying to your earlier message (entry #101): "[voice note]"]\nActually change that',
+      );
+
+      // Different chat_id must NOT resolve chat 1001's entry mapping.
+      await channel2.handleUpdate(
+        {
+          update_id: 603,
+          message: {
+            message_id: 63,
+            from: { id: 2002 },
+            chat: { id: 2002, type: "private" },
+            date: 1_700_030_020,
+            text: "Cross-chat reply",
+            reply_to_message: {
+              message_id: 902,
+              from: { id: 999, is_bot: true },
+              date: 1_700_030_000,
+              text: "Some other message",
+            },
+          },
+        },
+        handlers,
+      );
+      await channel2.flushPending();
+      expect(received[3]?.text).toBe(
+        '[Replying to assistant: "Some other message"]\nCross-chat reply',
+      );
+    } finally {
+      await channel2.stop();
+      db.close();
+    }
+  });
 });

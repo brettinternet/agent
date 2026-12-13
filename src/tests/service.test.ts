@@ -479,8 +479,11 @@ describe("AgentService core durability, security, and approval gates", () => {
         service.waitForReply(s3),
       ]);
       expect(r1?.text).toBe("First turn reply");
+      expect(r1?.entryId).toBeGreaterThan(0);
+      expect(r1?.answerId).toBeGreaterThan(r1?.entryId ?? 0);
       expect(r2?.text).toBe("Batched reply");
       expect(r3?.text).toBe("Batched reply");
+      expect(r2?.entryId).not.toBe(r3?.entryId);
       expect(r2?.answerId).toBe(r3?.answerId);
       expect(modelCalls).toBe(2);
     } finally {
@@ -714,6 +717,8 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(initialTools).toContain("enable_tools");
       expect(initialTools).toContain("run_deep_task");
       expect(initialTools).toContain("memory_search");
+      expect(initialTools).toContain("history_recall");
+      expect(initialTools).toContain("history_read");
       expect(initialTools).not.toContain("imessage_send");
       expect(initialTools).not.toContain("watch_sources");
 
