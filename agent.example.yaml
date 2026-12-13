@@ -73,7 +73,8 @@ web:
 
 mcp:
   servers: {}
-  # Uncomment any read-only stdio MCP servers you want to expose:
+  # Uncomment any stdio or authenticated Streamable HTTP MCP servers you want to expose
+  # (every enabled server requires an explicit allow_tools list; store secrets in .state/mcp-auth.json via `task mcp:login -- <name>`):
   # servers:
   #   watch:
   #     enabled: true
@@ -95,6 +96,23 @@ mcp:
   #     enabled: true
   #     command: [noon, mcp]
   #     allow_tools: [list_projects, status, list_jobs, list_runs, get_run]
+  #   # Remote Streamable HTTP MCP with OAuth 2.1 + PKCE (run `task mcp:login -- finance`):
+  #   finance:
+  #     enabled: true
+  #     transport: http
+  #     url: https://mcp.example.com/mcp
+  #     auth:
+  #       type: oauth
+  #     allow_tools: [get_accounts, get_transactions, get_budgets]
+  #     require_approval: [update_transaction]
+  #   # Remote Streamable HTTP MCP with Bearer token (`task mcp:login -- private_api` or token_env):
+  #   private_api:
+  #     enabled: true
+  #     transport: http
+  #     url: https://api.example.com/mcp
+  #     auth:
+  #       type: bearer
+  #     allow_tools: [search, get_item]
 
 inbox:
   # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents.

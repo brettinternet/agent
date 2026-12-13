@@ -96,4 +96,56 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates HTTP MCP security constraints and infers transport cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-mcp-"));
+    try {
+      // Valid HTTPS OAuth HTTP MCP with inferred transport
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    finance:",
+          "      enabled: true",
+          "      url: https://mcp.example.com/mcp",
+          "      auth:",
+          "        type: oauth",
+          "      allow_tools: [get_accounts]",
+        ].join("\n"),
+      );
+      const valid = loadConfig(dir, {});
+      expect(valid.mcp.servers.finance?.transport).toBe("http");
+
+      // Non-loopback http:// rejected unless allow_insecure_local: true
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: http://mcp.example.com/mcp\n      allow_tools: [ping]\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Embedded credentials in URL rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: https://user:pass@mcp.example.com/mcp\n      allow_tools: [ping]\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Forbidden hop-by-hop header name rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: https://mcp.example.com/mcp\n      auth:\n        type: headers\n        header_envs:\n          Host: EVIL_HOST\n      allow_tools: [ping]\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // OAuth auth on stdio rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "mcp:\n  servers:\n    bad:\n      enabled: true\n      command: [echo]\n      auth:\n        type: oauth\n      allow_tools: [ping]\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

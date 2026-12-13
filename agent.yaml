@@ -132,7 +132,7 @@ web:
   search_model: openai/gpt-4o-mini
 
 mcp:
-  # Stdio MCP servers (fail-closed: every enabled server requires an explicit allow_tools list).
+  # Stdio and authenticated Streamable HTTP MCP servers (fail-closed: every enabled server requires an explicit allow_tools list).
   servers: {}
 
 inbox:

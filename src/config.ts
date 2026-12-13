@@ -32,17 +32,169 @@ export const WebConfigSchema = z.object({
 
 export type WebConfig = z.infer<typeof WebConfigSchema>;
 
-export const McpServerConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  command: z.array(z.string().min(1)).min(1),
-  cwd: z.string().min(1).optional(),
-  allow_tools: z.array(z.string().min(1)).default([]),
-  require_approval: z.array(z.string().min(1)).default([]),
-  timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
-  env_passthrough: z.array(z.string().min(1)).default([]),
-});
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const HTTP_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,128}$/;
+const FORBIDDEN_MCP_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "mcp-session-id",
+  "mcp-protocol-version",
+]);
 
-export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "::1" || host === "localhost";
+}
+
+function validateHttpUrl(
+  rawUrl: string,
+  allowInsecureLocal: boolean,
+  label: string,
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `${label} must be a valid URL`;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return `${label} must use https:// or http://`;
+  }
+  if (parsed.username || parsed.password) {
+    return `${label} must not contain embedded credentials`;
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && !allowInsecureLocal) {
+    return `${label} using http:// requires a loopback host or allow_insecure_local: true`;
+  }
+  return null;
+}
+
+export const McpAuthConfigSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("none"),
+  }),
+  z.object({
+    type: z.literal("bearer"),
+    token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
+  }),
+  z.object({
+    type: z.literal("headers"),
+    header_envs: z
+      .record(
+        z
+          .string()
+          .regex(HTTP_HEADER_NAME_RE, "invalid HTTP header name")
+          .refine((h) => !FORBIDDEN_MCP_HEADERS.has(h.toLowerCase()), "forbidden HTTP header name"),
+        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
+      )
+      .default({}),
+  }),
+  z.object({
+    type: z.literal("oauth"),
+    client_id: z.string().min(1).max(256).optional(),
+    client_id_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
+    client_secret_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
+    scopes: z.array(z.string().min(1).max(128)).max(32).default([]),
+    authorization_url: z.string().min(1).max(2048).optional(),
+    token_url: z.string().min(1).max(2048).optional(),
+    registration_url: z.string().min(1).max(2048).optional(),
+    callback_port: z.number().int().min(1024).max(65535).optional(),
+  }),
+]);
+
+export type McpAuthConfig = z.infer<typeof McpAuthConfigSchema>;
+
+export const McpServerConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    transport: z.enum(["stdio", "http"]).optional(),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    cwd: z.string().min(1).optional(),
+    url: z.string().min(1).max(2048).optional(),
+    allow_insecure_local: z.boolean().default(false),
+    auth: McpAuthConfigSchema.default({ type: "none" }),
+    allow_tools: z.array(z.string().min(1)).default([]),
+    require_approval: z.array(z.string().min(1)).default([]),
+    timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
+    env_passthrough: z
+      .array(z.string().regex(ENV_NAME_RE, "invalid env variable name"))
+      .default([]),
+    env_map: z
+      .record(
+        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
+        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
+      )
+      .default({}),
+  })
+  .superRefine((val, ctx) => {
+    const transport = val.transport ?? (val.url && !val.command ? "http" : "stdio");
+    if (transport === "stdio") {
+      if (!val.command || val.command.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["command"],
+          message: "stdio MCP server requires command",
+        });
+      }
+      if (val.url) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["url"],
+          message: "stdio MCP server cannot set url",
+        });
+      }
+      if (val.auth.type !== "none") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["auth"],
+          message:
+            "stdio MCP server auth must be 'none' (use env_passthrough, env_map, or stored env secrets)",
+        });
+      }
+    } else {
+      if (!val.url) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["url"],
+          message: "http MCP server requires url",
+        });
+      } else {
+        const err = validateHttpUrl(val.url, val.allow_insecure_local, "MCP url");
+        if (err) {
+          ctx.addIssue({ code: "custom", path: ["url"], message: err });
+        }
+      }
+      if (val.command) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["command"],
+          message: "http MCP server cannot set command",
+        });
+      }
+      if (val.auth.type === "oauth") {
+        for (const [field, endpoint] of [
+          ["authorization_url", val.auth.authorization_url],
+          ["token_url", val.auth.token_url],
+          ["registration_url", val.auth.registration_url],
+        ] as const) {
+          if (!endpoint) continue;
+          const err = validateHttpUrl(endpoint, val.allow_insecure_local, `OAuth ${field}`);
+          if (err) {
+            ctx.addIssue({ code: "custom", path: ["auth", field], message: err });
+          }
+        }
+      }
+    }
+  })
+  .transform((val) => ({
+    ...val,
+    transport: val.transport ?? (val.url && !val.command ? ("http" as const) : ("stdio" as const)),
+  }));
+
+export type McpServerConfig = z.output<typeof McpServerConfigSchema>;
+export type McpServerConfigInput = z.input<typeof McpServerConfigSchema>;
 
 export const InboxConfigSchema = z.object({
   enabled: z.boolean().default(false),

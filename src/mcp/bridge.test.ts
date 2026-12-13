@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openMcpAuthStore } from "./auth.ts";
 import { openMcpBridge } from "./bridge.ts";
 
 const FAKE_MCP_SERVER = `
@@ -96,6 +97,323 @@ describe("Stdio MCP client bridge", () => {
       else process.env.TELEGRAM_BOT_TOKEN = prevToken;
       if (prevAllowed === undefined) delete process.env.ALLOWED_TEST_VAR;
       else process.env.ALLOWED_TEST_VAR = prevAllowed;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects env_map and stored stdio secrets for the matching server only", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-stdio-env-"));
+    const stateDir = join(dir, "state");
+    await chmod(dir, 0o700);
+    const scriptPath = join(dir, "env-mcp.ts");
+    await writeFile(
+      scriptPath,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "env", version: "1.0" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "inspect", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");
+    } else if (msg.method === "tools/call") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ mapped: process.env.TARGET_KEY ?? null, stored: process.env.STORED_KEY ?? null, other: process.env.OTHER_SERVER_KEY ?? null }) }] }
+      }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const authStore = openMcpAuthStore(stateDir);
+    await authStore.set("local_a", {
+      type: "env",
+      env: { STORED_KEY: "stored-secret-a" },
+      updatedAt: 1000,
+    });
+    await authStore.set("local_b", {
+      type: "env",
+      env: { OTHER_SERVER_KEY: "stored-secret-b" },
+      updatedAt: 1000,
+    });
+
+    const bridge = await openMcpBridge(
+      {
+        local_a: {
+          enabled: true,
+          command: [process.execPath, scriptPath],
+          allow_tools: ["inspect"],
+          env_map: { TARGET_KEY: "HOST_SOURCE_KEY" },
+        },
+      },
+      dir,
+      undefined,
+      {
+        authStore,
+        env: { PATH: process.env.PATH, HOST_SOURCE_KEY: "mapped-value" },
+      },
+    );
+
+    try {
+      const tool = bridge.tools.find((t) => t.name === "mcp_local_a_inspect");
+      const out = await tool?.execute({}, {} as never, {} as never);
+      const first = out?.content?.[0];
+      expect(JSON.parse(first?.type === "text" ? first.text : "{}")).toEqual({
+        mapped: "mapped-value",
+        stored: "stored-secret-a",
+        other: null,
+      });
+    } finally {
+      await bridge.close();
+      await authStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Streamable HTTP MCP client bridge", () => {
+  it("handles OAuth 401 refresh, SSE responses, allow_tools filtering, and 404 session recovery", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-http-"));
+    await chmod(dir, 0o700);
+    const authStore = openMcpAuthStore(dir);
+    await authStore.set("finance", {
+      type: "oauth",
+      accessToken: "stale-access-token",
+      refreshToken: "valid-refresh-token",
+      expiresAt: 10_000_000,
+      clientId: "client-1",
+      tokenEndpoint: "https://auth.example.com/token",
+      updatedAt: 1000,
+    });
+
+    let activeSession = "sess-1";
+    let sessionExpiredOnce = false;
+    let initCount = 0;
+    let deleteCount = 0;
+
+    const fakeFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      if (input === "https://auth.example.com/token") {
+        return Response.json({
+          access_token: "fresh-access-token",
+          refresh_token: "valid-refresh-token",
+          expires_in: 3600,
+        });
+      }
+
+      if (init?.method === "DELETE") {
+        deleteCount += 1;
+        return new Response(null, { status: 204 });
+      }
+
+      // Reject stale access token with 401 to verify automatic refresh + retry
+      if (headers.get("authorization") !== "Bearer fresh-access-token") {
+        return new Response("unauthorized", { status: 401 });
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+
+      if (body.method === "initialize") {
+        initCount += 1;
+        activeSession = `sess-${initCount}`;
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "finance", version: "1.0" },
+            },
+          },
+          { headers: { "Mcp-Session-Id": activeSession } },
+        );
+      }
+
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+
+      if (body.method === "tools/list") {
+        expect(headers.get("mcp-session-id")).toBe(activeSession);
+        // Respond via SSE stream to test SSE parsing
+        const sse = [
+          "event: message",
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                { name: "get_accounts", description: "List accounts" },
+                { name: "update_transaction", description: "Mutate transaction" },
+                { name: "delete_account", description: "Should be filtered out" },
+              ],
+            },
+          })}`,
+          "",
+          "",
+        ].join("\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      if (body.method === "tools/call") {
+        // Simulate server expiring the session once -> 404 triggers automatic re-initialize
+        if (!sessionExpiredOnce) {
+          sessionExpiredOnce = true;
+          return new Response("session expired", { status: 404 });
+        }
+        expect(headers.get("mcp-session-id")).toBe("sess-2");
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `called:${body.params?.name}:${String(body.params?.arguments?.limit ?? "")}`,
+              },
+            ],
+          },
+        });
+      }
+
+      return new Response("not found", { status: 404 });
+    };
+
+    const bridge = await openMcpBridge(
+      {
+        finance: {
+          enabled: true,
+          transport: "http",
+          url: "https://mcp.example.com/mcp",
+          auth: { type: "oauth" },
+          allow_tools: ["get_accounts", "update_transaction"],
+          require_approval: ["update_transaction"],
+        },
+      },
+      dir,
+      undefined,
+      { authStore, fetchImpl: fakeFetch, now: () => 2000 },
+    );
+
+    try {
+      expect(bridge.tools.map((t) => t.name).sort()).toEqual([
+        "mcp_finance_get_accounts",
+        "mcp_finance_update_transaction",
+      ]);
+      expect(bridge.approvalTools).toEqual(["mcp_finance_update_transaction"]);
+
+      const getAccounts = bridge.tools.find((t) => t.name === "mcp_finance_get_accounts");
+      const out = await getAccounts?.execute({ limit: 5 }, {} as never, {} as never);
+      expect(out?.content?.[0]).toEqual({ type: "text", text: "called:get_accounts:5" });
+      expect(initCount).toBe(2);
+    } finally {
+      await bridge.close();
+      await authStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+    expect(deleteCount).toBe(1);
+  });
+
+  it("supports Bearer (stored or env) and custom header authentication", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-http-auth-"));
+    await chmod(dir, 0o700);
+    const authStore = openMcpAuthStore(dir);
+    await authStore.set("stored_bearer", {
+      type: "bearer",
+      token: "stored-secret-token",
+      updatedAt: 1000,
+    });
+    await authStore.set("custom_hdrs", {
+      type: "headers",
+      headers: { "X-Stored-Key": "stored-hdr-val" },
+      updatedAt: 1000,
+    });
+
+    const seenHeaders = new Map<string, Headers>();
+    const fakeFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      seenHeaders.set(input, headers);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { tools: [{ name: "ping" }] },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const bridge = await openMcpBridge(
+      {
+        stored_bearer: {
+          enabled: true,
+          transport: "http",
+          url: "https://bearer.example.com/mcp",
+          auth: { type: "bearer" },
+          allow_tools: ["ping"],
+        },
+        custom_hdrs: {
+          enabled: true,
+          transport: "http",
+          url: "https://headers.example.com/mcp",
+          auth: { type: "headers", header_envs: { "X-Env-Key": "MCP_ENV_KEY" } },
+          allow_tools: ["ping"],
+        },
+      },
+      dir,
+      undefined,
+      {
+        authStore,
+        fetchImpl: fakeFetch,
+        env: { MCP_ENV_KEY: "env-hdr-val" },
+      },
+    );
+
+    try {
+      expect(bridge.tools.map((t) => t.name).sort()).toEqual([
+        "mcp_custom_hdrs_ping",
+        "mcp_stored_bearer_ping",
+      ]);
+      expect(seenHeaders.get("https://bearer.example.com/mcp")?.get("authorization")).toBe(
+        "Bearer stored-secret-token",
+      );
+      expect(seenHeaders.get("https://headers.example.com/mcp")?.get("x-stored-key")).toBe(
+        "stored-hdr-val",
+      );
+      expect(seenHeaders.get("https://headers.example.com/mcp")?.get("x-env-key")).toBe(
+        "env-hdr-val",
+      );
+    } finally {
+      await bridge.close();
+      await authStore.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

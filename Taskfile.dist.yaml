@@ -34,6 +34,22 @@ tasks:
       Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
     cmd: "{{.ENV_RUN}} -- mise exec -- bun src/login.ts"
 
+  mcp:login:
+    desc:
+      Authenticate a configured MCP server (OAuth 2.1 PKCE, bearer, headers, or
+      stdio env secrets; stored privately in .state/mcp-auth.json)
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/mcp/login.ts login {{.CLI_ARGS}}"
+
+  mcp:logout:
+    desc: Remove stored credentials for a configured MCP server
+    cmd:
+      "{{.ENV_RUN}} -- mise exec -- bun src/mcp/login.ts logout {{.CLI_ARGS}}"
+
+  mcp:status:
+    desc: Show configured MCP servers and credential status (no secrets printed)
+    cmd:
+      "{{.ENV_RUN}} -- mise exec -- bun src/mcp/login.ts status {{.CLI_ARGS}}"
+
   doctor:
     desc:
       Check configuration, credentials, permissions, channels, Watch, and

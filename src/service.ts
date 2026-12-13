@@ -176,9 +176,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     retentionDays: config.watch.retention_days,
     localWatchPath,
   });
-  const mcpBridge = await openMcpBridge(config.mcp.servers, rootDir, (message) => {
-    process.stderr.write(`${message}\n`);
-  });
+  const mcpBridge = await openMcpBridge(
+    config.mcp.servers,
+    rootDir,
+    (message) => {
+      process.stderr.write(`${message}\n`);
+    },
+    { authStore: store.mcpAuth },
+  );
 
   const policy = new PolicyGate(
     store.appDb,
@@ -325,6 +330,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => ({
             name,
+            transport: srv.transport,
+            authType: srv.auth.type,
             allowTools: srv.allow_tools,
             requireApproval: srv.require_approval,
           })),

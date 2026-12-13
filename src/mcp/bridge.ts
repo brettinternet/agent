@@ -1,8 +1,21 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import { type McpServerConfig, resolveLocalPath } from "../config.ts";
+import {
+  type McpServerConfig,
+  type McpServerConfigInput,
+  McpServerConfigSchema,
+  resolveLocalPath,
+} from "../config.ts";
+import {
+  type FetchFn,
+  isOAuthCredentialExpiring,
+  type McpAuthStore,
+  refreshOAuthCredential,
+} from "./auth.ts";
 
 const MAX_MCP_OUTPUT_CHARS = 16_000;
+const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MCP_HTTP_PROTOCOL_VERSION = "2025-03-26";
 const SAFE_BASE_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -21,10 +34,33 @@ const SAFE_BASE_ENV_KEYS = [
   "NOON_STATE_DIR",
 ];
 
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "mcp-session-id",
+  "mcp-protocol-version",
+]);
+
 export interface McpToolDescriptor {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+}
+
+export interface McpClient {
+  readonly serverName: string;
+  start(): Promise<McpToolDescriptor[]>;
+  callTool(name: string, args: Record<string, unknown>): Promise<string>;
+  close(): Promise<void>;
+}
+
+export interface OpenMcpBridgeOptions {
+  authStore?: McpAuthStore;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: FetchFn;
+  now?: () => number;
 }
 
 interface PendingRpc {
@@ -33,14 +69,63 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
 }
 
-function sanitizeEnv(passthrough: string[]): Record<string, string> {
+interface JsonRpcResponseMessage {
+  jsonrpc?: string;
+  id?: unknown;
+  result?: unknown;
+  error?: { message?: string; code?: number };
+}
+
+function sanitizeEnv(
+  passthrough: string[],
+  envMap: Record<string, string>,
+  storedEnv: Record<string, string> | undefined,
+  hostEnv: Record<string, string | undefined>,
+): Record<string, string> {
   const allowed = new Set([...SAFE_BASE_ENV_KEYS, ...passthrough]);
   const env: Record<string, string> = {};
   for (const key of allowed) {
-    const val = process.env[key];
+    const val = hostEnv[key];
     if (typeof val === "string") env[key] = val;
   }
+  if (storedEnv) {
+    for (const [key, val] of Object.entries(storedEnv)) {
+      env[key] = val;
+    }
+  }
+  for (const [targetKey, sourceKey] of Object.entries(envMap)) {
+    const val = hostEnv[sourceKey];
+    if (typeof val === "string") env[targetKey] = val;
+  }
   return env;
+}
+
+function formatMcpToolResult(
+  name: string,
+  result:
+    | {
+        content?: Array<{ type?: string; text?: string }>;
+        isError?: boolean;
+        structuredContent?: unknown;
+      }
+    | undefined,
+): string {
+  const parts: string[] = [];
+  if (Array.isArray(result?.content)) {
+    for (const block of result.content) {
+      if (typeof block?.text === "string" && block.text.length > 0) {
+        parts.push(block.text);
+      }
+    }
+  }
+  if (parts.length === 0 && result?.structuredContent !== undefined) {
+    parts.push(JSON.stringify(result.structuredContent));
+  }
+  const text = parts.join("\n").slice(0, MAX_MCP_OUTPUT_CHARS);
+  if (result?.isError) {
+    throw new Error(text || `MCP tool ${name} failed`);
+  }
+  return text || "{}";
 }
 
 export function normalizeMcpToolName(serverName: string, toolName: string): string {
@@ -52,7 +137,7 @@ export function normalizeMcpToolName(serverName: string, toolName: string): stri
  * Minimal, strict JSON-RPC 2.0 stdio MCP client (newline-delimited framing).
  * Keeps child environment minimal and enforces per-call timeouts.
  */
-export class StdioMcpClient {
+export class StdioMcpClient implements McpClient {
   private proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -62,12 +147,23 @@ export class StdioMcpClient {
     readonly serverName: string,
     private readonly config: McpServerConfig,
     private readonly rootDir: string,
+    private readonly options: OpenMcpBridgeOptions = {},
   ) {}
 
   async start(): Promise<McpToolDescriptor[]> {
+    if (!this.config.command || this.config.command.length === 0) {
+      throw new Error(`MCP server "${this.serverName}" is missing stdio command`);
+    }
     const cwd =
       (this.config.cwd ? resolveLocalPath(this.rootDir, this.config.cwd) : null) ?? this.rootDir;
-    const env = sanitizeEnv(this.config.env_passthrough);
+    const stored = await this.options.authStore?.get(this.serverName);
+    const storedEnv = stored?.type === "env" ? stored.env : undefined;
+    const env = sanitizeEnv(
+      this.config.env_passthrough,
+      this.config.env_map,
+      storedEnv,
+      this.options.env ?? process.env,
+    );
     this.proc = Bun.spawn(this.config.command, {
       cwd,
       env,
@@ -98,28 +194,14 @@ export class StdioMcpClient {
     const result = (await this.request("tools/call", {
       name,
       arguments: args,
-    })) as {
-      content?: Array<{ type?: string; text?: string }>;
-      isError?: boolean;
-      structuredContent?: unknown;
-    };
-
-    const parts: string[] = [];
-    if (Array.isArray(result?.content)) {
-      for (const block of result.content) {
-        if (typeof block?.text === "string" && block.text.length > 0) {
-          parts.push(block.text);
+    })) as
+      | {
+          content?: Array<{ type?: string; text?: string }>;
+          isError?: boolean;
+          structuredContent?: unknown;
         }
-      }
-    }
-    if (parts.length === 0 && result?.structuredContent !== undefined) {
-      parts.push(JSON.stringify(result.structuredContent));
-    }
-    const text = parts.join("\n").slice(0, MAX_MCP_OUTPUT_CHARS);
-    if (result?.isError) {
-      throw new Error(text || `MCP tool ${name} failed`);
-    }
-    return text || "{}";
+      | undefined;
+    return formatMcpToolResult(name, result);
   }
 
   async close(): Promise<void> {
@@ -197,9 +279,9 @@ export class StdioMcpClient {
   }
 
   private handleMessage(line: string): void {
-    let parsed: { id?: unknown; result?: unknown; error?: { message?: string; code?: number } };
+    let parsed: JsonRpcResponseMessage;
     try {
-      parsed = JSON.parse(line) as typeof parsed;
+      parsed = JSON.parse(line) as JsonRpcResponseMessage;
     } catch {
       return;
     }
@@ -228,6 +310,351 @@ export class StdioMcpClient {
   }
 }
 
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const contentLength = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`MCP HTTP response exceeded ${maxBytes} byte limit`);
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`MCP HTTP response exceeded ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function extractRpcMessageFromSse(sseText: string, expectedId: number): JsonRpcResponseMessage {
+  const normalized = sseText.replace(/\r\n/g, "\n");
+  const events = normalized.split("\n\n");
+  let fallback: JsonRpcResponseMessage | null = null;
+
+  for (const event of events) {
+    const dataLines: string[] = [];
+    for (const line of event.split("\n")) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") continue;
+    try {
+      const parsed = JSON.parse(payload) as JsonRpcResponseMessage | JsonRpcResponseMessage[];
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item.id === expectedId) return item;
+        if (item.result !== undefined || item.error !== undefined) {
+          fallback = item;
+        }
+      }
+    } catch {
+      // Ignore non-JSON SSE comments or heartbeats
+    }
+  }
+
+  if (fallback) return fallback;
+  throw new Error("MCP SSE stream did not contain a JSON-RPC response");
+}
+
+function parseRpcHttpBody(
+  contentType: string,
+  bodyText: string,
+  expectedId: number,
+): JsonRpcResponseMessage {
+  if (contentType.toLowerCase().includes("text/event-stream")) {
+    return extractRpcMessageFromSse(bodyText, expectedId);
+  }
+  if (!bodyText.trim()) {
+    throw new Error("MCP HTTP server returned an empty JSON-RPC body");
+  }
+  const parsed = JSON.parse(bodyText) as JsonRpcResponseMessage | JsonRpcResponseMessage[];
+  if (Array.isArray(parsed)) {
+    const match = parsed.find((m) => m.id === expectedId) ?? parsed[0];
+    if (!match) throw new Error("MCP HTTP server returned an empty JSON-RPC batch");
+    return match;
+  }
+  return parsed;
+}
+
+/**
+ * Streamable HTTP MCP client supporting Bearer, custom headers, and OAuth 2.1 + PKCE
+ * (with automatic token refresh on expiry/401 and session re-initialization on 404).
+ */
+export class HttpMcpClient implements McpClient {
+  private nextId = 1;
+  private sessionId: string | null = null;
+  private closed = false;
+  private readonly fetchImpl: FetchFn;
+  private readonly env: Record<string, string | undefined>;
+  private readonly nowFn: () => number;
+
+  constructor(
+    readonly serverName: string,
+    private readonly config: McpServerConfig,
+    private readonly options: OpenMcpBridgeOptions = {},
+  ) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.env = options.env ?? process.env;
+    this.nowFn = options.now ?? Date.now;
+  }
+
+  async start(): Promise<McpToolDescriptor[]> {
+    if (!this.config.url) {
+      throw new Error(`MCP server "${this.serverName}" is missing HTTP url`);
+    }
+    await this.initializeSession();
+    const listed = (await this.request("tools/list", {})) as {
+      tools?: McpToolDescriptor[];
+    };
+    return Array.isArray(listed?.tools) ? listed.tools : [];
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const result = (await this.request("tools/call", {
+      name,
+      arguments: args,
+    })) as
+      | {
+          content?: Array<{ type?: string; text?: string }>;
+          isError?: boolean;
+          structuredContent?: unknown;
+        }
+      | undefined;
+    return formatMcpToolResult(name, result);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const session = this.sessionId;
+    this.sessionId = null;
+    if (!session || !this.config.url) return;
+    try {
+      const authHeaders = await this.resolveAuthHeaders(false);
+      await this.fetchImpl(this.config.url, {
+        method: "DELETE",
+        headers: {
+          ...authHeaders,
+          "Mcp-Session-Id": session,
+          "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+        },
+        signal: AbortSignal.timeout(2_000),
+      });
+    } catch {
+      // Best-effort session teardown
+    }
+  }
+
+  private async initializeSession(): Promise<void> {
+    this.sessionId = null;
+    await this.sendRpc("initialize", {
+      protocolVersion: MCP_HTTP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "agent", version: "0.1.0" },
+    });
+    await this.sendNotification("notifications/initialized", {});
+  }
+
+  private async resolveAuthHeaders(forceRefresh: boolean): Promise<Record<string, string>> {
+    const auth = this.config.auth;
+    if (auth.type === "none") return {};
+
+    if (auth.type === "bearer") {
+      const fromEnv = auth.token_env ? this.env[auth.token_env]?.trim() : undefined;
+      if (fromEnv) {
+        return { Authorization: `Bearer ${fromEnv}` };
+      }
+      const stored = await this.options.authStore?.get(this.serverName);
+      if (stored?.type === "bearer" && stored.token) {
+        return { Authorization: `Bearer ${stored.token}` };
+      }
+      const hint = auth.token_env
+        ? `set ${auth.token_env} in .env.local or run \`task mcp:login -- ${this.serverName}\``
+        : `run \`task mcp:login -- ${this.serverName}\``;
+      throw new Error(`MCP server "${this.serverName}" missing bearer token (${hint})`);
+    }
+
+    if (auth.type === "headers") {
+      const merged: Record<string, string> = {};
+      const stored = await this.options.authStore?.get(this.serverName);
+      if (stored?.type === "headers") {
+        for (const [headerName, value] of Object.entries(stored.headers)) {
+          if (FORBIDDEN_CUSTOM_HEADERS.has(headerName.toLowerCase())) continue;
+          merged[headerName] = value;
+        }
+      }
+      const missing: string[] = [];
+      for (const [headerName, envVar] of Object.entries(auth.header_envs)) {
+        if (FORBIDDEN_CUSTOM_HEADERS.has(headerName.toLowerCase())) continue;
+        const val = this.env[envVar]?.trim();
+        if (val) {
+          merged[headerName] = val;
+        } else if (!(headerName in merged)) {
+          missing.push(`${headerName} (${envVar})`);
+        }
+      }
+      if (missing.length > 0) {
+        throw new Error(
+          `MCP server "${this.serverName}" missing required auth header(s): ${missing.join(", ")}`,
+        );
+      }
+      if (Object.keys(merged).length === 0) {
+        throw new Error(
+          `MCP server "${this.serverName}" has no configured headers; set header_envs or run \`task mcp:login -- ${this.serverName}\``,
+        );
+      }
+      return merged;
+    }
+
+    // OAuth 2.1
+    if (!this.options.authStore) {
+      throw new Error(`MCP server "${this.serverName}" requires an auth store for OAuth`);
+    }
+    let stored = await this.options.authStore.get(this.serverName);
+    if (stored?.type !== "oauth") {
+      throw new Error(
+        `MCP server "${this.serverName}" is not authenticated; run \`task mcp:login -- ${this.serverName}\``,
+      );
+    }
+    if (forceRefresh || isOAuthCredentialExpiring(stored, this.nowFn())) {
+      stored = await refreshOAuthCredential(this.serverName, this.options.authStore, {
+        allowInsecureLocal: this.config.allow_insecure_local,
+        fetchImpl: this.fetchImpl,
+        now: this.nowFn,
+        force: forceRefresh,
+      });
+    }
+    return { Authorization: `Bearer ${stored.accessToken}` };
+  }
+
+  private async request(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (this.closed) {
+      throw new Error(`MCP server "${this.serverName}" is closed`);
+    }
+    try {
+      return await this.sendRpc(method, params);
+    } catch (error) {
+      if (error instanceof StaleSessionError) {
+        await this.initializeSession();
+        return await this.sendRpc(method, params);
+      }
+      throw error;
+    }
+  }
+
+  private async sendNotification(method: string, params: Record<string, unknown>): Promise<void> {
+    if (!this.config.url || this.closed) return;
+    await this.postWithAuthRetry({ jsonrpc: "2.0", method, params }, null);
+  }
+
+  private async sendRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (!this.config.url || this.closed) {
+      throw new Error(`MCP server "${this.serverName}" is not running`);
+    }
+    const id = this.nextId++;
+    const message = await this.postWithAuthRetry({ jsonrpc: "2.0", id, method, params }, id);
+    if (!message) {
+      throw new Error(`MCP "${this.serverName}" ${method} returned no response`);
+    }
+    if (message.error) {
+      throw new Error(
+        `MCP error (${message.error.code ?? "unknown"}): ${message.error.message ?? "failed"}`,
+      );
+    }
+    return message.result;
+  }
+
+  private async postWithAuthRetry(
+    payload: Record<string, unknown>,
+    expectedId: number | null,
+  ): Promise<JsonRpcResponseMessage | null> {
+    const url = this.config.url;
+    if (!url) throw new Error(`MCP server "${this.serverName}" missing url`);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const forceRefresh = attempt > 0;
+      const authHeaders = await this.resolveAuthHeaders(forceRefresh);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+        ...authHeaders,
+      };
+      if (this.sessionId) {
+        headers["Mcp-Session-Id"] = this.sessionId;
+      }
+
+      const res = await this.fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.config.timeout_ms),
+      });
+
+      const returnedSession = res.headers.get("mcp-session-id");
+      if (returnedSession) {
+        this.sessionId = returnedSession;
+      }
+
+      if (res.status === 401 && attempt === 0 && this.config.auth.type === "oauth") {
+        await res.body?.cancel().catch(() => {});
+        continue;
+      }
+
+      if (res.status === 404 && this.sessionId && expectedId !== null) {
+        await res.body?.cancel().catch(() => {});
+        throw new StaleSessionError();
+      }
+
+      if (res.status === 202 || res.status === 204) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        const hint =
+          res.status === 401 || res.status === 403
+            ? ` (authentication rejected; check credentials or run \`task mcp:login -- ${this.serverName}\`)`
+            : "";
+        throw new Error(`MCP "${this.serverName}" HTTP ${res.status}${hint}`);
+      }
+
+      if (expectedId === null) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+
+      const contentType = res.headers.get("content-type") ?? "application/json";
+      const bodyText = await readBoundedResponseText(res, MAX_HTTP_RESPONSE_BYTES);
+      return parseRpcHttpBody(contentType, bodyText, expectedId);
+    }
+
+    throw new Error(
+      `MCP "${this.serverName}" authentication failed after token refresh; run \`task mcp:login -- ${this.serverName}\``,
+    );
+  }
+}
+
+class StaleSessionError extends Error {
+  constructor() {
+    super("MCP HTTP session expired");
+  }
+}
+
 export interface McpBridgeHandle {
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   tools: Array<ReturnType<typeof defineTool<any, any>>>;
@@ -236,27 +663,42 @@ export interface McpBridgeHandle {
 }
 
 /**
- * Connects all enabled MCP servers, filters strictly by `allow_tools`, and exposes
- * bounded Pi Durable tools (`mcp_<server>_<tool>`).
+ * Connects all enabled MCP servers (stdio or Streamable HTTP), filters strictly by `allow_tools`,
+ * and exposes bounded Pi Durable tools (`mcp_<server>_<tool>`).
  */
 export async function openMcpBridge(
-  servers: Record<string, McpServerConfig>,
+  servers: Record<string, McpServerConfig | McpServerConfigInput>,
   rootDir: string,
   onWarn?: (message: string) => void,
+  options: OpenMcpBridgeOptions = {},
 ): Promise<McpBridgeHandle> {
-  const clients: StdioMcpClient[] = [];
+  const clients: McpClient[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const tools: Array<ReturnType<typeof defineTool<any, any>>> = [];
   const approvalTools: string[] = [];
 
-  for (const [serverName, cfg] of Object.entries(servers)) {
+  for (const [serverName, rawCfg] of Object.entries(servers)) {
+    let cfg: McpServerConfig;
+    try {
+      cfg = McpServerConfigSchema.parse(rawCfg);
+    } catch (error) {
+      onWarn?.(
+        `MCP server "${serverName}" skipped: invalid config (${error instanceof Error ? error.message : String(error)})`,
+      );
+      continue;
+    }
+
     if (!cfg.enabled) continue;
     if (cfg.allow_tools.length === 0) {
       onWarn?.(`MCP server "${serverName}" skipped: allow_tools is empty (fail-closed)`);
       continue;
     }
 
-    const client = new StdioMcpClient(serverName, cfg, rootDir);
+    const client: McpClient =
+      cfg.transport === "http"
+        ? new HttpMcpClient(serverName, cfg, options)
+        : new StdioMcpClient(serverName, cfg, rootDir, options);
+
     try {
       const discovered = await client.start();
       clients.push(client);

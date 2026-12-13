@@ -12,7 +12,7 @@ Telegram (text + voice) / CLI ──▶ agent (Bun + pi-durable SQLite, launchd)
                                     ├── Memory      curated Markdown + daily notes + SQLite FTS5
                                     ├── PolicyGate  Tier 1 auto · Tier 2 one-tap approve · Tier 3 deny
                                     ├── macOS       Calendar · Reminders · Contacts · Notes · Mail · iMessage
-                                    ├── Web & MCP   web_search · SSRF-safe web_fetch · allowlisted stdio MCP
+                                    ├── Web & MCP   web_search · SSRF-safe web_fetch · allowlisted stdio & OAuth/HTTP MCP
                                     ├── Watch       local .state/ + authenticated LAN snapshot ingest
                                     ├── Herdr       snapshot · read · worktree agent launches · socket alerts
                                     └── Tell        proactive alerts and Noon watchdog escalation
