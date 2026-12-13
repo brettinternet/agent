@@ -1,13 +1,13 @@
 ---
 id: BL-6
 title: Enforce restricted trust profiles for sensitive (PHI) hosts in agent policy, Herdr, and watch pulls
-status: in-progress
+status: done
 type: feature
 priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T19:56:44Z
+updated: 2026-12-13T19:57:28Z
 ---
 
 ### Problem
