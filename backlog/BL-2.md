@@ -6,7 +6,7 @@ type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:04:59Z
+updated: 2026-12-13T19:05:06Z
 ---
 
 ### Problem
@@ -42,7 +42,8 @@ In addition, `TellNotifier` only passes `--level` and `--title`. To support Phas
 
 - [x] TellLevel in src/channels/tell.ts and src/config.ts uses low|normal|high|critical (matching tell notify --level) with safe handling for legacy urgent values
   Evidence: src/channels/tell.ts and src/config.ts define low|normal|high|critical with legacy urgent->critical normalization; verified by bun test src/channels/tell.test.ts (13 pass) and task ci (178 pass, 0 fail).
-- [ ] TellNotifier.notify and tell_notify support optional type, validated http(s) url, and validated pushover_tag, passing --json to tell and returning receipt metadata when present
+- [x] TellNotifier.notify and tell_notify support optional type, validated http(s) url, and validated pushover_tag, passing --json to tell and returning receipt metadata when present
+  Evidence: TellNotifier.notify and tell_notify support optional type, validated http(s) url (<=1024 chars), and validated pushover_tag, invoke tell --json notify, handle exit 0 and 5, and return parsed outcome/route/receipt metadata; verified by bun test src/channels/tell.test.ts and task ci.
 - [ ] TellNotifier.cancelPushoverTag validates tag format and invokes tell pushover cancel --tag <tag> via argv-only execution with bounded timeout
 - [ ] Unit tests in src/channels/ verify argv construction, level mapping, URL/tag rejection on unsafe input, JSON receipt parsing, and Pushover cancel behavior
 - [ ] README.md and docs/architecture.md document Tell notify.levels escalation routing without private details, and task ci passes
