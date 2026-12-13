@@ -73,14 +73,41 @@ No generic `bash` tool exists. Every call passes through `PolicyGate`
 (`beforeTool` hook), binding Tier-2 approvals to
 `SHA-256(toolName + canonicalArgs)`:
 
-| Tier            | Behavior                                                                                                                                      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1 — Auto**    | Runs silently                                                                                                                                 | `host_time`, `system_info`, `git_inspect`, `memory_*`, `history_recall`, `reminder_*`, `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`, `agent_logs`, `web_search`, `web_fetch`, `watch_*`, `calendar_agenda`, `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`, `reminders_list`, `contacts_search`, `notes_search`, `notes_read_vault`, `mail_*`, `imessage_recent`, `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`, `tell_notify`, allowlisted read-only `mcp_*` |
-| **2 — Approve** | One-tap Telegram `[Approve] [Deny]` (plus `[Approve All]` when multiple are pending) or `/approve <id\|all>` — executed directly in host code | `imessage_send`, `calendar_create` & `calendar_update` (auto-allowed for `policy.allow_calendars`; EventKit batch/dedup, alarms, URLs, recurrence, and recurring-event spans), `calendar_delete` (always approval-gated), `reminders_add`, `reminders_complete`, `notes_append`, `schedule_create`, `schedule_update`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`, `system_action`                                                                                                                                                    |
-| **3 — Deny**    | Blocked without prompting                                                                                                                     | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Tier            | Behavior                                                                                                                                      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 — Auto**    | Runs silently                                                                                                                                 | `host_time`, `system_info`, `git_inspect`, `memory_*`, `history_recall`, `reminder_*`, `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`, `agent_logs`, `web_search`, `web_fetch`, `watch_*`, `calendar_agenda`, `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`, `reminders_list`, `contacts_search`, `notes_search`, `notes_read_vault`, `mail_*`, `imessage_recent`, `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`, `tell_notify`, `tell_cancel_alert`, allowlisted read-only `mcp_*` |
+| **2 — Approve** | One-tap Telegram `[Approve] [Deny]` (plus `[Approve All]` when multiple are pending) or `/approve <id\|all>` — executed directly in host code | `imessage_send`, `calendar_create` & `calendar_update` (auto-allowed for `policy.allow_calendars`; EventKit batch/dedup, alarms, URLs, recurrence, and recurring-event spans), `calendar_delete` (always approval-gated), `reminders_add`, `reminders_complete`, `notes_append`, `schedule_create`, `schedule_update`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`, `system_action`                                                                                                                                                                         |
+| **3 — Deny**    | Blocked without prompting                                                                                                                     | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 Telegram commands: `/status`, `/schedules`, `/usage`, `/approvals`,
 `/approve <id|all>`, `/deny <id|all>`, `/stop`.
+
+## Tell escalation routing
+
+`channels.tell.default_level` and `tell_notify` use Tell's four urgency levels:
+`low`, `normal`, `high`, and `critical` (legacy `urgent` in `agent.local.yaml`
+normalizes to `critical`). Alerts can also pass `--type` (`info`, `success`,
+`warning`, `failure`), a validated `http(s)` `--url`, and a `--pushover-tag`
+that can be stopped later via `tell_cancel_alert`.
+
+Configure Tell's `notify.levels` in `~/.config/tell/config.yaml` so routine
+notices stay quiet while urgent alerts escalate:
+
+```yaml
+notify:
+  levels:
+    low:
+      - desktop
+    normal:
+      - desktop
+      - pushover
+    high:
+      - via: pushover
+        pushover_priority: high
+    critical:
+      - via: pushover
+        pushover_priority: emergency
+```
 
 ## Optional LAN Watch consolidation
 

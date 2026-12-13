@@ -425,7 +425,12 @@ export const AgentConfigSchema = z.object({
       tell: z
         .object({
           enabled: z.boolean().default(true),
-          default_level: z.enum(["low", "normal", "high", "urgent"]).default("normal"),
+          default_level: z
+            .enum(["low", "normal", "high", "critical", "urgent"])
+            .transform((level): "low" | "normal" | "high" | "critical" =>
+              level === "urgent" ? "critical" : level,
+            )
+            .default("normal"),
         })
         .default({ enabled: true, default_level: "normal" }),
     })

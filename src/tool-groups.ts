@@ -107,6 +107,7 @@ const STATIC_GROUPS: ReadonlyArray<{
       "system_info",
       "system_action",
       "tell_notify",
+      "tell_cancel_alert",
       "telegram_send_visual",
       "agent_logs",
     ],

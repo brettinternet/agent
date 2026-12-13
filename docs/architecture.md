@@ -14,7 +14,7 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
                                         ├── Reminders (one-shot durable Pi tasks with runtime.sleep)
                                         ├── Schedules (recurring durable Pi tasks, DST-safe cron/interval, isolated runs)
                                         ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot)
-                                        ├── TellNotifier (`tell notify` outbound escalation bridge)
+                                        ├── TellNotifier (`tell --json notify` + `tell pushover cancel` escalation bridge)
                                         ├── HerdrClient + HerdrWatcher (CLI + Unix socket supervision)
                                         └── macOS Tools (argv-only JXA, vault reader, read-only chat.db)
 ```
@@ -71,6 +71,49 @@ structural boundaries enforce safety:
    worktrees, refuses to prompt `blocked`/`working`/`focused` agents, omits raw
    `pane send-text`/`pane run`, and gates `herdr_agent_start`,
    `herdr_agent_prompt`, and `herdr_pane_close` behind Tier-2 approval.
+
+## Tell Notification Escalation
+
+`TellNotifier` (`src/channels/tell.ts`) delegates proactive alerts to `tell`
+over argv-only subprocess execution (no shell interpolation, 10s bounded
+timeout):
+
+- **Urgency levels:** `low | normal | high | critical` (matching
+  `tell notify --level`). Legacy `urgent` values in `agent.local.yaml` or
+  callers normalize to `critical`.
+- **Escalation routing (`notify.levels`):** Configure Tell's `notify.levels`
+  table (for example in `~/.config/tell/config.yaml`) to map `low` to quiet
+  desktop notices, `normal` to desktop/presence cascades, `high` to
+  high-priority Pushover alerts, and `critical` to repeating emergency Pushover
+  alerts:
+
+```yaml
+notify:
+  levels:
+    low:
+      - desktop
+    normal:
+      - desktop
+      - pushover
+    high:
+      - via: pushover
+        pushover_priority: high
+    critical:
+      - via: pushover
+        pushover_priority: emergency
+```
+
+- **Rich options & receipts:** `TellNotifier.notify` and `tell_notify` accept
+  optional `type` (`info | success | warning | failure`), validated `http://` or
+  `https://` `url` (max 1024 chars), and validated `pushover_tag`
+  (`/^[a-zA-Z0-9._-]{1,64}$/`, no leading `-`). Invocation uses
+  `tell --json notify ... -` (body on stdin), parses structured `outcome`,
+  `route`, and `receipt` metadata when present, and distinguishes exit code `0`
+  (accepted) from exit code `5` (uncertain delivery).
+- **Pushover cancellation:** `TellNotifier.cancelPushoverTag(tag)` and
+  `tell_cancel_alert` validate the tag slug and invoke
+  `tell pushover cancel --tag <tag>` to stop repeating emergency Pushover alerts
+  once acknowledged or resolved.
 
 ## Transport for Multi-Host Watch Consolidation
 
