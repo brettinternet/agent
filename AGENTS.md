@@ -51,6 +51,12 @@ file and commit as public:
 - Never commit credentials, Telegram tokens/IDs, Apple Account handles,
   hostnames, personal notes, messages, transcripts, or raw tool outputs. Do not
   log tokens, request bodies, or private message contents.
+- Never include personal or identifying details from local config, environment,
+  or workspace context in tracked files, tests, fixtures, examples, docs, or
+  commit messages — including real SSH/host aliases, employer/company or Slack
+  workspace names, usernames, local directory paths, or email domains. Always
+  use generic synthetic placeholders (e.g. `work-a`, `acme`, `example.com`,
+  `/Users/example/...`, `~/dev/watch`).
 - Secrets are declared fail-closed in `.env.schema` (`@defaultSensitive=true`)
   and resolved via Varlock (`task setup:env:run -- <cmd>`). `varlock scan` and
   `betterleaks` run on every commit.
