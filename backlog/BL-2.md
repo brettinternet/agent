@@ -6,7 +6,7 @@ type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:05:21Z
+updated: 2026-12-13T19:05:28Z
 ---
 
 ### Problem
@@ -48,7 +48,8 @@ In addition, `TellNotifier` only passes `--level` and `--title`. To support Phas
   Evidence: TellNotifier.cancelPushoverTag and tell_cancel_alert validate pushover_tag and invoke tell pushover cancel --tag <tag> via argv-only execution with 10s timeout; verified by bun test src/channels/tell.test.ts and task ci.
 - [x] Unit tests in src/channels/ verify argv construction, level mapping, URL/tag rejection on unsafe input, JSON receipt parsing, and Pushover cancel behavior
   Evidence: Added src/channels/tell.test.ts (13 tests, 92 assertions) covering argv construction, level mapping, unsafe URL/tag rejection, JSON receipt parsing, exit code 5 handling, Pushover cancel, and tool wiring; bun test src/channels/tell.test.ts passed.
-- [ ] README.md and docs/architecture.md document Tell notify.levels escalation routing without private details, and task ci passes
+- [x] README.md and docs/architecture.md document Tell notify.levels escalation routing without private details, and task ci passes
+  Evidence: README.md and docs/architecture.md document Tell notify.levels escalation routing with synthetic placeholders only; task ci passed (betterleaks, biome, shellcheck, prettier, tsc, check-public-files, 178 tests).
 
 ## Definition of done
 
