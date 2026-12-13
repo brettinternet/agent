@@ -23,7 +23,7 @@ export interface StatusSnapshot {
   context?: ContextStats;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
-  herdrWatches: readonly WatchEntry[];
+  herdrWatches: readonly (Omit<WatchEntry, "machine"> & { machine?: string })[];
 }
 
 export function formatCompactNumber(value: number): string {
@@ -137,7 +137,8 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
     for (const entry of snapshot.herdrWatches) {
       const states = entry.until.filter((s) => s !== "absent" && s !== "unknown");
       const suffix = states.length > 0 ? ` (${states.map((s) => `\`${s}\``).join(", ")})` : "";
-      lines.push(`- \`${entry.name}\`${suffix}`);
+      const machineTag = entry.machine ? `[\`${entry.machine}\`] ` : "";
+      lines.push(`- ${machineTag}\`${entry.name}\`${suffix}`);
     }
   }
 

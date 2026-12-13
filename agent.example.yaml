@@ -78,7 +78,8 @@ herdr:
   session: default
   # allowed_roots:
   #   - ~/dev
-  # allowed_machines: []
+  # allowed_machines:
+  #   - home-server
   default_kind: pi
   default_worktree: true
   ignore_focused: true
@@ -113,6 +114,51 @@ mcp:
   #     enabled: true
   #     command: [noon, mcp]
   #     allow_tools: [list_projects, status, list_jobs, list_runs, get_run]
+  #   # Hub-initiated SSH stdio MCP gateway to a remote LAN host's unified relay (`../watch` relay:mcp).
+  #   # Requires zero open ports or hub tokens on the remote host; `lazy: true` spawns on demand
+  #   # and transparently reconnects after SSH drops or laptop sleep.
+  #   home_server:
+  #     enabled: true
+  #     host: home-server
+  #     lazy: true
+  #     command:
+  #       - ssh
+  #       - -o
+  #       - BatchMode=yes
+  #       - -o
+  #       - ConnectTimeout=8
+  #       - -T
+  #       - --
+  #       - home-server
+  #       - mise
+  #       - exec
+  #       - bun
+  #       - --
+  #       - bun
+  #       - run
+  #       - --cwd
+  #       - ~/dev/watch
+  #       - relay:mcp
+  #     allow_tools:
+  #       - watch_inbox_recent
+  #       - watch_status
+  #       - bl_list
+  #       - bl_show
+  #       - bl_create
+  #       - bl_update
+  #       - hum_list
+  #       - hum_status
+  #       - hum_logs
+  #       - hum_restart
+  #       - noon_status
+  #       - noon_list_jobs
+  #       - noon_run_job
+  #     approve_tools:
+  #       - bl_create
+  #       - bl_update
+  #       - hum_restart
+  #       - noon_run_job
+  #     timeout_ms: 30000
   #   # Remote Streamable HTTP MCP with OAuth 2.1 + PKCE (run `task mcp:login -- finance`):
   #   finance:
   #     enabled: true

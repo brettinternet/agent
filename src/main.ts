@@ -10,6 +10,7 @@ import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
+import { createHerdrAlertHandler } from "./herdr/watcher.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
 import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
@@ -236,19 +237,22 @@ async function main() {
   }
 
   if (service.herdr) {
-    service.herdr.watcher.setAlertHandler(async (event) => {
-      const headline = `Herdr agent "${event.name}" is ${event.status}`;
-      const body = event.tail ? `${headline}\n\n${event.tail.slice(-800)}` : headline;
-      const lastChatId = telegram?.getLastChatId();
-      if (telegram && lastChatId) {
-        await telegram.sendText(lastChatId, body).catch(() => {});
-      }
-      await service.tell.notify({
-        title: headline,
-        body: event.tail ? event.tail.slice(-400) : headline,
-        level: event.status === "blocked" ? "high" : "normal",
-      });
-    });
+    service.herdr.watcher.setAlertHandler(
+      createHerdrAlertHandler({
+        deliverToTelegram: async (text) => {
+          const lastChatId = telegram?.getLastChatId();
+          if (!telegram || !lastChatId) return false;
+          await telegram.sendText(lastChatId, text);
+          return true;
+        },
+        scheduleEscalation: config.channels.tell.escalation.enabled
+          ? async (alert) => {
+              await service.scheduleEscalation(alert);
+            }
+          : undefined,
+        notifyTell: (payload) => service.tell.notify(payload),
+      }),
+    );
     await service.herdr.watcher.start();
   }
 

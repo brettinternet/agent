@@ -469,7 +469,10 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         continue;
       }
 
-      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${srv.require_approval.length > 0 ? `, ${srv.require_approval.length} approval-gated` : ""}`;
+      const approvalCount = new Set([...srv.approve_tools, ...srv.require_approval]).size;
+      const hostTag = srv.host ? ` @ ${srv.host}` : "";
+      const lazyTag = srv.lazy ? ", lazy" : "";
+      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${lazyTag}${hostTag}`;
       const stored = storedSummaries.get(serverName);
 
       if (srv.transport === "stdio") {

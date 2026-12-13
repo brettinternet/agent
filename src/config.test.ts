@@ -147,6 +147,56 @@ describe("config loading and merging", () => {
         "mcp:\n  servers:\n    bad:\n      enabled: true\n      command: [echo]\n      auth:\n        type: oauth\n      allow_tools: [ping]\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
+
+      // Valid lazy SSH stdio server with host provenance and approve_tools subset of allow_tools
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    home_server:",
+          "      enabled: true",
+          "      host: home-server",
+          "      lazy: true",
+          "      command: [ssh, -T, --, home-server, bun, run, relay:mcp]",
+          "      allow_tools: [hum_status, hum_restart]",
+          "      approve_tools: [hum_restart]",
+        ].join("\n"),
+      );
+      const sshCfg = loadConfig(dir, {});
+      expect(sshCfg.mcp.servers.home_server?.host).toBe("home-server");
+      expect(sshCfg.mcp.servers.home_server?.lazy).toBe(true);
+      expect(sshCfg.mcp.servers.home_server?.approve_tools).toEqual(["hum_restart"]);
+
+      // Fail-closed: approve_tools entry missing from allow_tools rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    home_server:",
+          "      enabled: true",
+          "      command: [echo]",
+          "      allow_tools: [hum_status]",
+          "      approve_tools: [hum_restart]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/approve_tools/);
+
+      // Invalid host label with leading dash rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    home_server:",
+          "      enabled: true",
+          "      host: -bad-host",
+          "      command: [echo]",
+          "      allow_tools: [hum_status]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/host/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -261,4 +261,59 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("merges per-server MCP approve_tools into Tier-2 PolicyGate enforcement while keeping read tools Tier-1", async () => {
+    const db = new Database(":memory:");
+    try {
+      const requested: ApprovalRecord[] = [];
+      const gate = new PolicyGate(db, basePolicy, {
+        onApprovalRequested: (rec) => {
+          requested.push(rec);
+        },
+        mcpServers: {
+          home_server: {
+            enabled: true,
+            host: "home-server",
+            lazy: true,
+            command: ["ssh", "-T", "--", "home-server", "bun", "run", "relay:mcp"],
+            allow_tools: ["hum_status", "hum_restart", "bl_update"],
+            approve_tools: ["hum_restart", "bl_update"],
+          },
+          disabled_box: {
+            enabled: false,
+            command: ["echo"],
+            allow_tools: ["hum_restart"],
+            approve_tools: ["hum_restart"],
+          },
+        },
+      });
+
+      // Read-only tool on the same server stays Tier-1 auto-allow.
+      expect(gate.evaluate("mcp_home_server_hum_status", {})).toEqual({ tier: "allow" });
+      // Disabled server does not add approval rules.
+      expect(gate.evaluate("mcp_disabled_box_hum_restart", {})).toEqual({ tier: "allow" });
+
+      // Mutating tools listed in per-server approve_tools require Tier-2 approval.
+      const restartCall = {
+        type: "toolCall" as const,
+        id: "call_mcp_1",
+        name: "mcp_home_server_hum_restart",
+        arguments: { service: "watch" },
+      };
+      const blocked = await gate.checkToolCall(restartCall);
+      expect(blocked?.block).toContain("Approval required");
+      expect(requested.length).toBe(1);
+
+      const pending = requested[0];
+      expect(pending).toBeDefined();
+      if (!pending) return;
+      gate.resolve(pending.id, "approved");
+
+      // Exact arguments pass once, then subsequent calls require a fresh approval.
+      expect(await gate.checkToolCall(restartCall)).toBeUndefined();
+      expect((await gate.checkToolCall(restartCall))?.block).toContain("Approval required");
+    } finally {
+      db.close();
+    }
+  });
 });

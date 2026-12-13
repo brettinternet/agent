@@ -164,8 +164,8 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         usePrimaryCheckout: args.use_primary_checkout,
         machine: args.machine,
       });
-      if (args.watch !== false && !args.machine) {
-        watcher.watch([started.name]);
+      if (args.watch !== false) {
+        watcher.watch([started.name], DEFAULT_WATCH_STATES, args.machine);
       }
       return { content: [{ type: "text", text: JSON.stringify(started) }] };
     },
@@ -228,6 +228,13 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
             maxItems: 5,
           }),
         ),
+        machine: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: 64,
+            description: "Optional allowlisted saved Herdr SSH machine label",
+          }),
+        ),
       },
       { additionalProperties: false },
     ),
@@ -238,20 +245,29 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
           if (!args.names || args.names.length === 0) {
             throw new Error("names is required for action=start");
           }
-          const entries = watcher.watch(args.names, args.until ?? DEFAULT_WATCH_STATES);
+          const entries = watcher.watch(
+            args.names,
+            args.until ?? DEFAULT_WATCH_STATES,
+            args.machine,
+          );
           return { content: [{ type: "text", text: JSON.stringify({ watching: entries }) }] };
         }
         case "cancel": {
-          const removed = watcher.unwatch(args.names);
+          const removed = watcher.unwatch(args.names, args.machine);
           return {
             content: [
-              { type: "text", text: JSON.stringify({ removed, watching: watcher.list() }) },
+              {
+                type: "text",
+                text: JSON.stringify({ removed, watching: watcher.list(args.machine) }),
+              },
             ],
           };
         }
         case "status":
           return {
-            content: [{ type: "text", text: JSON.stringify({ watching: watcher.list() }) }],
+            content: [
+              { type: "text", text: JSON.stringify({ watching: watcher.list(args.machine) }) },
+            ],
           };
       }
     },
