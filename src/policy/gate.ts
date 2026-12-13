@@ -82,6 +82,44 @@ function summarizeCall(toolName: string, args: Record<string, unknown>): string 
       const calSuffix = topCal ? ` in "${topCal}"` : "";
       return `Create calendar event "${String(args.title ?? "?")}"${calSuffix} (${String(args.start_iso ?? "?")} → ${String(args.end_iso ?? "?")})`;
     }
+    case "calendar_update": {
+      const label =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${args.title.trim().slice(0, 60)}"`
+          : `event ${String(args.id ?? "?").slice(0, 36)}`;
+      const cal =
+        typeof args.calendar === "string" && args.calendar.trim() ? args.calendar.trim() : "";
+      const targetCal =
+        typeof args.target_calendar === "string" && args.target_calendar.trim()
+          ? args.target_calendar.trim()
+          : "";
+      const calInfo =
+        cal && targetCal && cal.toLowerCase() !== targetCal.toLowerCase()
+          ? ` (${cal} → ${targetCal})`
+          : targetCal
+            ? ` (→ ${targetCal})`
+            : cal
+              ? ` in "${cal}"`
+              : "";
+      const timeInfo =
+        args.start_iso || args.end_iso
+          ? ` [${String(args.start_iso ?? "…")} → ${String(args.end_iso ?? "…")}]`
+          : "";
+      const spanInfo = args.span === "future" ? " (this & future)" : "";
+      return `Update calendar ${label}${calInfo}${timeInfo}${spanInfo}`;
+    }
+    case "calendar_delete": {
+      const label =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${args.title.trim().slice(0, 60)}"`
+          : `event ${String(args.id ?? "?").slice(0, 36)}`;
+      const cal =
+        typeof args.calendar === "string" && args.calendar.trim()
+          ? ` from "${args.calendar.trim()}"`
+          : "";
+      const spanInfo = args.span === "future" ? " (this & future)" : "";
+      return `Delete calendar ${label}${cal}${spanInfo}`;
+    }
     case "reminders_add":
       return `Add reminder in "${String(args.list ?? "default")}": ${String(args.title ?? "?")}`;
     case "reminders_complete":
@@ -247,6 +285,21 @@ export class PolicyGate {
           return { tier: "allow" };
         }
       } else if (topCal && this.allowCalendars.has(topCal)) {
+        return { tier: "allow" };
+      }
+    }
+    if (toolName === "calendar_update" && this.allowCalendars.size > 0) {
+      const curCal =
+        typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
+      const targetCal =
+        typeof rawArgs.target_calendar === "string"
+          ? rawArgs.target_calendar.trim().toLowerCase()
+          : "";
+      if (
+        curCal &&
+        this.allowCalendars.has(curCal) &&
+        (!targetCal || this.allowCalendars.has(targetCal))
+      ) {
         return { tier: "allow" };
       }
     }

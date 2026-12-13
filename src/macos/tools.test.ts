@@ -295,4 +295,274 @@ describe("macOS host tools safety and boundaries", () => {
       ),
     ).rejects.toThrow(/Invalid event start\/end/);
   });
+
+  it("supports calendar_list, calendar_search, calendar_update, calendar_delete, and rich calendar_create fields with strict validation", async () => {
+    const calls: string[][] = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        calls.push([...argv]);
+        const script = argv[4] ?? "";
+        const payload = JSON.parse(argv[6] ?? "{}") as Record<string, unknown>;
+        if (
+          script.includes("defaultCalendarForNewEvents") &&
+          !script.includes("saveEventSpanCommitError")
+        ) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                id: "cal-1",
+                name: "Personal",
+                account: "iCloud",
+                type: "caldav",
+                writable: true,
+                is_default: true,
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (script.includes("matchesQuery")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                id: "evt-42",
+                calendar: "Personal",
+                summary: "Dentist Checkup",
+                start: "2026-07-01T15:00:00.000Z",
+                end: "2026-07-01T16:00:00.000Z",
+                location: "Downtown",
+                all_day: false,
+                alarms: [15],
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (script.includes("removeEventSpanCommitError")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              deleted: true,
+              backend: "eventkit",
+              id: payload.id,
+              calendar: payload.calendar ?? "Personal",
+              title: "Dentist Checkup",
+              start: "2026-07-01T15:00:00.000Z",
+              end: "2026-07-01T16:00:00.000Z",
+              span: payload.span ?? "this",
+            }),
+            stderr: "",
+          };
+        }
+        if (script.includes("targetCalendar")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              updated: true,
+              backend: "eventkit",
+              id: payload.id,
+              calendar: payload.targetCalendar ?? payload.calendar ?? "Personal",
+              title: payload.title ?? "Dentist Checkup",
+              start: payload.startIso ?? "2026-07-01T15:00:00.000Z",
+              end: payload.endIso ?? "2026-07-01T16:00:00.000Z",
+              all_day: false,
+              span: payload.span ?? "this",
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            backend: "eventkit",
+            created_count: 1,
+            skipped_count: 0,
+            created: [
+              {
+                id: "evt-new",
+                calendar: "Personal",
+                title: "Weekly Sync",
+                start: "2026-07-01T15:00:00.000Z",
+                end: "2026-07-01T15:30:00.000Z",
+              },
+            ],
+            skipped: [],
+          }),
+          stderr: "",
+        };
+      },
+    };
+
+    const tools = createMacosTools({
+      config: {
+        app_name: "Personal Agent",
+        calendar: true,
+        reminders: false,
+        contacts: false,
+        notes: false,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+        notes_vault_dir: "",
+      },
+      allowCalendars: ["Personal"],
+      runner,
+    });
+    const getTool = (name: string) => {
+      const found = tools.find((t) => t.name === name);
+      if (!found) throw new Error(`Missing tool ${name}`);
+      return found;
+    };
+    const parseJson = (res: { content?: ReadonlyArray<{ type: string; text?: string }> }) => {
+      const first = res.content?.[0];
+      return JSON.parse(first?.type === "text" && first.text ? first.text : "{}");
+    };
+    const listTool = getTool("calendar_list");
+    const searchTool = getTool("calendar_search");
+    const createTool = getTool("calendar_create");
+    const updateTool = getTool("calendar_update");
+    const deleteTool = getTool("calendar_delete");
+
+    // calendar_list passes writableOnly cleanly.
+    const listRes = await listTool.execute(
+      { writable_only: true } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(parseJson(listRes)).toEqual([
+      {
+        id: "cal-1",
+        name: "Personal",
+        account: "iCloud",
+        type: "caldav",
+        writable: true,
+        is_default: true,
+      },
+    ]);
+    expect(JSON.parse(calls[0]?.[6] ?? "{}")).toEqual({ writableOnly: true });
+
+    // calendar_search validates date range <= 730 days and forwards query.
+    const searchRes = await searchTool.execute(
+      {
+        query: "dentist",
+        from_iso: "2026-01-01T00:00:00Z",
+        to_iso: "2026-12-31T00:00:00Z",
+        calendar: "Personal",
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(parseJson(searchRes)[0].id).toBe("evt-42");
+    await expect(
+      searchTool.execute(
+        {
+          query: "dentist",
+          from_iso: "2024-01-01T00:00:00Z",
+          to_iso: "2027-01-01T00:00:00Z",
+        } as never,
+        {} as never,
+        {} as never,
+      ),
+    ).rejects.toThrow(/730 days/);
+
+    // calendar_create normalizes url, deduplicated/sorted alarms, and recurrence; rejects unsafe URLs & conflicting recurrence end.
+    await createTool.execute(
+      {
+        calendar: "Personal",
+        title: "Weekly Sync",
+        start_iso: "2026-07-01T15:00:00Z",
+        end_iso: "2026-07-01T15:30:00Z",
+        url: "https://example.com/meet",
+        alarms: [60, 15, 15],
+        recurrence: { frequency: "weekly", interval: 2, count: 10 },
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(JSON.parse(calls[2]?.[6] ?? "{}").events[0]).toMatchObject({
+      url: "https://example.com/meet",
+      alarms: [15, 60],
+      recurrence: { frequency: "weekly", interval: 2, count: 10 },
+    });
+
+    await expect(
+      createTool.execute(
+        {
+          title: "Bad URL",
+          start_iso: "2026-07-01T15:00:00Z",
+          end_iso: "2026-07-01T15:30:00Z",
+          url: "javascript:alert(1)",
+        } as never,
+        {} as never,
+        {} as never,
+      ),
+    ).rejects.toThrow(/http:\/\/ or https:\/\//);
+
+    await expect(
+      createTool.execute(
+        {
+          title: "Bad Recurrence",
+          start_iso: "2026-07-01T15:00:00Z",
+          end_iso: "2026-07-01T15:30:00Z",
+          recurrence: { frequency: "daily", count: 5, until_iso: "2026-08-01T00:00:00Z" },
+        } as never,
+        {} as never,
+        {} as never,
+      ),
+    ).rejects.toThrow(/both count and until_iso/);
+
+    // calendar_update requires at least one mutable field, allows clearing url with "", and forwards span + occurrence_start_iso.
+    await expect(
+      updateTool.execute({ id: "evt-42", calendar: "Personal" } as never, {} as never, {} as never),
+    ).rejects.toThrow(/at least one field/);
+
+    const updateRes = await updateTool.execute(
+      {
+        id: "evt-42",
+        calendar: "Personal",
+        occurrence_start_iso: "2026-07-01T15:00:00Z",
+        span: "future",
+        title: "Dentist Follow-up",
+        url: "",
+        alarms: [30],
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(parseJson(updateRes)).toMatchObject({
+      updated: true,
+      id: "evt-42",
+      title: "Dentist Follow-up",
+      span: "future",
+    });
+    expect(JSON.parse(calls[3]?.[6] ?? "{}")).toMatchObject({
+      id: "evt-42",
+      calendar: "Personal",
+      occurrenceStartIso: "2026-07-01T15:00:00.000Z",
+      span: "future",
+      url: "",
+      alarms: [30],
+    });
+
+    // calendar_delete forwards id, calendar, occurrenceStartIso, and span.
+    const deleteRes = await deleteTool.execute(
+      {
+        id: "evt-42",
+        calendar: "Personal",
+        title: "Dentist Follow-up",
+        occurrence_start_iso: "2026-07-01T15:00:00Z",
+        span: "this",
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    expect(parseJson(deleteRes)).toMatchObject({
+      deleted: true,
+      id: "evt-42",
+      calendar: "Personal",
+      span: "this",
+    });
+  });
 });

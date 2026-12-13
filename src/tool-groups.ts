@@ -40,8 +40,17 @@ const STATIC_GROUPS: ReadonlyArray<{
   },
   {
     id: "calendar",
-    summary: "Query raw Apple Calendar events and create calendar events",
-    tools: ["calendar_events", "calendar_create"],
+    summary:
+      "List calendars, search/query Apple Calendar events, find free slots, and create/edit/delete events",
+    tools: [
+      "calendar_list",
+      "calendar_events",
+      "calendar_search",
+      "calendar_free_slots",
+      "calendar_create",
+      "calendar_update",
+      "calendar_delete",
+    ],
   },
   {
     id: "notes",

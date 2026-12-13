@@ -40,6 +40,7 @@ export interface CalendarSourceStatus {
 }
 
 export interface UnifiedCalendarEvent {
+  id?: string;
   source: string;
   source_kind: "macos_calendar" | "watch_outlook";
   date: string;
@@ -51,8 +52,31 @@ export interface UnifiedCalendarEvent {
   workspace?: string;
   location?: string;
   response?: string;
+  availability?: string;
   url?: string;
   join_url?: string;
+}
+
+export interface CalendarFreeSlot {
+  date: string;
+  start: string;
+  end: string;
+  duration_minutes: number;
+}
+
+export interface CalendarFreeSlotsResponse {
+  from_date: string;
+  to_date: string;
+  timezone: string;
+  duration_minutes: number;
+  work_start: string;
+  work_end: string;
+  buffer_minutes: number;
+  sources_queried: string[];
+  sources: CalendarSourceStatus[];
+  total_slots: number;
+  slots: CalendarFreeSlot[];
+  all_day_events: Array<{ date: string; title: string; source: string; calendar?: string }>;
 }
 
 export interface CalendarAgendaResponse {
@@ -428,7 +452,10 @@ export async function queryUnifiedCalendarAgenda(
                 all_day: Boolean(ev.all_day),
                 calendar: ev.calendar,
               };
+              if (ev.id) item.id = ev.id;
               if (ev.location) item.location = ev.location.slice(0, 300);
+              if (ev.url) item.url = ev.url.slice(0, 1000);
+              if (ev.availability) item.availability = ev.availability;
               return item;
             });
           } else {
@@ -489,9 +516,169 @@ export async function queryUnifiedCalendarAgenda(
   };
 }
 
+const CLOCK_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Parses strict 24-hour HH:MM into { hours, minutes }. */
+export function parseClockTime(input: string): { hours: number; minutes: number } {
+  const match = CLOCK_TIME_RE.exec(input.trim());
+  if (!match) {
+    throw new Error(`Invalid time "${input}" (expected 24-hour HH:MM, e.g. "09:00")`);
+  }
+  return { hours: Number(match[1]), minutes: Number(match[2]) };
+}
+
+function isDeclinedOrFree(ev: UnifiedCalendarEvent): boolean {
+  if (ev.availability === "free") return true;
+  const resp = ev.response?.trim().toLowerCase();
+  if (resp === "no" || resp === "declined") return true;
+  return false;
+}
+
 /**
- * Registers the unified `calendar_agenda` tool when at least one calendar source
- * (macOS Calendar, local watch, or remote watch pull_sources) is configured.
+ * Computes available open time slots across all configured calendar sources
+ * (Apple Calendar + Watch Outlook) within working hours, respecting optional buffer padding.
+ */
+export async function findUnifiedCalendarFreeSlots(
+  options: CalendarAgendaOptions,
+  query: {
+    date: string;
+    days?: number;
+    durationMinutes?: number;
+    workStart?: string;
+    workEnd?: string;
+    bufferMinutes?: number;
+    sources?: readonly string[];
+    calendar?: string;
+  },
+): Promise<CalendarFreeSlotsResponse> {
+  const days = query.days ?? 1;
+  const durationMinutes = query.durationMinutes ?? 30;
+  const workStart = query.workStart ?? "09:00";
+  const workEnd = query.workEnd ?? "17:00";
+  const bufferMinutes = query.bufferMinutes ?? 0;
+
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480) {
+    throw new Error("duration_minutes must be an integer between 5 and 480");
+  }
+  if (!Number.isInteger(bufferMinutes) || bufferMinutes < 0 || bufferMinutes > 120) {
+    throw new Error("buffer_minutes must be an integer between 0 and 120");
+  }
+  const startClock = parseClockTime(workStart);
+  const endClock = parseClockTime(workEnd);
+  if (endClock.hours * 60 + endClock.minutes <= startClock.hours * 60 + startClock.minutes) {
+    throw new Error("work_end must be later than work_start");
+  }
+
+  const dates = expandDateRange(query.date, days);
+  const agenda = await queryUnifiedCalendarAgenda(options, {
+    date: query.date,
+    days,
+    sources: query.sources,
+    calendar: query.calendar,
+  });
+
+  const bufferMs = bufferMinutes * 60_000;
+  const minSlotMs = durationMinutes * 60_000;
+  const slots: CalendarFreeSlot[] = [];
+  const allDayEvents: CalendarFreeSlotsResponse["all_day_events"] = [];
+
+  for (const ev of agenda.events) {
+    if (ev.all_day) {
+      allDayEvents.push({
+        date: ev.date,
+        title: ev.title,
+        source: ev.source,
+        ...(ev.calendar ? { calendar: ev.calendar } : {}),
+      });
+    }
+  }
+
+  for (const dateStr of dates) {
+    const day = parseCalendarDate(dateStr);
+    const windowStart = new Date(
+      day.getFullYear(),
+      day.getMonth(),
+      day.getDate(),
+      startClock.hours,
+      startClock.minutes,
+      0,
+      0,
+    ).getTime();
+    const windowEnd = new Date(
+      day.getFullYear(),
+      day.getMonth(),
+      day.getDate(),
+      endClock.hours,
+      endClock.minutes,
+      0,
+      0,
+    ).getTime();
+
+    const busy: Array<{ start: number; end: number }> = [];
+    for (const ev of agenda.events) {
+      if (ev.all_day || isDeclinedOrFree(ev) || !ev.start || !ev.end) continue;
+      const evStart = Date.parse(ev.start);
+      const evEnd = Date.parse(ev.end);
+      if (!Number.isFinite(evStart) || !Number.isFinite(evEnd) || evEnd <= evStart) continue;
+      const clampedStart = Math.max(windowStart, evStart - bufferMs);
+      const clampedEnd = Math.min(windowEnd, evEnd + bufferMs);
+      if (clampedEnd > clampedStart) {
+        busy.push({ start: clampedStart, end: clampedEnd });
+      }
+    }
+
+    busy.sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const block of busy) {
+      const prev = merged.at(-1);
+      if (!prev || block.start > prev.end) {
+        merged.push({ ...block });
+      } else if (block.end > prev.end) {
+        prev.end = block.end;
+      }
+    }
+
+    let cursor = windowStart;
+    for (const block of merged) {
+      if (block.start - cursor >= minSlotMs) {
+        slots.push({
+          date: dateStr,
+          start: new Date(cursor).toISOString(),
+          end: new Date(block.start).toISOString(),
+          duration_minutes: Math.floor((block.start - cursor) / 60_000),
+        });
+      }
+      cursor = Math.max(cursor, block.end);
+    }
+    if (windowEnd - cursor >= minSlotMs) {
+      slots.push({
+        date: dateStr,
+        start: new Date(cursor).toISOString(),
+        end: new Date(windowEnd).toISOString(),
+        duration_minutes: Math.floor((windowEnd - cursor) / 60_000),
+      });
+    }
+  }
+
+  return {
+    from_date: agenda.from_date,
+    to_date: agenda.to_date,
+    timezone: agenda.timezone,
+    duration_minutes: durationMinutes,
+    work_start: workStart,
+    work_end: workEnd,
+    buffer_minutes: bufferMinutes,
+    sources_queried: agenda.sources_queried,
+    sources: agenda.sources,
+    total_slots: slots.length,
+    slots,
+    all_day_events: allDayEvents,
+  };
+}
+
+/**
+ * Registers the unified `calendar_agenda` and `calendar_free_slots` tools when at least one
+ * calendar source (macOS Calendar, local watch, or remote watch pull_sources) is configured.
  */
 export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
   const { defaultNames, allAllowedNames } = describeAvailableSources(options);
@@ -541,6 +728,82 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
         const result = await queryUnifiedCalendarAgenda(options, {
           date: args.date,
           days: args.days,
+          sources: args.sources,
+          calendar: args.calendar,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    }),
+    defineTool({
+      name: "calendar_free_slots",
+      description: `Find open time blocks across ALL configured calendar sources (Apple Calendar + Outlook via Watch) within working hours. Ignores declined and free-availability events; surfaces all-day events separately. ${sourceHint}`,
+      parameters: Type.Object(
+        {
+          date: Type.String({
+            minLength: 10,
+            maxLength: 10,
+            description: "Start date in YYYY-MM-DD format (local timezone).",
+          }),
+          days: Type.Optional(
+            Type.Integer({
+              minimum: 1,
+              maximum: MAX_DAYS,
+              description: "Number of consecutive days starting at date (default: 1, max: 7).",
+            }),
+          ),
+          duration_minutes: Type.Optional(
+            Type.Integer({
+              minimum: 5,
+              maximum: 480,
+              description: "Minimum open slot length in minutes (default: 30).",
+            }),
+          ),
+          work_start: Type.Optional(
+            Type.String({
+              minLength: 5,
+              maxLength: 5,
+              description: 'Working-day start time in 24-hour HH:MM local time (default: "09:00").',
+            }),
+          ),
+          work_end: Type.Optional(
+            Type.String({
+              minLength: 5,
+              maxLength: 5,
+              description: 'Working-day end time in 24-hour HH:MM local time (default: "17:00").',
+            }),
+          ),
+          buffer_minutes: Type.Optional(
+            Type.Integer({
+              minimum: 0,
+              maximum: 120,
+              description: "Optional buffer minutes before/after busy meetings (default: 0).",
+            }),
+          ),
+          sources: Type.Optional(
+            Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+              maxItems: 16,
+              description: `Calendar sources to query (default: all). Allowed: all, ${allAllowedNames.join(", ")} (or "<watch-host>:<workspace>").`,
+            }),
+          ),
+          calendar: Type.Optional(
+            Type.String({
+              minLength: 1,
+              maxLength: 128,
+              description: "Optional calendar name/account filter (case-insensitive).",
+            }),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      replay: "safe",
+      async execute(args) {
+        const result = await findUnifiedCalendarFreeSlots(options, {
+          date: args.date,
+          days: args.days,
+          durationMinutes: args.duration_minutes,
+          workStart: args.work_start,
+          workEnd: args.work_end,
+          bufferMinutes: args.buffer_minutes,
           sources: args.sources,
           calendar: args.calendar,
         });

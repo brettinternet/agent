@@ -21,7 +21,7 @@ policy:
   # Apple Notes folders where appending does not require approval.
   allow_note_folders:
     - Agent
-  # Apple Calendar names where creating events does not require approval.
+  # Apple Calendar names where creating/editing events does not require approval (deletes always require approval).
   # allow_calendars:
   #   - Personal
   allow_calendars: []

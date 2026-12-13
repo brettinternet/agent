@@ -6,6 +6,7 @@ import type { CommandRunner } from "../macos/runner.ts";
 import {
   createCalendarAgendaTool,
   expandDateRange,
+  findUnifiedCalendarFreeSlots,
   parseCalendarDate,
   queryUnifiedCalendarAgenda,
 } from "./calendar.ts";
@@ -203,7 +204,125 @@ describe("unified calendar_agenda across Apple Calendar and Watch Outlook source
       0,
     );
     const tools = createCalendarAgendaTool(opts);
-    expect(tools.map((t) => t.name)).toEqual(["calendar_agenda"]);
+    expect(tools.map((t) => t.name)).toEqual(["calendar_agenda", "calendar_free_slots"]);
     expect(tools[0]?.description).toContain("apple, work-a");
+  });
+
+  it("computes merged calendar_free_slots across Apple and Outlook with buffers while ignoring declined/free and all-day events", async () => {
+    const localIso = (hour: number, minute = 0) =>
+      new Date(2026, 11, 14, hour, minute, 0, 0).toISOString();
+
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        if (argv[0] === "/usr/bin/osascript") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                id: "evt-busy",
+                calendar: "Personal",
+                summary: "Dentist",
+                start: localIso(10, 0),
+                end: localIso(11, 0),
+                location: "",
+                all_day: false,
+                availability: "busy",
+              },
+              {
+                id: "evt-free",
+                calendar: "Personal",
+                summary: "Reminder block (free)",
+                start: localIso(12, 0),
+                end: localIso(13, 0),
+                location: "",
+                all_day: false,
+                availability: "free",
+              },
+              {
+                id: "evt-allday",
+                calendar: "Holidays",
+                summary: "Company Holiday Note",
+                start: localIso(0, 0),
+                end: new Date(2026, 11, 15, 0, 0, 0, 0).toISOString(),
+                location: "",
+                all_day: true,
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (argv[0] === "ssh" && argv[6] === "work-a") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                title: "Standup",
+                start: localIso(10, 45),
+                end: localIso(11, 30),
+                calendar: "me@work.example",
+                response: "Yes",
+              },
+              {
+                title: "Optional Declined",
+                start: localIso(14, 0),
+                end: localIso(15, 0),
+                calendar: "me@work.example",
+                response: "Declined",
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+
+    const opts = {
+      macosCalendarEnabled: true,
+      pullSources: [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }],
+      runner: mockRunner,
+    };
+
+    // Busy merged: [10:00..11:30], with 15m buffer -> [09:45..11:45].
+    // Working window 09:00..17:00 leaves [09:00..09:45] (45m) and [11:45..17:00] (315m).
+    const res = await findUnifiedCalendarFreeSlots(opts, {
+      date: "2026-12-14",
+      durationMinutes: 45,
+      workStart: "09:00",
+      workEnd: "17:00",
+      bufferMinutes: 15,
+    });
+    expect(res.total_slots).toBe(2);
+    expect(res.slots).toEqual([
+      {
+        date: "2026-12-14",
+        start: localIso(9, 0),
+        end: localIso(9, 45),
+        duration_minutes: 45,
+      },
+      {
+        date: "2026-12-14",
+        start: localIso(11, 45),
+        end: localIso(17, 0),
+        duration_minutes: 315,
+      },
+    ]);
+    expect(res.all_day_events).toEqual([
+      {
+        date: "2026-12-14",
+        title: "Company Holiday Note",
+        source: "apple",
+        calendar: "Holidays",
+      },
+    ]);
+
+    // Rejects invalid work hours.
+    await expect(
+      findUnifiedCalendarFreeSlots(opts, {
+        date: "2026-12-14",
+        workStart: "17:00",
+        workEnd: "09:00",
+      }),
+    ).rejects.toThrow(/work_end must be later/);
   });
 });
