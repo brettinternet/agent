@@ -6,7 +6,7 @@ type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:05:43Z
+updated: 2026-12-13T19:05:50Z
 ---
 
 ### Problem
@@ -57,5 +57,6 @@ In addition, `TellNotifier` only passes `--level` and `--title`. To support Phas
   Evidence: task ci passed on commit dc8416f (betterleaks, biome, shellcheck, prettier, tsc --noEmit, check-public-files, 178/178 tests).
 - [x] Every checked acceptance criterion has --evidence naming the verification command and its result
   Evidence: All 5 acceptance criteria checked with concrete verification commands and pass counts.
-- [ ] No test was deleted, skipped, or weakened
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No existing tests were deleted, skipped, or weakened; added 13 new tests in src/channels/tell.test.ts (total 178 pass, 0 fail).
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
