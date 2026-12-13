@@ -26,6 +26,23 @@ describe("launchd service plist generator", () => {
     expect(xml).toContain("<key>Umask</key>\n  <integer>63</integer>");
     expect(xml).toContain("/Users/example/dev/agent/.local/logs/agent.err.log");
   });
+
+  it("prepends the native .app executable and sets AssociatedBundleIdentifiers when provided", () => {
+    const xml = renderLaunchAgentPlist({
+      repoRoot: "/Users/example/dev/agent",
+      logDir: "/Users/example/dev/agent/.local/logs",
+      miseBin: "/opt/homebrew/bin/mise",
+      pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
+      appExecutable: "/Users/example/Applications/Example Agent.app/Contents/MacOS/Example Agent",
+      bundleId: SERVICE_LABEL,
+    });
+    expect(xml).toContain(
+      `<key>AssociatedBundleIdentifiers</key>\n  <string>${SERVICE_LABEL}</string>`,
+    );
+    expect(xml).toContain(
+      "<key>ProgramArguments</key>\n  <array>\n    <string>/Users/example/Applications/Example Agent.app/Contents/MacOS/Example Agent</string>\n    <string>/opt/homebrew/bin/mise</string>",
+    );
+  });
 });
 
 describe("gracefulRestart", () => {

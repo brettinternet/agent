@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { type AgentConfig, loadConfig, resolveLocalPath } from "../config.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
 
@@ -318,6 +318,15 @@ function escapeXml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll("&apos;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&gt;", ">")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&amp;", "&");
+}
+
 export function renderPermissionsLaunchAgentPlist(options: {
   repoRoot: string;
   miseBin: string;
@@ -326,9 +335,13 @@ export function renderPermissionsLaunchAgentPlist(options: {
   stderrPath: string;
   includeAll?: boolean;
   label?: string;
+  appExecutable?: string;
+  bundleId?: string;
 }): string {
   const label = options.label ?? PERMISSIONS_SERVICE_LABEL;
+  const bundleId = options.bundleId ?? SERVICE_LABEL;
   const args = [
+    ...(options.appExecutable ? [options.appExecutable] : []),
     options.miseBin,
     "exec",
     "bun",
@@ -342,13 +355,16 @@ export function renderPermissionsLaunchAgentPlist(options: {
     ...(options.includeAll ? ["--all"] : []),
   ];
   const argLines = args.map((a) => `    <string>${escapeXml(a)}</string>`).join("\n");
+  const associatedBundleBlock = options.appExecutable
+    ? `  <key>AssociatedBundleIdentifiers</key>\n  <string>${escapeXml(bundleId)}</string>\n`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>${escapeXml(label)}</string>
-  <key>ProgramArguments</key>
+${associatedBundleBlock}  <key>ProgramArguments</key>
   <array>
 ${argLines}
   </array>
@@ -378,19 +394,37 @@ function installedServicePlistPath(home = homedir()): string {
   return join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
 }
 
-function detectServiceMiseBin(plistFile: string): string {
-  if (existsSync(plistFile)) {
-    const xml = readFileSync(plistFile, "utf8");
-    const match = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]+)<\/string>/m.exec(xml);
-    if (match?.[1] && existsSync(match[1])) {
-      return match[1];
-    }
-  }
+function findMiseBin(): string {
   const found = Bun.which("mise");
   if (found) return found;
   const fallback = join(homedir(), ".local", "bin", "mise");
   if (existsSync(fallback)) return fallback;
   throw new Error("mise binary not found on PATH");
+}
+
+function detectServiceLaunchTarget(plistFile: string): {
+  appExecutable?: string;
+  miseBin: string;
+} {
+  if (existsSync(plistFile)) {
+    const xml = readFileSync(plistFile, "utf8");
+    const arrayMatch = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/m.exec(xml);
+    if (arrayMatch?.[1]) {
+      const strings = [...arrayMatch[1].matchAll(/<string>([^<]+)<\/string>/g)].map((m) =>
+        unescapeXml(m[1] ?? ""),
+      );
+      const first = strings[0];
+      const second = strings[1];
+      if (first?.includes(".app/Contents/MacOS/") && existsSync(first)) {
+        const miseBin = second && existsSync(second) ? second : findMiseBin();
+        return { appExecutable: first, miseBin };
+      }
+      if (first && existsSync(first)) {
+        return { miseBin: first };
+      }
+    }
+  }
+  return { miseBin: findMiseBin() };
 }
 
 function runLaunchctl(args: string[]): { code: number; stdout: string; stderr: string } {
@@ -414,7 +448,7 @@ async function runViaLaunchd(options: {
     throw new Error("launchd permission warm-up requires POSIX uid");
   }
   const servicePlist = installedServicePlistPath();
-  const miseBin = detectServiceMiseBin(servicePlist);
+  const { appExecutable, miseBin } = detectServiceLaunchTarget(servicePlist);
   const domain = `gui/${uid}`;
   const jobTarget = `${domain}/${PERMISSIONS_SERVICE_LABEL}`;
 
@@ -445,6 +479,8 @@ async function runViaLaunchd(options: {
     outputPath,
     stderrPath,
     includeAll: options.includeAll,
+    appExecutable,
+    bundleId: SERVICE_LABEL,
   });
   writeFileSync(plistFile, xml, { mode: 0o600 });
   writeFileSync(stderrPath, "", { mode: 0o600 });
@@ -468,7 +504,9 @@ async function runViaLaunchd(options: {
         }
         return {
           context: "launchd",
-          processLabel: `launchd (${miseBin})`,
+          processLabel: appExecutable
+            ? `launchd (${basename(appExecutable)}.app)`
+            : `launchd (${miseBin})`,
           results: directPass.results,
         };
       }

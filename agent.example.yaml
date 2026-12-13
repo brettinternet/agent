@@ -47,6 +47,8 @@ channels:
     enabled: true
 
 macos:
+  # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.
+  # app_name: Personal Agent
   calendar: true
   reminders: true
   contacts: true

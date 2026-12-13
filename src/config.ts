@@ -443,6 +443,13 @@ export const AgentConfigSchema = z.object({
     }),
   macos: z
     .object({
+      app_name: z
+        .string()
+        .min(1)
+        .max(64)
+        .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
+        .refine((name) => !name.includes(".."), "app_name must not contain '..'")
+        .default("Personal Agent"),
       calendar: z.boolean().default(true),
       reminders: z.boolean().default(true),
       contacts: z.boolean().default(true),
@@ -453,6 +460,7 @@ export const AgentConfigSchema = z.object({
       notes_vault_dir: z.string().default(""),
     })
     .default({
+      app_name: "Personal Agent",
       calendar: true,
       reminders: true,
       contacts: true,

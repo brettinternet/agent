@@ -13,6 +13,7 @@ import type { CommandRunner } from "./runner.ts";
 describe("macOS permission warm-up", () => {
   it("selects only enabled macOS integrations by default and all when includeAll is set", () => {
     const cfg = {
+      app_name: "Personal Agent",
       calendar: true,
       reminders: true,
       contacts: false,
@@ -67,6 +68,7 @@ describe("macOS permission warm-up", () => {
 
       const targets = buildMacosPermissionTargets(
         {
+          app_name: "Personal Agent",
           calendar: true,
           reminders: true,
           contacts: true,
@@ -114,5 +116,24 @@ describe("macOS permission warm-up", () => {
     expect(xml).toContain("<key>RunAtLoad</key>\n  <true/>");
     expect(xml).toContain("<key>KeepAlive</key>\n  <false/>");
     expect(xml).toContain("<key>Umask</key>\n  <integer>63</integer>");
+  });
+
+  it("prepends the .app executable and sets AssociatedBundleIdentifiers when provided", () => {
+    const xml = renderPermissionsLaunchAgentPlist({
+      repoRoot: "/Users/example/dev/agent",
+      miseBin: "/Users/example/.local/bin/mise",
+      pathEnv: "/Users/example/.local/bin:/usr/bin:/bin",
+      outputPath: "/tmp/agent-perms/result.json",
+      stderrPath: "/tmp/agent-perms/stderr.log",
+      appExecutable: "/Users/example/Applications/Example Agent.app/Contents/MacOS/Example Agent",
+      bundleId: "com.local.agent",
+    });
+
+    expect(xml).toContain(
+      "<key>AssociatedBundleIdentifiers</key>\n  <string>com.local.agent</string>",
+    );
+    expect(xml).toContain(
+      "<key>ProgramArguments</key>\n  <array>\n    <string>/Users/example/Applications/Example Agent.app/Contents/MacOS/Example Agent</string>\n    <string>/Users/example/.local/bin/mise</string>",
+    );
   });
 });

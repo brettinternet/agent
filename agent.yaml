@@ -94,6 +94,8 @@ channels:
     default_level: normal
 
 macos:
+  # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.
+  app_name: Personal Agent
   # Enable individual macOS integrations explicitly.
   calendar: true
   reminders: true

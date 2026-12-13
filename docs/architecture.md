@@ -81,21 +81,28 @@ Do **not** bind `WATCH_INGEST_BIND=0.0.0.0` on an untrusted network. Use either:
 ## Running Continuously on macOS (`launchd`)
 
 Use `hum up --detach` during development. For persistent login/boot execution
-across sleep/wake cycles, create a per-user LaunchAgent at
-`~/Library/LaunchAgents/com.local.agent.plist` invoking
-`mise exec -- task start` inside your checkout directory with `KeepAlive: true`
-and private log paths inside `.state/`.
+across sleep/wake cycles, run `task service:install` to build a minimal signed
+native `.app` wrapper at `~/Applications/<macos.app_name>.app` (default
+`Personal Agent`, configurable in `agent.local.yaml`) and install the per-user
+LaunchAgent at `~/Library/LaunchAgents/com.local.agent.plist` with
+`KeepAlive: true` and private log paths inside `.local/logs/`.
 
 Notes on macOS permissions (TCC):
 
+- The `.app` wrapper spawns `mise`/`varlock`/`bun` as a child process and stays
+  alive as the parent, so macOS TCC (Automation, Files & Folders, Full Disk
+  Access) and System Settings → Login Items attribute permissions to your named
+  agent bundle rather than `mise`. Re-running `task service:install` skips
+  recompiling/re-signing when unchanged so existing TCC grants stay intact.
 - Run `task macos:permissions` once after setup (and after
   `task service:install`) to proactively trigger and verify macOS Automation,
   Files & Folders, and Full Disk Access checks for both the `launchd` service
-  and the current terminal.
+  (via the same `.app` bundle) and the current terminal.
 - First run of Calendar, Reminders, Contacts, Notes, or Mail tools triggers
   macOS Automation prompts for the responsible process.
 - Enabling `macos.imessage_read: true` requires granting **Full Disk Access** to
-  the host runtime (or confining `chat.db` reading to a dedicated minimal helper
-  binary in a future pass if you want narrower FDA scope).
+  `~/Applications/<macos.app_name>.app` (or confining `chat.db` reading to a
+  dedicated minimal helper binary in a future pass if you want narrower FDA
+  scope).
 - Keep `macos.imessage_read` and `macos.imessage_send` disabled until explicitly
   needed.

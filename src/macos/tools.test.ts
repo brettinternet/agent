@@ -23,6 +23,7 @@ describe("macOS host tools safety and boundaries", () => {
 
     const minimal = createMacosTools({
       config: {
+        app_name: "Personal Agent",
         calendar: false,
         reminders: true,
         contacts: false,

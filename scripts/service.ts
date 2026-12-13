@@ -6,6 +6,8 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { loadConfig } from "../src/config.ts";
+import { appBundlePaths, ensureMacosAppBundle } from "../src/macos/app-bundle.ts";
 
 export const SERVICE_LABEL = "com.local.agent";
 export const LAUNCHD_EXIT_TIMEOUT_SECONDS = 35;
@@ -188,36 +190,47 @@ export function renderLaunchAgentPlist(options: {
   miseBin: string;
   pathEnv: string;
   label?: string;
+  appExecutable?: string;
+  bundleId?: string;
 }): string {
   const label = options.label ?? SERVICE_LABEL;
+  const bundleId = options.bundleId ?? label;
   const stdoutLog = join(options.logDir, "agent.log");
   const stderrLog = join(options.logDir, "agent.err.log");
   const envSchema = join(options.repoRoot, ".env.schema");
   const envLocal = join(options.repoRoot, ".env.local");
+  const programArgs = [
+    ...(options.appExecutable ? [options.appExecutable] : []),
+    options.miseBin,
+    "exec",
+    "varlock",
+    "--",
+    "varlock",
+    "run",
+    "-p",
+    envSchema,
+    "-p",
+    envLocal,
+    "--",
+    options.miseBin,
+    "exec",
+    "--",
+    "bun",
+    "src/main.ts",
+  ];
+  const argLines = programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`).join("\n");
+  const associatedBundleBlock = options.appExecutable
+    ? `  <key>AssociatedBundleIdentifiers</key>\n  <string>${escapeXml(bundleId)}</string>\n`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>${escapeXml(label)}</string>
-  <key>ProgramArguments</key>
+${associatedBundleBlock}  <key>ProgramArguments</key>
   <array>
-    <string>${escapeXml(options.miseBin)}</string>
-    <string>exec</string>
-    <string>varlock</string>
-    <string>--</string>
-    <string>varlock</string>
-    <string>run</string>
-    <string>-p</string>
-    <string>${escapeXml(envSchema)}</string>
-    <string>-p</string>
-    <string>${escapeXml(envLocal)}</string>
-    <string>--</string>
-    <string>${escapeXml(options.miseBin)}</string>
-    <string>exec</string>
-    <string>--</string>
-    <string>bun</string>
-    <string>src/main.ts</string>
+${argLines}
   </array>
   <key>WorkingDirectory</key>
   <string>${escapeXml(options.repoRoot)}</string>
@@ -295,6 +308,11 @@ async function main() {
         if (!existsSync(logFile)) writeFileSync(logFile, "", { mode: 0o600 });
         chmodSync(logFile, 0o600);
       }
+      const config = loadConfig(repoRoot);
+      const bundle = ensureMacosAppBundle({
+        appName: config.macos.app_name,
+        bundleId: SERVICE_LABEL,
+      });
       const miseBin = findMiseBin();
       const pathParts = [
         ...new Set([
@@ -314,6 +332,8 @@ async function main() {
         logDir,
         miseBin,
         pathEnv: pathParts.join(":"),
+        appExecutable: bundle.executablePath,
+        bundleId: SERVICE_LABEL,
       });
       writeFileSync(plist, content, { mode: 0o600 });
       // Reload if already bootstrapped so edits take effect immediately.
@@ -328,7 +348,10 @@ async function main() {
         process.stderr.write(`launchctl bootstrap failed: ${res.stderr.trim()}\n`);
         process.exit(1);
       }
-      process.stdout.write(`Installed and started ${SERVICE_LABEL} (${plist})\n`);
+      const bundleState = bundle.rebuilt ? "built" : "reused";
+      process.stdout.write(
+        `Installed and started ${SERVICE_LABEL} (${plist})\nApp bundle (${bundleState}): ${bundle.appPath}\n`,
+      );
       break;
     }
     case "start": {
@@ -375,6 +398,8 @@ async function main() {
     case "status": {
       const installed = existsSync(plist);
       const parsed = parseLaunchctlStatus(runLaunchctl(["print", serviceTarget]));
+      const config = loadConfig(repoRoot);
+      const bundle = appBundlePaths({ appName: config.macos.app_name });
       process.stdout.write(
         `${JSON.stringify(
           {
@@ -385,6 +410,7 @@ async function main() {
             pid: parsed.pid,
             lastExitCode: parsed.lastExitCode,
             plist,
+            appBundle: existsSync(bundle.appPath) ? bundle.appPath : null,
             logs: {
               stdout: join(logDir, "agent.log"),
               stderr: join(logDir, "agent.err.log"),
