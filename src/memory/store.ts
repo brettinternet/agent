@@ -14,6 +14,7 @@ export interface MemoryItem {
   id: string;
   kind: MemoryKind;
   provenance: MemoryProvenance;
+  tenant: string | null;
   title: string;
   body: string;
   tags: string[];
@@ -26,6 +27,7 @@ export interface SaveMemoryInput {
   id?: string;
   kind: MemoryKind;
   provenance: MemoryProvenance;
+  tenant?: string;
   title: string;
   body: string;
   tags?: string[];
@@ -35,12 +37,24 @@ export interface SaveMemoryInput {
 export interface SearchMemoryOptions {
   kind?: MemoryKind;
   provenance?: MemoryProvenance;
+  tenant?: string;
   limit?: number;
 }
 
 const MAX_CORE_FILE_BYTES = 32_768;
 const SAFE_CORE_FILE = /^[a-zA-Z0-9._-]+\.md$/;
+const SAFE_TENANT = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const DAILY_FILE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function normalizeTenant(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (!SAFE_TENANT.test(trimmed)) {
+    throw new Error("Invalid memory tenant");
+  }
+  return trimmed;
+}
 
 function sanitizeFtsQuery(raw: string): string {
   const tokens = raw
@@ -68,6 +82,7 @@ interface MemoryRow {
   id: string;
   kind: MemoryKind;
   provenance: MemoryProvenance;
+  tenant: string | null;
   title: string;
   body: string;
   tags: string;
@@ -88,6 +103,7 @@ function rowToItem(row: MemoryRow): MemoryItem {
     id: row.id,
     kind: row.kind,
     provenance: row.provenance,
+    tenant: row.tenant ?? null,
     title: row.title,
     body: row.body,
     tags,
@@ -130,6 +146,7 @@ export class MemoryStore {
         id TEXT NOT NULL UNIQUE,
         kind TEXT NOT NULL,
         provenance TEXT NOT NULL,
+        tenant TEXT,
         title TEXT NOT NULL,
         body TEXT NOT NULL,
         tags TEXT NOT NULL DEFAULT '[]',
@@ -164,6 +181,14 @@ export class MemoryStore {
         VALUES (new.rowid, new.title, new.body, new.tags);
       END;
     `);
+
+    const columns = this.db.prepare("PRAGMA table_info(memory_items)").all() as Array<{
+      name: string;
+    }>;
+    if (!columns.some((c) => c.name === "tenant")) {
+      this.db.exec("ALTER TABLE memory_items ADD COLUMN tenant TEXT;");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS memory_items_tenant_idx ON memory_items (tenant);");
   }
 
   async save(input: SaveMemoryInput): Promise<MemoryItem> {
@@ -179,6 +204,7 @@ export class MemoryStore {
     if (!/^[a-zA-Z0-9_-]{3,64}$/.test(id)) {
       throw new Error("Invalid memory id");
     }
+    const tenant = normalizeTenant(input.tenant);
     const tags = (input.tags ?? [])
       .map((t) => t.trim().toLowerCase())
       .filter((t) => t.length > 0 && t.length <= 40)
@@ -189,12 +215,13 @@ export class MemoryStore {
       this.db
         .prepare(
           `UPDATE memory_items
-           SET kind = ?, provenance = ?, title = ?, body = ?, tags = ?, source_ref = ?, updated_at = ?
+           SET kind = ?, provenance = ?, tenant = ?, title = ?, body = ?, tags = ?, source_ref = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           input.kind,
           input.provenance,
+          tenant,
           title,
           body,
           JSON.stringify(tags),
@@ -205,13 +232,14 @@ export class MemoryStore {
     } else {
       this.db
         .prepare(
-          `INSERT INTO memory_items (id, kind, provenance, title, body, tags, source_ref, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO memory_items (id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
           input.kind,
           input.provenance,
+          tenant,
           title,
           body,
           JSON.stringify(tags),
@@ -222,7 +250,7 @@ export class MemoryStore {
     }
 
     if (input.kind === "daily") {
-      await this.appendDailyNote(title, body, input.provenance, now);
+      await this.appendDailyNote(title, body, input.provenance, now, tenant);
     }
 
     const saved = this.get(id);
@@ -233,7 +261,7 @@ export class MemoryStore {
   get(id: string): MemoryItem | null {
     const row = this.db
       .prepare(
-        `SELECT id, kind, provenance, title, body, tags, source_ref, created_at, updated_at
+        `SELECT id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at
          FROM memory_items WHERE id = ?`,
       )
       .get(id) as MemoryRow | null;
@@ -259,12 +287,17 @@ export class MemoryStore {
       where.push("m.provenance = ?");
       params.push(options.provenance);
     }
+    const tenant = normalizeTenant(options.tenant);
+    if (tenant) {
+      where.push("m.tenant = ?");
+      params.push(tenant);
+    }
 
     if (!trimmed) {
       const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       const rows = this.db
         .prepare(
-          `SELECT m.id, m.kind, m.provenance, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+          `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
            FROM memory_items m
            ${clause}
            ORDER BY m.updated_at DESC
@@ -280,7 +313,7 @@ export class MemoryStore {
         const extra = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
         const rows = this.db
           .prepare(
-            `SELECT m.id, m.kind, m.provenance, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+            `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
              FROM memory_fts f
              JOIN memory_items m ON m.rowid = f.rowid
              WHERE memory_fts MATCH ? ${extra}
@@ -298,7 +331,7 @@ export class MemoryStore {
     const extra = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT m.id, m.kind, m.provenance, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+        `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
          FROM memory_items m
          WHERE (lower(m.title) LIKE ? OR lower(m.body) LIKE ? OR lower(m.tags) LIKE ?) ${extra}
          ORDER BY m.updated_at DESC
@@ -353,6 +386,7 @@ export class MemoryStore {
     body: string,
     provenance: MemoryProvenance,
     timestamp = Date.now(),
+    tenant: string | null = null,
   ): Promise<string> {
     const date = new Date(timestamp).toISOString().slice(0, 10);
     if (!DAILY_FILE_DATE.test(date)) throw new Error("Invalid daily date");
@@ -360,7 +394,8 @@ export class MemoryStore {
     const filePath = join(this.dailyDir, `${date}.md`);
     const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : `# ${date}\n`;
     const time = new Date(timestamp).toISOString().slice(11, 16);
-    const entry = `\n## ${time} UTC — ${title} [${provenance}]\n${body}\n`;
+    const meta = tenant ? `${provenance} · tenant: ${tenant}` : provenance;
+    const entry = `\n## ${time} UTC — ${title} [${meta}]\n${body}\n`;
     await writePrivateAtomic(filePath, existing + entry);
     return filePath;
   }

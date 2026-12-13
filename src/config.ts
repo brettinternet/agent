@@ -107,10 +107,27 @@ export const McpAuthConfigSchema = z.discriminatedUnion("type", [
 
 export type McpAuthConfig = z.infer<typeof McpAuthConfigSchema>;
 
+export const MCP_DELEGATION_RUNGS = ["observe", "prepare", "approve", "bounded_auto"] as const;
+export type McpDelegationRung = (typeof MCP_DELEGATION_RUNGS)[number];
+
+const DELEGATION_NUMBER_MAP: Record<0 | 1 | 2 | 3, McpDelegationRung> = {
+  0: "observe",
+  1: "prepare",
+  2: "approve",
+  3: "bounded_auto",
+};
+
+export const McpDelegationRungSchema = z
+  .union([z.enum(MCP_DELEGATION_RUNGS), z.literal(0), z.literal(1), z.literal(2), z.literal(3)])
+  .transform(
+    (val): McpDelegationRung => (typeof val === "number" ? DELEGATION_NUMBER_MAP[val] : val),
+  );
+
 export const McpServerConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
     host: z.string().regex(MCP_HOST_RE, "invalid MCP host label").optional(),
+    delegation: McpDelegationRungSchema.optional(),
     lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
@@ -120,6 +137,7 @@ export const McpServerConfigSchema = z
     auth: McpAuthConfigSchema.default({ type: "none" }),
     allow_tools: z.array(z.string().min(1)).default([]),
     approve_tools: z.array(z.string().min(1)).default([]),
+    auto_allow_tools: z.array(z.string().min(1)).default([]),
     require_approval: z.array(z.string().min(1)).default([]),
     timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
     env_passthrough: z
@@ -134,6 +152,7 @@ export const McpServerConfigSchema = z
   })
   .superRefine((val, ctx) => {
     const allowSet = new Set(val.allow_tools);
+    const approveSet = new Set([...val.approve_tools, ...val.require_approval]);
     for (let i = 0; i < val.approve_tools.length; i++) {
       const tool = val.approve_tools[i];
       if (tool && !allowSet.has(tool)) {
@@ -141,6 +160,31 @@ export const McpServerConfigSchema = z
           code: "custom",
           path: ["approve_tools", i],
           message: `approve_tools entry "${tool}" must also be listed in allow_tools`,
+        });
+      }
+    }
+    if (val.delegation === "observe" && val.auto_allow_tools.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["auto_allow_tools"],
+        message: 'delegation "observe" (Rung 0) is read-only and cannot set auto_allow_tools',
+      });
+    }
+    for (let i = 0; i < val.auto_allow_tools.length; i++) {
+      const tool = val.auto_allow_tools[i];
+      if (!tool) continue;
+      if (!allowSet.has(tool)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["auto_allow_tools", i],
+          message: `auto_allow_tools entry "${tool}" must also be listed in allow_tools`,
+        });
+      }
+      if (approveSet.has(tool)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["auto_allow_tools", i],
+          message: `auto_allow_tools entry "${tool}" conflicts with approve_tools/require_approval`,
         });
       }
     }

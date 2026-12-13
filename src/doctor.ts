@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import { type AgentConfig, loadConfig, resolveLocalPath } from "./config.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
+import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { resolveWatchIngestCredentials } from "./watch/ingest.ts";
 
@@ -469,10 +470,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         continue;
       }
 
-      const approvalCount = new Set([...srv.approve_tools, ...srv.require_approval]).size;
+      const approvalCount = srv.allow_tools.filter(
+        (tool) => resolveMcpToolPolicy(serverName, srv, tool).tier === "approve",
+      ).length;
       const hostTag = srv.host ? ` @ ${srv.host}` : "";
+      const delegationTag = srv.delegation ? `, rung=${srv.delegation}` : "";
       const lazyTag = srv.lazy ? ", lazy" : "";
-      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${lazyTag}${hostTag}`;
+      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${delegationTag}${lazyTag}${hostTag}`;
       const stored = storedSummaries.get(serverName);
 
       if (srv.transport === "stdio") {

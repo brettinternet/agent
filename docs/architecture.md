@@ -162,9 +162,34 @@ knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
   - Setting `host: home-server` prefixes tool descriptions and returned outputs
     with `[host=home-server server=home_server]` provenance metadata so the
     model and operator always see which machine produced a result.
-  - Per-server `approve_tools` (validated fail-closed against `allow_tools`)
-    merges into `PolicyGate` as `mcp_<server>_<tool>` Tier-2 approval gates
-    alongside global `policy.approve`:
+  - Per-server `delegation` rungs (`observe` / `0`, `prepare` / `1`, `approve` /
+    `2`, `bounded_auto` / `3`), `approve_tools`, and `auto_allow_tools`
+    (validated fail-closed against `allow_tools`) merge into `PolicyGate` as
+    `mcp_<server>_<tool>` rules:
+    - **Rung 0 (`observe`):** read-only; mutating/unclassified tools are
+      hard-denied.
+    - **Rung 1 (`prepare`):** read-only + `draft_stage`; all other writes are
+      hard-denied.
+    - **Rung 2 (`approve`, and fail-closed default):** read-only +
+      `draft_stage`; any write or unclassified tool requires Tier-2 approval
+      unless explicitly opted into `auto_allow_tools`.
+    - **Rung 3 (`bounded_auto`):** Tier-1 allows narrow reversible actions
+      (`slack_mark_read`, `followup_dismiss`, `followup_snooze`,
+      `slack_react_item`) plus explicit `auto_allow_tools`; external
+      sends/replies/comments remain Tier-2 gated.
+  - **Host-scoped approval cards & cross-tenant guardrails
+    (`src/policy/gate.ts`, `src/memory/store.ts`, `src/service.ts`):**
+    - MCP Tier-2 approval summaries display `[host: <tenant>]`, tool action,
+      target/item/draft identifiers (`item_key`, `draft_id`, `target`, `emoji`),
+      and a bounded preview of `text` bound to
+      `SHA-256(toolName + canonicalJson(args))`.
+    - Whenever a proactive Watch-delta or Agent Inbox turn triggered by host `X`
+      invokes a mutating MCP tool targeting host `Y !== X`, `PolicyGate` forces
+      Tier-2 approval (even for Rung-3 or `auto_allow_tools` actions) and
+      prepends `CROSS-HOST WARNING (source: X -> target: Y)`.
+    - `MemoryStore` supports optional `tenant` metadata on `memory_items`
+      (nullable column, backward-compatible SQLite migration) and runtime safety
+      instructions enforce cross-company isolation.
 
 ```yaml
 mcp:

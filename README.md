@@ -80,6 +80,15 @@ No generic `bash` tool exists. Every call passes through `PolicyGate`
 | **2 — Approve** | One-tap Telegram `[Approve] [Deny]` (plus `[Approve All]` when multiple are pending) or `/approve <id\|all>` — executed directly in host code | `imessage_send`, `calendar_create` & `calendar_update` (auto-allowed for `policy.allow_calendars`; EventKit batch/dedup, alarms, URLs, recurrence, and recurring-event spans), `calendar_delete` (always approval-gated), `reminders_add`, `reminders_complete`, `notes_append`, `schedule_create`, `schedule_update`, `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`, `system_action`                                                                                                                                                                         |
 | **3 — Deny**    | Blocked without prompting                                                                                                                     | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
+Remote MCP servers support per-host progressive `delegation` rungs (`observe` /
+`0`, `prepare` / `1`, `approve` / `2`, `bounded_auto` / `3`) and fail closed so
+enabled write or unclassified tools require Tier-2 approval unless explicitly
+opted into `auto_allow_tools`. MCP approval cards show `[host: <tenant>]`,
+target/item/draft identifiers, and a bounded body preview, and any Watch/Inbox
+turn from host `X` attempting a write on host `Y !== X` forces Tier-2 approval
+with a `CROSS-HOST WARNING (source: X -> target: Y)` banner. Durable `memory_*`
+items support optional `tenant` provenance tags to isolate multi-host context.
+
 Telegram commands: `/status`, `/schedules`, `/usage`, `/approvals`,
 `/approve <id|all>`, `/deny <id|all>`, `/ack [id|all]`, `/stop`.
 

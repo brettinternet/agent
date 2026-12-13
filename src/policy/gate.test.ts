@@ -316,4 +316,272 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("formats host-scoped MCP approval summaries with [host: <tenant>], target/item/draft ids, bounded preview, and rejects tampered canonical args", async () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, basePolicy, {
+        mcpServers: {
+          work_a: {
+            enabled: true,
+            host: "work-a",
+            delegation: "approve",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: [
+              "slack_reply_item",
+              "slack_react_item",
+              "draft_send",
+              "github_comment_item",
+            ],
+          },
+        },
+      });
+
+      const longBody = `Line one\n\n${"a".repeat(220)}`;
+      const replyDecision = gate.evaluate("mcp_work_a_slack_reply_item", {
+        item_key: "slack:C123:1700000000.000100",
+        text: longBody,
+      });
+      expect(replyDecision.tier).toBe("approve");
+      if (replyDecision.tier === "approve") {
+        expect(replyDecision.summary).toContain("[host: work-a]");
+        expect(replyDecision.summary).toContain("slack_reply_item");
+        expect(replyDecision.summary).toContain("item=slack:C123:1700000000.000100");
+        expect(replyDecision.summary).toContain("…");
+        expect(replyDecision.summary.length).toBeLessThan(260);
+      }
+
+      const reactDecision = gate.evaluate("mcp_work_a_slack_react_item", {
+        item_key: "slack:C123:1700000000.000100",
+        emoji: "thumbsup",
+      });
+      expect(reactDecision.tier).toBe("approve");
+      if (reactDecision.tier === "approve") {
+        expect(reactDecision.summary).toContain("[host: work-a] slack_react_item");
+        expect(reactDecision.summary).toContain("emoji=thumbsup");
+      }
+
+      const draftDecision = gate.evaluate("mcp_work_a_draft_send", {
+        draft_id: "draft_42",
+        target: "thread",
+        body: "Fallback body text",
+      });
+      expect(draftDecision.tier).toBe("approve");
+      if (draftDecision.tier === "approve") {
+        expect(draftDecision.summary).toContain("[host: work-a] draft_send");
+        expect(draftDecision.summary).toContain("draft=draft_42");
+        expect(draftDecision.summary).toContain("target=thread");
+        expect(draftDecision.summary).toContain('"Fallback body text"');
+      }
+
+      // Canonical argument binding rejects tampered args and consumes exact args once.
+      const originalArgs = {
+        item_key: "github:acme/app#99",
+        target: "pr_comment",
+        text: "LGTM, ship it.",
+      };
+      const pending = gate.requestApproval(
+        "mcp_work_a_github_comment_item",
+        originalArgs,
+        "[host: work-a] github_comment_item",
+      );
+      gate.resolve(pending.id, "approved");
+
+      expect(
+        gate.consumeApproved("mcp_work_a_github_comment_item", {
+          ...originalArgs,
+          text: "LGTM, ship it! (tampered)",
+        }),
+      ).toBeNull();
+      expect(
+        gate.consumeApproved("mcp_work_a_github_comment_item", {
+          ...originalArgs,
+          item_key: "github:acme/app#100",
+        }),
+      ).toBeNull();
+
+      // Key-order-equivalent canonical args consume cleanly once.
+      const consumed = gate.consumeApproved("mcp_work_a_github_comment_item", {
+        text: "LGTM, ship it.",
+        target: "pr_comment",
+        item_key: "github:acme/app#99",
+      });
+      expect(consumed?.id).toBe(pending.id);
+      expect(gate.consumeApproved("mcp_work_a_github_comment_item", originalArgs)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces MCP delegation rungs 0-3 and fails closed on newly enabled remote write or unclassified tools", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, basePolicy, {
+        mcpServers: {
+          rung0: {
+            enabled: true,
+            host: "work-obs",
+            delegation: 0,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "draft_stage", "slack_reply_item"],
+          },
+          rung1: {
+            enabled: true,
+            host: "work-prep",
+            delegation: "prepare",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "draft_stage", "draft_send"],
+          },
+          rung2: {
+            enabled: true,
+            host: "work-appr",
+            delegation: 2,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "draft_stage", "draft_send", "custom_frobnicate"],
+          },
+          rung3: {
+            enabled: true,
+            host: "work-auto",
+            delegation: "bounded_auto",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: [
+              "watch_status",
+              "draft_stage",
+              "slack_mark_read",
+              "followup_dismiss",
+              "followup_snooze",
+              "slack_react_item",
+              "hum_restart",
+              "slack_reply_item",
+            ],
+            auto_allow_tools: ["hum_restart"],
+          },
+          implicit_remote: {
+            enabled: true,
+            host: "work-default",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_inbox_recent", "slack_reply_item", "unclassified_op"],
+          },
+        },
+      });
+
+      // Rung 0 (observe): read-only; writes hard-denied.
+      expect(gate.evaluate("mcp_rung0_watch_status", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung0_draft_stage", {}).tier).toBe("deny");
+      expect(gate.evaluate("mcp_rung0_slack_reply_item", {}).tier).toBe("deny");
+
+      // Rung 1 (prepare): read + draft_stage allowed; external sends hard-denied.
+      expect(gate.evaluate("mcp_rung1_watch_status", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung1_draft_stage", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung1_draft_send", {}).tier).toBe("deny");
+
+      // Rung 2 (approve): read + draft_stage allowed; writes and unclassified tools require Tier-2 approval.
+      expect(gate.evaluate("mcp_rung2_watch_status", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung2_draft_stage", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung2_draft_send", {}).tier).toBe("approve");
+      expect(gate.evaluate("mcp_rung2_custom_frobnicate", {}).tier).toBe("approve");
+
+      // Rung 3 (bounded_auto): narrow reversible actions + explicit auto_allow_tools are Tier-1; sends stay Tier-2.
+      expect(gate.evaluate("mcp_rung3_watch_status", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_draft_stage", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_slack_mark_read", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_followup_dismiss", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_followup_snooze", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_slack_react_item", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_hum_restart", {})).toEqual({ tier: "allow" });
+      expect(gate.evaluate("mcp_rung3_slack_reply_item", {}).tier).toBe("approve");
+
+      // Default (no explicit delegation rung): fails closed on write and unclassified tools.
+      expect(gate.evaluate("mcp_implicit_remote_watch_inbox_recent", {})).toEqual({
+        tier: "allow",
+      });
+      expect(gate.evaluate("mcp_implicit_remote_slack_reply_item", {}).tier).toBe("approve");
+      expect(gate.evaluate("mcp_implicit_remote_unclassified_op", {}).tier).toBe("approve");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("forces Tier-2 approval with CROSS-HOST WARNING banner when a watch/inbox turn from host X mutates host Y", async () => {
+    const db = new Database(":memory:");
+    try {
+      const requested: ApprovalRecord[] = [];
+      const gate = new PolicyGate(db, basePolicy, {
+        onApprovalRequested: (rec) => {
+          requested.push(rec);
+        },
+        mcpServers: {
+          work_a: {
+            enabled: true,
+            host: "work-a",
+            delegation: "bounded_auto",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "slack_mark_read"],
+          },
+          work_b: {
+            enabled: true,
+            host: "work-b",
+            delegation: "bounded_auto",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["watch_status", "slack_mark_read", "slack_reply_item"],
+          },
+        },
+      });
+
+      // Same-host Rung-3 mutation stays Tier-1 allowed.
+      expect(
+        gate.evaluate(
+          "mcp_work_a_slack_mark_read",
+          { item_key: "slack:C1:1.0" },
+          { sourceHost: "work-a" },
+        ),
+      ).toEqual({ tier: "allow" });
+
+      // Cross-host read-only tool stays Tier-1 allowed.
+      expect(gate.evaluate("mcp_work_b_watch_status", {}, { sourceHost: "work-a" })).toEqual({
+        tier: "allow",
+      });
+
+      // Cross-host mutation on an otherwise Tier-1 Rung-3 tool MUST escalate to Tier-2 with warning banner!
+      const escalated = await gate.checkToolCall(
+        {
+          type: "toolCall",
+          id: "call_cross_1",
+          name: "mcp_work_b_slack_mark_read",
+          arguments: { item_key: "slack:C2:2.0" },
+        },
+        { sourceHost: "work-a" },
+      );
+      expect(escalated?.block).toContain("CROSS-HOST WARNING (source: work-a -> target: work-b)");
+      expect(escalated?.block).toContain("[host: work-b] slack_mark_read");
+      expect(requested.length).toBe(1);
+      expect(requested[0]?.summary).toStartWith(
+        "CROSS-HOST WARNING (source: work-a -> target: work-b)\n[host: work-b] slack_mark_read",
+      );
+
+      // Already-Tier-2 cross-host mutation also receives the CROSS-HOST WARNING banner.
+      const replyEscalated = gate.evaluate(
+        "mcp_work_b_slack_reply_item",
+        { item_key: "slack:C2:2.0", text: "Cross-tenant message" },
+        { sourceHosts: ["work-a"] },
+      );
+      expect(replyEscalated.tier).toBe("approve");
+      if (replyEscalated.tier === "approve") {
+        expect(replyEscalated.summary).toContain(
+          "CROSS-HOST WARNING (source: work-a -> target: work-b)",
+        );
+        expect(replyEscalated.summary).toContain("[host: work-b] slack_reply_item");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -261,6 +261,7 @@ export interface ProactiveWatchTriageOptions {
   submitAndWait: (
     requestId: string,
     prompt: string,
+    sourceHost?: string,
   ) => Promise<{ text: string | null; answerId?: number } | null>;
   deliverToTelegram: (text: string, answerId?: number) => Promise<boolean>;
   onEscalatableAlert?: (alert: {
@@ -290,7 +291,7 @@ export function createProactiveWatchDeltaHandler(
     const requestId = `watch:${safeHost}:${batchId}`;
     const prompt = formatWatchDeltaPrompt(qualifying);
 
-    const reply = await options.submitAndWait(requestId, prompt);
+    const reply = await options.submitAndWait(requestId, prompt, delta.host);
     const text = reply?.text?.trim() ?? "";
     if (isNoReply(text)) {
       return { submitted: true, suppressed: true, delivered: false, escalated: false };

@@ -120,6 +120,7 @@ mcp:
   #   home_server:
   #     enabled: true
   #     host: home-server
+  #     delegation: approve # Rung 0: observe | Rung 1: prepare | Rung 2: approve | Rung 3: bounded_auto
   #     lazy: true
   #     command:
   #       - ssh
@@ -158,7 +159,19 @@ mcp:
   #       - bl_update
   #       - hum_restart
   #       - noon_run_job
+  #     # Optional explicit Tier-1 opt-in for specific tools (e.g. under Rung 3 bounded_auto):
+  #     # auto_allow_tools:
+  #     #   - hum_restart
   #     timeout_ms: 30000
+  #   # Example multi-host employer relay with progressive delegation (Rung 2 approve or Rung 3 bounded_auto):
+  #   # work_a:
+  #   #   enabled: true
+  #   #   host: work-a
+  #   #   delegation: approve # observe (0) | prepare (1) | approve (2) | bounded_auto (3)
+  #   #   lazy: true
+  #   #   command: [ssh, -o, BatchMode=yes, -o, ConnectTimeout=8, -T, --, work-a, mise, exec, bun, --, bun, run, --cwd, ~/dev/watch, relay:mcp]
+  #   #   allow_tools: [watch_status, draft_stage, draft_send, slack_reply_item, slack_mark_read, slack_react_item]
+  #   #   timeout_ms: 30000
   #   # Remote Streamable HTTP MCP with OAuth 2.1 + PKCE (run `task mcp:login -- finance`):
   #   finance:
   #     enabled: true

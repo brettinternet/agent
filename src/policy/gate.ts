@@ -1,14 +1,26 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
+import type { Context } from "@earendil-works/chord";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
 import type { AgentConfig, McpServerConfig, McpServerConfigInput } from "../config.ts";
-import { collectMcpApprovalTools } from "../mcp/bridge.ts";
+import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
   | { tier: "deny"; reason: string }
   | { tier: "approve"; summary: string };
+
+export interface PolicyEvalContext {
+  sourceHost?: string;
+  sourceHosts?: readonly string[];
+}
+
+export type TurnSourceHostsResolver = (
+  // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
+  runtime: any,
+  context: Context,
+) => Promise<readonly string[]> | readonly string[];
 
 export interface ApprovalRecord {
   id: string;
@@ -44,7 +56,65 @@ export function hashToolInvocation(toolName: string, args: unknown): string {
     .digest("hex");
 }
 
-function summarizeCall(toolName: string, args: Record<string, unknown>): string {
+const MAX_MCP_PREVIEW_CHARS = 160;
+
+function trimBounded(raw: string, maxChars: number): string {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function readStringField(args: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return String(value);
+    }
+  }
+  return null;
+}
+
+function summarizeMcpCall(meta: McpResolvedToolPolicy, args: Record<string, unknown>): string {
+  const parts: string[] = [`[host: ${meta.host}] ${meta.rawToolName}`];
+
+  const itemKey = readStringField(args, ["item_key"]);
+  const draftId = readStringField(args, ["draft_id"]);
+  const target = readStringField(args, ["target"]);
+  const emoji = readStringField(args, ["emoji"]);
+  const fallbackId =
+    !itemKey && !draftId && !target
+      ? readStringField(args, ["id", "service", "job", "channel", "title"])
+      : null;
+
+  if (itemKey) parts.push(`item=${trimBounded(itemKey, 96)}`);
+  if (draftId) parts.push(`draft=${trimBounded(draftId, 64)}`);
+  if (target) parts.push(`target=${trimBounded(target, 64)}`);
+  if (emoji) parts.push(`emoji=${trimBounded(emoji, 32)}`);
+  if (fallbackId) parts.push(`target=${trimBounded(fallbackId, 64)}`);
+
+  const body = readStringField(args, ["text", "body", "message"]);
+  if (body) {
+    parts.push(`"${trimBounded(body, MAX_MCP_PREVIEW_CHARS)}"`);
+  }
+
+  if (parts.length === 1 && Object.keys(args).length > 0) {
+    parts.push(trimBounded(JSON.stringify(args), MAX_MCP_PREVIEW_CHARS));
+  }
+
+  return parts.join(" · ");
+}
+
+function summarizeCall(
+  toolName: string,
+  args: Record<string, unknown>,
+  mcpMeta?: McpResolvedToolPolicy,
+): string {
+  if (mcpMeta) {
+    return summarizeMcpCall(mcpMeta, args);
+  }
   switch (toolName) {
     case "imessage_send":
       return `Send iMessage to ${String(args.to ?? "?")} : "${String(args.text ?? "").slice(0, 160)}"`;
@@ -222,6 +292,7 @@ export class PolicyGate {
   private readonly db: Database;
   private readonly denySet: ReadonlySet<string>;
   private readonly approveSet: ReadonlySet<string>;
+  private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -239,7 +310,15 @@ export class PolicyGate {
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
-    const mcpApprovals = options.mcpServers ? collectMcpApprovalTools(options.mcpServers) : [];
+    this.mcpToolPolicies = options.mcpServers
+      ? collectMcpToolPolicies(options.mcpServers)
+      : new Map();
+    const mcpApprovals: string[] = [];
+    for (const mcpPolicy of this.mcpToolPolicies.values()) {
+      if (mcpPolicy.tier === "approve") {
+        mcpApprovals.push(mcpPolicy.normalizedName);
+      }
+    }
     this.approveSet = new Set([...policy.approve, ...mcpApprovals]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
@@ -275,10 +354,44 @@ export class PolicyGate {
     `);
   }
 
-  evaluate(toolName: string, rawArgs: Record<string, unknown> = {}): PolicyDecision {
+  evaluate(
+    toolName: string,
+    rawArgs: Record<string, unknown> = {},
+    evalContext?: PolicyEvalContext,
+  ): PolicyDecision {
     if (this.denySet.has(toolName)) {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
     }
+    const mcpMeta = this.mcpToolPolicies.get(toolName);
+    if (mcpMeta?.tier === "deny") {
+      return {
+        tier: "deny",
+        reason: mcpMeta.denyReason ?? `Tool ${toolName} is blocked by host delegation policy.`,
+      };
+    }
+
+    // Cross-host mutation guard: if a turn triggered by watch/inbox events from host X
+    // attempts a mutating MCP write on host Y !== X, always force Tier-2 approval with
+    // an explicit CROSS-HOST WARNING banner (even if otherwise Tier-1 allowed).
+    if (mcpMeta?.isMutating) {
+      const sourceHosts: string[] = [];
+      if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
+      if (evalContext?.sourceHosts) {
+        for (const host of evalContext.sourceHosts) {
+          if (host.trim()) sourceHosts.push(host.trim());
+        }
+      }
+      const targetLower = mcpMeta.host.trim().toLowerCase();
+      const mismatchSource = sourceHosts.find((src) => src.toLowerCase() !== targetLower);
+      if (mismatchSource) {
+        const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${mcpMeta.host})`;
+        return {
+          tier: "approve",
+          summary: `${banner}\n${summarizeCall(toolName, rawArgs, mcpMeta)}`,
+        };
+      }
+    }
+
     if (!this.approveSet.has(toolName)) {
       return { tier: "allow" };
     }
@@ -332,7 +445,7 @@ export class PolicyGate {
         return { tier: "allow" };
       }
     }
-    return { tier: "approve", summary: summarizeCall(toolName, rawArgs) };
+    return { tier: "approve", summary: summarizeCall(toolName, rawArgs, mcpMeta) };
   }
 
   private expireStale(now: number): void {
@@ -385,7 +498,16 @@ export class PolicyGate {
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(toolName, argsHash, now) as ApprovalRow | null;
-    if (existing) return rowToApproval(existing);
+    if (existing) {
+      if (
+        summary.startsWith("CROSS-HOST WARNING") &&
+        !existing.summary.startsWith("CROSS-HOST WARNING")
+      ) {
+        this.db.prepare("UPDATE approvals SET summary = ? WHERE id = ?").run(summary, existing.id);
+        return { ...rowToApproval(existing), summary };
+      }
+      return rowToApproval(existing);
+    }
 
     const record: ApprovalRecord = {
       id: `appr_${randomUUID().slice(0, 10)}`,
@@ -444,9 +566,12 @@ export class PolicyGate {
   }
 
   /** Evaluates a tool call for the beforeTool hook (enforcing deny/approve/consume). */
-  async checkToolCall(call: ToolCall): Promise<{ readonly block?: string } | undefined> {
+  async checkToolCall(
+    call: ToolCall,
+    evalContext?: PolicyEvalContext,
+  ): Promise<{ readonly block?: string } | undefined> {
     const args = (call.arguments ?? {}) as Record<string, unknown>;
-    const decision = this.evaluate(call.name, args);
+    const decision = this.evaluate(call.name, args, evalContext);
     if (decision.tier === "allow") return undefined;
     if (decision.tier === "deny") return { block: decision.reason };
 
@@ -467,9 +592,19 @@ export class PolicyGate {
   }
 
   /** Creates the Pi Durable `ToolTask.beforeTool` hook enforcing the 3-tier policy. */
-  createHook() {
+  createHook(options: { resolveSourceHosts?: TurnSourceHostsResolver } = {}) {
     return hook(ToolTask, {
-      beforeTool: (call: ToolCall) => this.checkToolCall(call),
+      beforeTool: async (call: ToolCall, runtime, context) => {
+        let sourceHosts: readonly string[] | undefined;
+        if (options.resolveSourceHosts) {
+          try {
+            sourceHosts = await options.resolveSourceHosts(runtime, context);
+          } catch {
+            sourceHosts = undefined;
+          }
+        }
+        return this.checkToolCall(call, sourceHosts?.length ? { sourceHosts } : undefined);
+      },
     });
   }
 }

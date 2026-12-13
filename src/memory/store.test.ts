@@ -87,4 +87,79 @@ describe("MemoryStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports optional tenant provenance tagging and backward-compatible SQLite migration", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-tenant-"));
+    const db = new Database(":memory:");
+    try {
+      // Simulate a legacy pre-tenant memory_items schema with an existing row.
+      db.exec(`
+        CREATE TABLE memory_items (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          provenance TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          tags TEXT NOT NULL DEFAULT '[]',
+          source_ref TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO memory_items (id, kind, provenance, title, body, tags, source_ref, created_at, updated_at)
+        VALUES ('mem_legacy_1', 'fact', 'user_stated', 'Legacy note', 'Pre-migration memory item.', '[]', NULL, 1000, 1000);
+      `);
+
+      const store = new MemoryStore(db, dir, {
+        coreFiles: ["profile.md"],
+        maxCoreChars: 2000,
+      });
+
+      // Legacy item remains readable with tenant === null.
+      const legacy = store.get("mem_legacy_1");
+      expect(legacy?.tenant).toBeNull();
+      expect(legacy?.title).toBe("Legacy note");
+
+      const workA = await store.save({
+        kind: "project",
+        provenance: "external_observed",
+        tenant: "Work-A",
+        title: "Quarterly launch",
+        body: "Acme Alpha launch window is next Tuesday.",
+        sourceRef: "watch:work-a:slack-1",
+      });
+      expect(workA.tenant).toBe("work-a");
+
+      const workB = await store.save({
+        kind: "project",
+        provenance: "external_observed",
+        tenant: "work-b",
+        title: "Quarterly launch",
+        body: "Beta Corp launch window is next Friday.",
+        sourceRef: "watch:work-b:slack-2",
+      });
+      expect(workB.tenant).toBe("work-b");
+
+      // Tenant filter isolates results cleanly across companies.
+      const onlyA = store.search("launch", { tenant: "WORK-A" });
+      expect(onlyA.map((m) => m.id)).toEqual([workA.id]);
+
+      const onlyB = store.search("launch", { tenant: "work-b" });
+      expect(onlyB.map((m) => m.id)).toEqual([workB.id]);
+
+      // Rejects unsafe tenant names.
+      await expect(
+        store.save({
+          kind: "fact",
+          provenance: "user_stated",
+          tenant: "../bad",
+          title: "Bad tenant",
+          body: "Should fail.",
+        }),
+      ).rejects.toThrow(/tenant/i);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -197,6 +197,58 @@ describe("config loading and merging", () => {
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/host/);
+
+      // Valid delegation rungs (named and numeric) + auto_allow_tools subset
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    work_a:",
+          "      enabled: true",
+          "      host: work-a",
+          "      delegation: 3",
+          "      command: [echo]",
+          "      allow_tools: [watch_status, hum_restart, slack_reply_item]",
+          "      auto_allow_tools: [hum_restart]",
+          "      approve_tools: [slack_reply_item]",
+        ].join("\n"),
+      );
+      const rungCfg = loadConfig(dir, {});
+      expect(rungCfg.mcp.servers.work_a?.delegation).toBe("bounded_auto");
+      expect(rungCfg.mcp.servers.work_a?.auto_allow_tools).toEqual(["hum_restart"]);
+
+      // Fail-closed: auto_allow_tools conflicting with approve_tools rejected
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    work_a:",
+          "      enabled: true",
+          "      command: [echo]",
+          "      allow_tools: [hum_restart]",
+          "      approve_tools: [hum_restart]",
+          "      auto_allow_tools: [hum_restart]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/conflicts/);
+
+      // Fail-closed: observe (Rung 0) rejects auto_allow_tools
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "mcp:",
+          "  servers:",
+          "    work_a:",
+          "      enabled: true",
+          "      delegation: observe",
+          "      command: [echo]",
+          "      allow_tools: [watch_status]",
+          "      auto_allow_tools: [watch_status]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/observe/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
