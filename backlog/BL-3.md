@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:17:52Z
+updated: 2026-12-13T19:17:59Z
 ---
 
 ### Problem
@@ -68,4 +68,5 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
   Evidence: All 6 acceptance criteria checked with --evidence citing exact verification commands and results.
 - [x] No test was deleted, skipped, or weakened
   Evidence: git diff --stat confirms 0 tests deleted, skipped, or weakened; test count increased from 178 to 184.
-- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
+- [x] User-visible behavior changes are reflected in README.md or docs/ in the same change
+  Evidence: Updated README.md, docs/architecture.md, agent.yaml, agent.example.yaml, and .env.schema in commit 0a9fe82.
