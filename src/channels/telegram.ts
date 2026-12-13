@@ -16,7 +16,14 @@ import {
   prepareImageAttachment,
 } from "./media.ts";
 import { markdownToTelegramHtml, splitTelegramMessages } from "./telegram-format.ts";
-import type { Channel, ChannelHandlers, IncomingMessage, SubmittedMessage } from "./types.ts";
+import type {
+  Channel,
+  ChannelHandlers,
+  IncomingMessage,
+  InlineKeyboardButton,
+  SlashCommandReply,
+  SubmittedMessage,
+} from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
 const MAX_TELEGRAM_HTML = 4096;
@@ -67,6 +74,7 @@ const TELEGRAM_COMMANDS = [
   { command: "new", description: "Start a fresh conversation thread" },
   { command: "compact", description: "Summarize older turns to shrink active context" },
   { command: "usage", description: "Token usage and estimated spend" },
+  { command: "schedules", description: "List, pause, resume, run, or delete recurring schedules" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
   { command: "stop", description: "Abort active run (/stop all includes background tasks)" },
 ] as const;
@@ -536,15 +544,27 @@ export class TelegramChannel implements Channel {
     return payload.result as T;
   }
 
-  async sendText(chatId: string, text: string, options?: { entryId?: number }): Promise<void> {
+  async sendText(
+    chatId: string,
+    text: string,
+    options?: { entryId?: number; inlineKeyboard?: InlineKeyboardButton[][] },
+  ): Promise<void> {
     const entryId = options?.entryId;
+    const inlineKeyboard =
+      options?.inlineKeyboard && options.inlineKeyboard.length > 0
+        ? options.inlineKeyboard
+        : undefined;
     const recordEntry = (sent: { message_id?: number } | undefined) => {
       if (typeof entryId === "number" && typeof sent?.message_id === "number") {
         this.recordMessageEntry(chatId, sent.message_id, entryId);
       }
     };
 
-    for (const segment of splitTelegramMessages(text)) {
+    const segments = splitTelegramMessages(text);
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const segment = segments[segIdx];
+      if (!segment) continue;
+      const isLastSegment = segIdx === segments.length - 1;
       const chunks = chunkTelegramText(segment.text);
       if (segment.kind === "copy") {
         const useCopyButton =
@@ -578,7 +598,13 @@ export class TelegramChannel implements Channel {
         continue;
       }
 
-      for (const chunk of chunks) {
+      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+        const chunk = chunks[chunkIdx];
+        if (!chunk) continue;
+        const replyMarkup =
+          inlineKeyboard && isLastSegment && chunkIdx === chunks.length - 1
+            ? { inline_keyboard: inlineKeyboard }
+            : undefined;
         let sent: { message_id?: number } | undefined;
         const html = markdownToTelegramHtml(chunk);
         if (html && html.length <= MAX_TELEGRAM_HTML) {
@@ -588,6 +614,7 @@ export class TelegramChannel implements Channel {
               text: html,
               parse_mode: "HTML",
               disable_web_page_preview: true,
+              ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
             });
             recordEntry(sent);
             continue;
@@ -599,6 +626,7 @@ export class TelegramChannel implements Channel {
           chat_id: chatId,
           text: chunk,
           disable_web_page_preview: true,
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
         });
         recordEntry(sent);
       }
@@ -1063,6 +1091,27 @@ export class TelegramChannel implements Channel {
         return;
       }
       const data = cb.data ?? "";
+      const schedMatch = /^sched:(pause|resume|run|delete):([a-zA-Z0-9_-]+)$/.exec(data);
+      if (schedMatch) {
+        const action = schedMatch[1] as "pause" | "resume" | "run" | "delete";
+        const scheduleId = schedMatch[2] ?? "";
+        const chatId = cb.message ? String(cb.message.chat.id) : (this.getLastChatId() ?? actorId);
+        await this.apiCall("answerCallbackQuery", {
+          callback_query_id: cb.id,
+          text: `Running ${action}…`,
+        }).catch(() => {});
+        let outcome: string;
+        try {
+          outcome = handlers.onScheduleAction
+            ? await handlers.onScheduleAction({ scheduleId, action, actorId, chatId })
+            : `Schedule action not configured (${action} ${scheduleId}).`;
+        } catch (error) {
+          outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        await this.sendText(chatId, outcome);
+        return;
+      }
+
       const match = /^appr:(approve|deny):(all|[a-zA-Z0-9_-]+)$/.exec(data);
       if (!match) return;
       const decision = match[1] === "approve" ? "approved" : "denied";
@@ -1157,7 +1206,7 @@ export class TelegramChannel implements Channel {
       text: rawText,
       receivedAt: msg.date * 1000,
     };
-    let reply: string | null | undefined;
+    let reply: string | SlashCommandReply | null | undefined;
     try {
       reply = await handlers.onSlashCommand?.(command, args, incoming);
     } catch (error) {
@@ -1167,7 +1216,11 @@ export class TelegramChannel implements Channel {
     }
     if (reply !== null && reply !== undefined) {
       try {
-        await this.sendText(chatId, reply);
+        if (typeof reply === "string") {
+          await this.sendText(chatId, reply);
+        } else {
+          await this.sendText(chatId, reply.text, { inlineKeyboard: reply.inlineKeyboard });
+        }
       } finally {
         this.completeUpdate(updateId);
         await this.clearReactions(chatId, [msg.message_id]);

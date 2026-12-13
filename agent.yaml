@@ -50,6 +50,8 @@ policy:
     - herdr_agent_prompt
     - herdr_pane_close
     - system_action
+    - schedule_create
+    - schedule_update
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent

@@ -15,6 +15,7 @@ const CORE_TOOL_NAMES = new Set([
   "reminders_list",
   "reminders_add",
   "reminder_schedule",
+  "schedule_create",
   "web_search",
   "web_fetch",
   "skill_read",
@@ -37,6 +38,18 @@ const STATIC_GROUPS: ReadonlyArray<{
     id: "reminders",
     summary: "List/cancel durable agent follow-ups and complete Apple Reminders",
     tools: ["reminder_list", "reminder_cancel", "reminders_complete"],
+  },
+  {
+    id: "schedules",
+    summary: "List, update, pause, resume, delete, or trigger recurring durable schedules",
+    tools: [
+      "schedule_list",
+      "schedule_update",
+      "schedule_pause",
+      "schedule_resume",
+      "schedule_delete",
+      "schedule_run_now",
+    ],
   },
   {
     id: "calendar",

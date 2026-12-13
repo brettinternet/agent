@@ -159,7 +159,11 @@ export interface SystemToolsOptions {
   platform?: NodeJS.Platform;
   which?: (name: string) => string | null;
   now?: () => number;
-  getServiceMeta?: () => Promise<{ pendingApprovals: number; activeDeepJobs: number }>;
+  getServiceMeta?: () => Promise<{
+    pendingApprovals: number;
+    activeDeepJobs: number;
+    activeSchedules?: number;
+  }>;
   getServiceConfig?: () => ServiceConfigSummary;
   spawnKeepAwake?: (durationSeconds: number, onExit: () => void) => KeepAwakeHandle;
 }
@@ -876,7 +880,7 @@ export async function runSystemInfo(
         : []),
       ...(meta
         ? [
-            `Pending approvals: ${meta.pendingApprovals} | Active deep tasks: ${meta.activeDeepJobs}`,
+            `Pending approvals: ${meta.pendingApprovals} | Active deep tasks: ${meta.activeDeepJobs}${meta.activeSchedules !== undefined ? ` | Active schedules: ${meta.activeSchedules}` : ""}`,
           ]
         : []),
       "",

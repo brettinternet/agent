@@ -5,8 +5,11 @@ import type { DeepJobRecord } from "../deep-worker.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import { isThinkingLevel, THINKING_LEVELS } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import { formatScheduleSpec } from "../schedules/cron.ts";
+import type { ScheduleRecord } from "../schedules/schedules.ts";
 import type { AgentService } from "../service.ts";
 import type { StoredWatchHost } from "../watch/store.ts";
+import type { InlineKeyboardButton } from "./types.ts";
 
 export interface StatusSnapshot {
   provider: string;
@@ -16,6 +19,7 @@ export interface StatusSnapshot {
   deepThinkingLevel?: string;
   lazyToolsEnabled?: boolean;
   activeDeepJobs?: readonly DeepJobRecord[];
+  activeSchedules?: readonly ScheduleRecord[];
   context?: ContextStats;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
@@ -77,6 +81,17 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
   if (snapshot.activeDeepJobs && snapshot.activeDeepJobs.length > 0) {
     const labels = snapshot.activeDeepJobs.map((j) => `\`${j.id}\` ${j.label}`).join(", ");
     lines.push(`- **Deep tasks:** ${snapshot.activeDeepJobs.length} running (${labels})`);
+  }
+  if (snapshot.activeSchedules && snapshot.activeSchedules.length > 0) {
+    const labels = snapshot.activeSchedules
+      .slice(0, 3)
+      .map((s) => s.label)
+      .join(", ");
+    const more =
+      snapshot.activeSchedules.length > 3 ? ` (+${snapshot.activeSchedules.length - 3} more)` : "";
+    lines.push(
+      `- **Schedules:** ${snapshot.activeSchedules.length} active (${labels}${more}) · /schedules`,
+    );
   }
   if (snapshot.context) {
     const ctx = snapshot.context;
@@ -209,6 +224,108 @@ export function formatApprovalsCommand(
   return lines.join("\n");
 }
 
+function formatTimeUntil(targetMs: number, now: number): string {
+  const diff = targetMs - now;
+  if (diff <= 0) return "due now";
+  if (diff < 60_000) return "in <1m";
+  if (diff < 3_600_000) return `in ${Math.ceil(diff / 60_000)}m`;
+  if (diff < 86_400_000) {
+    const hours = Math.floor(diff / 3_600_000);
+    const mins = Math.floor((diff % 3_600_000) / 60_000);
+    return mins > 0 ? `in ${hours}h ${mins}m` : `in ${hours}h`;
+  }
+  const days = Math.floor(diff / 86_400_000);
+  const hours = Math.floor((diff % 86_400_000) / 3_600_000);
+  return hours > 0 ? `in ${days}d ${hours}h` : `in ${days}d`;
+}
+
+export function formatSchedulesCommand(
+  schedules: readonly ScheduleRecord[],
+  now = Date.now(),
+): string {
+  if (schedules.length === 0) {
+    return "**Schedules**\n\nNo recurring schedules configured.";
+  }
+
+  const lines: string[] = [`**Schedules (${schedules.length})**`, ""];
+  for (const s of schedules) {
+    const cadence = formatScheduleSpec(s.schedule);
+    const modelPart = s.modelTier === "deep" ? " · `deep`" : "";
+    const statusBadge = s.status === "active" ? "" : ` · _${s.status}_`;
+    lines.push(`- **${s.label}** (\`${s.id}\`)${statusBadge}`);
+    const details: string[] = [cadence];
+    if (s.status === "active" && s.nextRunAt !== null) {
+      details.push(`next ${formatTimeUntil(s.nextRunAt, now)}`);
+    }
+    if (s.lastRunAt !== undefined && s.lastOutcome) {
+      details.push(`last ${formatRelativeAge(s.lastRunAt, now)} (${s.lastOutcome})`);
+    }
+    if (modelPart) details.push("`deep`");
+    lines.push(`  ${details.join(" · ")}`);
+    if (s.pausedReason) {
+      lines.push(`  _${s.pausedReason}_`);
+    } else if (s.lastOutcome === "failed" && s.lastError) {
+      lines.push(`  _Error: ${s.lastError.slice(0, 120)}_`);
+    }
+  }
+  lines.push(
+    "",
+    "Manage: `/schedules pause <id>`, `/schedules resume <id>`, `/schedules run <id>`, `/schedules delete <id>`.",
+  );
+  return lines.join("\n");
+}
+
+export function buildSchedulesKeyboard(
+  schedules: readonly ScheduleRecord[],
+): InlineKeyboardButton[][] {
+  const rows: InlineKeyboardButton[][] = [];
+  for (const s of schedules.slice(0, 8)) {
+    if (s.status !== "active" && s.status !== "paused") continue;
+    const shortLabel = s.label.length > 18 ? `${s.label.slice(0, 17)}…` : s.label;
+    const toggleBtn: InlineKeyboardButton =
+      s.status === "active"
+        ? { text: `Pause ${shortLabel}`, callback_data: `sched:pause:${s.id}` }
+        : { text: `Resume ${shortLabel}`, callback_data: `sched:resume:${s.id}` };
+    rows.push([
+      toggleBtn,
+      { text: "Run", callback_data: `sched:run:${s.id}` },
+      { text: "Delete", callback_data: `sched:delete:${s.id}` },
+    ]);
+  }
+  return rows;
+}
+
+export async function executeScheduleAction(
+  service: AgentService,
+  action: "pause" | "resume" | "run" | "delete",
+  scheduleId: string,
+): Promise<string> {
+  try {
+    switch (action) {
+      case "pause": {
+        const rec = await service.pauseSchedule(scheduleId);
+        return `Paused **${rec.label}** (\`${rec.id}\`).`;
+      }
+      case "resume": {
+        const rec = await service.resumeSchedule(scheduleId);
+        const nextPart =
+          rec.nextRunAt !== null ? ` Next run ${formatTimeUntil(rec.nextRunAt, Date.now())}.` : "";
+        return `Resumed **${rec.label}** (\`${rec.id}\`).${nextPart}`;
+      }
+      case "run": {
+        const { schedule } = await service.runScheduleNow(scheduleId);
+        return `Triggered immediate run for **${schedule.label}** (\`${schedule.id}\`).`;
+      }
+      case "delete": {
+        const rec = await service.deleteSchedule(scheduleId);
+        return `Deleted **${rec.label}** (\`${rec.id}\`).`;
+      }
+    }
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 export async function handleSlashCommand(
   service: AgentService,
   command: string,
@@ -216,8 +333,12 @@ export async function handleSlashCommand(
 ): Promise<string | null> {
   switch (command) {
     case "status": {
-      const jobs = await service.listDeepJobs();
+      const [jobs, schedules] = await Promise.all([
+        service.listDeepJobs(),
+        service.listSchedules(),
+      ]);
       const activeDeepJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
+      const activeSchedules = schedules.filter((s) => s.status === "active");
       return formatStatusCommand({
         provider: service.model.provider,
         modelId: service.model.modelId,
@@ -226,11 +347,29 @@ export async function handleSlashCommand(
         deepThinkingLevel: service.deepThinkingLevel,
         lazyToolsEnabled: service.lazyToolsEnabled,
         activeDeepJobs,
+        activeSchedules,
         context: await service.contextStats(),
         pendingApprovals: service.policy.listPending().length,
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
       });
+    }
+    case "schedules": {
+      const trimmed = args.trim();
+      if (!trimmed || trimmed.toLowerCase() === "all") {
+        const includeInactive = trimmed.toLowerCase() === "all";
+        const schedules = await service.listSchedules(includeInactive);
+        return formatSchedulesCommand(schedules);
+      }
+      const [sub, id] = trimmed.split(/\s+/, 2);
+      const action = sub?.toLowerCase();
+      if (
+        (action === "pause" || action === "resume" || action === "run" || action === "delete") &&
+        id
+      ) {
+        return executeScheduleAction(service, action, id);
+      }
+      return "Usage: `/schedules [all]` or `/schedules <pause|resume|run|delete> <id>`.";
     }
     case "deep": {
       const goal = args.trim();

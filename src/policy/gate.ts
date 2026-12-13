@@ -159,6 +159,29 @@ function summarizeCall(toolName: string, args: Record<string, unknown>): string 
           return `Run system_action(${action})`;
       }
     }
+    case "schedule_create": {
+      const label = String(args.label ?? "?");
+      const cadence =
+        typeof args.cron === "string" && args.cron.trim()
+          ? `cron "${args.cron.trim()}"${typeof args.timezone === "string" && args.timezone.trim() ? ` (${args.timezone.trim()})` : ""}`
+          : typeof args.every_minutes === "number"
+            ? `every ${args.every_minutes}m`
+            : "?";
+      const modelSuffix = args.model === "deep" ? " [deep]" : "";
+      const goalPreview = args.goal ? ` — "${String(args.goal).slice(0, 140)}"` : "";
+      return `Create recurring schedule "${label}" (${cadence})${modelSuffix}${goalPreview}`;
+    }
+    case "schedule_update": {
+      const id = String(args.id ?? "?");
+      const fields: string[] = [];
+      if (args.label !== undefined) fields.push(`label="${String(args.label)}"`);
+      if (typeof args.cron === "string") fields.push(`cron="${args.cron}"`);
+      if (typeof args.timezone === "string") fields.push(`tz=${args.timezone}`);
+      if (typeof args.every_minutes === "number") fields.push(`every ${args.every_minutes}m`);
+      if (args.model !== undefined) fields.push(`model=${String(args.model)}`);
+      if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
+      return `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
+    }
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
   }
