@@ -164,6 +164,7 @@ const MCP_WRITE_TOKENS = new Set([
   "delete",
   "deny",
   "deploy",
+  "discard",
   "dismiss",
   "drop",
   "edit",
@@ -237,6 +238,20 @@ const MCP_READ_TOKENS = new Set([
   "status",
   "summary",
   "tail",
+  "thread",
+  "unreads",
+  "users",
+  "view",
+]);
+
+const READ_PREFIX_FOR_RUN = new Set([
+  "describe",
+  "fetch",
+  "get",
+  "inspect",
+  "list",
+  "read",
+  "show",
   "view",
 ]);
 
@@ -263,7 +278,15 @@ export function classifyMcpTool(rawToolName: string): McpToolClassification {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  if (tokens.some((token) => MCP_WRITE_TOKENS.has(token))) return "write";
+  const hasWrite = tokens.some((token, idx) => {
+    if (!MCP_WRITE_TOKENS.has(token)) return false;
+    // Treat `run` as a noun (not an imperative verb) when preceded by a read verb (`get_run`, `show_run`).
+    if (token === "run" && idx > 0 && READ_PREFIX_FOR_RUN.has(tokens[idx - 1] ?? "")) {
+      return false;
+    }
+    return true;
+  });
+  if (hasWrite) return "write";
   if (tokens.some((token) => MCP_READ_TOKENS.has(token))) return "read";
   return "unknown";
 }

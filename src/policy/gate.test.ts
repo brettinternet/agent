@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { classifyMcpTool } from "../mcp/bridge.ts";
 import { type ApprovalRecord, hashToolInvocation, PolicyGate } from "./gate.ts";
 
 describe("PolicyGate 3-tier enforcement", () => {
@@ -503,6 +504,16 @@ describe("PolicyGate 3-tier enforcement", () => {
       });
       expect(gate.evaluate("mcp_implicit_remote_slack_reply_item", {}).tier).toBe("approve");
       expect(gate.evaluate("mcp_implicit_remote_unclassified_op", {}).tier).toBe("approve");
+
+      // Read-only watch/noon tools (including `get_run` where `run` is a noun) stay Tier-1 read,
+      // while imperative `run_job` and `draft_discard` classify as write.
+      expect(classifyMcpTool("noon_get_run")).toBe("read");
+      expect(classifyMcpTool("slack_thread")).toBe("read");
+      expect(classifyMcpTool("slack_unreads")).toBe("read");
+      expect(classifyMcpTool("slack_users")).toBe("read");
+      expect(classifyMcpTool("calendar_agenda")).toBe("read");
+      expect(classifyMcpTool("noon_run_job")).toBe("write");
+      expect(classifyMcpTool("draft_discard")).toBe("write");
     } finally {
       db.close();
     }
