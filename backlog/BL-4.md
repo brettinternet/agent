@@ -1,13 +1,13 @@
 ---
 id: BL-4
 title: Support resilient SSH stdio host MCP gateways and multi-host Herdr event supervision
-status: in-progress
+status: done
 type: feature
 priority: high
 labels: [mcp, herdr, multi-host, phase-2]
 blocked_by: [BL-3]
 created: 2026-12-13T18:42:43Z
-updated: 2026-12-13T19:28:54Z
+updated: 2026-12-13T19:29:33Z
 ---
 
 ### Problem
