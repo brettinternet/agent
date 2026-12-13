@@ -96,6 +96,7 @@ channels:
       max_images_per_message: 8
   tell:
     # Delegate proactive alerts/escalations to `tell notify` when available on PATH.
+    # Valid levels: low | normal | high | critical (legacy `urgent` normalizes to `critical`).
     enabled: true
     default_level: normal
 
