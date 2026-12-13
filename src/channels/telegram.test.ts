@@ -803,4 +803,229 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("ingests inbound photos, coalesces media-group albums, extracts documents, and handles stickers and video notes", async () => {
+    const db = new Database(":memory:");
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+    const webpBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50,
+    ]);
+    const textBytes = new TextEncoder().encode("status: green\nitems: 3\n");
+    const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+
+    const files: Record<string, { file_path: string; bytes: Uint8Array }> = {
+      "photo-lg": { file_path: "photos/lg.jpg", bytes: jpegBytes },
+      "album-1": { file_path: "photos/a1.jpg", bytes: jpegBytes },
+      "album-2": { file_path: "photos/a2.jpg", bytes: jpegBytes },
+      "doc-txt": { file_path: "docs/summary.yaml", bytes: textBytes },
+      "doc-zip": { file_path: "docs/archive.zip", bytes: zipBytes },
+      "sticker-1": { file_path: "stickers/wave.webp", bytes: webpBytes },
+      "vn-thumb": { file_path: "thumbs/vn.jpg", bytes: jpegBytes },
+      "vn-mp4": { file_path: "videos/vn.mp4", bytes: new Uint8Array([0, 0, 0, 1]) },
+    };
+
+    const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchImpl: TelegramFetch = async (url, init) => {
+      if (url.includes("/file/bot")) {
+        const rel = url.split("/file/bot")[1]?.split("/").slice(1).join("/") ?? "";
+        const entry = Object.values(files).find((f) => f.file_path === rel);
+        if (!entry) return new Response("not found", { status: 404 });
+        return new Response(new Uint8Array(entry.bytes), { status: 200 });
+      }
+      const method = url.split("/").pop() ?? "";
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      sent.push({ method, body });
+      if (method === "getFile") {
+        const id = String(body.file_id ?? "");
+        const entry = files[id];
+        if (!entry) return new Response(JSON.stringify({ ok: false }), { status: 200 });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { file_id: id, file_path: entry.file_path, file_size: entry.bytes.byteLength },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    };
+
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 60,
+      adaptiveDebounce: true,
+      fetchImpl,
+      transcribeVoice: async () => "Quick update from the road.",
+    });
+
+    const received: IncomingMessage[] = [];
+    const handlers: ChannelHandlers = {
+      onMessage: async (m) => {
+        received.push(m);
+        return null;
+      },
+      onApprovalDecision: async () => "ok",
+    };
+
+    try {
+      // 1. Single photo picks largest variant under size cap and attaches caption.
+      await channel.handleUpdate(
+        {
+          update_id: 600,
+          message: {
+            message_id: 60,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_000,
+            caption: "What is this error?",
+            photo: [
+              { file_id: "photo-sm", width: 90, height: 90, file_size: 1000 },
+              { file_id: "photo-lg", width: 1280, height: 960, file_size: 12 },
+            ],
+          },
+        },
+        handlers,
+      );
+      expect(received.length).toBe(1);
+      expect(received[0]?.text).toBe("What is this error?");
+      expect(received[0]?.images?.length).toBe(1);
+      expect(received[0]?.images?.[0]?.mimeType).toBe("image/jpeg");
+
+      // 2. Two-photo album (media_group_id) coalesces into a single turn even with adaptiveDebounce.
+      await channel.handleUpdate(
+        {
+          update_id: 601,
+          message: {
+            message_id: 61,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_001,
+            media_group_id: "grp-1",
+            caption: "Compare these two screenshots.",
+            photo: [{ file_id: "album-1", width: 800, height: 600 }],
+          },
+        },
+        handlers,
+      );
+      await channel.handleUpdate(
+        {
+          update_id: 602,
+          message: {
+            message_id: 62,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_001,
+            media_group_id: "grp-1",
+            photo: [{ file_id: "album-2", width: 800, height: 600 }],
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received.length).toBe(2);
+      expect(received[1]?.text).toBe("Compare these two screenshots.");
+      expect(received[1]?.images?.length).toBe(2);
+
+      // 3. Text/YAML document extracts content inline with caption.
+      await channel.handleUpdate(
+        {
+          update_id: 603,
+          message: {
+            message_id: 63,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_002,
+            caption: "Review this config.",
+            document: {
+              file_id: "doc-txt",
+              file_name: "summary.yaml",
+              mime_type: "application/x-yaml",
+              file_size: textBytes.byteLength,
+            },
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received.length).toBe(3);
+      expect(received[2]?.text).toContain("[Attached file: summary.yaml]");
+      expect(received[2]?.text).toContain("status: green");
+      expect(received[2]?.text).toContain("[Caption] Review this config.");
+
+      // 4. Unsupported binary document without caption notifies user directly without calling onMessage.
+      await channel.handleUpdate(
+        {
+          update_id: 604,
+          message: {
+            message_id: 64,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_003,
+            document: {
+              file_id: "doc-zip",
+              file_name: "archive.zip",
+              mime_type: "application/zip",
+              file_size: zipBytes.byteLength,
+            },
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received.length).toBe(3);
+      expect(
+        sent.some(
+          (s) =>
+            s.method === "sendMessage" && String(s.body.text).includes("Unsupported file type"),
+        ),
+      ).toBe(true);
+
+      // 5. Static WebP sticker attaches image + emoji label.
+      await channel.handleUpdate(
+        {
+          update_id: 605,
+          message: {
+            message_id: 65,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_004,
+            sticker: { file_id: "sticker-1", emoji: "👋" },
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received.length).toBe(4);
+      expect(received[3]?.text).toBe("[Sticker 👋]");
+      expect(received[3]?.images?.[0]?.mimeType).toBe("image/webp");
+
+      // 6. Video note combines thumbnail image + audio transcript.
+      await channel.handleUpdate(
+        {
+          update_id: 606,
+          message: {
+            message_id: 66,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_030_005,
+            video_note: {
+              file_id: "vn-mp4",
+              duration: 12,
+              thumbnail: { file_id: "vn-thumb", width: 240, height: 240 },
+            },
+          },
+        },
+        handlers,
+      );
+      await channel.flushPending();
+      expect(received.length).toBe(5);
+      expect(received[4]?.text).toBe("[Video note (12s)] Quick update from the road.");
+      expect(received[4]?.images?.length).toBe(1);
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });

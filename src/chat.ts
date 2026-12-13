@@ -1,6 +1,15 @@
+import { readFile, stat } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { handleSlashCommand } from "./channels/commands.ts";
+import {
+  buildUserInput,
+  extractDocumentText,
+  isImageDocument,
+  MAX_DOWNLOAD_BYTES,
+  prepareImageAttachment,
+} from "./channels/media.ts";
 import { loadConfig } from "./config.ts";
 import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
@@ -37,7 +46,7 @@ async function chat() {
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   process.stdout.write(
-    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel}; deep=${deep.model.provider}/${deep.model.modelId}, thinking=${deep.thinkingLevel})\nCommands: /status, /deep <goal>, /think [level], /new, /compact, /approvals, /approve <id>, /deny <id>, /usage, /stop, /quit\n\n`,
+    `agent (${model.provider}/${model.modelId}, thinking=${thinkingLevel}; deep=${deep.model.provider}/${deep.model.modelId}, thinking=${deep.thinkingLevel})\nCommands: /status, /deep <goal>, /think [level], /attach <path> [prompt], /new, /compact, /approvals, /approve <id>, /deny <id>, /usage, /stop, /quit\n\n`,
   );
 
   try {
@@ -54,6 +63,50 @@ async function chat() {
         const space = line.indexOf(" ");
         const cmd = (space === -1 ? line.slice(1) : line.slice(1, space)).toLowerCase();
         const args = space === -1 ? "" : line.slice(space + 1).trim();
+        if (cmd === "attach") {
+          const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+([\s\S]+))?$/.exec(args);
+          const rawPath = match?.[1] ?? match?.[2] ?? match?.[3];
+          const prompt = match?.[4]?.trim() ?? "";
+          if (!rawPath) {
+            process.stdout.write("Usage: /attach <path> [prompt]\n\n");
+            continue;
+          }
+          try {
+            const expanded = rawPath.startsWith("~/")
+              ? resolve(process.env.HOME ?? "", rawPath.slice(2))
+              : resolve(rawPath);
+            const info = await stat(expanded);
+            if (!info.isFile() || info.size > MAX_DOWNLOAD_BYTES) {
+              process.stdout.write("Attachment must be a regular file under 20 MiB.\n\n");
+              continue;
+            }
+            const bytes = new Uint8Array(await readFile(expanded));
+            const fileName = basename(expanded);
+            let input: ReturnType<typeof buildUserInput>;
+            if (isImageDocument(fileName)) {
+              const image = await prepareImageAttachment(bytes, { filename: fileName });
+              input = buildUserInput(prompt || `[Image: ${fileName}]`, [image]);
+            } else {
+              const extracted = await extractDocumentText(bytes, { filename: fileName });
+              if (!extracted) {
+                process.stdout.write(`Unsupported file type: ${fileName}\n\n`);
+                continue;
+              }
+              const header = `[Attached file: ${fileName}]`;
+              const body = extracted.text || "(no extractable text)";
+              input = prompt ? `${header}\n${body}\n\n${prompt}` : `${header}\n${body}`;
+            }
+            const reply = await service.ask(`cli:${Date.now()}`, input, "followUp", {
+              conversational: true,
+            });
+            process.stdout.write(`agent> ${reply ?? "(no reply)"}\n\n`);
+          } catch (error) {
+            process.stdout.write(
+              `Attachment failed: ${error instanceof Error ? error.message : String(error)}\n\n`,
+            );
+          }
+          continue;
+        }
         const handled = await handleSlashCommand(service, cmd, args);
         if (handled !== null) {
           process.stdout.write(`${handled}\n\n`);

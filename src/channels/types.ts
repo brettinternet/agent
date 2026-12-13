@@ -1,3 +1,4 @@
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ApprovalRecord } from "../policy/gate.ts";
 
 export interface IncomingMessage {
@@ -6,6 +7,7 @@ export interface IncomingMessage {
   senderId: string;
   chatId: string;
   text: string;
+  images?: ImageContent[];
   receivedAt: number;
 }
 

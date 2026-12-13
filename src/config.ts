@@ -16,6 +16,14 @@ export const TelegramVoiceConfigSchema = z.object({
 
 export type TelegramVoiceConfig = z.infer<typeof TelegramVoiceConfigSchema>;
 
+export const TelegramMediaConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  max_download_mb: z.number().int().min(1).max(20).default(20),
+  max_images_per_message: z.number().int().min(1).max(10).default(8),
+});
+
+export type TelegramMediaConfig = z.infer<typeof TelegramMediaConfigSchema>;
+
 export const WebConfigSchema = z.object({
   search_enabled: z.boolean().default(true),
   fetch_enabled: z.boolean().default(true),
@@ -209,6 +217,11 @@ export const AgentConfigSchema = z.object({
             openai_model: "gpt-4o-mini-transcribe",
             allow_cloud_fallback: false,
           }),
+          media: TelegramMediaConfigSchema.default({
+            enabled: true,
+            max_download_mb: 20,
+            max_images_per_message: 8,
+          }),
         })
         .default({
           enabled: false,
@@ -222,6 +235,11 @@ export const AgentConfigSchema = z.object({
             mlx_model: "mlx-community/whisper-small.en-mlx",
             openai_model: "gpt-4o-mini-transcribe",
             allow_cloud_fallback: false,
+          },
+          media: {
+            enabled: true,
+            max_download_mb: 20,
+            max_images_per_message: 8,
           },
         }),
       tell: z
@@ -244,6 +262,11 @@ export const AgentConfigSchema = z.object({
           mlx_model: "mlx-community/whisper-small.en-mlx",
           openai_model: "gpt-4o-mini-transcribe",
           allow_cloud_fallback: false,
+        },
+        media: {
+          enabled: true,
+          max_download_mb: 20,
+          max_images_per_message: 8,
         },
       },
       tell: { enabled: true, default_level: "normal" },

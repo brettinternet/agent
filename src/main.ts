@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { handleSlashCommand } from "./channels/commands.ts";
+import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
@@ -111,6 +112,9 @@ async function main() {
       transcribeVoice: config.channels.telegram.voice.enabled
         ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
         : undefined,
+      mediaEnabled: config.channels.telegram.media.enabled,
+      maxDownloadBytes: config.channels.telegram.media.max_download_mb * 1024 * 1024,
+      maxImagesPerMessage: config.channels.telegram.media.max_images_per_message,
     });
 
     service.policy.setApprovalRequestHandler(async (approval) => {
@@ -124,9 +128,13 @@ async function main() {
 
     await telegram.start({
       onMessage: async (msg) => {
+        const content = buildUserInput(
+          msg.text || (msg.images && msg.images.length > 0 ? "[Image]" : ""),
+          msg.images,
+        );
         const submission = await service.submit(
           msg.requestId,
-          msg.text,
+          content,
           config.channels.telegram.when_busy,
           { conversational: true, receivedAt: msg.receivedAt },
         );

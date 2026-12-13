@@ -83,6 +83,11 @@ channels:
       mlx_model: mlx-community/whisper-small.en-mlx
       openai_model: gpt-4o-mini-transcribe
       allow_cloud_fallback: false
+    media:
+      # Accept inbound photos, image/text/PDF/Office documents, stickers, videos, and video notes.
+      enabled: true
+      max_download_mb: 20
+      max_images_per_message: 8
   tell:
     # Delegate proactive alerts/escalations to `tell notify` when available on PATH.
     enabled: true

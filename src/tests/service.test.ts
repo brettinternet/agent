@@ -863,4 +863,53 @@ describe("AgentService core durability, security, and approval gates", () => {
       await service.close();
     }
   });
+
+  it("persists multimodal image + text user submissions with time headers and rejects invalid image payloads", async () => {
+    const directory = await testDirectory();
+    const f = fake([fauxAssistantMessage("I see a diagram.")]);
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      now: () => Date.UTC(2026, 3, 13, 14, 0, 0),
+    });
+    try {
+      const pngBase64 = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13,
+      ]).toString("base64");
+
+      const reply = await service.ask(
+        "img-1",
+        [
+          { type: "text", text: "What is in this image?" },
+          { type: "image", mimeType: "image/png", data: pngBase64 },
+        ],
+        "followUp",
+        { conversational: true },
+      );
+      expect(reply).toBe("I see a diagram.");
+
+      const userEntries = (await service.root.entries({}, 50, undefined, context)).items.filter(
+        UserEntry.is,
+      );
+      expect(userEntries.length).toBe(1);
+      const content = userEntries[0]?.model?.[0]?.content;
+      expect(Array.isArray(content)).toBe(true);
+      if (Array.isArray(content)) {
+        expect(content[0]?.type).toBe("text");
+        if (content[0]?.type === "text") {
+          expect(content[0].text).toContain("What is in this image?");
+          expect(content[0].text).toMatch(/^\[.+\]\nWhat is in this image\?$/);
+        }
+        expect(content[1]).toEqual({ type: "image", mimeType: "image/png", data: pngBase64 });
+      }
+
+      // Rejects unsupported image MIME types at service boundary.
+      await expect(
+        service.submit("img-bad", [{ type: "image", mimeType: "image/svg+xml", data: "abc" }]),
+      ).rejects.toThrow(/Invalid image input/);
+    } finally {
+      await service.close();
+    }
+  });
 });

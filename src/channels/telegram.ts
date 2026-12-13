@@ -2,15 +2,25 @@ import type { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import {
+  extractDocumentText,
+  extractVideoFrame,
+  isAudioDocument,
+  isImageDocument,
+  MAX_DOWNLOAD_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  type MediaProcessorDeps,
+  prepareImageAttachment,
+} from "./media.ts";
 import { markdownToTelegramHtml } from "./telegram-format.ts";
 import type { Channel, ChannelHandlers, IncomingMessage, SubmittedMessage } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
 const MAX_TELEGRAM_HTML = 4096;
 const MAX_TELEGRAM_CAPTION = 1024;
-const MAX_VOICE_BYTES = 20 * 1024 * 1024;
 const TYPING_REFRESH_MS = 4000;
 const MAX_COALESCED_CHARS = 15_000;
 const MAX_COALESCED_MESSAGES = 20;
@@ -73,6 +83,60 @@ interface TelegramVoiceLike {
   mime_type?: string;
 }
 
+interface TelegramPhotoSize {
+  file_id: string;
+  width: number;
+  height: number;
+  file_size?: number;
+}
+
+interface TelegramDocument {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  thumbnail?: TelegramPhotoSize;
+}
+
+interface TelegramVideo {
+  file_id: string;
+  duration?: number;
+  width?: number;
+  height?: number;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  thumbnail?: TelegramPhotoSize;
+}
+
+interface TelegramVideoNote {
+  file_id: string;
+  duration?: number;
+  length?: number;
+  file_size?: number;
+  thumbnail?: TelegramPhotoSize;
+}
+
+interface TelegramAnimation {
+  file_id: string;
+  duration?: number;
+  width?: number;
+  height?: number;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  thumbnail?: TelegramPhotoSize;
+}
+
+interface TelegramSticker {
+  file_id: string;
+  emoji?: string;
+  is_animated?: boolean;
+  is_video?: boolean;
+  file_size?: number;
+  thumbnail?: TelegramPhotoSize;
+}
+
 interface TelegramQuotedMessage {
   message_id: number;
   from?: TelegramUser;
@@ -83,6 +147,10 @@ interface TelegramQuotedMessage {
   audio?: TelegramVoiceLike;
   photo?: unknown[];
   document?: { file_name?: string };
+  video?: { file_name?: string };
+  video_note?: { duration?: number };
+  animation?: { file_name?: string };
+  sticker?: { emoji?: string };
 }
 
 interface TelegramMessage {
@@ -90,10 +158,17 @@ interface TelegramMessage {
   from?: TelegramUser;
   chat: { id: number; type: string };
   date: number;
+  media_group_id?: string;
   text?: string;
   caption?: string;
   voice?: TelegramVoiceLike;
   audio?: TelegramVoiceLike;
+  photo?: TelegramPhotoSize[];
+  document?: TelegramDocument;
+  video?: TelegramVideo;
+  video_note?: TelegramVideoNote;
+  animation?: TelegramAnimation;
+  sticker?: TelegramSticker;
   reply_to_message?: TelegramQuotedMessage;
 }
 
@@ -113,6 +188,15 @@ function formatQuotedReply(
     } else if (quoted.document) {
       const label = quoted.document.file_name ? `[file: ${quoted.document.file_name}]` : "[file]";
       snippet = caption ? `${label} ${caption}` : label;
+    } else if (quoted.video_note) {
+      snippet = caption ? `[video note] ${caption}` : "[video note]";
+    } else if (quoted.video) {
+      const label = quoted.video.file_name ? `[video: ${quoted.video.file_name}]` : "[video]";
+      snippet = caption ? `${label} ${caption}` : label;
+    } else if (quoted.animation) {
+      snippet = caption ? `[animation] ${caption}` : "[animation]";
+    } else if (quoted.sticker) {
+      snippet = quoted.sticker.emoji ? `[sticker ${quoted.sticker.emoji}]` : "[sticker]";
     } else if (caption) {
       snippet = caption;
     }
@@ -170,6 +254,10 @@ export interface TelegramChannelOptions {
   apiBaseUrl?: string;
   fetchImpl?: TelegramFetch;
   transcribeVoice?: (audioPath: string) => Promise<string>;
+  mediaEnabled?: boolean;
+  maxDownloadBytes?: number;
+  maxImagesPerMessage?: number;
+  mediaDeps?: MediaProcessorDeps;
 }
 
 /**
@@ -188,6 +276,8 @@ interface BufferedMessage {
   messageId: number;
   senderId: string;
   text: string;
+  images?: ImageContent[];
+  mediaGroupId?: string;
   receivedAt: number;
 }
 
@@ -196,8 +286,45 @@ interface ChatBuffer {
   handlers: ChannelHandlers;
   messages: BufferedMessage[];
   totalChars: number;
+  totalImages: number;
   startedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+function selectBestPhoto(
+  photos: readonly TelegramPhotoSize[],
+  maxBytes: number,
+): TelegramPhotoSize | undefined {
+  for (let i = photos.length - 1; i >= 0; i -= 1) {
+    const candidate = photos[i];
+    if (!candidate) continue;
+    if (candidate.file_size === undefined || candidate.file_size <= maxBytes) {
+      return candidate;
+    }
+  }
+  return photos[photos.length - 1];
+}
+
+function hasInboundMedia(msg: TelegramMessage): boolean {
+  return Boolean(
+    msg.voice ||
+      msg.audio ||
+      (msg.photo && msg.photo.length > 0) ||
+      msg.document ||
+      msg.video ||
+      msg.video_note ||
+      msg.animation ||
+      msg.sticker,
+  );
+}
+
+function formatDurationLabel(seconds?: number): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return secs > 0 ? `${mins}m${secs}s` : `${mins}m`;
 }
 
 function isSubmittedMessage(value: unknown): value is SubmittedMessage {
@@ -255,6 +382,10 @@ export class TelegramChannel implements Channel {
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: TelegramFetch;
   private readonly transcribeVoice?: (audioPath: string) => Promise<string>;
+  private readonly mediaEnabled: boolean;
+  private readonly maxDownloadBytes: number;
+  private readonly maxImagesPerMessage: number;
+  private readonly mediaDeps?: MediaProcessorDeps;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
   private handlers: ChannelHandlers | null = null;
@@ -294,6 +425,16 @@ export class TelegramChannel implements Channel {
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.transcribeVoice = options.transcribeVoice;
+    this.mediaEnabled = options.mediaEnabled ?? true;
+    this.maxDownloadBytes = Math.min(
+      Math.max(1024, options.maxDownloadBytes ?? MAX_DOWNLOAD_BYTES),
+      MAX_DOWNLOAD_BYTES,
+    );
+    this.maxImagesPerMessage = Math.min(
+      Math.max(1, options.maxImagesPerMessage ?? MAX_IMAGES_PER_MESSAGE),
+      MAX_IMAGES_PER_MESSAGE,
+    );
+    this.mediaDeps = options.mediaDeps;
     this.initSchema();
     this.pollOffset = this.getOffset();
   }
@@ -595,10 +736,12 @@ export class TelegramChannel implements Channel {
   ): Promise<void> {
     let buf = this.buffers.get(chatId);
     const addedLen = item.text.length + (buf ? 2 : 0);
+    const addedImages = item.images?.length ?? 0;
     if (
       buf &&
       (buf.totalChars + addedLen > MAX_COALESCED_CHARS ||
-        buf.messages.length >= MAX_COALESCED_MESSAGES)
+        buf.messages.length >= MAX_COALESCED_MESSAGES ||
+        buf.totalImages + addedImages > this.maxImagesPerMessage)
     ) {
       await this.flushChatBuffer(chatId);
       buf = undefined;
@@ -610,6 +753,7 @@ export class TelegramChannel implements Channel {
         handlers,
         messages: [item],
         totalChars: item.text.length,
+        totalImages: addedImages,
         startedAt: Date.now(),
         timer: null,
       };
@@ -617,13 +761,17 @@ export class TelegramChannel implements Channel {
     } else {
       buf.messages.push(item);
       buf.totalChars += addedLen;
+      buf.totalImages += addedImages;
       buf.handlers = handlers;
     }
 
     if (
       this.debounceMs <= 0 ||
       this.stopped ||
-      (this.adaptiveDebounce && buf.messages.length === 1 && shouldFlushImmediately(item.text))
+      (this.adaptiveDebounce &&
+        buf.messages.length === 1 &&
+        !item.mediaGroupId &&
+        shouldFlushImmediately(item.text))
     ) {
       await this.flushChatBuffer(chatId);
       return;
@@ -658,12 +806,18 @@ export class TelegramChannel implements Channel {
       buf.messages.length === 1
         ? `tg:${chatId}:${first.messageId}`
         : `tg:${chatId}:${first.messageId}-${last.messageId}`;
+    const images: ImageContent[] = [];
+    for (const msg of buf.messages) {
+      if (msg.images) images.push(...msg.images);
+    }
+    const textParts = buf.messages.map((m) => m.text).filter((t) => t.length > 0);
     const incoming: IncomingMessage = {
       channel: this.name,
       requestId,
       senderId: first.senderId,
       chatId,
-      text: buf.messages.map((m) => m.text).join("\n\n"),
+      text: textParts.join("\n\n"),
+      ...(images.length > 0 ? { images } : {}),
       receivedAt: last.receivedAt,
     };
 
@@ -780,14 +934,14 @@ export class TelegramChannel implements Channel {
     this.setState("telegram.last_chat_id", chatId);
 
     const rawText = typeof msg.text === "string" ? msg.text.trim() : "";
-    const media = msg.voice ?? msg.audio;
-    if (!rawText && !media) {
+    const hasMedia = hasInboundMedia(msg);
+    if (!rawText && !hasMedia) {
       this.completeUpdate(update.update_id);
       return Promise.resolve();
     }
 
     // Slash commands run immediately without waiting for active turns or debounce buffers.
-    if (rawText.startsWith("/") && handlers.onSlashCommand) {
+    if (rawText.startsWith("/") && !hasMedia && handlers.onSlashCommand) {
       const space = rawText.indexOf(" ");
       const command = (space === -1 ? rawText.slice(1) : rawText.slice(1, space))
         .split("@")[0]
@@ -810,13 +964,13 @@ export class TelegramChannel implements Channel {
       }
     }
 
-    // Acknowledge receipt in the background without blocking ingestion (preserving voice + text order).
+    // Acknowledge receipt in the background without blocking ingestion (preserving media + text order).
     this.startReaction(chatId, msg.message_id);
     const prev = this.chatChains.get(chatId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(async () => {
-        await this.ingestMessage(update.update_id, msg, chatId, senderId, rawText, media, handlers);
+        await this.ingestMessage(update.update_id, msg, chatId, senderId, rawText, handlers);
       })
       .finally(() => {
         if (this.chatChains.get(chatId) === next) {
@@ -923,50 +1077,27 @@ export class TelegramChannel implements Channel {
     chatId: string,
     senderId: string,
     rawText: string,
-    media: TelegramVoiceLike | undefined,
     handlers: ChannelHandlers,
   ): Promise<void> {
     let text = rawText;
+    let images: ImageContent[] = [];
     let buffered = false;
     try {
-      if (!text && media) {
-        if (!this.transcribeVoice) {
-          await this.sendText(chatId, "Voice note transcription is disabled in configuration.");
-          return;
-        }
-        if (media.file_size && media.file_size > MAX_VOICE_BYTES) {
-          await this.sendText(chatId, "Voice note exceeds the 20 MiB limit.");
-          return;
-        }
-        try {
-          const transcript = await this.withTyping(chatId, () =>
-            this.downloadAndTranscribe(media.file_id),
-          );
-          if (!transcript) {
-            await this.sendText(chatId, "Voice note transcribed to empty text.");
-            return;
-          }
-          const caption = msg.caption?.trim();
-          text = caption
-            ? `[Voice note] ${transcript}\n[Caption] ${caption}`
-            : `[Voice note] ${transcript}`;
-        } catch (error) {
-          await this.sendText(
-            chatId,
-            `Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          return;
-        }
+      if (!text && hasInboundMedia(msg)) {
+        const extracted = await this.ingestMedia(msg, chatId);
+        if (!extracted) return;
+        text = extracted.text;
+        images = extracted.images;
       }
 
-      if (!text) return;
+      if (!text && images.length === 0) return;
 
       const quotedEntryId = msg.reply_to_message
         ? this.lookupMessageEntry(chatId, msg.reply_to_message.message_id)
         : null;
       const quotedHeader = formatQuotedReply(msg.reply_to_message, msg.date, quotedEntryId);
       if (quotedHeader) {
-        text = `${quotedHeader}\n${text}`;
+        text = text ? `${quotedHeader}\n${text}` : quotedHeader;
       }
 
       buffered = true;
@@ -975,6 +1106,8 @@ export class TelegramChannel implements Channel {
         messageId: msg.message_id,
         senderId,
         text,
+        ...(images.length > 0 ? { images } : {}),
+        ...(msg.media_group_id ? { mediaGroupId: msg.media_group_id } : {}),
         receivedAt: msg.date * 1000,
       });
     } finally {
@@ -985,14 +1118,282 @@ export class TelegramChannel implements Channel {
     }
   }
 
-  private async downloadAndTranscribe(fileId: string): Promise<string> {
-    if (!this.transcribeVoice) throw new Error("Voice transcriber not configured");
+  private async ingestMedia(
+    msg: TelegramMessage,
+    chatId: string,
+  ): Promise<{ text: string; images: ImageContent[] } | null> {
+    const caption = msg.caption?.trim() ?? "";
+    const maxMb = Math.round(this.maxDownloadBytes / (1024 * 1024));
+
+    // 1. Voice notes and audio files
+    const voiceMedia = msg.voice ?? msg.audio;
+    if (voiceMedia) {
+      if (!this.transcribeVoice) {
+        await this.sendText(chatId, "Voice note transcription is disabled in configuration.");
+        return null;
+      }
+      if (voiceMedia.file_size && voiceMedia.file_size > this.maxDownloadBytes) {
+        await this.sendText(chatId, `Voice note exceeds the ${maxMb} MiB limit.`);
+        return null;
+      }
+      try {
+        const transcript = await this.withTyping(chatId, () =>
+          this.downloadAndTranscribe(voiceMedia.file_id),
+        );
+        if (!transcript) {
+          await this.sendText(chatId, "Voice note transcribed to empty text.");
+          return null;
+        }
+        const text = caption
+          ? `[Voice note] ${transcript}\n[Caption] ${caption}`
+          : `[Voice note] ${transcript}`;
+        return { text, images: [] };
+      } catch (error) {
+        await this.sendText(
+          chatId,
+          `Voice transcription failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+      }
+    }
+
+    if (!this.mediaEnabled) {
+      await this.sendText(chatId, "Inbound media attachments are disabled in configuration.");
+      return null;
+    }
+
+    // 2. Photos
+    if (msg.photo && msg.photo.length > 0) {
+      const photo = selectBestPhoto(msg.photo, this.maxDownloadBytes);
+      if (!photo) return null;
+      if (photo.file_size && photo.file_size > this.maxDownloadBytes) {
+        await this.sendText(chatId, `Photo exceeds the ${maxMb} MiB limit.`);
+        return null;
+      }
+      try {
+        const image = await this.withTyping(chatId, async () => {
+          const { bytes, filePath } = await this.downloadTelegramFile(photo.file_id);
+          return prepareImageAttachment(bytes, { filename: filePath }, this.mediaDeps);
+        });
+        const text = caption || (msg.media_group_id ? "" : "[Photo]");
+        return { text, images: [image] };
+      } catch (error) {
+        await this.sendText(
+          chatId,
+          `Could not process photo: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+      }
+    }
+
+    // 3. Documents (images, audio, text/code, PDF, Office/RTF)
+    if (msg.document) {
+      const doc = msg.document;
+      const fileName = doc.file_name?.trim() || "attachment";
+      const mimeType = doc.mime_type?.trim();
+
+      if (isAudioDocument(fileName, mimeType)) {
+        if (!this.transcribeVoice) {
+          await this.sendText(chatId, "Voice/audio transcription is disabled in configuration.");
+          return null;
+        }
+        if (doc.file_size && doc.file_size > this.maxDownloadBytes) {
+          await this.sendText(chatId, `Audio file exceeds the ${maxMb} MiB limit.`);
+          return null;
+        }
+        try {
+          const transcript = await this.withTyping(chatId, () =>
+            this.downloadAndTranscribe(doc.file_id),
+          );
+          if (!transcript) {
+            await this.sendText(chatId, "Audio file transcribed to empty text.");
+            return null;
+          }
+          const text = caption
+            ? `[Audio: ${fileName}] ${transcript}\n[Caption] ${caption}`
+            : `[Audio: ${fileName}] ${transcript}`;
+          return { text, images: [] };
+        } catch (error) {
+          await this.sendText(
+            chatId,
+            `Audio transcription failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        }
+      }
+
+      if (doc.file_size && doc.file_size > this.maxDownloadBytes) {
+        await this.sendText(chatId, `File "${fileName}" exceeds the ${maxMb} MiB limit.`);
+        return null;
+      }
+
+      if (isImageDocument(fileName, mimeType)) {
+        try {
+          const image = await this.withTyping(chatId, async () => {
+            const { bytes } = await this.downloadTelegramFile(doc.file_id);
+            return prepareImageAttachment(bytes, { filename: fileName, mimeType }, this.mediaDeps);
+          });
+          const label = `[Image: ${fileName}]`;
+          return { text: caption ? `${label}\n${caption}` : label, images: [image] };
+        } catch (error) {
+          await this.sendText(
+            chatId,
+            `Could not process image "${fileName}": ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        }
+      }
+
+      try {
+        const extracted = await this.withTyping(chatId, async () => {
+          const { bytes } = await this.downloadTelegramFile(doc.file_id);
+          return extractDocumentText(bytes, { filename: fileName, mimeType }, this.mediaDeps);
+        });
+        if (!extracted) {
+          if (caption) {
+            const meta = mimeType ? `${fileName} (${mimeType})` : fileName;
+            return { text: `[Unsupported binary attachment: ${meta}]\n${caption}`, images: [] };
+          }
+          await this.sendText(
+            chatId,
+            `Unsupported file type for "${fileName}". Supported media: photos, images, text/code files, PDFs, Office/RTF docs, voice/audio, videos, and stickers.`,
+          );
+          return null;
+        }
+        const pageSuffix = extracted.pageCount ? `, ${extracted.pageCount} pages` : "";
+        const header = `[Attached file: ${fileName}${pageSuffix}]`;
+        const body = extracted.text || "(no extractable text)";
+        const text = caption ? `${header}\n${body}\n\n[Caption] ${caption}` : `${header}\n${body}`;
+        return { text, images: [] };
+      } catch (error) {
+        await this.sendText(
+          chatId,
+          `Could not read "${fileName}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+      }
+    }
+
+    // 4. Stickers
+    if (msg.sticker) {
+      const sticker = msg.sticker;
+      const label = sticker.emoji ? `[Sticker ${sticker.emoji}]` : "[Sticker]";
+      try {
+        const fileId =
+          !sticker.is_animated && !sticker.is_video ? sticker.file_id : sticker.thumbnail?.file_id;
+        if (!fileId) {
+          return { text: label, images: [] };
+        }
+        const image = await this.withTyping(chatId, async () => {
+          const { bytes, filePath } = await this.downloadTelegramFile(fileId);
+          return prepareImageAttachment(bytes, { filename: filePath }, this.mediaDeps);
+        });
+        return { text: label, images: [image] };
+      } catch {
+        return { text: label, images: [] };
+      }
+    }
+
+    // 5. Video notes (round video messages)
+    if (msg.video_note) {
+      const vn = msg.video_note;
+      const dur = formatDurationLabel(vn.duration);
+      const header = dur ? `[Video note (${dur})]` : "[Video note]";
+      const images: ImageContent[] = [];
+      let transcript = "";
+
+      await this.withTyping(chatId, async () => {
+        if (vn.thumbnail?.file_id) {
+          try {
+            const { bytes, filePath } = await this.downloadTelegramFile(vn.thumbnail.file_id);
+            images.push(
+              await prepareImageAttachment(bytes, { filename: filePath }, this.mediaDeps),
+            );
+          } catch {
+            // Best-effort thumbnail.
+          }
+        }
+        if (this.transcribeVoice && (!vn.file_size || vn.file_size <= this.maxDownloadBytes)) {
+          try {
+            transcript = await this.downloadAndTranscribe(vn.file_id);
+          } catch {
+            // Fall back to visual frame if transcription fails.
+          }
+        }
+      });
+
+      const parts = [transcript ? `${header} ${transcript}` : header];
+      if (caption) parts.push(`[Caption] ${caption}`);
+      return { text: parts.join("\n"), images };
+    }
+
+    // 6. Videos and Animations (GIFs)
+    const videoMedia = msg.video ?? msg.animation;
+    if (videoMedia) {
+      const isAnim = Boolean(msg.animation && !msg.video);
+      const kind = isAnim ? "Animation" : "Video";
+      const dur = formatDurationLabel(videoMedia.duration);
+      const namePart = videoMedia.file_name ? `: ${videoMedia.file_name}` : "";
+      const durPart = dur ? ` (${dur})` : "";
+      const header = `[${kind}${namePart}${durPart} — preview frame attached]`;
+
+      const image = await this.withTyping(chatId, async () => {
+        // Prefer extracting a full-res keyframe via ffmpeg when within download limit.
+        if (!videoMedia.file_size || videoMedia.file_size <= this.maxDownloadBytes) {
+          try {
+            const { bytes, filePath } = await this.downloadTelegramFile(videoMedia.file_id);
+            const frame = await extractVideoFrame(
+              bytes,
+              { ext: extname(filePath) || ".mp4" },
+              this.mediaDeps,
+            );
+            if (frame) return frame;
+          } catch {
+            // Fall through to Telegram thumbnail.
+          }
+        }
+        if (videoMedia.thumbnail?.file_id) {
+          try {
+            const { bytes, filePath } = await this.downloadTelegramFile(
+              videoMedia.thumbnail.file_id,
+            );
+            return await prepareImageAttachment(bytes, { filename: filePath }, this.mediaDeps);
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      });
+
+      if (!image) {
+        if (caption) {
+          return { text: `[${kind}${namePart}${durPart}]\n${caption}`, images: [] };
+        }
+        await this.sendText(
+          chatId,
+          `Could not extract a preview frame from this ${kind.toLowerCase()}.`,
+        );
+        return null;
+      }
+      return { text: caption ? `${header}\n${caption}` : header, images: [image] };
+    }
+
+    return null;
+  }
+
+  private async downloadTelegramFile(
+    fileId: string,
+  ): Promise<{ bytes: Uint8Array; filePath: string }> {
     const info = await retryTransientNetwork(() =>
-      this.apiCall<{ file_id: string; file_path?: string }>("getFile", {
+      this.apiCall<{ file_id: string; file_path?: string; file_size?: number }>("getFile", {
         file_id: fileId,
       }),
     );
     if (!info.file_path) throw new Error("Telegram getFile returned no file_path");
+    if (info.file_size && info.file_size > this.maxDownloadBytes) {
+      const maxMb = Math.round(this.maxDownloadBytes / (1024 * 1024));
+      throw new Error(`File exceeds ${maxMb} MiB limit`);
+    }
 
     const filePath = info.file_path;
     const bytes = await retryTransientNetwork(async () => {
@@ -1005,9 +1406,16 @@ export class TelegramChannel implements Channel {
       }
       return new Uint8Array(await response.arrayBuffer());
     });
-    if (bytes.byteLength > MAX_VOICE_BYTES) {
-      throw new Error("Downloaded voice note exceeds 20 MiB limit");
+    if (bytes.byteLength > this.maxDownloadBytes) {
+      const maxMb = Math.round(this.maxDownloadBytes / (1024 * 1024));
+      throw new Error(`Downloaded file exceeds ${maxMb} MiB limit`);
     }
+    return { bytes, filePath };
+  }
+
+  private async downloadAndTranscribe(fileId: string): Promise<string> {
+    if (!this.transcribeVoice) throw new Error("Voice transcriber not configured");
+    const { bytes, filePath } = await this.downloadTelegramFile(fileId);
 
     const workDir = await mkdtemp(join(tmpdir(), "agent-tg-voice-"));
     try {
