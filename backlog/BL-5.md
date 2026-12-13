@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:41:45Z
+updated: 2026-12-13T19:41:52Z
 ---
 
 ### Problem
@@ -55,5 +55,6 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
   Evidence: task ci passed on final commit 375fb36 (betterleaks, biome, shellcheck, prettier, typecheck, check:public, 193/193 tests)
 - [x] Every checked acceptance criterion has --evidence naming the verification command and its result
   Evidence: All 5 acceptance criteria checked with exact verification commands and pass counts
-- [ ] No test was deleted, skipped, or weakened
+- [x] No test was deleted, skipped, or weakened
+  Evidence: Zero tests deleted, skipped, or weakened; test count increased from 188 to 193
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
