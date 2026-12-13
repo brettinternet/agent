@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T19:56:07Z
+updated: 2026-12-13T19:56:14Z
 ---
 
 ### Problem
@@ -42,7 +42,8 @@ However, `agent` still sends context to its configured cloud LLM provider, store
   Evidence: task ci (199/199 pass); src/policy/gate.test.ts & src/herdr/herdr.test.ts verified PolicyGate + HerdrClient hard-deny herdr_read on restricted machines unless pane cwd/foreground_cwd resolves inside herdr.restricted_read_roots, and default-deny/Tier-2-only mutating MCP tools on restricted hosts.
 - [x] WatchStore strips raw signal text previews (or applies short retention) for restricted hosts and blocks auto-persisting external_observed memories from restricted hosts
   Evidence: task ci (199/199 pass); src/watch/ingest.test.ts, src/policy/gate.test.ts & src/memory/store.test.ts verified WatchStore strips signals[].text and applies restricted_retention_days for restricted hosts, and PolicyGate + memory_save block external_observed memories from restricted hosts while allowing user_stated.
-- [ ] task doctor and system_info report host trust profiles; tests cover every restricted-host denial path; task ci passes
+- [x] task doctor and system_info report host trust profiles; tests cover every restricted-host denial path; task ci passes
+  Evidence: task ci (199/199 pass, betterleaks/biome/shellcheck/prettier/tsc/check-public-files clean); src/doctor.test.ts & src/system/tools.test.ts verified task doctor (hosts:trust) and system_info (service_config) report host trust profiles.
 
 ## Definition of done
 
