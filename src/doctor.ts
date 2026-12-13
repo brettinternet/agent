@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import { type AgentConfig, loadConfig, resolveLocalPath } from "./config.ts";
-import { resolveModelSelection } from "./models.ts";
+import { resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -181,7 +181,8 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
   // 4. Model provider & credentials
   try {
-    const { model, thinkingLevel } = resolveModelSelection(env, config.model);
+    const primary = resolveModelSelection(env, config.model);
+    const { model, thinkingLevel } = primary;
     if (model.provider === "faux") {
       checks.push({
         name: "model",
@@ -208,6 +209,35 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, ${envKey} set)`
           : `${model.provider}/${model.modelId} missing ${envKey} in .env.local`,
       });
+    }
+
+    const deep = resolveDeepModelSelection(env, primary, config.model.deep);
+    if (
+      config.model.deep ||
+      deep.model.provider !== model.provider ||
+      deep.model.modelId !== model.modelId
+    ) {
+      if (deep.model.provider === "faux" || deep.model.provider === "openai-codex") {
+        const hasCred =
+          deep.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
+        checks.push({
+          name: "deep_model",
+          status: hasCred ? "pass" : "fail",
+          detail: hasCred
+            ? `${deep.model.provider}/${deep.model.modelId} (thinking=${deep.thinkingLevel})`
+            : `${deep.model.provider}/${deep.model.modelId} missing OAuth credentials`,
+        });
+      } else {
+        const envKey = PROVIDER_ENV_KEY[deep.model.provider];
+        const hasKey = Boolean(envKey && env[envKey]?.trim());
+        checks.push({
+          name: "deep_model",
+          status: hasKey ? "pass" : "fail",
+          detail: hasKey
+            ? `${deep.model.provider}/${deep.model.modelId} (thinking=${deep.thinkingLevel}, ${envKey} set)`
+            : `${deep.model.provider}/${deep.model.modelId} missing ${envKey} in .env.local`,
+        });
+      }
     }
   } catch (error) {
     checks.push({

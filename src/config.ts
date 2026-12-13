@@ -42,8 +42,20 @@ export const AgentConfigSchema = z.object({
       provider: z.enum(SUPPORTED_PROVIDERS).default("faux"),
       id: z.string().min(1).optional(),
       thinking: ThinkingSchema.optional(),
+      deep: z
+        .object({
+          provider: z.enum(SUPPORTED_PROVIDERS).optional(),
+          id: z.string().min(1).optional(),
+          thinking: ThinkingSchema.optional(),
+        })
+        .optional(),
     })
     .default({ provider: "faux" }),
+  tools: z
+    .object({
+      lazy_loading: z.boolean().default(false),
+    })
+    .default({ lazy_loading: false }),
   context: z
     .object({
       max_tokens: z.number().int().min(0).max(500_000).default(60_000),
@@ -144,6 +156,7 @@ export const AgentConfigSchema = z.object({
           enabled: z.boolean().default(false),
           poll_timeout_seconds: z.number().int().min(1).max(60).default(30),
           debounce_ms: z.number().int().min(0).max(10_000).default(1200),
+          adaptive_debounce: z.boolean().default(false),
           when_busy: z.enum(["steer", "followUp"]).default("steer"),
           voice: TelegramVoiceConfigSchema.default({
             enabled: true,
@@ -157,6 +170,7 @@ export const AgentConfigSchema = z.object({
           enabled: false,
           poll_timeout_seconds: 30,
           debounce_ms: 1200,
+          adaptive_debounce: false,
           when_busy: "steer",
           voice: {
             enabled: true,
@@ -178,6 +192,7 @@ export const AgentConfigSchema = z.object({
         enabled: false,
         poll_timeout_seconds: 30,
         debounce_ms: 1200,
+        adaptive_debounce: false,
         when_busy: "steer",
         voice: {
           enabled: true,

@@ -4,7 +4,14 @@
 model:
   provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
   # id: claude-sonnet-4-6
-  thinking: medium
+  thinking: low
+  deep:
+    # Optional stronger model/provider for complex or parallel background tasks.
+    # Inherits primary provider/model when omitted.
+    thinking: high
+
+tools:
+  lazy_loading: true
 
 policy:
   # Lists where the agent can create/complete reminders without asking.

@@ -6,6 +6,7 @@ import { CompactionEntry, InboxDoc, ResetEntry, UserEntry } from "@earendil-work
 import { handleSlashCommand } from "../channels/commands.ts";
 import { AgentConfigSchema } from "../config.ts";
 import { formatTimeHeader, IDLE_ROLLOVER_HANDOFF } from "../context.ts";
+import type { DeepJobCompletion } from "../deep-worker.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { recallConversationHistory } from "../memory/tools.ts";
 import { openService } from "../service.ts";
@@ -506,6 +507,198 @@ describe("AgentService core durability, security, and approval gates", () => {
 
       const entries = (await service.root.entries({}, 100, undefined, context)).items;
       expect(entries.some(CompactionEntry.is)).toBe(true);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("lazy-loads tool groups on demand via enable_tools, resets to core on /new, and exposes approved lazy tools", async () => {
+    const directory = await testDirectory();
+    const sentCommands: string[][] = [];
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        sentCommands.push([...argv]);
+        return { exitCode: 0, stdout: JSON.stringify({ sent: true }), stderr: "" };
+      },
+    };
+    const config = AgentConfigSchema.parse({
+      tools: { lazy_loading: true },
+      macos: {
+        imessage_send: true,
+        calendar: true,
+        reminders: true,
+        contacts: true,
+        notes: true,
+      },
+    });
+    const f = fake([
+      // Turn 1: enable comms group, then call imessage_send on the next step of the SAME turn.
+      fauxAssistantMessage(fauxToolCall("enable_tools", { groups: ["comms"] }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage(fauxToolCall("imessage_send", { to: "+15550100", text: "Hello lazy" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Waiting for your approval."),
+      // Turn 2 (after /new reset + approval): imessage_send was re-attached automatically by resolveApproval.
+      fauxAssistantMessage(fauxToolCall("imessage_send", { to: "+15550100", text: "Hello lazy" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Sent after approval."),
+    ]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+      runner: mockRunner,
+    });
+    try {
+      const initialTools = (await service.root.agent(context)).tools.map((t) => t.name);
+      expect(initialTools).toContain("enable_tools");
+      expect(initialTools).toContain("run_deep_task");
+      expect(initialTools).toContain("memory_search");
+      expect(initialTools).not.toContain("imessage_send");
+      expect(initialTools).not.toContain("watch_sources");
+
+      const reply1 = await service.ask("lazy-1", "Send a quick iMessage");
+      expect(reply1).toContain("Waiting for your approval");
+      const afterEnableTools = (await service.root.agent(context)).tools.map((t) => t.name);
+      expect(afterEnableTools).toContain("imessage_send");
+
+      const pending = service.policy.listPending();
+      expect(pending.length).toBe(1);
+      const approvalId = pending[0]?.id ?? "";
+
+      // /new resets active tools back to the lean core set.
+      await service.resetContext();
+      const resetTools = (await service.root.agent(context)).tools.map((t) => t.name);
+      expect(resetTools).not.toContain("imessage_send");
+
+      // Approving the pending Tier-2 tool re-attaches it to root automatically and executes once.
+      const resolved = await service.resolveApproval(approvalId, "approved");
+      expect(resolved.ok).toBe(true);
+      expect(resolved.reply).toBe("Sent after approval.");
+      expect(sentCommands.length).toBe(1);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("runs multiple parallel durable deep workers in background, delivers results, writes passive summaries, and supports /deep", async () => {
+    const directory = await testDirectory();
+    const completions: DeepJobCompletion[] = [];
+    const config = AgentConfigSchema.parse({
+      tools: { lazy_loading: true },
+    });
+
+    // Dynamic responder distinguishes root turns vs child deep-worker prompts.
+    const seenWorkerPrompts: string[] = [];
+    let rootCalls = 0;
+    const f = fake([]);
+    const handler = (
+      ctx: Parameters<
+        Extract<Parameters<typeof f.provider.setResponses>[0][number], (...a: never[]) => unknown>
+      >[0],
+    ) => {
+      f.provider.appendResponses([handler]);
+      const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+      const content =
+        typeof lastUser?.content === "string"
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? "");
+      if (content.includes('[Background task "')) {
+        seenWorkerPrompts.push(content);
+        const labelMatch = /\[Background task "([^"]+)"/.exec(content);
+        return fauxAssistantMessage(`Deep answer for ${labelMatch?.[1] ?? "task"}`);
+      }
+      rootCalls += 1;
+      if (rootCalls === 1) {
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("run_deep_task", {
+              label: "Watch digest",
+              goal: "Summarize Watch inbox",
+              tool_groups: ["watch"],
+            }),
+            fauxToolCall("run_deep_task", {
+              label: "Travel research",
+              goal: "Compare weekend trains",
+              tool_groups: ["core"],
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("On it — running both tasks in parallel now.");
+    };
+    f.provider.setResponses([handler]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      deepModel: f.model,
+      deepThinkingLevel: "off",
+      config,
+      onDeepJobComplete: (completion) => {
+        completions.push(completion);
+      },
+    });
+    try {
+      // Root replies quickly with cursory acknowledgement while both deep tasks run in background.
+      const quickReply = await service.ask(
+        "multi-1",
+        "Summarize my Watch inbox AND compare weekend trains",
+      );
+      expect(quickReply).toBe("On it — running both tasks in parallel now.");
+
+      // Also test /deep slash command directly.
+      const slashReply = await handleSlashCommand(service, "deep", "Audit my notes");
+      expect(slashReply).toContain("Started deep task");
+
+      // Wait for all 3 background deep tasks to complete and deliver.
+      const deadline = Date.now() + 5_000;
+      while (completions.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(completions.length).toBe(3);
+      expect(completions.map((c) => c.label).sort()).toEqual([
+        "Audit my notes",
+        "Travel research",
+        "Watch digest",
+      ]);
+      expect(completions.every((c) => c.status === "completed")).toBe(true);
+      expect(seenWorkerPrompts.length).toBe(3);
+
+      // Verify child worker conversations excluded run_deep_task (recursion guard) and loaded requested tools.
+      const jobs = await service.listDeepJobs();
+      expect(jobs.length).toBe(3);
+      for (const job of jobs) {
+        expect(job.conversationId).toBeDefined();
+        const child = job.conversationId
+          ? await service.harness.conversation(job.conversationId, context)
+          : undefined;
+        const childTools = (await child?.agent(context))?.tools.map((t) => t.name) ?? [];
+        expect(childTools).not.toContain("run_deep_task");
+        if (job.label === "Watch digest") {
+          expect(childTools).toContain("watch_inbox");
+          expect(childTools).toContain("enable_tools");
+        }
+      }
+
+      // Passive summaries were written back into root context without triggering extra root turns.
+      const rootEntries = (await service.root.entries({}, 100, undefined, context)).items;
+      const deepResults = rootEntries.filter((e) => e.kind === "agent.deep_result");
+      expect(deepResults.length).toBe(3);
+
+      // /status reflects deep worker configuration; /think reports current level.
+      const statusText = await handleSlashCommand(service, "status", "");
+      expect(statusText).toContain("**Deep worker:**");
+      expect(statusText).toContain("lazy tools");
+      const thinkText = await handleSlashCommand(service, "think", "");
+      expect(thinkText).toContain("Root thinking: `off`");
     } finally {
       await service.close();
     }

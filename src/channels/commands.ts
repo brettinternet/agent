@@ -1,7 +1,9 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import type { UsageState } from "@earendil-works/pi-durable";
+import type { ModelRef, UsageState } from "@earendil-works/pi-durable";
 import type { ContextStats } from "../context.ts";
+import type { DeepJobRecord } from "../deep-worker.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
+import { isThinkingLevel, THINKING_LEVELS } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { AgentService } from "../service.ts";
 import type { StoredWatchHost } from "../watch/store.ts";
@@ -10,6 +12,10 @@ export interface StatusSnapshot {
   provider: string;
   modelId: string;
   thinkingLevel: string;
+  deepModel?: ModelRef;
+  deepThinkingLevel?: string;
+  lazyToolsEnabled?: boolean;
+  activeDeepJobs?: readonly DeepJobRecord[];
   context?: ContextStats;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
@@ -61,6 +67,17 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
     "",
     `- **Model:** \`${snapshot.provider}/${snapshot.modelId}\` · thinking \`${snapshot.thinkingLevel}\``,
   ];
+  if (snapshot.deepModel) {
+    const deepThinking = snapshot.deepThinkingLevel ?? "high";
+    const lazySuffix = snapshot.lazyToolsEnabled ? " · lazy tools" : "";
+    lines.push(
+      `- **Deep worker:** \`${snapshot.deepModel.provider}/${snapshot.deepModel.modelId}\` · thinking \`${deepThinking}\`${lazySuffix}`,
+    );
+  }
+  if (snapshot.activeDeepJobs && snapshot.activeDeepJobs.length > 0) {
+    const labels = snapshot.activeDeepJobs.map((j) => `\`${j.id}\` ${j.label}`).join(", ");
+    lines.push(`- **Deep tasks:** ${snapshot.activeDeepJobs.length} running (${labels})`);
+  }
   if (snapshot.context) {
     const ctx = snapshot.context;
     const tokenPart =
@@ -193,16 +210,50 @@ export async function handleSlashCommand(
   args: string,
 ): Promise<string | null> {
   switch (command) {
-    case "status":
+    case "status": {
+      const jobs = await service.listDeepJobs();
+      const activeDeepJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
       return formatStatusCommand({
         provider: service.model.provider,
         modelId: service.model.modelId,
         thinkingLevel: service.thinkingLevel,
+        deepModel: service.deepModel,
+        deepThinkingLevel: service.deepThinkingLevel,
+        lazyToolsEnabled: service.lazyToolsEnabled,
+        activeDeepJobs,
         context: await service.contextStats(),
         pendingApprovals: service.policy.listPending().length,
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
       });
+    }
+    case "deep": {
+      const goal = args.trim();
+      if (!goal) {
+        return "Usage: `/deep <request>` — spawns a background deep-reasoning worker and sends the result when ready.";
+      }
+      try {
+        const job = await service.startDeepTask({ goal });
+        return `Started deep task \`${job.id}\` (**${job.label}**) on \`${job.model.provider}/${job.model.modelId}\` (thinking \`${job.thinkingLevel}\`). I'll send the result when it finishes.`;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }
+    case "think": {
+      const requested = args.trim().toLowerCase();
+      if (!requested) {
+        return `Root thinking: \`${service.thinkingLevel}\` (\`${service.model.provider}/${service.model.modelId}\`) · Deep worker: \`${service.deepThinkingLevel}\` (\`${service.deepModel.provider}/${service.deepModel.modelId}\`).\nSet with \`/think <${THINKING_LEVELS.join("|")}>\`.`;
+      }
+      if (!isThinkingLevel(requested)) {
+        return `Invalid thinking level \`${requested}\`. Valid levels: ${THINKING_LEVELS.map((l) => `\`${l}\``).join(", ")}.`;
+      }
+      try {
+        await service.setThinkingLevel(requested);
+        return `Root thinking set to \`${requested}\` for \`${service.model.provider}/${service.model.modelId}\`.`;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }
     case "usage":
       return formatUsageCommand(await service.usage());
     case "new": {

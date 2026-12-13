@@ -25,7 +25,7 @@ export const SUPPORTED_PROVIDERS = [
 
 export type SupportedProvider = (typeof SUPPORTED_PROVIDERS)[number];
 
-const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
+export const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
   "off",
   "minimal",
   "low",
@@ -34,6 +34,10 @@ const THINKING_LEVELS: readonly ModelThinkingLevel[] = [
   "xhigh",
   "max",
 ];
+
+export function isThinkingLevel(value: string): value is ModelThinkingLevel {
+  return (THINKING_LEVELS as readonly string[]).includes(value);
+}
 
 const DEFAULT_MODEL_BY_PROVIDER: Record<SupportedProvider, string> = {
   faux: "faux-1",
@@ -79,16 +83,45 @@ export function resolveModelSelection(
   };
 }
 
+export function resolveDeepModelSelection(
+  env: Record<string, string | undefined>,
+  primary: ModelSelection,
+  configDeep?: { provider?: string; id?: string; thinking?: string },
+): ModelSelection {
+  const providerRaw = env.AGENT_DEEP_PROVIDER || configDeep?.provider || primary.model.provider;
+  if (!(SUPPORTED_PROVIDERS as readonly string[]).includes(providerRaw)) {
+    throw new Error(`Unsupported deep provider: ${providerRaw}`);
+  }
+  const provider = providerRaw as SupportedProvider;
+  const modelId =
+    env.AGENT_DEEP_MODEL ||
+    configDeep?.id ||
+    (provider === primary.model.provider
+      ? primary.model.modelId
+      : DEFAULT_MODEL_BY_PROVIDER[provider]);
+  const defaultThinking: ModelThinkingLevel = provider === "faux" ? "off" : "high";
+  const thinkingRaw = env.AGENT_DEEP_THINKING || configDeep?.thinking || defaultThinking;
+  if (!isThinkingLevel(thinkingRaw)) {
+    throw new Error(`Invalid deep thinking level: ${thinkingRaw}`);
+  }
+  return {
+    model: { provider, modelId },
+    thinkingLevel: thinkingRaw,
+  };
+}
+
 type OpenRouterApi = "openai-completions" | "anthropic-messages";
 
-function withOpenRouterFallbackModel(
+function withOpenRouterFallbackModels(
   base: Provider<OpenRouterApi>,
-  modelId: string | undefined,
+  modelIds: readonly string[],
 ): Provider<OpenRouterApi> {
-  if (!modelId || base.getModels().some((m) => m.id === modelId)) {
+  const existing = new Set(base.getModels().map((m) => m.id));
+  const missing = [...new Set(modelIds.filter((id) => id && !existing.has(id)))];
+  if (missing.length === 0) {
     return base;
   }
-  const fallback: Model<"openai-completions"> = {
+  const fallbacks: Model<"openai-completions">[] = missing.map((modelId) => ({
     type: "chat",
     id: modelId,
     name: modelId,
@@ -114,22 +147,21 @@ function withOpenRouterFallbackModel(
       supportsStrictMode: true,
       sendSessionAffinityHeaders: true,
     },
-  };
+  }));
   const getAll = base.getAllModels?.bind(base);
   return {
     ...base,
-    getModels: () => [...base.getModels(), fallback],
-    ...(getAll ? { getAllModels: () => [...getAll(), fallback] } : {}),
+    getModels: () => [...base.getModels(), ...fallbacks],
+    ...(getAll ? { getAllModels: () => [...getAll(), ...fallbacks] } : {}),
   };
 }
 
-export function buildAgentModels(
-  credentials: CredentialStore,
+function registerProvider(
+  models: ReturnType<typeof createModels>,
   provider: string,
-  env: Record<string, string | undefined> = process.env,
-  modelId?: string,
-): Models {
-  const models = createModels({ credentials });
+  env: Record<string, string | undefined>,
+  openrouterModelIds: readonly string[],
+): void {
   switch (provider) {
     case "faux": {
       const faux = fauxProvider();
@@ -139,28 +171,51 @@ export function buildAgentModels(
       };
       faux.setResponses([response]);
       models.setProvider(faux.provider);
-      return models;
+      return;
     }
     case "openai-codex":
       models.setProvider(openaiCodexProvider());
-      return models;
+      return;
     case "anthropic":
       if (!env.ANTHROPIC_API_KEY) throw new Error("Explicit ANTHROPIC_API_KEY required");
       models.setProvider(anthropicProvider());
-      return models;
+      return;
     case "openai":
       if (!env.OPENAI_API_KEY) throw new Error("Explicit OPENAI_API_KEY required");
       models.setProvider(openaiProvider());
-      return models;
+      return;
     case "openrouter":
       if (!env.OPENROUTER_API_KEY) throw new Error("Explicit OPENROUTER_API_KEY required");
-      models.setProvider(withOpenRouterFallbackModel(openrouterProvider(), modelId));
-      return models;
+      models.setProvider(withOpenRouterFallbackModels(openrouterProvider(), openrouterModelIds));
+      return;
     case "google":
       if (!env.GEMINI_API_KEY) throw new Error("Explicit GEMINI_API_KEY required");
       models.setProvider(googleProvider());
-      return models;
+      return;
     default:
       throw new Error(`Unsupported provider: ${provider}`);
   }
+}
+
+export function buildAgentModels(
+  credentials: CredentialStore,
+  provider: string,
+  env: Record<string, string | undefined> = process.env,
+  modelId?: string,
+  extraModels: readonly ModelRef[] = [],
+): Models {
+  const models = createModels({ credentials });
+  const refs: Array<{ provider: string; modelId?: string }> = [
+    { provider, modelId },
+    ...extraModels,
+  ];
+  const providers = [...new Set(refs.map((ref) => ref.provider))];
+  const openrouterIds = refs
+    .filter((ref) => ref.provider === "openrouter" && ref.modelId)
+    .map((ref) => ref.modelId as string);
+
+  for (const name of providers) {
+    registerProvider(models, name, env, openrouterIds);
+  }
+  return models;
 }

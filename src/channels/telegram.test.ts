@@ -584,4 +584,80 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("flushes complete single messages immediately under adaptiveDebounce without blocking on setReaction", async () => {
+    const db = new Database(":memory:");
+    let releaseReaction!: () => void;
+    const reactionBlocker = new Promise<void>((resolve) => {
+      releaseReaction = resolve;
+    });
+    const fetchImpl: TelegramFetch = async (url) => {
+      const method = url.split("/").pop() ?? "";
+      if (method === "setMessageReaction") {
+        await reactionBlocker;
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    };
+    const channel = new TelegramChannel({
+      token: "synthetic-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 5_000,
+      adaptiveDebounce: true,
+      fetchImpl,
+    });
+    try {
+      const received: IncomingMessage[] = [];
+      const handlers = {
+        onMessage: async (m: IncomingMessage) => {
+          received.push(m);
+          return { wait: async () => null };
+        },
+        onApprovalDecision: async () => "ok",
+      };
+
+      // Even while setMessageReaction is stalled and debounceMs is 5s, a complete question flushes immediately.
+      await channel.handleUpdate(
+        {
+          update_id: 500,
+          message: {
+            message_id: 50,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_020_000,
+            text: "What time is my next meeting?",
+          },
+        },
+        handlers,
+      );
+      expect(received.length).toBe(1);
+      expect(received[0]?.text).toBe("What time is my next meeting?");
+
+      // Short fragment without sentence punctuation stays buffered for burst coalescing.
+      await channel.handleUpdate(
+        {
+          update_id: 501,
+          message: {
+            message_id: 51,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_020_001,
+            text: "quick question",
+          },
+        },
+        handlers,
+      );
+      expect(received.length).toBe(1);
+
+      releaseReaction();
+      await channel.flushPending();
+      await channel.waitForReplies();
+      expect(received.length).toBe(2);
+      expect(received[1]?.text).toBe("quick question");
+    } finally {
+      releaseReaction();
+      await channel.stop();
+      db.close();
+    }
+  });
 });

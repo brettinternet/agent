@@ -4,23 +4,36 @@ import { handleSlashCommand } from "./channels/commands.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
-import { buildAgentModels, resolveModelSelection } from "./models.ts";
+import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
 import { startWatchIngestServer, type WatchIngestServer } from "./watch/ingest.ts";
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
-  const { model, thinkingLevel } = resolveModelSelection(process.env, config.model);
+  const primary = resolveModelSelection(process.env, config.model);
+  const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
+  const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
   let telegram: TelegramChannel | null = null;
   const service = await openService({
     directory: stateDir,
     buildModels: (credentials) =>
-      buildAgentModels(credentials, model.provider, process.env, model.modelId),
+      buildAgentModels(credentials, model.provider, process.env, model.modelId, [deep.model]),
     model,
     thinkingLevel,
+    deepModel: deep.model,
+    deepThinkingLevel: deep.thinkingLevel,
     config,
+    onDeepJobComplete: async (completion) => {
+      const chatId = telegram?.getLastChatId();
+      if (!telegram || !chatId) return;
+      const body =
+        completion.status === "completed"
+          ? `**${completion.label}**\n\n${completion.text ?? "(No output returned.)"}`
+          : `**${completion.label}** failed: ${completion.error ?? "unknown error"}`;
+      await telegram.sendText(chatId, body);
+    },
     onSendVisual: config.channels.telegram.enabled
       ? async (png, caption) => {
           const chatId = telegram?.getLastChatId();
@@ -54,6 +67,7 @@ async function main() {
       db: service.store.appDb,
       pollTimeoutSeconds: config.channels.telegram.poll_timeout_seconds,
       debounceMs: config.channels.telegram.debounce_ms,
+      adaptiveDebounce: config.channels.telegram.adaptive_debounce,
       transcribeVoice: config.channels.telegram.voice.enabled
         ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
         : undefined,
@@ -167,6 +181,10 @@ async function main() {
     provider: model.provider,
     model: model.modelId,
     thinkingLevel,
+    deepProvider: deep.model.provider,
+    deepModel: deep.model.modelId,
+    deepThinkingLevel: deep.thinkingLevel,
+    lazyTools: config.tools.lazy_loading,
     telegram: Boolean(telegram),
     watchIngest: watchServer ? watchServer.url : false,
     herdr: Boolean(service.herdr),

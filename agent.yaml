@@ -4,6 +4,16 @@
 model:
   provider: faux
   thinking: off
+  # Optional deep-worker backend for complex or parallel background tasks.
+  # Inherits primary provider/model when omitted; defaults to thinking: high on live providers.
+  # deep:
+  #   provider: openrouter
+  #   id: anthropic/claude-opus-4.6
+  #   thinking: high
+
+tools:
+  # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
+  lazy_loading: true
 
 context:
   # Trigger background compaction after a turn when active context exceeds this token cap (0 disables).
@@ -61,7 +71,9 @@ channels:
     enabled: false
     poll_timeout_seconds: 30
     # Sliding burst-coalescing window before submitting consecutive messages (0 disables).
-    debounce_ms: 1200
+    debounce_ms: 400
+    # Flush immediately on self-contained single messages (sentence punctuation or >=48 chars).
+    adaptive_debounce: true
     # How messages arriving mid-run enter Pi Durable's inbox: steer | followUp.
     when_busy: steer
     voice:

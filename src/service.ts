@@ -8,6 +8,7 @@ import {
   type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
 import {
+  AgentDoc,
   AssistantEntry,
   type Conversation,
   createRegistry,
@@ -16,6 +17,7 @@ import {
   LiveDoc,
   type ModelRef,
   section,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
@@ -26,6 +28,15 @@ import {
   formatTimeHeader,
   IDLE_ROLLOVER_HANDOFF,
 } from "./context.ts";
+import {
+  createDeepWorkerTask,
+  createDeepWorkerTools,
+  type DeepJobCompleteHandler,
+  type DeepJobRecord,
+  type EnqueueDeepJobInput,
+  enqueueDeepJob,
+  listDeepJobs,
+} from "./deep-worker.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -43,6 +54,7 @@ import {
   scheduleReminder,
 } from "./reminders.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
+import { buildToolCatalog, createEnableToolsTool } from "./tool-groups.ts";
 import { createCalendarAgendaTool } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
@@ -62,6 +74,8 @@ export interface OpenServiceOptions {
   buildModels: (credentials: CredentialStore) => Models;
   model: ModelRef;
   thinkingLevel?: ModelThinkingLevel;
+  deepModel?: ModelRef;
+  deepThinkingLevel?: ModelThinkingLevel;
   config?: AgentConfig;
   rootDir?: string;
   soulPrompt?: string;
@@ -69,6 +83,7 @@ export interface OpenServiceOptions {
   chatDbPath?: string;
   onApprovalRequested?: ApprovalRequestHandler;
   onReminderFired?: ReminderNotifyFn;
+  onDeepJobComplete?: DeepJobCompleteHandler;
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
   now?: () => number;
@@ -103,6 +118,12 @@ export interface AgentService {
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
   readonly model: ModelRef;
   readonly thinkingLevel: ModelThinkingLevel;
+  readonly deepModel: ModelRef;
+  readonly deepThinkingLevel: ModelThinkingLevel;
+  readonly lazyToolsEnabled: boolean;
+  setThinkingLevel(level: ModelThinkingLevel): Promise<void>;
+  startDeepTask(input: EnqueueDeepJobInput): Promise<DeepJobRecord>;
+  listDeepJobs(): Promise<DeepJobRecord[]>;
   submit(
     requestId: string,
     content: string,
@@ -150,7 +171,10 @@ function extractAssistantText(
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
   const rootDir = options.rootDir ?? process.cwd();
   const config = options.config ?? AgentConfigSchema.parse({});
-  const thinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
+  let currentThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
+  const deepModel: ModelRef = options.deepModel ?? options.model;
+  const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? currentThinkingLevel;
+  const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
 
   const store = await openStore(options.directory);
@@ -198,7 +222,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     herdr = { client, watcher };
   }
 
-  const tools = [
+  const baseTools = [
     ...createMemoryTools(memory),
     ...createReminderTools(reminderTask),
     ...createWatchTools(watch),
@@ -222,27 +246,102 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
 
+  const catalog = buildToolCatalog(
+    [...baseTools.map((t) => t.name), "enable_tools", "run_deep_task", "deep_task_status"],
+    Object.keys(config.mcp.servers),
+  );
+
+  let rootRef: Conversation | null = null;
+  let closing = false;
+  let extensionRef: ReturnType<typeof defineExtension> | null = null;
+  let allToolsRef: readonly ToolRegistration[] = [];
+
+  const deepWorkerTask = createDeepWorkerTask({
+    deepModel,
+    deepThinkingLevel,
+    catalog,
+    getAgentBindings: () => {
+      if (!extensionRef) throw new Error("Agent extension not initialized");
+      return { extension: extensionRef, tools: allToolsRef };
+    },
+    onComplete: options.onDeepJobComplete,
+    recordPassiveResult: async ({ jobId, label, status, summary, timestamp }) => {
+      if (!rootRef || closing) return;
+      const prefix =
+        status === "completed"
+          ? `[Background deep task completed: "${label}" (${jobId}) — result already delivered to user]`
+          : `[Background deep task failed: "${label}" (${jobId}) — error already delivered to user]`;
+      await rootRef.submit(
+        {
+          type: "write",
+          requestId: `deep-result:${jobId}`,
+          entry: {
+            kind: "agent.deep_result",
+            model: [{ role: "user", content: `${prefix}\n${summary}`, timestamp }],
+          },
+        },
+        context,
+      );
+    },
+  });
+
+  const enableToolsTool = createEnableToolsTool(catalog);
+  const deepWorkerTools = createDeepWorkerTools(deepWorkerTask, catalog, {
+    model: deepModel,
+    thinkingLevel: deepThinkingLevel,
+    now: nowFn,
+  });
+  const allTools = [...baseTools, enableToolsTool, ...deepWorkerTools];
+  allToolsRef = allTools;
+  const coreToolSet = new Set(catalog.coreTools);
+  const rootTools = config.tools.lazy_loading
+    ? allTools.filter((t) => coreToolSet.has(t.name))
+    : allTools;
+
+  const routingInstructions = (() => {
+    const lines = [
+      "Prioritize fast, direct answers when a request is simple or self-contained; do not call tools unnecessarily (for example, use the message timestamp instead of calling host_time).",
+      "For complex, multi-step, cross-source synthesis, or deep research requests that benefit from heavier reasoning or multiple tool rounds, call `run_deep_task` with focused `tool_groups` and reply immediately with a brief acknowledgement while it runs in the background.",
+      "When a message contains multiple independent complex requests, invoke `run_deep_task` multiple times in parallel (one per independent thread) so they execute concurrently, and tell the user briefly what is running. Never wait or poll for deep tasks; results are delivered automatically.",
+    ];
+    if (config.tools.lazy_loading) {
+      lines.push(
+        "For quick one-off actions requiring a tool outside your core loadout, call `enable_tools` with the needed group IDs (they attach immediately on the next step).",
+      );
+      const catalogPrompt = catalog.renderCatalogPrompt();
+      if (catalogPrompt) lines.push("", catalogPrompt);
+    }
+    return lines.join("\n");
+  })();
+
   const extension = defineExtension({
     name: "agent",
-    tools,
-    tasks: [reminderTask],
+    tools: allTools,
+    tasks: [reminderTask, deepWorkerTask],
     hooks: [policy.createHook()],
     sections: [
       section("identity", () => soul),
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
+      section("routing", () => routingInstructions),
       section("memory", () => memory.renderCoreContext()),
     ],
   });
+  extensionRef = extension;
 
   const registry = createRegistry();
   registry.install(extension);
 
   let harness: Harness;
+  let models: Models;
   try {
-    const models = options.buildModels(store.credentials);
+    models = options.buildModels(store.credentials);
     const selected = models.getModel(options.model.provider, options.model.modelId);
-    if (!selected || !getSupportedThinkingLevels(selected).includes(thinkingLevel)) {
+    if (!selected || !getSupportedThinkingLevels(selected).includes(currentThinkingLevel)) {
       throw new Error("Unsupported model or thinking level");
+    }
+    const selectedDeep = models.getModel(deepModel.provider, deepModel.modelId);
+    if (!selectedDeep || !getSupportedThinkingLevels(selectedDeep).includes(deepThinkingLevel)) {
+      throw new Error("Unsupported deep model or thinking level");
     }
     harness = await Harness.open(
       store.storage,
@@ -274,20 +373,23 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     const root = await harness.root(context, {
       agent: {
         model: options.model,
-        thinkingLevel,
+        thinkingLevel: currentThinkingLevel,
         extensions: [extension],
-        tools,
+        tools: rootTools,
       },
     });
     // Explicitly apply configured tools/model so stale persisted agent configs stay aligned.
     await root.configure(
-      { model: options.model, thinkingLevel, extensions: [extension], tools },
+      {
+        model: options.model,
+        thinkingLevel: currentThinkingLevel,
+        extensions: [extension],
+        tools: rootTools,
+      },
       context,
     );
+    rootRef = root;
     harness.resume();
-
-    const nowFn = options.now ?? Date.now;
-    let closing = false;
 
     async function contextStats(): Promise<ContextStats> {
       const view = await root.context(context);
@@ -301,6 +403,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     async function resetContext(handoff?: string): Promise<void> {
       const note = handoff?.trim();
       await root.reset(note || undefined, context);
+      if (config.tools.lazy_loading) {
+        await root.configure({ tools: rootTools }, context);
+      }
+    }
+
+    async function setThinkingLevel(level: ModelThinkingLevel): Promise<void> {
+      const selected = models.getModel(options.model.provider, options.model.modelId);
+      if (!selected || !getSupportedThinkingLevels(selected).includes(level)) {
+        const supported = selected ? getSupportedThinkingLevels(selected).join(", ") : "none";
+        throw new Error(
+          `Thinking level "${level}" is not supported by ${options.model.provider}/${options.model.modelId} (supported: ${supported}).`,
+        );
+      }
+      await root.configure({ thinkingLevel: level }, context);
+      currentThinkingLevel = level;
     }
 
     async function compactContext(instructions?: string): Promise<CompactResult> {
@@ -350,6 +467,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (
         !/^[A-Za-z0-9:_-]{1,128}$/.test(requestId) ||
         requestId.startsWith("reminder:") ||
+        requestId.startsWith("deep-result:") ||
         content.length < 1 ||
         content.length > 16_384 ||
         !["followUp", "steer"].includes(whenBusy)
@@ -376,6 +494,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             const live = await harness.snapshot(LiveDoc, root.id, context);
             if (live?.run === undefined) {
               await root.reset(IDLE_ROLLOVER_HANDOFF, context);
+              if (config.tools.lazy_loading) {
+                await root.configure({ tools: rootTools }, context);
+              }
             }
           }
           const timeHeader = formatTimeHeader(nowMs, stats.lastUserTimestamp);
@@ -418,7 +539,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       tell,
       herdr,
       model: options.model,
-      thinkingLevel,
+      get thinkingLevel() {
+        return currentThinkingLevel;
+      },
+      deepModel,
+      deepThinkingLevel,
+      lazyToolsEnabled: config.tools.lazy_loading,
+      setThinkingLevel,
+      startDeepTask: (input) =>
+        enqueueDeepJob(root, deepWorkerTask, input, {
+          model: deepModel,
+          thinkingLevel: deepThinkingLevel,
+          now: nowFn,
+        }),
+      listDeepJobs: () => listDeepJobs(root),
       submit,
       waitForReply,
       ask,
@@ -432,6 +566,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
         if (decision === "denied") {
           return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
+        }
+        if (config.tools.lazy_loading) {
+          await root.commit(async (tx) => {
+            const state = await tx.doc(AgentDoc, root.id);
+            if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
+              state.tools.push(resolved.toolName);
+            }
+          }, context);
         }
         const reply = await ask(
           `approval:${id}`,

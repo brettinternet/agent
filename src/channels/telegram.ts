@@ -47,12 +47,17 @@ async function retryTransientNetwork<T>(
 }
 
 const TELEGRAM_COMMANDS = [
-  { command: "status", description: "Model, context size, Watch hosts, Herdr watches, approvals" },
+  { command: "status", description: "Model, deep worker, context, Watch hosts, Herdr, approvals" },
+  { command: "deep", description: "Run a task directly on the deep-reasoning background worker" },
+  {
+    command: "think",
+    description: "Show or change root thinking effort (off/minimal/low/medium/high)",
+  },
   { command: "new", description: "Start a fresh conversation thread" },
   { command: "compact", description: "Summarize older turns to shrink active context" },
   { command: "usage", description: "Token usage and estimated spend" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
-  { command: "stop", description: "Abort the active assistant run" },
+  { command: "stop", description: "Abort active run (/stop all includes background tasks)" },
 ] as const;
 
 interface TelegramUser {
@@ -152,10 +157,22 @@ export interface TelegramChannelOptions {
   db: Database;
   pollTimeoutSeconds?: number;
   debounceMs?: number;
+  adaptiveDebounce?: boolean;
   maxDebounceMs?: number;
   apiBaseUrl?: string;
   fetchImpl?: TelegramFetch;
   transcribeVoice?: (audioPath: string) => Promise<string>;
+}
+
+/**
+ * Returns true when a single message looks self-contained enough to submit immediately
+ * instead of waiting out the burst-coalescing debounce window.
+ */
+export function shouldFlushImmediately(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.length >= 48 || trimmed.includes("\n")) return true;
+  return /[.!?…]$/.test(trimmed);
 }
 
 interface BufferedMessage {
@@ -225,6 +242,7 @@ export class TelegramChannel implements Channel {
   private readonly db: Database;
   private readonly pollTimeoutSeconds: number;
   private readonly debounceMs: number;
+  private readonly adaptiveDebounce: boolean;
   private readonly maxDebounceMs: number;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: TelegramFetch;
@@ -241,6 +259,7 @@ export class TelegramChannel implements Channel {
     string,
     { count: number; timer: ReturnType<typeof setInterval> }
   >();
+  private readonly pendingReactions = new Map<string, Promise<void>>();
   private readonly pendingSubmits = new Set<Promise<void>>();
   private readonly pendingReplies = new Set<Promise<void>>();
   private readonly sentAnswers = new Set<string>();
@@ -260,6 +279,7 @@ export class TelegramChannel implements Channel {
     this.db = options.db;
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? 30;
     this.debounceMs = Math.max(0, options.debounceMs ?? 0);
+    this.adaptiveDebounce = options.adaptiveDebounce ?? false;
     this.maxDebounceMs =
       options.maxDebounceMs ??
       (this.debounceMs > 0 ? Math.min(Math.max(this.debounceMs * 4, 5000), 15_000) : 0);
@@ -485,8 +505,24 @@ export class TelegramChannel implements Channel {
     }
   }
 
+  private startReaction(chatId: string, messageId: number): void {
+    const key = `${chatId}:${messageId}`;
+    const promise = this.setReaction(chatId, messageId, "👀").finally(() => {
+      if (this.pendingReactions.get(key) === promise) {
+        this.pendingReactions.delete(key);
+      }
+    });
+    this.pendingReactions.set(key, promise);
+  }
+
   private async clearReactions(chatId: string, messageIds: readonly number[]): Promise<void> {
-    await Promise.all(messageIds.map((id) => this.setReaction(chatId, id, null)));
+    await Promise.all(
+      messageIds.map(async (id) => {
+        const pending = this.pendingReactions.get(`${chatId}:${id}`);
+        if (pending) await pending.catch(() => {});
+        await this.setReaction(chatId, id, null);
+      }),
+    );
   }
 
   private discardChatBuffer(chatId: string): void {
@@ -533,7 +569,11 @@ export class TelegramChannel implements Channel {
       buf.handlers = handlers;
     }
 
-    if (this.debounceMs <= 0 || this.stopped) {
+    if (
+      this.debounceMs <= 0 ||
+      this.stopped ||
+      (this.adaptiveDebounce && buf.messages.length === 1 && shouldFlushImmediately(item.text))
+    ) {
       await this.flushChatBuffer(chatId);
       return;
     }
@@ -710,13 +750,12 @@ export class TelegramChannel implements Channel {
       }
     }
 
-    // Acknowledge receipt immediately and serialize per-chat ingestion (preserving voice + text order).
-    const reactionPromise = this.setReaction(chatId, msg.message_id, "👀");
+    // Acknowledge receipt in the background without blocking ingestion (preserving voice + text order).
+    this.startReaction(chatId, msg.message_id);
     const prev = this.chatChains.get(chatId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(async () => {
-        await reactionPromise;
         await this.ingestMessage(update.update_id, msg, chatId, senderId, rawText, media, handlers);
       })
       .finally(() => {
@@ -781,7 +820,7 @@ export class TelegramChannel implements Channel {
     rawText: string,
     handlers: ChannelHandlers,
   ): Promise<void> {
-    await this.setReaction(chatId, msg.message_id, "👀");
+    this.startReaction(chatId, msg.message_id);
     const incoming: IncomingMessage = {
       channel: this.name,
       requestId: `tg:${chatId}:${msg.message_id}`,
@@ -795,7 +834,7 @@ export class TelegramChannel implements Channel {
       reply = await handlers.onSlashCommand?.(command, args, incoming);
     } catch (error) {
       this.completeUpdate(updateId);
-      await this.setReaction(chatId, msg.message_id, null);
+      await this.clearReactions(chatId, [msg.message_id]);
       throw error;
     }
     if (reply !== null && reply !== undefined) {
@@ -803,7 +842,7 @@ export class TelegramChannel implements Channel {
         await this.sendText(chatId, reply);
       } finally {
         this.completeUpdate(updateId);
-        await this.setReaction(chatId, msg.message_id, null);
+        await this.clearReactions(chatId, [msg.message_id]);
       }
       return;
     }
