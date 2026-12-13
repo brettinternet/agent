@@ -33,7 +33,15 @@ import {
 import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
-import { type AgentConfig, AgentConfigSchema, loadSoulPrompt, resolveLocalPath } from "./config.ts";
+import {
+  type AgentConfig,
+  AgentConfigSchema,
+  collectHostTrustProfiles,
+  collectRestrictedHosts,
+  listHostTrustProfiles,
+  loadSoulPrompt,
+  resolveLocalPath,
+} from "./config.ts";
 import {
   type ContextStats,
   estimateContextStats,
@@ -374,9 +382,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     coreFiles: config.memory.core_files,
     maxCoreChars: config.memory.max_core_chars,
   });
+  const hostTrustProfiles = collectHostTrustProfiles(config);
+  const restrictedHosts = collectRestrictedHosts(config);
   const localWatchPath = resolveLocalPath(rootDir, config.watch.local_path);
   const watch = new WatchStore(store.appDb, {
     retentionDays: config.watch.retention_days,
+    restrictedRetentionDays: config.watch.restricted_retention_days,
+    restrictedHosts,
     localWatchPath,
   });
   const mcpBridge = await openMcpBridge(
@@ -385,13 +397,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     (message) => {
       process.stderr.write(`${message}\n`);
     },
-    { authStore: store.mcpAuth },
+    { authStore: store.mcpAuth, hostTrustProfiles },
   );
 
   const effectiveApproveTools = [
     ...new Set([
       ...config.policy.approve,
-      ...collectMcpApprovalTools(config.mcp.servers),
+      ...collectMcpApprovalTools(config.mcp.servers, hostTrustProfiles),
       ...mcpBridge.approvalTools,
     ]),
   ];
@@ -404,6 +416,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     {
       onApprovalRequested: options.onApprovalRequested,
       mcpServers: config.mcp.servers,
+      hostTrustProfiles,
+      herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
     },
   );
   const tell = new TellNotifier(config.channels.tell, options.runner);
@@ -423,7 +437,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const notesVaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
   let herdr: { client: HerdrClient; watcher: HerdrWatcher } | null = null;
   if (config.herdr.enabled) {
-    const client = new HerdrClient(config.herdr, options.runner);
+    const client = new HerdrClient(config.herdr, options.runner, { hostTrustProfiles });
     const watcher = new HerdrWatcher(store.appDb, client, {
       ignoreFocused: config.herdr.ignore_focused,
       onAlert: options.onHerdrAlert,
@@ -490,6 +504,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         allowNoteFolders: config.policy.allow_note_folders,
         allowCalendars: config.policy.allow_calendars,
       },
+      hostTrustProfiles: listHostTrustProfiles(config),
       channels: {
         telegram: config.channels.telegram.enabled,
         telegramVoice: config.channels.telegram.voice.enabled,
@@ -512,6 +527,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           ingestEnabled: config.watch.ingest_enabled,
           pullSourceCount: config.watch.pull_sources.length,
           retentionDays: config.watch.retention_days,
+          restrictedRetentionDays: config.watch.restricted_retention_days,
         },
         herdr: {
           enabled: config.herdr.enabled,
@@ -520,6 +536,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           ignoreFocused: config.herdr.ignore_focused,
           allowedKinds: config.herdr.allowed_kinds,
           allowedMachineCount: config.herdr.allowed_machines.length,
+          restrictedReadRootCount: Object.values(config.herdr.restricted_read_roots).reduce(
+            (sum, roots) => sum + roots.length,
+            0,
+          ),
         },
         repos: {
           enabled: config.repos.enabled,
@@ -542,30 +562,39 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         },
         mcpServers: Object.entries(config.mcp.servers)
           .filter(([, srv]) => srv.enabled)
-          .map(([name, srv]) => ({
-            name,
-            ...(srv.host ? { host: srv.host } : {}),
-            ...(srv.delegation ? { delegation: srv.delegation } : {}),
-            lazy: srv.lazy,
-            transport: srv.transport,
-            authType: srv.auth.type,
-            allowTools: srv.allow_tools,
-            approveTools: [
-              ...new Set(
-                srv.allow_tools.filter(
-                  (tool) => resolveMcpToolPolicy(name, srv, tool).tier === "approve",
+          .map(([name, srv]) => {
+            const hostKey = (srv.host ?? name).trim().toLowerCase();
+            const hostTrust = hostTrustProfiles.get(hostKey);
+            const effectiveTrust =
+              srv.trust_profile === "restricted" || hostTrust === "restricted"
+                ? ("restricted" as const)
+                : ("standard" as const);
+            return {
+              name,
+              ...(srv.host ? { host: srv.host } : {}),
+              trustProfile: effectiveTrust,
+              ...(srv.delegation ? { delegation: srv.delegation } : {}),
+              lazy: srv.lazy,
+              transport: srv.transport,
+              authType: srv.auth.type,
+              allowTools: srv.allow_tools,
+              approveTools: [
+                ...new Set(
+                  srv.allow_tools.filter(
+                    (tool) => resolveMcpToolPolicy(name, srv, tool, hostTrust).tier === "approve",
+                  ),
                 ),
-              ),
-            ],
-            autoAllowTools: srv.auto_allow_tools,
-            requireApproval: srv.require_approval,
-          })),
+              ],
+              autoAllowTools: srv.auto_allow_tools,
+              requireApproval: srv.require_approval,
+            };
+          }),
       },
     }),
   });
 
   const baseTools = [
-    ...createMemoryTools(memory),
+    ...createMemoryTools(memory, { restrictedHosts }),
     ...createReminderTools(reminderTask, {
       abortTask: (taskId, ctx) => {
         if (!harnessRef) throw new Error("Agent harness not initialized");

@@ -15,7 +15,12 @@
  *
  * Exits 78 (noon noop) when Watch ingest or pull_sources are not configured.
  */
-import { loadConfig, type WatchPullSourceConfig } from "../src/config.ts";
+import {
+  loadConfig,
+  resolveHostTrustProfile,
+  type TrustProfile,
+  type WatchPullSourceConfig,
+} from "../src/config.ts";
 import { buildWatchSnapshot } from "../src/watch/store.ts";
 
 const NOOP_EXIT_CODE = 78;
@@ -41,10 +46,18 @@ export function buildRemoteReadArgs(
   sshTarget: string,
   repoPath: string,
   kind: "inbox" | "followups",
+  trustProfile: TrustProfile = "standard",
 ): string[] {
   const relayFile = kind === "inbox" ? "relay-inbox.json" : "relay-followups.json";
-  const fallbackFile = kind === "inbox" ? "inbox.json" : "followups.json";
   const relayPath = remoteStateFilePath(repoPath, relayFile);
+  if (trustProfile === "restricted") {
+    const remoteCmd =
+      kind === "inbox"
+        ? `if [ -f ${relayPath} ]; then cat ${relayPath}; else echo "restricted host missing required .state/relay-inbox.json" >&2; exit 66; fi`
+        : `if [ -f ${relayPath} ]; then cat ${relayPath}; fi`;
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", sshTarget, remoteCmd];
+  }
+  const fallbackFile = kind === "inbox" ? "inbox.json" : "followups.json";
   const fallbackPath = remoteStateFilePath(repoPath, fallbackFile);
   return [
     "ssh",
@@ -94,8 +107,9 @@ async function readRemoteFile(
   sshTarget: string,
   repoPath: string,
   kind: "inbox" | "followups",
+  trustProfile: TrustProfile = "standard",
 ): Promise<string | null> {
-  const argv = buildRemoteReadArgs(sshTarget, repoPath, kind);
+  const argv = buildRemoteReadArgs(sshTarget, repoPath, kind, trustProfile);
   const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
 
   const [stdoutBuf, stderrText, exitCode] = await Promise.all([
@@ -151,10 +165,16 @@ async function main() {
 
   for (const source of config.watch.pull_sources) {
     try {
+      const trustProfile = resolveHostTrustProfile(config, source.host);
       const [inboxJson, followupsJson] = await Promise.all([
-        readRemoteFile(source.ssh, source.path, "inbox"),
-        readRemoteFile(source.ssh, source.path, "followups"),
+        readRemoteFile(source.ssh, source.path, "inbox", trustProfile),
+        readRemoteFile(source.ssh, source.path, "followups", trustProfile),
       ]);
+      if (trustProfile === "restricted" && inboxJson === null) {
+        throw new Error(
+          `restricted host "${source.host}" returned empty .state/relay-inbox.json (fail-closed)`,
+        );
+      }
       const snapshot = buildWatchSnapshot(source.host, inboxJson, followupsJson);
 
       if (dryRun) {

@@ -183,4 +183,57 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("reports per-host trust profiles in hosts:trust, watch:pull, and MCP checks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-trust-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "hosts:",
+          "  work-phi:",
+          "    trust_profile: restricted",
+          "channels:",
+          "  tell:",
+          "    enabled: false",
+          "watch:",
+          "  ingest_enabled: true",
+          "  pull_sources:",
+          "    - host: work-a",
+          "      ssh: work-a",
+          "      path: ~/dev/watch",
+          "    - host: work-phi",
+          "      ssh: work-phi",
+          "      path: ~/dev/watch",
+          "mcp:",
+          "  servers:",
+          "    work_phi:",
+          "      enabled: true",
+          "      host: work-phi",
+          "      command: [sh]",
+          "      allow_tools: [watch_status, draft_send]",
+          "      approve_tools: [draft_send]",
+        ].join("\n"),
+      );
+      const envPath = join(dir, ".env.local");
+      await writeFile(envPath, "");
+      await chmod(envPath, 0o600);
+
+      const checks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        env: { WATCH_INGEST_TOKEN: "x".repeat(24) },
+      });
+
+      const byName = new Map(checks.map((c) => [c.name, c]));
+      expect(byName.get("hosts:trust")?.status).toBe("pass");
+      expect(byName.get("hosts:trust")?.detail).toContain("work-a=standard");
+      expect(byName.get("hosts:trust")?.detail).toContain("work-phi=restricted");
+      expect(byName.get("watch:pull")?.detail).toContain("work-phi [restricted]");
+      expect(byName.get("mcp:work_phi")?.detail).toContain("trust=restricted");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

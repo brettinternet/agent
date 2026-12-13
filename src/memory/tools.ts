@@ -7,6 +7,7 @@ import {
   LiveDoc,
   type Tx,
 } from "@earendil-works/pi-durable";
+import { findRestrictedHostInMemoryArgs } from "../policy/gate.ts";
 import { MEMORY_KINDS, MEMORY_PROVENANCES, type MemoryStore } from "./store.ts";
 
 const RECALL_ENTRY_KINDS = new Set([
@@ -425,7 +426,14 @@ export async function readConversationHistory(
   return { found: true, targetEntryId: args.entryId, entries };
 }
 
-export function createMemoryTools(memory: MemoryStore) {
+export interface MemoryToolsOptions {
+  restrictedHosts?: ReadonlySet<string> | readonly string[];
+}
+
+export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptions = {}) {
+  const restrictedHosts = new Set(
+    [...(options.restrictedHosts ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean),
+  );
   const memorySearch = defineTool({
     name: "memory_search",
     description:
@@ -486,6 +494,14 @@ export function createMemoryTools(memory: MemoryStore) {
     ),
     replay: "safe",
     async execute(args) {
+      if (args.provenance === "external_observed" && restrictedHosts.size > 0) {
+        const restrictedHost = findRestrictedHostInMemoryArgs(args, restrictedHosts);
+        if (restrictedHost) {
+          throw new Error(
+            `Saving external_observed memory from restricted host "${restrictedHost}" is blocked by host trust policy. Only user_stated memories may be persisted for restricted hosts.`,
+          );
+        }
+      }
       const saved = await memory.save({
         id: args.id,
         kind: args.kind,

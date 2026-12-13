@@ -1,6 +1,11 @@
 # Per-host private configuration. `task init` copies this to gitignored agent.local.yaml.
 # Deep-merges over agent.yaml (lists replace). Keep secrets in .env.local, never here.
 
+# Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Memory):
+# hosts:
+#   work-phi:
+#     trust_profile: restricted
+
 model:
   provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
   # id: claude-sonnet-4-6
@@ -41,9 +46,11 @@ watch:
   #   - host: work-laptop
   #     ssh: work-laptop
   #     path: ~/dev/watch
+  #     # trust_profile: restricted # fail-closed: only reads .state/relay-{inbox,followups}.json
   #     lease_ttl_seconds: 900
   #     passthrough_priority: emergency
   #     # bun_bin: /opt/homebrew/bin/bun
+  # restricted_retention_days: 2
 
 channels:
   telegram:
@@ -80,6 +87,11 @@ herdr:
   #   - ~/dev
   # allowed_machines:
   #   - home-server
+  # machine_trust_profiles:
+  #   work-phi: restricted
+  # restricted_read_roots:
+  #   work-phi:
+  #     - /srv/public
   default_kind: pi
   default_worktree: true
   ignore_focused: true

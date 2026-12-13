@@ -304,16 +304,32 @@ export interface WatchQueryOptions {
 export class WatchStore {
   private readonly db: Database;
   private readonly retentionDays: number;
+  private readonly restrictedRetentionDays: number;
+  private readonly restrictedHosts: ReadonlySet<string>;
   private readonly localWatchPath: string | null;
 
   constructor(
     db: Database,
-    options: { retentionDays?: number; localWatchPath?: string | null } = {},
+    options: {
+      retentionDays?: number;
+      restrictedRetentionDays?: number;
+      restrictedHosts?: ReadonlySet<string> | readonly string[];
+      localWatchPath?: string | null;
+    } = {},
   ) {
     this.db = db;
     this.retentionDays = options.retentionDays ?? 14;
+    this.restrictedRetentionDays =
+      options.restrictedRetentionDays ?? Math.min(this.retentionDays, 2);
+    this.restrictedHosts = new Set(
+      [...(options.restrictedHosts ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean),
+    );
     this.localWatchPath = options.localWatchPath ?? null;
     this.initSchema();
+  }
+
+  isRestrictedHost(host: string): boolean {
+    return this.restrictedHosts.has(host.trim().toLowerCase());
   }
 
   private initSchema(): void {
@@ -356,9 +372,15 @@ export class WatchStore {
     const newItems: WatchItem[] = [];
     const escalatedItems: WatchEscalatedItem[] = [];
     const newFollowups: WatchFollowup[] = [];
+    const restricted = this.isRestrictedHost(snapshot.host);
+    const effectiveRetentionDays = restricted
+      ? Math.min(this.retentionDays, this.restrictedRetentionDays)
+      : this.retentionDays;
+    let storedCount = 0;
 
     const tx = this.db.transaction(() => {
-      const cutoff = now - this.retentionDays * 86_400_000;
+      const globalCutoff = now - this.retentionDays * 86_400_000;
+      const hostCutoff = now - effectiveRetentionDays * 86_400_000;
 
       const existingItems = new Map<string, string>();
       const existingItemRows = this.db
@@ -399,10 +421,17 @@ export class WatchStore {
            received_at = excluded.received_at`,
       );
 
-      for (const item of snapshot.items) {
-        const parsedAt = Date.parse(item.at);
+      for (const rawItem of snapshot.items) {
+        const parsedAt = Date.parse(rawItem.at);
         const atMs = Number.isFinite(parsedAt) ? parsedAt : now;
-        if (atMs < cutoff) continue;
+        if (atMs < hostCutoff) continue;
+
+        const item: WatchItem = restricted
+          ? {
+              ...rawItem,
+              signals: rawItem.signals.map(({ text: _stripped, ...sig }) => sig),
+            }
+          : rawItem;
 
         const prevPriority = existingItems.get(item.key);
         if (prevPriority === undefined) {
@@ -429,6 +458,7 @@ export class WatchStore {
           JSON.stringify(item),
           now,
         );
+        storedCount += 1;
       }
 
       // Replace the host's active followups snapshot cleanly so dismissed items disappear.
@@ -454,12 +484,17 @@ export class WatchStore {
         );
       }
 
-      this.db.prepare("DELETE FROM watch_items WHERE at_ms < ?").run(cutoff);
+      if (restricted) {
+        this.db
+          .prepare("DELETE FROM watch_items WHERE host = ? AND at_ms < ?")
+          .run(snapshot.host, hostCutoff);
+      }
+      this.db.prepare("DELETE FROM watch_items WHERE at_ms < ?").run(globalCutoff);
     });
     tx();
     return {
       host: snapshot.host,
-      itemsStored: snapshot.items.length,
+      itemsStored: storedCount,
       followupsStored: snapshot.followups.length,
       newItems,
       escalatedItems,

@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryStore } from "./store.ts";
+import { createMemoryTools } from "./tools.ts";
 
 describe("MemoryStore", () => {
   it("indexes and searches durable memories with FTS5 and filters by provenance", async () => {
@@ -157,6 +158,45 @@ describe("MemoryStore", () => {
           body: "Should fail.",
         }),
       ).rejects.toThrow(/tenant/i);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks external_observed memory_save for restricted hosts while allowing user_stated", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-restricted-"));
+    const db = new Database(":memory:");
+    try {
+      const store = new MemoryStore(db, dir, {
+        coreFiles: ["profile.md"],
+        maxCoreChars: 2000,
+      });
+      const tools = createMemoryTools(store, { restrictedHosts: ["work-phi"] });
+      const memorySave = tools.find((t) => t.name === "memory_save");
+      expect(memorySave).toBeDefined();
+      if (!memorySave) return;
+
+      const execSave = memorySave.execute as (args: Record<string, unknown>) => Promise<unknown>;
+
+      await expect(
+        execSave({
+          kind: "fact",
+          provenance: "external_observed",
+          tenant: "work-phi",
+          title: "Observed PHI note",
+          body: "Must be blocked",
+        }),
+      ).rejects.toThrow(/restricted host "work-phi"/);
+
+      const allowed = await execSave({
+        kind: "fact",
+        provenance: "user_stated",
+        tenant: "work-phi",
+        title: "Operator preference",
+        body: "Explicitly stated by user",
+      });
+      expect(allowed).toBeDefined();
     } finally {
       db.close();
       await rm(dir, { recursive: true, force: true });

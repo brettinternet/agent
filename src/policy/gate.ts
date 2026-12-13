@@ -3,7 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
-import type { AgentConfig, McpServerConfig, McpServerConfigInput } from "../config.ts";
+import type {
+  AgentConfig,
+  McpServerConfig,
+  McpServerConfigInput,
+  TrustProfile,
+} from "../config.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 
 export type PolicyDecision =
@@ -77,8 +82,68 @@ function readStringField(args: Record<string, unknown>, keys: readonly string[])
   return null;
 }
 
+/**
+ * Detects whether a `memory_save` payload (or its triggering turn's source hosts)
+ * references a `restricted` host via `tenant`, `tags`, `source_ref`, or `sourceHosts`.
+ */
+export function findRestrictedHostInMemoryArgs(
+  args: Record<string, unknown>,
+  restrictedHosts: ReadonlySet<string>,
+  sourceHosts?: readonly string[],
+): string | null {
+  if (restrictedHosts.size === 0) return null;
+
+  const tenant = typeof args.tenant === "string" ? args.tenant.trim() : "";
+  if (tenant && restrictedHosts.has(tenant.toLowerCase())) {
+    return tenant;
+  }
+
+  if (Array.isArray(args.tags)) {
+    for (const tag of args.tags) {
+      if (typeof tag === "string") {
+        const trimmed = tag.trim();
+        if (trimmed && restrictedHosts.has(trimmed.toLowerCase())) {
+          return trimmed;
+        }
+      }
+    }
+  }
+
+  const sourceRef = typeof args.source_ref === "string" ? args.source_ref.trim().toLowerCase() : "";
+  if (sourceRef) {
+    for (const host of restrictedHosts) {
+      if (
+        sourceRef === host ||
+        sourceRef.startsWith(`${host}:`) ||
+        sourceRef.startsWith(`${host}/`) ||
+        sourceRef.endsWith(`:${host}`) ||
+        sourceRef.includes(`:${host}:`) ||
+        sourceRef.includes(`:${host}/`) ||
+        sourceRef.includes(`host=${host}`)
+      ) {
+        return host;
+      }
+    }
+  }
+
+  if (sourceHosts) {
+    for (const host of sourceHosts) {
+      const trimmed = host.trim();
+      if (trimmed && restrictedHosts.has(trimmed.toLowerCase())) {
+        return trimmed;
+      }
+    }
+  }
+
+  return null;
+}
+
 function summarizeMcpCall(meta: McpResolvedToolPolicy, args: Record<string, unknown>): string {
-  const parts: string[] = [`[host: ${meta.host}] ${meta.rawToolName}`];
+  const hostBadge =
+    meta.trustProfile === "restricted"
+      ? `[host: ${meta.host} | restricted]`
+      : `[host: ${meta.host}]`;
+  const parts: string[] = [`${hostBadge} ${meta.rawToolName}`];
 
   const itemKey = readStringField(args, ["item_key"]);
   const draftId = readStringField(args, ["draft_id"]);
@@ -293,6 +358,8 @@ export class PolicyGate {
   private readonly denySet: ReadonlySet<string>;
   private readonly approveSet: ReadonlySet<string>;
   private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
+  private readonly restrictedHosts: ReadonlySet<string>;
+  private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -306,13 +373,33 @@ export class PolicyGate {
       ttlMs?: number;
       onApprovalRequested?: ApprovalRequestHandler;
       mcpServers?: Record<string, McpServerConfig | McpServerConfigInput>;
+      hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+      herdrRestrictedReadRoots?: Readonly<Record<string, readonly string[]>>;
     } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
     this.mcpToolPolicies = options.mcpServers
-      ? collectMcpToolPolicies(options.mcpServers)
+      ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
+    const restricted = new Set<string>();
+    for (const [host, profile] of options.hostTrustProfiles ?? []) {
+      if (profile === "restricted") {
+        const key = host.trim().toLowerCase();
+        if (key) restricted.add(key);
+      }
+    }
+    for (const mcpPolicy of this.mcpToolPolicies.values()) {
+      if (mcpPolicy.trustProfile === "restricted") {
+        restricted.add(mcpPolicy.host.trim().toLowerCase());
+      }
+    }
+    this.restrictedHosts = restricted;
+    const readRoots = new Map<string, readonly string[]>();
+    for (const [machine, roots] of Object.entries(options.herdrRestrictedReadRoots ?? {})) {
+      readRoots.set(machine.trim().toLowerCase(), roots);
+    }
+    this.herdrRestrictedReadRoots = readRoots;
     const mcpApprovals: string[] = [];
     for (const mcpPolicy of this.mcpToolPolicies.values()) {
       if (mcpPolicy.tier === "approve") {
@@ -362,6 +449,44 @@ export class PolicyGate {
     if (this.denySet.has(toolName)) {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
     }
+
+    // Restricted Herdr machine guard: hard-deny herdr_read when no non-sensitive
+    // restricted_read_roots allowlist is configured for the target machine.
+    if (toolName === "herdr_read") {
+      const machine = typeof rawArgs.machine === "string" ? rawArgs.machine.trim() : "";
+      if (machine && this.restrictedHosts.has(machine.toLowerCase())) {
+        const roots = this.herdrRestrictedReadRoots.get(machine.toLowerCase()) ?? [];
+        if (roots.length === 0) {
+          return {
+            tier: "deny",
+            reason: `herdr_read is hard-denied on restricted machine "${machine}" (no herdr.restricted_read_roots allowlist configured).`,
+          };
+        }
+      }
+    }
+
+    // Restricted memory guard: block auto-persisting external_observed memories from restricted hosts.
+    if (toolName === "memory_save" && rawArgs.provenance === "external_observed") {
+      const sourceHosts: string[] = [];
+      if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
+      if (evalContext?.sourceHosts) {
+        for (const host of evalContext.sourceHosts) {
+          if (host.trim()) sourceHosts.push(host.trim());
+        }
+      }
+      const restrictedHost = findRestrictedHostInMemoryArgs(
+        rawArgs,
+        this.restrictedHosts,
+        sourceHosts,
+      );
+      if (restrictedHost) {
+        return {
+          tier: "deny",
+          reason: `Saving external_observed memory from restricted host "${restrictedHost}" is blocked by host trust policy. Only user_stated memories may be persisted for restricted hosts.`,
+        };
+      }
+    }
+
     const mcpMeta = this.mcpToolPolicies.get(toolName);
     if (mcpMeta?.tier === "deny") {
       return {

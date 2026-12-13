@@ -190,6 +190,25 @@ knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
     - `MemoryStore` supports optional `tenant` metadata on `memory_items`
       (nullable column, backward-compatible SQLite migration) and runtime safety
       instructions enforce cross-company isolation.
+  - **Restricted host trust profiles (`src/config.ts`, `scripts/watch-pull.ts`,
+    `src/watch/store.ts`, `src/herdr/client.ts`, `src/policy/gate.ts`,
+    `src/memory/tools.ts`):**
+    - `trust_profile: "standard" | "restricted"` (default `"standard"`) can be
+      declared under `hosts.<name>`, `watch.pull_sources[]`,
+      `mcp.servers.<name>`, or `herdr.machine_trust_profiles` and resolves
+      strictest-wins across all subsystems.
+    - For `restricted` hosts: `scripts/watch-pull.ts` fails closed on scrubbed
+      `.state/relay-inbox.json` and `.state/relay-followups.json` without ever
+      falling back to raw `.state/inbox.json` or `.state/followups.json`;
+      `WatchStore` strips `signals[].text` previews and enforces
+      `watch.restricted_retention_days` (default `2`); `PolicyGate` +
+      `HerdrClient` hard-deny `herdr_read` unless the pane `cwd` resolves inside
+      `herdr.restricted_read_roots.<machine>`; mutating MCP tools default-deny
+      unless explicitly in `approve_tools` (Tier-1 auto-allows are rejected);
+      and `memory_save` blocks `external_observed` entries tagged or triggered
+      from a restricted host unless `user_stated`.
+    - `task doctor` (`hosts:trust`) and `system_info` (`service_config`) report
+      all resolved host trust profiles.
 
 ```yaml
 mcp:

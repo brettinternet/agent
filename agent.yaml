@@ -1,6 +1,9 @@
 # Public shared defaults for agent.
 # Per-host private overrides live in gitignored agent.local.yaml (deep-merged over this file).
 
+# Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, and Herdr).
+hosts: {}
+
 model:
   provider: faux
   thinking: off
@@ -70,6 +73,8 @@ watch:
   ingest_port: 8765
   # Retain ingested snapshots for this many days.
   retention_days: 14
+  # Shorter snapshot retention (days) for `restricted` hosts (which also strip raw signals[].text on ingest).
+  restricted_retention_days: 2
   # Opt in per host to wake the assistant proactively when qualifying Watch deltas arrive.
   proactive_triage: false
   # Minimum priority (none | low | normal | high | emergency) that triggers proactive triage.
@@ -131,6 +136,10 @@ herdr:
   session: default
   # Saved SSH machine labels permitted for `herdr --machine <label>` (empty = local only).
   allowed_machines: []
+  # Optional per-machine trust profiles (`standard` | `restricted`; also inherited from top-level `hosts`).
+  machine_trust_profiles: {}
+  # Explicit non-sensitive remote pane cwd allowlist per `restricted` machine for `herdr_read` (empty = hard-deny).
+  restricted_read_roots: {}
   # Directory roots where spaces/tabs/worktrees/agents may be opened (fail-closed when empty).
   allowed_roots: []
   allowed_kinds:

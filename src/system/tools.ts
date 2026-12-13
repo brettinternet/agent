@@ -11,7 +11,7 @@ import {
 import { basename } from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { SystemConfig } from "../config.ts";
+import type { SystemConfig, TrustProfile } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
 import { redactLogText } from "../logs.ts";
 import { brokeredCommandRunner, type CommandRunner, runJxa } from "../macos/runner.ts";
@@ -98,6 +98,11 @@ export interface ServiceConfigSummary {
     allowNoteFolders: readonly string[];
     allowCalendars?: readonly string[];
   };
+  hostTrustProfiles?: ReadonlyArray<{
+    host: string;
+    trustProfile: TrustProfile;
+    sources?: readonly string[];
+  }>;
   channels: {
     telegram: boolean;
     telegramVoice: boolean;
@@ -120,6 +125,7 @@ export interface ServiceConfigSummary {
       ingestEnabled: boolean;
       pullSourceCount: number;
       retentionDays: number;
+      restrictedRetentionDays?: number;
     };
     herdr: {
       enabled: boolean;
@@ -128,6 +134,7 @@ export interface ServiceConfigSummary {
       ignoreFocused: boolean;
       allowedKinds: readonly string[];
       allowedMachineCount: number;
+      restrictedReadRootCount?: number;
     };
     repos: {
       enabled: boolean;
@@ -145,6 +152,7 @@ export interface ServiceConfigSummary {
     mcpServers: ReadonlyArray<{
       name: string;
       host?: string;
+      trustProfile?: TrustProfile;
       delegation?: string;
       lazy?: boolean;
       transport?: "stdio" | "http";
@@ -817,10 +825,20 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Auto-allowed reminder lists: ${fmtList(summary.policy.allowReminderLists)}`,
     `Auto-allowed note folders: ${fmtList(summary.policy.allowNoteFolders)}`,
     `Auto-allowed calendars: ${fmtList(summary.policy.allowCalendars ?? [])}`,
+    `Host trust profiles: ${
+      summary.hostTrustProfiles && summary.hostTrustProfiles.length > 0
+        ? summary.hostTrustProfiles
+            .map(
+              (h) =>
+                `${h.host}=${h.trustProfile}${h.sources && h.sources.length > 0 ? ` (${h.sources.join(", ")})` : ""}`,
+            )
+            .join("; ")
+        : "none"
+    }`,
     `Channels: ${channelsEnabled.length > 0 ? channelsEnabled.join(", ") : "none"}`,
     `macOS enabled: ${fmtList(macosEnabled)}`,
-    `Watch: local=${summary.integrations.watch.localEnabled ? "on" : "off"}, ingest=${summary.integrations.watch.ingestEnabled ? "on" : "off"}, pull_sources=${summary.integrations.watch.pullSourceCount}, retention_days=${summary.integrations.watch.retentionDays}`,
-    `Herdr: ${summary.integrations.herdr.enabled ? `enabled (default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount})` : "disabled"}`,
+    `Watch: local=${summary.integrations.watch.localEnabled ? "on" : "off"}, ingest=${summary.integrations.watch.ingestEnabled ? "on" : "off"}, pull_sources=${summary.integrations.watch.pullSourceCount}, retention_days=${summary.integrations.watch.retentionDays}${summary.integrations.watch.restrictedRetentionDays !== undefined ? `, restricted_retention_days=${summary.integrations.watch.restrictedRetentionDays}` : ""}`,
+    `Herdr: ${summary.integrations.herdr.enabled ? `enabled (default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount}${summary.integrations.herdr.restrictedReadRootCount !== undefined ? `, restricted_read_roots=${summary.integrations.herdr.restrictedReadRootCount}` : ""})` : "disabled"}`,
     `Repos: ${summary.integrations.repos.enabled ? `enabled (allowed_roots=${summary.integrations.repos.allowedRootCount}${summary.integrations.repos.selfRepoPath ? `, self_repo=${summary.integrations.repos.selfRepoPath}` : ""})` : "disabled"}`,
     `Web: search=${summary.integrations.web.searchEnabled ? "on" : "off"}, fetch=${summary.integrations.web.fetchEnabled ? "on" : "off"}`,
     `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,
@@ -829,7 +847,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
       ? `MCP servers (${summary.integrations.mcpServers.length}):\n${summary.integrations.mcpServers
           .map(
             (s) =>
-              `- ${s.name}: allow=[${fmtList(s.allowTools)}]${s.requireApproval.length > 0 ? `, approve=[${fmtList(s.requireApproval)}]` : ""}`,
+              `- ${s.name}${s.trustProfile === "restricted" ? " [restricted]" : ""}: allow=[${fmtList(s.allowTools)}]${s.requireApproval.length > 0 ? `, approve=[${fmtList(s.requireApproval)}]` : ""}`,
           )
           .join("\n")}`
       : "MCP servers: none",

@@ -89,6 +89,26 @@ turn from host `X` attempting a write on host `Y !== X` forces Tier-2 approval
 with a `CROSS-HOST WARNING (source: X -> target: Y)` banner. Durable `memory_*`
 items support optional `tenant` provenance tags to isolate multi-host context.
 
+For sensitive (PHI-bearing) remote hosts, configure `trust_profile: restricted`
+under `hosts.<name>` (or directly on `watch.pull_sources[]`,
+`mcp.servers.<name>`, or `herdr.machine_trust_profiles`, resolved
+strictest-wins):
+
+- **Watch pulls (`scripts/watch-pull.ts`)**: fail closed by reading only
+  `.state/relay-inbox.json` and `.state/relay-followups.json` (never falling
+  back to raw `.state/inbox.json` or `.state/followups.json`).
+- **Watch store (`WatchStore`)**: strips `signals[].text` previews on ingest and
+  applies `watch.restricted_retention_days` (default `2` days).
+- **Herdr (`herdr_read`)**: hard-denied on restricted machines unless the pane's
+  `cwd` resolves strictly inside an explicit per-machine
+  `herdr.restricted_read_roots` allowlist (empty by default).
+- **MCP & Memory**: mutating MCP tools on restricted hosts are denied by default
+  unless explicitly listed in `approve_tools` (Tier-1 `auto_allow_tools` is
+  disallowed), and `memory_save` blocks `external_observed` snippets from
+  restricted hosts unless `user_stated`.
+- **Observability**: `task doctor` (`hosts:trust`) and `system_info`
+  (`service_config`) surface configured host trust profiles.
+
 Telegram commands: `/status`, `/schedules`, `/usage`, `/approvals`,
 `/approve <id|all>`, `/deny <id|all>`, `/ack [id|all]`, `/stop`.
 

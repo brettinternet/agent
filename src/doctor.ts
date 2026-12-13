@@ -3,7 +3,14 @@ import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs"
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseAllowedUsers } from "./channels/telegram.ts";
-import { type AgentConfig, loadConfig, resolveLocalPath } from "./config.ts";
+import {
+  type AgentConfig,
+  collectHostTrustProfiles,
+  listHostTrustProfiles,
+  loadConfig,
+  resolveHostTrustProfile,
+  resolveLocalPath,
+} from "./config.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
@@ -129,6 +136,25 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       detail: `invalid config: ${error instanceof Error ? error.message : String(error)}`,
     });
     return checks;
+  }
+
+  const hostTrustProfiles = collectHostTrustProfiles(config);
+  const hostProfilesList = listHostTrustProfiles(config);
+  if (hostProfilesList.length > 0) {
+    const summary = hostProfilesList
+      .map((entry) => `${entry.host}=${entry.trustProfile} (${entry.sources.join(", ")})`)
+      .join("; ");
+    checks.push({
+      name: "hosts:trust",
+      status: "pass",
+      detail: `${hostProfilesList.length} host(s): ${summary}`,
+    });
+  } else {
+    checks.push({
+      name: "hosts:trust",
+      status: "info",
+      detail: "no remote hosts configured",
+    });
   }
 
   // 2. .env.local
@@ -376,7 +402,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   }
 
   if (config.watch.pull_sources.length > 0) {
-    const labels = config.watch.pull_sources.map((s) => s.host).join(", ");
+    const labels = config.watch.pull_sources
+      .map((s) =>
+        resolveHostTrustProfile(config, s.host) === "restricted"
+          ? `${s.host} [restricted]`
+          : s.host,
+      )
+      .join(", ");
     checks.push({
       name: "watch:pull",
       status: config.watch.ingest_enabled ? "pass" : "warn",
@@ -400,19 +432,24 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
   if (config.herdr.enabled) {
     const herdrBin = Bun.which("herdr");
+    const restrictedMachines = config.herdr.allowed_machines.filter(
+      (m) => resolveHostTrustProfile(config, m) === "restricted",
+    );
+    const restrictedNote =
+      restrictedMachines.length > 0 ? `, restricted=${restrictedMachines.join(",")}` : "";
     if (!herdrBin) {
       checks.push({ name: "herdr", status: "fail", detail: "enabled but `herdr` not on PATH" });
     } else if (config.herdr.allowed_roots.length === 0) {
       checks.push({
         name: "herdr",
         status: "warn",
-        detail: "enabled with empty allowed_roots (write/open tools fail-closed)",
+        detail: `enabled with empty allowed_roots (write/open tools fail-closed${restrictedNote})`,
       });
     } else {
       checks.push({
         name: "herdr",
         status: "pass",
-        detail: `CLI ready (session=${config.herdr.session}, ${config.herdr.allowed_roots.length} root(s))`,
+        detail: `CLI ready (session=${config.herdr.session}, ${config.herdr.allowed_roots.length} root(s)${restrictedNote})`,
       });
     }
   }
@@ -470,13 +507,20 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         continue;
       }
 
+      const hostKey = (srv.host ?? serverName).trim().toLowerCase();
+      const hostTrust = hostTrustProfiles.get(hostKey);
+      const effectiveTrust =
+        srv.trust_profile === "restricted" || hostTrust === "restricted"
+          ? "restricted"
+          : "standard";
       const approvalCount = srv.allow_tools.filter(
-        (tool) => resolveMcpToolPolicy(serverName, srv, tool).tier === "approve",
+        (tool) => resolveMcpToolPolicy(serverName, srv, tool, hostTrust).tier === "approve",
       ).length;
       const hostTag = srv.host ? ` @ ${srv.host}` : "";
+      const trustTag = effectiveTrust === "restricted" ? ", trust=restricted" : "";
       const delegationTag = srv.delegation ? `, rung=${srv.delegation}` : "";
       const lazyTag = srv.lazy ? ", lazy" : "";
-      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${delegationTag}${lazyTag}${hostTag}`;
+      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${trustTag}${delegationTag}${lazyTag}${hostTag}`;
       const stored = storedSummaries.get(serverName);
 
       if (srv.transport === "stdio") {
