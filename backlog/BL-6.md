@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T19:56:00Z
+updated: 2026-12-13T19:56:07Z
 ---
 
 ### Problem
@@ -40,7 +40,8 @@ However, `agent` still sends context to its configured cloud LLM provider, store
   Evidence: task ci (199/199 pass); src/watch/ingest.test.ts verified scripts/watch-pull.ts buildRemoteReadArgs reads only .state/relay-inbox.json (exit 66 if missing) and .state/relay-followups.json for restricted hosts with zero fallback to raw inbox.json/followups.json.
 - [x] PolicyGate / Herdr hard-deny herdr_read on restricted machines unless the pane cwd is inside an explicitly configured non-sensitive allowlist, and disallow Tier-1 auto-allowed external writes on restricted hosts
   Evidence: task ci (199/199 pass); src/policy/gate.test.ts & src/herdr/herdr.test.ts verified PolicyGate + HerdrClient hard-deny herdr_read on restricted machines unless pane cwd/foreground_cwd resolves inside herdr.restricted_read_roots, and default-deny/Tier-2-only mutating MCP tools on restricted hosts.
-- [ ] WatchStore strips raw signal text previews (or applies short retention) for restricted hosts and blocks auto-persisting external_observed memories from restricted hosts
+- [x] WatchStore strips raw signal text previews (or applies short retention) for restricted hosts and blocks auto-persisting external_observed memories from restricted hosts
+  Evidence: task ci (199/199 pass); src/watch/ingest.test.ts, src/policy/gate.test.ts & src/memory/store.test.ts verified WatchStore strips signals[].text and applies restricted_retention_days for restricted hosts, and PolicyGate + memory_save block external_observed memories from restricted hosts while allowing user_stated.
 - [ ] task doctor and system_info report host trust profiles; tests cover every restricted-host denial path; task ci passes
 
 ## Definition of done
