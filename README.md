@@ -36,7 +36,8 @@ task ci               # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-fi
 ANTHROPIC_API_KEY=...              # or OPENAI_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY (or `task login` for Codex OAuth)
 TELEGRAM_BOT_TOKEN=...             # from @BotFather
 TELEGRAM_ALLOWED_USERS=123456789   # comma-separated numeric Telegram user IDs (fail-closed)
-WATCH_INGEST_TOKEN=...             # optional 16+ char bearer token for LAN watch snapshots
+WATCH_INGEST_TOKEN=...             # optional 16+ char bearer token for local watch-pull / LAN watch snapshots
+WATCH_INGEST_TOKENS=...            # optional per-host "host:token,..." pairs (binds payload.host)
 ```
 
 ```yaml
@@ -80,7 +81,7 @@ No generic `bash` tool exists. Every call passes through `PolicyGate`
 | **3 — Deny**    | Blocked without prompting                                                                                                                     | Anything in `policy.deny`, unregistered tools (`bash`), raw Herdr terminal injection (`pane send-text` / `pane run`)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 Telegram commands: `/status`, `/schedules`, `/usage`, `/approvals`,
-`/approve <id|all>`, `/deny <id|all>`, `/stop`.
+`/approve <id|all>`, `/deny <id|all>`, `/ack [id|all]`, `/stop`.
 
 ## Tell escalation routing
 
@@ -109,10 +110,28 @@ notify:
         pushover_priority: emergency
 ```
 
-## Optional LAN Watch consolidation
+## Optional LAN Watch consolidation & proactive escalation
 
 `watch` stays standalone and keeps notifying via Tell if `agent` is off. To feed
-multiple LAN `watch` machines into this host (over Tailscale or SSH tunnel):
+multiple LAN `watch` machines into this host:
+
+- **Per-host push auth:** Set
+  `WATCH_INGEST_TOKENS="work-a:<token>,home-b:<token>"` in `.env.local` so each
+  host can only submit snapshots matching its own `payload.host` (single
+  `WATCH_INGEST_TOKEN` remains supported for local `scripts/watch-pull.ts`).
+- **SSH pull + consumer lease:** Configure `watch.pull_sources` in
+  `agent.local.yaml` with `lease_ttl_seconds` (e.g. `900`) and
+  `passthrough_priority` (default `emergency`). `scripts/watch-pull.ts` prefers
+  `.state/relay-inbox.json` and `.state/relay-followups.json` (falling back to
+  `inbox.json`/`followups.json`) and renews the remote host's consumer lease
+  over SSH after each successful ingest.
+- **Proactive triage & durable escalation timers:** Opt in per host with
+  `watch.proactive_triage: true` (and `watch.proactive_min_priority: normal`) to
+  wake the assistant on new/escalated Watch deltas (`NO_REPLY` stays silent;
+  non-silent replies go to Telegram). Opt in to `channels.tell.escalation` to
+  escalate unacknowledged `high`/`emergency` Telegram alerts via Tell after
+  configured delays and auto-cancel repeating Pushover emergency tags on user
+  reply, approval resolution, or `/ack [id|all]`.
 
 ```sh
 WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \

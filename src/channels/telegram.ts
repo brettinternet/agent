@@ -76,6 +76,7 @@ const TELEGRAM_COMMANDS = [
   { command: "usage", description: "Token usage and estimated spend" },
   { command: "schedules", description: "List, pause, resume, run, or delete recurring schedules" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
+  { command: "ack", description: "Acknowledge active escalation alerts (/ack [id|all])" },
   { command: "stop", description: "Abort active run (/stop all includes background tasks)" },
 ] as const;
 

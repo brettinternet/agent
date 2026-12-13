@@ -29,15 +29,21 @@ policy:
 watch:
   # Optional local ../watch checkout path for direct read-only fallback.
   local_path: ../watch
-  # Enable HTTP snapshot ingestion from remote/local watch clones over Tailscale/SSH.
+  # Enable HTTP snapshot ingestion from remote/local watch clones over LAN/Tailscale/SSH.
   ingest_enabled: false
   # ingest_bind: 127.0.0.1
   # ingest_port: 8765
-  # Optional read-only SSH pull sources (keeps ingest_bind on 127.0.0.1 and secrets on this host):
+  # Opt in to wake the assistant proactively when new/escalated Watch deltas arrive:
+  # proactive_triage: true
+  # proactive_min_priority: normal
+  # Optional SSH pull sources (keeps ingest_bind on 127.0.0.1 and tokens on this host):
   # pull_sources:
   #   - host: work-laptop
   #     ssh: work-laptop
   #     path: ~/dev/watch
+  #     lease_ttl_seconds: 900
+  #     passthrough_priority: emergency
+  #     # bun_bin: /opt/homebrew/bin/bun
 
 channels:
   telegram:
@@ -49,6 +55,11 @@ channels:
       allow_cloud_fallback: false
   tell:
     enabled: true
+    # Escalate unacknowledged high/emergency proactive Telegram alerts via Tell after a delay:
+    # escalation:
+    #   enabled: true
+    #   high_delay_minutes: 15
+    #   emergency_delay_minutes: 5
 
 macos:
   # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.

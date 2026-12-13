@@ -440,6 +440,21 @@ export async function handleSlashCommand(
           : await service.resolveApproval(target, "denied");
       return res.message;
     }
+    case "ack": {
+      const target = args.trim() || "all";
+      const res = await service.acknowledgeEscalations(target, "command");
+      if (res.acknowledged.length === 0) {
+        return target.toLowerCase() === "all"
+          ? "No active escalations to acknowledge."
+          : `No active escalation found for \`${target}\`.`;
+      }
+      const countLabel = pluralize(res.acknowledged.length, "escalation");
+      const tagNote =
+        res.cancelledTags.length > 0
+          ? ` and cancelled Pushover alert${res.cancelledTags.length === 1 ? "" : "s"} (${res.cancelledTags.map((t) => `\`${t}\``).join(", ")})`
+          : "";
+      return `Acknowledged ${countLabel}${tagNote}.`;
+    }
     default:
       return null;
   }

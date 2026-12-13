@@ -14,7 +14,12 @@ import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/se
 import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
 import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
-import { startWatchIngestServer, type WatchIngestServer } from "./watch/ingest.ts";
+import {
+  createProactiveWatchDeltaHandler,
+  resolveWatchIngestCredentials,
+  startWatchIngestServer,
+  type WatchIngestServer,
+} from "./watch/ingest.ts";
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
@@ -77,12 +82,39 @@ async function main() {
 
   let watchServer: WatchIngestServer | null = null;
   if (config.watch.ingest_enabled) {
-    const token = process.env.WATCH_INGEST_TOKEN ?? "";
+    const credentials = resolveWatchIngestCredentials(process.env);
+    const onWatchDelta = config.watch.proactive_triage
+      ? createProactiveWatchDeltaHandler({
+          minPriority: config.watch.proactive_min_priority,
+          submitAndWait: async (requestId, prompt) => {
+            const submission = await service.submit(requestId, prompt, "followUp");
+            return service.waitForReply(submission);
+          },
+          deliverToTelegram: async (text, answerId) => {
+            const lastChatId = telegram?.getLastChatId();
+            if (!telegram || !lastChatId) return false;
+            await telegram.sendText(lastChatId, text, { entryId: answerId });
+            return true;
+          },
+          onEscalatableAlert: config.channels.tell.escalation.enabled
+            ? async (alert) => {
+                await service.scheduleEscalation({
+                  priority: alert.priority,
+                  title: alert.title,
+                  body: alert.body,
+                  source: `watch:${alert.host}`,
+                });
+              }
+            : undefined,
+        })
+      : undefined;
+
     watchServer = startWatchIngestServer({
       bind: config.watch.ingest_bind,
       port: config.watch.ingest_port,
-      token,
+      credentials,
       store: service.watch,
+      onDelta: onWatchDelta,
     });
   }
 
@@ -154,6 +186,7 @@ async function main() {
 
     await telegram.start({
       onMessage: async (msg) => {
+        await service.acknowledgeEscalations("all", "reply").catch(() => {});
         const content = buildUserInput(
           msg.text || (msg.images && msg.images.length > 0 ? "[Image]" : ""),
           msg.images,

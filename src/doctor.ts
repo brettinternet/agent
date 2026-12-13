@@ -6,6 +6,7 @@ import { parseAllowedUsers } from "./channels/telegram.ts";
 import { type AgentConfig, loadConfig, resolveLocalPath } from "./config.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
+import { resolveWatchIngestCredentials } from "./watch/ingest.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -330,14 +331,19 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   }
 
   if (config.watch.ingest_enabled) {
-    const token = env.WATCH_INGEST_TOKEN ?? "";
     const bind = config.watch.ingest_bind;
     const port = config.watch.ingest_port;
-    if (token.length < 16) {
+    let credentialsError: string | null = null;
+    try {
+      resolveWatchIngestCredentials(env);
+    } catch (error) {
+      credentialsError = error instanceof Error ? error.message : String(error);
+    }
+    if (credentialsError) {
       checks.push({
         name: "watch:ingest",
         status: "fail",
-        detail: "ingest_enabled=true but WATCH_INGEST_TOKEN is missing or < 16 chars",
+        detail: `ingest_enabled=true: ${credentialsError}`,
       });
     } else if (bind === "0.0.0.0" || bind === "::") {
       checks.push({

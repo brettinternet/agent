@@ -64,13 +64,17 @@ policy:
 watch:
   # Optional path to a local ../watch checkout for fallback read-only state inspection.
   local_path: ""
-  # Enable the authenticated Watch snapshot ingest server (requires WATCH_INGEST_TOKEN).
+  # Enable the authenticated Watch snapshot ingest server (requires WATCH_INGEST_TOKEN or WATCH_INGEST_TOKENS).
   ingest_enabled: false
   ingest_bind: 127.0.0.1
   ingest_port: 8765
   # Retain ingested snapshots for this many days.
   retention_days: 14
-  # Optional remote Watch clones pulled read-only over SSH (configure in gitignored agent.local.yaml).
+  # Opt in per host to wake the assistant proactively when qualifying Watch deltas arrive.
+  proactive_triage: false
+  # Minimum priority (none | low | normal | high | emergency) that triggers proactive triage.
+  proactive_min_priority: normal
+  # Optional remote Watch clones pulled over SSH (configure in gitignored agent.local.yaml).
   pull_sources: []
 
 channels:
@@ -99,6 +103,11 @@ channels:
     # Valid levels: low | normal | high | critical (legacy `urgent` normalizes to `critical`).
     enabled: true
     default_level: normal
+    # Opt in to durable escalation timers for unacknowledged high/emergency proactive Telegram alerts.
+    escalation:
+      enabled: false
+      high_delay_minutes: 15
+      emergency_delay_minutes: 5
 
 macos:
   # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.

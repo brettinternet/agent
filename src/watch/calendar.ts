@@ -29,7 +29,10 @@ const WatchAgendaItemSchema = z.object({
 
 const WatchAgendaOutputSchema = z.array(WatchAgendaItemSchema).max(200);
 
-export type WatchPullSource = AgentConfig["watch"]["pull_sources"][number];
+export type WatchPullSource = Pick<
+  AgentConfig["watch"]["pull_sources"][number],
+  "host" | "ssh" | "path"
+>;
 
 export interface CalendarSourceStatus {
   source: string;

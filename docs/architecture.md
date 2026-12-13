@@ -52,13 +52,16 @@ structural boundaries enforce safety:
    allowlists (`policy.allow_reminder_lists`, `policy.allow_note_folders`,
    `policy.allow_calendars`) optionally promote matching writes to Tier 1.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
-   in `TELEGRAM_ALLOWED_USERS`. Watch ingest uses constant-time bearer
-   comparison, enforces a 1 MiB body cap, and binds to `127.0.0.1` by default.
-   The optional Agent Inbox (`POST /mcp` Streamable HTTP MCP +
-   `POST /v1/events`) authenticates per-client bearer tokens
-   (`AGENT_INBOX_TOKENS`) via SHA-256 constant-time matching, enforces a 16 KiB
-   cap, idempotency deduplication, and per-client rate limits, and injects
-   events inside escaped `<external_agent_event>` untrusted-data tags.
+   in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
+   tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256
+   constant-time matching) as well as legacy `WATCH_INGEST_TOKEN`, enforces a 1
+   MiB body cap, binds to `127.0.0.1` by default, and wraps opt-in proactive
+   deltas inside escaped `<watch_delta_event>` untrusted-data tags. The optional
+   Agent Inbox (`POST /mcp` Streamable HTTP MCP + `POST /v1/events`)
+   authenticates per-client bearer tokens (`AGENT_INBOX_TOKENS`) via SHA-256
+   constant-time matching, enforces a 16 KiB cap, idempotency deduplication, and
+   per-client rate limits, and injects events inside escaped
+   `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.
@@ -114,14 +117,31 @@ notify:
   `tell_cancel_alert` validate the tag slug and invoke
   `tell pushover cancel --tag <tag>` to stop repeating emergency Pushover alerts
   once acknowledged or resolved.
+- **Durable unacknowledged escalation timers (`src/channels/escalation.ts`):**
+  When `channels.tell.escalation.enabled` is `true`, delivered `high` or
+  `emergency` proactive Watch Telegram alerts arm a Pi Durable sleeping task
+  (`agent.escalation`) with a unique `agent-<id>` Pushover tag. If
+  unacknowledged after `high_delay_minutes` / `emergency_delay_minutes`, the
+  task escalates via `TellNotifier.notify` (`high`/`warning` or
+  `critical`/`failure`). User Telegram replies, approval resolutions, and
+  `/ack [id|all]` mark active escalations acknowledged, abort pending timers,
+  and call `TellNotifier.cancelPushoverTag` automatically for active critical
+  alerts.
 
 ## Transport for Multi-Host Watch Consolidation
 
 Do **not** bind `WATCH_INGEST_BIND=0.0.0.0` on an untrusted network. Use either:
 
+- **SSH pull with consumer leases (`scripts/watch-pull.ts`):** Keep
+  `WATCH_INGEST_BIND=127.0.0.1` and pull `.state/relay-inbox.json` and
+  `.state/relay-followups.json` (falling back to `inbox.json`/`followups.json`)
+  over SSH. When `lease_ttl_seconds > 0` is configured on a pull source,
+  `watch-pull` renews the remote host's `.state/consumer-lease.json` via
+  `bun src/lease.ts renew --ttl <N>s --passthrough <prio> --consumer agent`
+  after each successful ingest without exposing hub URLs, tokens, or peer hosts.
 - **Tailscale / WireGuard IP:** Bind `WATCH_INGEST_BIND` to the host's private
-  Tailscale IP and protect the endpoint with a high-entropy
-  `WATCH_INGEST_TOKEN`.
+  Tailscale IP and protect the endpoint with per-host `WATCH_INGEST_TOKENS`
+  (`host:token,...`) or a high-entropy `WATCH_INGEST_TOKEN`.
 - **Restricted SSH local forward:** Keep `WATCH_INGEST_BIND=127.0.0.1` and
   forward `127.0.0.1:8765` from each remote Watch host over SSH (using
   post-quantum `mlkem768x25519-sha256` KEX where supported).
