@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T19:56:14Z
+updated: 2026-12-13T19:56:22Z
 ---
 
 ### Problem
@@ -47,7 +47,8 @@ However, `agent` still sends context to its configured cloud LLM provider, store
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
+- [x] task ci passes on the final commit
+  Evidence: task ci passed on commit 4bdc265 (betterleaks 0 leaks, biome 96 files clean, shellcheck clean, prettier clean, tsc --noEmit clean, check-public-files clean, 199/199 bun tests pass).
 - [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
