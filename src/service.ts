@@ -169,6 +169,14 @@ function formatDirectApprovalReply(toolName: string, summary: string, rawOutput:
           return `Added **${String(parsed.title ?? "?")}** to **${String(parsed.calendar ?? "default")}** (${String(parsed.start ?? "?")} → ${String(parsed.end ?? "?")}).`;
         }
       }
+      if (toolName === "calendar_update" && parsed.updated === true) {
+        const spanSuffix = parsed.span === "future" ? " (this & future)" : "";
+        return `Updated **${String(parsed.title ?? "?")}** in **${String(parsed.calendar ?? "default")}** (${String(parsed.start ?? "?")} → ${String(parsed.end ?? "?")})${spanSuffix}.`;
+      }
+      if (toolName === "calendar_delete" && parsed.deleted === true) {
+        const spanSuffix = parsed.span === "future" ? " (this & future)" : "";
+        return `Deleted **${String(parsed.title ?? "?")}** from **${String(parsed.calendar ?? "default")}**${spanSuffix}.`;
+      }
       if (toolName === "imessage_send" && parsed.sent === true) {
         return `Sent iMessage to ${String(parsed.to ?? "?")}.`;
       }

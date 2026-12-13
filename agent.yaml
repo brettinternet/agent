@@ -41,6 +41,8 @@ policy:
   approve:
     - imessage_send
     - calendar_create
+    - calendar_update
+    - calendar_delete
     - notes_append
     - reminders_add
     - reminders_complete

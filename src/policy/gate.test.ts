@@ -200,4 +200,65 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("auto-allows calendar_update only when source and target calendars are allowlisted, and always gates calendar_delete", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, {
+        ...basePolicy,
+        approve: [...basePolicy.approve, "calendar_update", "calendar_delete"],
+        allow_calendars: ["Personal", "Side"],
+      });
+
+      // Allowlisted calendar edit auto-allows.
+      expect(
+        gate.evaluate("calendar_update", {
+          id: "evt-1",
+          calendar: "personal",
+          title: "Renamed",
+        }),
+      ).toEqual({ tier: "allow" });
+
+      // Moving between two allowlisted calendars auto-allows.
+      expect(
+        gate.evaluate("calendar_update", {
+          id: "evt-1",
+          calendar: "Personal",
+          target_calendar: "side",
+        }),
+      ).toEqual({ tier: "allow" });
+
+      // Omitting calendar or moving to a non-allowlisted calendar requires approval.
+      expect(
+        gate.evaluate("calendar_update", {
+          id: "evt-1",
+          title: "Renamed",
+        }).tier,
+      ).toBe("approve");
+      const crossMove = gate.evaluate("calendar_update", {
+        id: "evt-1",
+        calendar: "Personal",
+        target_calendar: "Shared",
+        span: "future",
+      });
+      expect(crossMove.tier).toBe("approve");
+      if (crossMove.tier === "approve") {
+        expect(crossMove.summary).toContain("Personal → Shared");
+        expect(crossMove.summary).toContain("(this & future)");
+      }
+
+      // calendar_delete is ALWAYS Tier-2 approval-gated, even for allowlisted calendars.
+      const del = gate.evaluate("calendar_delete", {
+        id: "evt-1",
+        calendar: "Personal",
+        title: "Dentist",
+      });
+      expect(del.tier).toBe("approve");
+      if (del.tier === "approve") {
+        expect(del.summary).toBe('Delete calendar "Dentist" from "Personal"');
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
