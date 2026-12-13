@@ -349,6 +349,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
     ...createMacosTools({
       config: config.macos,
+      allowReminderLists: config.policy.allow_reminder_lists,
       notesVaultDir,
       chatDbPath: options.chatDbPath,
       runner: options.runner,

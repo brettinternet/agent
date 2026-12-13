@@ -165,7 +165,10 @@ function run(argv) {
   const req = JSON.parse(argv[0]);
   const app = Application("Reminders");
   const list = app.lists.byName(req.list);
-  if (!list.exists()) app.lists.push(app.List({ name: req.list }));
+  if (!list.exists()) {
+    const names = app.lists().map((l) => String(l.name() || "")).filter(Boolean);
+    throw new Error("Reminder list not found: " + req.list + (names.length ? ". Existing lists: " + names.join(", ") : ""));
+  }
   const props = { name: req.title, body: req.notes || "" };
   if (req.dueIso) {
     const due = new Date(req.dueIso);
@@ -466,6 +469,7 @@ export function queryRecentIMessages(
 
 export interface MacosToolsOptions {
   config: AgentConfig["macos"];
+  allowReminderLists?: readonly string[];
   notesVaultDir?: string | null;
   chatDbPath?: string;
   runner?: CommandRunner;
@@ -570,6 +574,11 @@ export function createMacosTools(options: MacosToolsOptions) {
   }
 
   if (cfg.reminders) {
+    const allowLists = options.allowReminderLists?.filter((name) => name.trim().length > 0) ?? [];
+    const allowHint =
+      allowLists.length > 0
+        ? ` Allowlisted lists (no approval needed; default to "${allowLists[0]}" unless another list fits better): ${allowLists.join(", ")}. Never invent a list name.`
+        : " Allowlisted lists execute immediately; other lists require approval. Use an existing list name.";
     tools.push(
       defineTool({
         name: "reminders_list",
@@ -594,8 +603,7 @@ export function createMacosTools(options: MacosToolsOptions) {
       }),
       defineTool({
         name: "reminders_add",
-        description:
-          "Add a personal reminder or to-do to an Apple Reminders list (default destination for 'remind me to...' tasks). Allowlisted lists execute immediately; other lists require approval.",
+        description: `Add a personal reminder or to-do to an existing Apple Reminders list (default destination for 'remind me to...' tasks).${allowHint}`,
         parameters: Type.Object(
           {
             list: Type.String({ minLength: 1, maxLength: 128 }),

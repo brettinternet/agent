@@ -32,6 +32,7 @@ describe("macOS host tools safety and boundaries", () => {
         imessage_send: false,
         notes_vault_dir: "",
       },
+      allowReminderLists: ["Inbox", "Agent"],
       runner: mockRunner,
     });
     expect(minimal.map((t) => t.name).sort()).toEqual([
@@ -44,6 +45,8 @@ describe("macOS host tools safety and boundaries", () => {
     const addTool = minimal.find((t) => t.name === "reminders_add");
     expect(addTool).toBeDefined();
     if (!addTool) return;
+    expect(addTool.description).toContain('default to "Inbox"');
+    expect(addTool.description).toContain("Inbox, Agent");
 
     const payloadText = '"; do shell script "rm -rf /"; //';
     await addTool.execute({ list: "Agent", title: payloadText } as never, {} as never, {} as never);
