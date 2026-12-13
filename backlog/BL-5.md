@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T18:42:51Z
+updated: 2026-12-13T18:53:39Z
 ---
 
 ### Problem
@@ -21,8 +21,8 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
 - **Host-aware approval cards (`src/policy/gate.ts`, `src/channels/telegram.ts`)**:
   - Enhance `summarizeCall()` in `src/policy/gate.ts` for MCP action tools so every Tier-2 approval card prominently displays:
     - Target host/tenant badge (`[host: work-a]`, `[host: home-server]`)
-    - Action & target (`item_key`, `draft_id`, channel/PR/issue selector when present)
-    - Bounded preview of the exact message/comment text bound to `SHA-256(toolName + canonicalJson(args))`
+    - Action & target using the pinned relay MCP keys (`item_key`, `draft_id`, optional `target` selector, `emoji` for reactions) with defensive fallback (`id` / `body` / `message`)
+    - Bounded preview of the exact `text` (message/comment body) bound to `SHA-256(toolName + canonicalJson(args))`
   - Ensure all MCP write calls still bind to exact canonical arguments and consume the approval atomically once.
 - **Progressive delegation ladder (`src/config.ts`, `src/policy/gate.ts`, `agent.example.yaml`)**:
   - Document and support clean per-host delegation presets / overrides on MCP server configs (Rung 0 Observe: read-only; Rung 1 Prepare: read + `draft_stage`; Rung 2 Approve-to-Act: Tier-2 gated `draft_send` / `slack_reply_item` / `*_comment_item`; Rung 3 Bounded Auto: Tier-1 narrow reversible actions like `slack_mark_read`, `followup_dismiss`, `followup_snooze`, `slack_react_item`, or allowlisted home-server remediations).
