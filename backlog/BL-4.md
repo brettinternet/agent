@@ -7,7 +7,7 @@ priority: high
 labels: [mcp, herdr, multi-host, phase-2]
 blocked_by: [BL-3]
 created: 2026-12-13T18:42:43Z
-updated: 2026-12-13T19:28:15Z
+updated: 2026-12-13T19:28:23Z
 ---
 
 ### Problem
@@ -54,7 +54,8 @@ Today:
   Evidence: bun test src/herdr/herdr.test.ts (5 pass, 0 fail): verified herdr_watches SQLite migration to (machine, name), allowed_machines validation, remote SSH polling with exponential offline backoff, and machine identity in WatchAlertEvent.
 - [x] Herdr watch alerts use Telegram + Phase 1 escalation policy instead of unconditional duplicate Telegram+Tell alerts on routine transitions
   Evidence: bun test src/herdr/herdr.test.ts (5 pass, 0 fail): verified createHerdrAlertHandler sends routine transitions to Telegram only (with [machine] header), arms Phase 1 durable escalation on blocked instead of duplicate Tell, and falls back to Tell when Telegram is unavailable.
-- [ ] Tests cover stdio MCP reconnect/teardown, per-server approve_tools PolicyGate gating, and multi-machine HerdrWatcher state/backoff; agent.example.yaml and docs/architecture.md document the home-server SSH MCP setup; task ci passes
+- [x] Tests cover stdio MCP reconnect/teardown, per-server approve_tools PolicyGate gating, and multi-machine HerdrWatcher state/backoff; agent.example.yaml and docs/architecture.md document the home-server SSH MCP setup; task ci passes
+  Evidence: task ci passed on commit 5b69dfd (betterleaks, biome, shellcheck, prettier, tsc --noEmit, check-public-files, and 188/188 bun tests across 35 files); agent.example.yaml and docs/architecture.md document the synthetic home-server SSH MCP setup.
 
 ## Definition of done
 
