@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: high
 created: 2026-12-13T17:51:13Z
-updated: 2026-12-13T18:03:04Z
+updated: 2026-12-13T18:03:11Z
 ---
 
 Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.
@@ -18,7 +18,8 @@ Speed up and streamline Telegram tool approvals and Apple Calendar writes, espec
   Evidence: Updated TelegramChannel.handleCallbackQuery to call answerCallbackQuery and editMessageText (clearing buttons with in-progress text) before awaiting onApprovalDecision, then updating with the final outcome; verified via task ci (telegram.test.ts).
 - [x] calendar_create prefers EventKit (with Calendar.app fallback), supports batch creation via events[] alongside single-event parameters, and deduplicates against existing events (title + start + end) in the target calendar
   Evidence: Upgraded JXA_CALENDAR_CREATE to use EventKit EKEventStore/EKEvent with single commit and Calendar.app fallback, added events[] batch mode and title+start+end deduplication; verified via task ci (macos/tools.test.ts) and read-only osascript EventKit selector check.
-- [ ] Bulk approval is supported via /approve all, /deny all, and inline Approve All / Deny All controls when multiple approvals are pending; approved tool calls execute directly in host code (consuming the SHA-256 bound grant once and recording a passive conversation entry) without an extra LLM round-trip
+- [x] Bulk approval is supported via /approve all, /deny all, and inline Approve All / Deny All controls when multiple approvals are pending; approved tool calls execute directly in host code (consuming the SHA-256 bound grant once and recording a passive conversation entry) without an extra LLM round-trip
+  Evidence: Added resolveAllApprovals, /approve all & /deny all commands, inline Approve All / Deny All buttons when pendingCount>=2 with stale-card cleanup, and direct host tool execution consuming SHA-256 grants once and writing agent.approval_result passive entries; verified via task ci (service.test.ts, telegram.test.ts, commands.test.ts).
 - [ ] Tests cover allow_calendars, batch/dedup calendar_create, immediate Telegram callback ack, bulk approval, and direct host execution; README.md and config examples document the new options
 
 ## Definition of done
