@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:41:52Z
+updated: 2026-12-13T19:41:59Z
 ---
 
 ### Problem
@@ -57,4 +57,5 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
   Evidence: All 5 acceptance criteria checked with exact verification commands and pass counts
 - [x] No test was deleted, skipped, or weakened
   Evidence: Zero tests deleted, skipped, or weakened; test count increased from 188 to 193
-- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
+- [x] User-visible behavior changes are reflected in README.md or docs/ in the same change
+  Evidence: Updated README.md, docs/architecture.md, and agent.example.yaml in commit 375fb36
