@@ -151,7 +151,9 @@ export interface McpResolvedToolPolicy {
 
 const MCP_WRITE_TOKENS = new Set([
   "add",
+  "allocate",
   "append",
+  "apply",
   "approve",
   "archive",
   "assign",
@@ -174,6 +176,7 @@ const MCP_WRITE_TOKENS = new Set([
   "kill",
   "mark",
   "merge",
+  "move",
   "mute",
   "patch",
   "pause",
@@ -182,6 +185,8 @@ const MCP_WRITE_TOKENS = new Set([
   "purge",
   "put",
   "react",
+  "recategorize",
+  "reduce",
   "remediate",
   "remove",
   "reopen",
@@ -189,8 +194,10 @@ const MCP_WRITE_TOKENS = new Set([
   "reset",
   "restart",
   "resume",
+  "revert",
   "revoke",
   "run",
+  "save",
   "send",
   "set",
   "snooze",
@@ -230,6 +237,7 @@ const MCP_READ_TOKENS = new Set([
   "logs",
   "owners",
   "ping",
+  "preview",
   "query",
   "read",
   "recent",
@@ -275,6 +283,8 @@ function matchesToolSuffix(rawToolName: string, suffixes: readonly string[]): bo
  */
 export function classifyMcpTool(rawToolName: string): McpToolClassification {
   const tokens = rawToolName
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
