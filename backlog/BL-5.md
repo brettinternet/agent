@@ -1,0 +1,52 @@
+---
+id: BL-5
+title: Add host-scoped action approval cards, progressive delegation tiers, and cross-tenant guardrails
+status: todo
+type: feature
+priority: medium
+labels: [policy, actions, security, phase-3]
+blocked_by: [BL-4]
+created: 2026-12-13T18:42:51Z
+updated: 2026-12-13T18:42:51Z
+---
+
+### Problem
+
+Once remote host relays expose item-scoped external actions (Slack replies/reactions/mark-read, GitHub PR comments/draft reviews, Linear/Jira issue comments, and staged drafts via `../watch` BL-31), the personal agent will mediate writes across multiple employers, personal accounts, and the home server from one shared conversation.
+
+Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant guardrails, an indirect prompt injection in Company A's messages could attempt to steer a reply or data exfiltration into Company B's workspace, or make Telegram approval cards too ambiguous to review safely at a glance.
+
+### Design & Implementation Guidance
+
+- **Host-aware approval cards (`src/policy/gate.ts`, `src/channels/telegram.ts`)**:
+  - Enhance `summarizeCall()` in `src/policy/gate.ts` for MCP action tools so every Tier-2 approval card prominently displays:
+    - Target host/tenant badge (`[host: work-a]`, `[host: home-server]`)
+    - Action & target (`item_key`, `draft_id`, channel/PR/issue selector when present)
+    - Bounded preview of the exact message/comment text bound to `SHA-256(toolName + canonicalJson(args))`
+  - Ensure all MCP write calls still bind to exact canonical arguments and consume the approval atomically once.
+- **Progressive delegation ladder (`src/config.ts`, `src/policy/gate.ts`, `agent.example.yaml`)**:
+  - Document and support clean per-host delegation presets / overrides on MCP server configs (Rung 0 Observe: read-only; Rung 1 Prepare: read + `draft_stage`; Rung 2 Approve-to-Act: Tier-2 gated `draft_send` / `slack_reply_item` / `*_comment_item`; Rung 3 Bounded Auto: Tier-1 narrow reversible actions like `slack_mark_read`, `followup_dismiss`, `followup_snooze`, `slack_react_item`, or allowlisted home-server remediations).
+  - Fail closed: any MCP tool matching write-verb patterns (or not explicitly classified read-only) that is enabled on a remote server should default to Tier-2 approval unless explicitly opted into auto-allow.
+- **Cross-host / cross-tenant firewall (`src/policy/gate.ts`, `src/memory/store.ts`, `src/service.ts`)**:
+  - Add optional `tenant` (host/context tag) metadata to `memory_items` (nullable column, backward-compatible migration) so external-observed facts from `work-a` are tagged separately from `work-b` and `personal`.
+  - Add explicit runtime safety instructions forbidding cross-posting content between different hosts/tenants unless explicitly instructed by the operator.
+  - When a proactive watch-delta turn for host `X` invokes a mutating MCP tool targeting host `Y !== X`, force Tier-2 approval (even if the tool would otherwise be Tier-1 allowed) and prepend a `CROSS-HOST WARNING (source: X -> target: Y)` banner to the approval summary.
+
+### Cross-Repo Contract
+
+- Pairs with `../watch` BL-31 (item-scoped Slack/GitHub/Linear/Jira action & draft tools in the host relay MCP, target-confined to `.state/replies.json`).
+
+## Acceptance criteria
+
+- [ ] PolicyGate approval summaries for host MCP action tools prominently display [host: <tenant>], target/item/draft identifier, and bounded body preview while preserving SHA-256 canonical argument binding
+- [ ] Per-host MCP delegation configuration supports Rungs 0-3 cleanly and fails closed so newly enabled remote write tools require Tier-2 approval unless explicitly auto-allowed
+- [ ] Cross-host mutation guard forces Tier-2 approval with an explicit CROSS-HOST WARNING banner whenever a turn triggered by watch/inbox events from host X attempts a write on host Y
+- [ ] MemoryStore supports optional tenant provenance metadata (with backward-compatible SQLite migration) and runtime safety instructions enforce cross-company isolation
+- [ ] Tests cover approval formatting, canonical-arg tamper rejection, cross-host escalation guard, and tenant memory tagging; docs updated; task ci passes
+
+## Definition of done
+
+- [ ] task ci passes on the final commit
+- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [ ] No test was deleted, skipped, or weakened
+- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
