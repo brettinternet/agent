@@ -95,3 +95,12 @@ mcp:
   #     enabled: true
   #     command: [noon, mcp]
   #     allow_tools: [list_projects, status, list_jobs, list_runs, get_run]
+
+inbox:
+  # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents.
+  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local.
+  enabled: false
+  # bind: 127.0.0.1
+  # port: 8766
+  # rate_limit_per_minute: 10
+  # retention_days: 30

@@ -5,8 +5,8 @@
 ```text
 Telegram Bot (long-polling) ──┐
 Local CLI (`task chat`) ──────┼──▶ AgentService (Bun + @earendil-works/pi-durable)
-NDJSON stdin / scripts ───────┘         │
-                                        ├── Storage: BunSqliteStorage (.state/session.sqlite)
+Inbound MCP / HTTP Inbox ─────┤         │
+NDJSON stdin / scripts ───────┘         ├── Storage: BunSqliteStorage (.state/session.sqlite)
                                         │            + exclusive lock (.state/owner.sqlite)
                                         │            + app DB (.state/app.sqlite)
                                         ├── PolicyGate (beforeTool hook: Tier 1/2/3 + SHA-256 approvals)
@@ -49,6 +49,11 @@ structural boundaries enforce safety:
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest uses constant-time bearer
    comparison, enforces a 1 MiB body cap, and binds to `127.0.0.1` by default.
+   The optional Agent Inbox (`POST /mcp` Streamable HTTP MCP +
+   `POST /v1/events`) authenticates per-client bearer tokens
+   (`AGENT_INBOX_TOKENS`) via SHA-256 constant-time matching, enforces a 16 KiB
+   cap, idempotency deduplication, and per-client rate limits, and injects
+   events inside escaped `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.

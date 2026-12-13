@@ -4,6 +4,8 @@ import { handleSlashCommand } from "./channels/commands.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig } from "./config.ts";
+import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
+import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
 import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
 import { startWatchIngestServer, type WatchIngestServer } from "./watch/ingest.ts";
@@ -55,6 +57,44 @@ async function main() {
       port: config.watch.ingest_port,
       token,
       store: service.watch,
+    });
+  }
+
+  let inboxServer: InboxServer | null = null;
+  if (config.inbox.enabled) {
+    const credentials = parseInboxTokens(process.env.AGENT_INBOX_TOKENS);
+    const inboxStore = new InboxStore(service.store.appDb, {
+      retentionDays: config.inbox.retention_days,
+    });
+    inboxServer = startInboxServer({
+      bind: config.inbox.bind,
+      port: config.inbox.port,
+      credentials,
+      store: inboxStore,
+      rateLimitPerMinute: config.inbox.rate_limit_per_minute,
+      onEvent: async (event) => {
+        try {
+          const submission = await service.submit(
+            `inbox:${event.id}`,
+            formatInboxEventPrompt(event),
+            "followUp",
+          );
+          const reply = await service.waitForReply(submission);
+          const text = reply?.text?.trim() ?? "";
+          if (isNoReply(text)) {
+            inboxStore.markTriaged(event.id, "triaged", "NO_REPLY");
+            return;
+          }
+          const lastChatId = telegram?.getLastChatId();
+          if (telegram && lastChatId) {
+            await telegram.sendText(lastChatId, text);
+          }
+          inboxStore.markTriaged(event.id, "triaged", "replied");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          inboxStore.markTriaged(event.id, "failed", message);
+        }
+      },
     });
   }
 
@@ -145,6 +185,7 @@ async function main() {
       // Phase 1: Stop accepting new ingress and flush already-received messages.
       if (telegram) await telegram.stopPolling();
       if (watchServer) await watchServer.stop();
+      if (inboxServer) await inboxServer.stop();
 
       // Phase 2: Drain active turns and outbound replies within the grace window.
       if (shutdownDrainMs > 0) {
@@ -187,11 +228,12 @@ async function main() {
     lazyTools: config.tools.lazy_loading,
     telegram: Boolean(telegram),
     watchIngest: watchServer ? watchServer.url : false,
+    inbox: inboxServer ? inboxServer.mcpUrl : false,
     herdr: Boolean(service.herdr),
   });
 
   // Headless NDJSON stdin control loop (also keeps daemon alive when running under Hum/launchd).
-  const keepAliveForServices = Boolean(telegram || watchServer || service.herdr);
+  const keepAliveForServices = Boolean(telegram || watchServer || inboxServer || service.herdr);
   try {
     let pending = "";
     process.stdin.setEncoding("utf8");

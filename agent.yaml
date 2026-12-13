@@ -128,3 +128,12 @@ web:
 mcp:
   # Stdio MCP servers (fail-closed: every enabled server requires an explicit allow_tools list).
   servers: {}
+
+inbox:
+  # Optional authenticated Streamable HTTP MCP + JSON event inbox for external coding sessions.
+  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local. Bind to 127.0.0.1 or a private Tailscale IP.
+  enabled: false
+  bind: 127.0.0.1
+  port: 8766
+  rate_limit_per_minute: 10
+  retention_days: 30

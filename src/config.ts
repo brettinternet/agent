@@ -36,6 +36,16 @@ export const McpServerConfigSchema = z.object({
 
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
+export const InboxConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  bind: z.string().min(1).default("127.0.0.1"),
+  port: z.number().int().min(1).max(65535).default(8766),
+  rate_limit_per_minute: z.number().int().min(1).max(120).default(10),
+  retention_days: z.number().int().min(1).max(365).default(30),
+});
+
+export type InboxConfig = z.infer<typeof InboxConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   model: z
     .object({
@@ -263,6 +273,13 @@ export const AgentConfigSchema = z.object({
         .default({}),
     })
     .default({ servers: {} }),
+  inbox: InboxConfigSchema.default({
+    enabled: false,
+    bind: "127.0.0.1",
+    port: 8766,
+    rate_limit_per_minute: 10,
+    retention_days: 30,
+  }),
 });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
@@ -308,6 +325,14 @@ export function loadConfig(
       throw new Error("Invalid WATCH_INGEST_PORT");
     }
     parsed.watch.ingest_port = port;
+  }
+  if (env.AGENT_INBOX_BIND) parsed.inbox.bind = env.AGENT_INBOX_BIND;
+  if (env.AGENT_INBOX_PORT) {
+    const port = Number(env.AGENT_INBOX_PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("Invalid AGENT_INBOX_PORT");
+    }
+    parsed.inbox.port = port;
   }
 
   return parsed;
