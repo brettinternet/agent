@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: high
 created: 2026-12-13T17:51:13Z
-updated: 2026-12-13T18:03:44Z
+updated: 2026-12-13T18:03:51Z
 ---
 
 Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.
@@ -33,3 +33,7 @@ Speed up and streamline Telegram tool approvals and Apple Calendar writes, espec
   Evidence: All 151 tests (1066 assertions) pass; existing approval tests were strengthened for direct host execution with zero extra LLM calls and no tests were deleted, skipped, or weakened.
 - [x] User-visible behavior changes are reflected in README.md or docs/ in the same change
   Evidence: Updated README.md, docs/architecture.md, agent.yaml, and agent.example.yaml in commit 597819c.
+
+## Summary
+
+Implemented policy.allow_calendars, immediate Telegram approval callback feedback with inline Approve All / Deny All controls and stale-card cleanup, EventKit-backed batch + deduplicated calendar_create, /approve all & /deny all commands, and direct host execution of approved standalone tools with passive transcript logging. Merged commit 597819c to main, verified task ci (151/151 pass), cleaned up worktree, and restarted com.local.agent.
