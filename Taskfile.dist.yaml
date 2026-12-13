@@ -113,6 +113,14 @@ tasks:
     desc: Run all tests with Bun
     cmd: mise exec bun -- bun test
 
+  backlog:
+    desc: List all ready backlog items
+    cmd: mise exec backlog -- bl next -n 0
+
+  backlog:next:
+    desc: Show the next ready backlog item
+    cmd: mise exec backlog -- bl next
+
   check:staged:
     desc: Run fast pre-commit checks scoped to staged files
     aliases: [check-staged]

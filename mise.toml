@@ -1,12 +1,15 @@
 #:schema https://mise.en.dev/schema/mise.json
 
 [tool_alias]
+backlog = "github:brettinternet/backlog"
 hum = "github:brettinternet/hum"
 noon = "github:brettinternet/noon"
 tell = "github:brettinternet/tell"
 varlock = "github:dmno-dev/varlock"
+worklease = "github:brettinternet/worklease"
 
 [tools]
+backlog = { version = "latest", minimum_release_age = "0" }
 betterleaks = "1.10.1"
 biome = "2.6.10"
 bun = "1.4.5"
@@ -20,6 +23,7 @@ task = "3.55.0"
 tell = { version = "latest", minimum_release_age = "0" }
 uv = "latest"
 varlock = { version = "1.22.0", version_prefix = "varlock@" }
+worklease = { version = "latest", minimum_release_age = "0" }
 worktrunk = "latest"
 
 [settings]

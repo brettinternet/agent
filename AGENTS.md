@@ -76,6 +76,25 @@ Core runtime rules:
 - `watch` (`../watch`) and `tell` (`../tell`) are optional integrations. The
   agent must function cleanly without either installed or running.
 
+## Backlog
+
+- `backlog/` is this repository's native `bl` task queue (configured in
+  `backlog.yaml`, with private overrides in gitignored `backlog.local.yaml`).
+  Read and change tasks only through `mise exec backlog -- bl` (CLI or MCP);
+  never edit task Markdown directly.
+- Run `mise exec backlog -- bl instructions workflow` once per session before
+  changing items.
+- Pick and claim work in one step with one stable session:
+  `mise exec backlog -- bl next --claim --start --session SESSION --json`. Renew
+  with `mise exec backlog -- bl heartbeat --session SESSION` before half the
+  TTL.
+- Record each criterion's verification with
+  `mise exec backlog -- bl ac ID check N --evidence TEXT`, complete with
+  `mise exec backlog -- bl done ID --session SESSION`, or release incomplete
+  work with `mise exec backlog -- bl release ID --session SESSION`.
+- `bl` reads and writes the primary checkout's backlog from any linked worktree;
+  run it from the worktree without switching checkouts.
+
 ## Git & Worktrees
 
 - **Default workflow:** Do all agent work in an isolated Worktrunk worktree
