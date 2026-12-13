@@ -53,7 +53,9 @@ import {
   type ReminderNotifyFn,
   scheduleReminder,
 } from "./reminders.ts";
+import { createGitInspectTools } from "./repos/git-inspect.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
+import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool } from "./tool-groups.ts";
 import { createCalendarAgendaTool } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
@@ -222,6 +224,29 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     herdr = { client, watcher };
   }
 
+  let rootRef: Conversation | null = null;
+  let closing = false;
+  let extensionRef: ReturnType<typeof defineExtension> | null = null;
+  let allToolsRef: readonly ToolRegistration[] = [];
+
+  const systemTools = createSystemTools({
+    config: config.system,
+    rootDir,
+    runner: options.runner,
+    now: nowFn,
+    getServiceMeta: async () => ({
+      pendingApprovals: policy.listPending().length,
+      activeDeepJobs: rootRef
+        ? (await listDeepJobs(rootRef)).filter((j) => j.status === "running").length
+        : 0,
+    }),
+  });
+  const repoAllowedRoots = config.repos.enabled
+    ? config.repos.allowed_roots.length > 0
+      ? config.repos.allowed_roots
+      : config.herdr.allowed_roots
+    : [];
+
   const baseTools = [
     ...createMemoryTools(memory),
     ...createReminderTools(reminderTask),
@@ -238,6 +263,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       chatDbPath: options.chatDbPath,
       runner: options.runner,
     }),
+    ...systemTools.tools,
+    ...createGitInspectTools(repoAllowedRoots, options.runner),
     ...createTellTools(tell),
     ...(options.onSendVisual ? createVisualTools(options.onSendVisual) : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
@@ -250,11 +277,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     [...baseTools.map((t) => t.name), "enable_tools", "run_deep_task", "deep_task_status"],
     Object.keys(config.mcp.servers),
   );
-
-  let rootRef: Conversation | null = null;
-  let closing = false;
-  let extensionRef: ReturnType<typeof defineExtension> | null = null;
-  let allToolsRef: readonly ToolRegistration[] = [];
 
   const deepWorkerTask = createDeepWorkerTask({
     deepModel,
@@ -431,6 +453,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ) {
         const sub = await harness.submission(completed.state.outcome.result.submissionId, context);
         await sub?.wait(context);
+        if (config.tools.lazy_loading) {
+          await root.configure({ tools: rootTools }, context);
+        }
         const after = await contextStats();
         return {
           compacted: true,
@@ -592,6 +617,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       usage: () => harness.usage(context),
       async close() {
         closing = true;
+        systemTools.controller.dispose();
         herdr?.watcher.stop();
         await harness.close(context);
         await mcpBridge.close();
@@ -599,6 +625,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
     };
   } catch (error) {
+    systemTools.controller.dispose();
     await mcpBridge.close();
     await harness.close(context);
     await store.release();

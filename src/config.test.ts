@@ -80,4 +80,20 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects flag-injection launchd labels and relative/traversal disk_paths in system config", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-sys-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "system:\n  allowed_launchd_labels: [-evil]\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "system:\n  disk_paths: [relative/path]\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "system:\n  disk_paths: [/Volumes/../etc]\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

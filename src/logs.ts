@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 
 const MAX_LOG_READ_BYTES = 32 * 1024;
@@ -82,7 +82,7 @@ export function createLogTools(stateDir: string) {
       "Read the trailing redacted lines from this agent's own launchd stdout/stderr log files inside .state/ for self-diagnosis after errors or restarts.",
     parameters: Type.Object(
       {
-        stream: Type.Optional(Type.Union([Type.Literal("stderr"), Type.Literal("stdout")])),
+        stream: Type.Optional(StringEnum(["stderr", "stdout"] as const)),
         lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
       },
       { additionalProperties: false },

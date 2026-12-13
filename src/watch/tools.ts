@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { PRIORITY_ORDER, type WatchStore } from "./store.ts";
 
@@ -35,7 +35,7 @@ export function createWatchTools(watchStore: WatchStore) {
             description: "Filter by source kind, name, or kind/name (e.g. slack/acme)",
           }),
         ),
-        min_priority: Type.Optional(Type.Union(PRIORITY_ORDER.map((p) => Type.Literal(p)))),
+        min_priority: Type.Optional(StringEnum(PRIORITY_ORDER)),
         category: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         query: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         days: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
@@ -66,9 +66,7 @@ export function createWatchTools(watchStore: WatchStore) {
       {
         host: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         source: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-        status: Type.Optional(
-          Type.Union([Type.Literal("open"), Type.Literal("closed"), Type.Literal("all")]),
-        ),
+        status: Type.Optional(StringEnum(["open", "closed", "all"] as const)),
         query: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
       },
       { additionalProperties: false },

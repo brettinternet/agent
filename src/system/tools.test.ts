@@ -1,0 +1,324 @@
+import { describe, expect, it } from "bun:test";
+import { SystemConfigSchema } from "../config.ts";
+import type { CommandExecOptions, CommandRunner } from "../macos/runner.ts";
+import {
+  formatBluetoothBattery,
+  formatListeningPorts,
+  formatMemoryPressure,
+  formatNetworkStatus,
+  formatPowerAssertions,
+  formatTopProcesses,
+  type KeepAwakeHandle,
+  runSystemAction,
+  runSystemInfo,
+  SystemController,
+} from "./tools.ts";
+
+function mockRunner(
+  handler: (
+    argv: readonly string[],
+    options?: CommandExecOptions,
+  ) => {
+    exitCode?: number;
+    stdout?: string;
+    stderr?: string;
+  },
+) {
+  const calls: Array<{ argv: readonly string[]; options?: CommandExecOptions }> = [];
+  const runner: CommandRunner = {
+    async exec(argv, options) {
+      calls.push({ argv, options });
+      const res = handler(argv, options);
+      return {
+        exitCode: res.exitCode ?? 0,
+        stdout: res.stdout ?? "",
+        stderr: res.stderr ?? "",
+      };
+    },
+  };
+  return { runner, calls };
+}
+
+describe("system_info formatting and security boundaries", () => {
+  it("formats top_processes with basenames only, sorted by CPU or memory, never requesting args", async () => {
+    const psOut = [
+      "  PID  %CPU %MEM      ELAPSED COMM",
+      "  101   4.2  1.5     01:20:00 /usr/local/bin/bun",
+      "  202  85.0  2.0     00:05:10 /Applications/Compiler.app/Contents/MacOS/clang",
+      "  303   1.1 14.8   2-04:00:00 /opt/example/bin/database-server",
+    ].join("\n");
+
+    const { runner, calls } = mockRunner(() => ({ stdout: psOut }));
+    const controller = new SystemController();
+    const cfg = SystemConfigSchema.parse({});
+
+    const byCpu = await runSystemInfo(
+      { action: "top_processes", sort_by: "cpu", limit: 2 },
+      { config: cfg, rootDir: process.cwd(), runner, platform: "darwin" },
+      controller,
+    );
+    expect(calls[0]?.argv).toEqual(["/bin/ps", "-axo", "pid,pcpu,pmem,etime,comm"]);
+    expect(calls[0]?.options?.sanitizedEnv).toBe(true);
+    expect(byCpu).toContain("202 | 85.0% | 2.0% | 00:05:10 | clang");
+    expect(byCpu).toContain("101 | 4.2% | 1.5% | 01:20:00 | bun");
+    expect(byCpu).not.toContain("/Applications/");
+    expect(byCpu).not.toContain("database-server");
+
+    const byMem = formatTopProcesses(psOut, "memory", 1);
+    expect(byMem).toContain("303 | 1.1% | 14.8% | 2-04:00:00 | database-server");
+    expect(byMem).not.toContain("/opt/example/");
+  });
+
+  it("redacts MAC addresses and serials from bluetooth_battery and IPs/keys from network_status", () => {
+    const btJson = JSON.stringify({
+      SPBluetoothDataType: [
+        {
+          device_connected: [
+            {
+              "Example Headphones": {
+                device_address: "AA:BB:CC:DD:EE:FF",
+                device_serialNumber: "SN-SECRET-999",
+                device_batteryLevelLeft: "85%",
+                device_batteryLevelRight: "90%",
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const bt = formatBluetoothBattery(btJson);
+    expect(bt).toContain("Example Headphones");
+    expect(bt).toContain("85%");
+    expect(bt).not.toContain("AA:BB:CC");
+    expect(bt).not.toContain("SN-SECRET");
+
+    const nwi = [
+      "Network information",
+      "IPv4 network interface information",
+      "  en0 : flags : 0x5 (IPv4,DNS)",
+      "    address : 192.0.2.42",
+      "  REACH : flags 0x00000002 (Reachable)",
+    ].join("\n");
+    const tsJson = JSON.stringify({
+      BackendState: "Running",
+      Self: {
+        Online: true,
+        HostName: "private-host",
+        DNSName: "private.tail1234.ts.net.",
+        TailscaleIPs: ["100.64.0.1"],
+        PublicKey: "nodekey:abcdef123456",
+      },
+      Peer: {
+        p1: { Online: true, TailscaleIPs: ["100.64.0.2"] },
+        p2: { Online: false, TailscaleIPs: ["100.64.0.3"] },
+      },
+    });
+    const net = formatNetworkStatus(nwi, tsJson);
+    expect(net).toContain("Network: online");
+    expect(net).toContain("Active interfaces: en0");
+    expect(net).toContain("Tailscale: Running (self online, peers 1/2 online)");
+    expect(net).not.toContain("192.0.2.42");
+    expect(net).not.toContain("100.64.0.1");
+    expect(net).not.toContain("nodekey:");
+    expect(net).not.toContain("tail1234");
+  });
+
+  it("condenses memory_pressure, power_assertions, and deduplicates listening_ports", () => {
+    const mem = formatMemoryPressure(
+      [
+        "The system has 34359738368 (2097152 pages with a page size of 16384).",
+        "Stats:",
+        "Pages free: 50000",
+        "Random verbose line 1",
+        "System-wide memory free percentage: 64%",
+      ].join("\n"),
+    );
+    expect(mem).toContain("System-wide memory free percentage: 64%");
+    expect(mem).not.toContain("Random verbose line 1");
+
+    const assertions = formatPowerAssertions(
+      [
+        "Assertion status system-wide:",
+        "   PreventUserIdleSystemSleep 1",
+        "   BackgroundTask 0",
+        "Listed by owning process:",
+        '   pid 444(/usr/bin/caffeinate): [0x0001] 00:10:00 PreventUserIdleSystemSleep named: "secret"',
+      ].join("\n"),
+      { active: true, remainingMinutes: 45 },
+    );
+    expect(assertions).toContain("Agent keep_awake: active (~45m remaining)");
+    expect(assertions).toContain("PreventUserIdleSystemSleep=1");
+    expect(assertions).toContain("caffeinate (pid 444): PreventUserIdleSystemSleep");
+    expect(assertions).not.toContain("secret");
+
+    const lsofOut = [
+      "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME",
+      "bun 777 example 12u IPv4 0x1 0t0 TCP 127.0.0.1:8765 (LISTEN)",
+      "bun 777 example 13u IPv4 0x1 0t0 TCP 127.0.0.1:8765 (LISTEN)",
+      "node 888 example 14u IPv6 0x2 0t0 TCP *:3000 (LISTEN)",
+    ].join("\n");
+    const ports = formatListeningPorts(lsofOut);
+    expect(ports).toContain("Listening TCP ports (2):");
+    expect(ports).toContain("- bun (pid 777): 127.0.0.1:8765");
+    expect(ports).toContain("- node (pid 888): *:3000");
+  });
+
+  it("caches slow probes within TTL and degrades gracefully in system_pressure", async () => {
+    let clock = 1_000_000;
+    const { runner, calls } = mockRunner((argv) => {
+      if (argv[0] === "/usr/sbin/system_profiler") {
+        return {
+          stdout: JSON.stringify({
+            SPPowerDataType: [
+              {
+                sppower_battery_health_info: {
+                  sppower_battery_health: "Normal",
+                  sppower_battery_health_maximum_capacity: "97%",
+                  sppower_battery_cycle_count: 42,
+                },
+                sppower_battery_charge_info: {
+                  sppower_battery_state_of_charge: 88,
+                  sppower_battery_is_charging: "TRUE",
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (argv[0] === "/usr/bin/pmset" && argv[2] === "batt") {
+        return { exitCode: 1, stderr: "no battery on desktop" };
+      }
+      if (argv[0] === "/usr/bin/uptime")
+        return { stdout: "12:00 up 3 days, load averages: 1.2 1.1 1.0" };
+      if (argv[0] === "/usr/bin/memory_pressure")
+        return { stdout: "System-wide memory free percentage: 55%" };
+      if (argv[0] === "/usr/bin/pmset" && argv[2] === "therm") {
+        return { stdout: "No thermal warning level has been recorded" };
+      }
+      if (argv[0] === "/bin/df") {
+        return {
+          stdout: "Filesystem Size Used Avail Capacity Mounted on\n/dev/disk3 500G 460G 40G 92% /",
+        };
+      }
+      return { stdout: "" };
+    });
+
+    const controller = new SystemController();
+    const cfg = SystemConfigSchema.parse({});
+    const opts = {
+      config: cfg,
+      rootDir: process.cwd(),
+      runner,
+      platform: "darwin" as const,
+      now: () => clock,
+    };
+
+    const first = await runSystemInfo({ action: "battery_health" }, opts, controller);
+    const second = await runSystemInfo({ action: "battery_health" }, opts, controller);
+    expect(first).toBe(second);
+    expect(calls.length).toBe(1);
+
+    clock += 61_000;
+    await runSystemInfo({ action: "battery_health" }, opts, controller);
+    expect(calls.length).toBe(2);
+
+    const pressure = await runSystemInfo({ action: "system_pressure" }, opts, controller);
+    expect(pressure).toContain("System pressure verdict: attention recommended");
+    expect(pressure).toContain("Battery: unavailable");
+    expect(pressure).toContain("92%");
+  });
+
+  it("blocks outdated_packages when disabled and scopes launchd_services strictly to allowlist", async () => {
+    const { runner, calls } = mockRunner((argv) => ({
+      stdout: argv[2]?.includes("com.local.agent") ? "state = running\npid = 1234\n" : "",
+      exitCode: argv[2]?.includes("com.local.agent") ? 0 : 113,
+    }));
+    const controller = new SystemController();
+    const cfg = SystemConfigSchema.parse({
+      outdated_packages: false,
+      allowed_launchd_labels: ["com.local.agent", "com.example.watch"],
+    });
+    const opts = { config: cfg, rootDir: process.cwd(), runner, platform: "darwin" as const };
+
+    await expect(runSystemInfo({ action: "outdated_packages" }, opts, controller)).rejects.toThrow(
+      /disabled/,
+    );
+
+    const svcs = await runSystemInfo({ action: "launchd_services" }, opts, controller);
+    expect(svcs).toContain("- com.local.agent: running, pid 1234");
+    expect(svcs).toContain("- com.example.watch: not loaded");
+    expect(calls.length).toBe(2);
+  });
+});
+
+describe("system_action guardrails and keep_awake lifecycle", () => {
+  it("enforces allow_actions, launchd label allowlist, self-restart guard, and cleans up keep_awake", async () => {
+    const { runner, calls } = mockRunner(() => ({ stdout: "" }));
+    const controller = new SystemController();
+
+    const disabledCfg = SystemConfigSchema.parse({ allow_actions: false });
+    await expect(
+      runSystemAction(
+        { action: "sleep_display" },
+        { config: disabledCfg, rootDir: process.cwd(), runner, platform: "darwin" },
+        controller,
+      ),
+    ).rejects.toThrow(/disabled/);
+
+    let stoppedCount = 0;
+    const spawnKeepAwake = (durationSeconds: number): KeepAwakeHandle => ({
+      pid: 9999,
+      startedAt: Date.now(),
+      expiresAt: Date.now() + durationSeconds * 1000,
+      stop() {
+        stoppedCount += 1;
+      },
+    });
+
+    const enabledCfg = SystemConfigSchema.parse({
+      allow_actions: true,
+      allowed_launchd_labels: ["com.local.agent", "com.example.watch"],
+    });
+    const opts = {
+      config: enabledCfg,
+      rootDir: process.cwd(),
+      runner,
+      platform: "darwin" as const,
+      spawnKeepAwake,
+    };
+
+    // Self-restart and non-allowlisted labels are refused.
+    await expect(
+      runSystemAction({ action: "service_restart", label: "com.local.agent" }, opts, controller),
+    ).rejects.toThrow(/Refusing to restart com\.local\.agent/);
+    await expect(
+      runSystemAction({ action: "service_restart", label: "com.evil.daemon" }, opts, controller),
+    ).rejects.toThrow(/not in system\.allowed_launchd_labels/);
+
+    // Allowlisted label succeeds via launchctl kickstart -k.
+    const restarted = await runSystemAction(
+      { action: "service_restart", label: "com.example.watch" },
+      opts,
+      controller,
+    );
+    expect(restarted).toContain("com.example.watch");
+    expect(calls.at(-1)?.argv.slice(0, 3)).toEqual(["/bin/launchctl", "kickstart", "-k"]);
+
+    // keep_awake enforces bounds and cleans up prior/active handles.
+    await expect(
+      runSystemAction({ action: "keep_awake", duration_minutes: 999 }, opts, controller),
+    ).rejects.toThrow(/between 5 and 480/);
+
+    const started = await runSystemAction(
+      { action: "keep_awake", duration_minutes: 30 },
+      opts,
+      controller,
+    );
+    expect(started).toContain("30 minutes");
+    expect(controller.getKeepAwakeStatus().active).toBe(true);
+
+    controller.dispose();
+    expect(stoppedCount).toBe(1);
+    expect(controller.getKeepAwakeStatus().active).toBe(false);
+  });
+});

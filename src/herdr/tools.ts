@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { HerdrClient } from "./client.ts";
 import { DEFAULT_WATCH_STATES, type HerdrWatcher } from "./watcher.ts";
@@ -73,13 +73,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
       {
         target: Type.String({ minLength: 1, maxLength: 64 }),
         lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
-        source: Type.Optional(
-          Type.Union([
-            Type.Literal("recent-unwrapped"),
-            Type.Literal("recent"),
-            Type.Literal("visible"),
-          ]),
-        ),
+        source: Type.Optional(StringEnum(["recent-unwrapped", "recent", "visible"] as const)),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
       },
       { additionalProperties: false },
@@ -105,7 +99,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         workspace_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         tab_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         split_pane_id: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
-        split_direction: Type.Optional(Type.Union([Type.Literal("right"), Type.Literal("down")])),
+        split_direction: Type.Optional(StringEnum(["right", "down"] as const)),
         worktree_branch: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         worktree_base: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         focus: Type.Optional(Type.Boolean()),
@@ -141,9 +135,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
           maxLength: 32,
           description: "Unique live agent name matching [a-z][a-z0-9_-]{0,31}",
         }),
-        kind: Type.Optional(
-          Type.Union([Type.Literal("pi"), Type.Literal("claude"), Type.Literal("codex")]),
-        ),
+        kind: Type.Optional(StringEnum(["pi", "claude", "codex"] as const)),
         cwd: Type.String({ minLength: 1, maxLength: 512 }),
         prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
         workspace_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -226,21 +218,15 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
       "Manage durable event-driven watches on live Herdr agent names so the operator is notified when an unfocused agent becomes blocked, done, idle, or exits.",
     parameters: Type.Object(
       {
-        action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("cancel")]),
+        action: StringEnum(["start", "status", "cancel"] as const),
         names: Type.Optional(
           Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { maxItems: 32 }),
         ),
         until: Type.Optional(
-          Type.Array(
-            Type.Union([
-              Type.Literal("blocked"),
-              Type.Literal("done"),
-              Type.Literal("idle"),
-              Type.Literal("unknown"),
-              Type.Literal("absent"),
-            ]),
-            { minItems: 1, maxItems: 5 },
-          ),
+          Type.Array(StringEnum(["blocked", "done", "idle", "unknown", "absent"] as const), {
+            minItems: 1,
+            maxItems: 5,
+          }),
         ),
       },
       { additionalProperties: false },

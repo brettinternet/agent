@@ -47,6 +47,7 @@ policy:
     - herdr_agent_start
     - herdr_agent_prompt
     - herdr_pane_close
+    - system_action
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -137,3 +138,23 @@ inbox:
   port: 8766
   rate_limit_per_minute: 10
   retention_days: 30
+
+system:
+  # Read-only redacted host diagnostics (`system_info`: pressure, battery, memory, thermal, disk, top processes, network, ports, service health).
+  enabled: true
+  # Opt in to read-only Homebrew / mise outdated package checks (`outdated_packages` action).
+  outdated_packages: false
+  # Opt in to Tier-2 approval-gated host controls (`system_action`: keep_awake, sleep_display, service_restart, audio_set).
+  allow_actions: false
+  # Launchd user-agent labels permitted for `launchd_services` inspection and `service_restart`.
+  allowed_launchd_labels:
+    - com.local.agent
+  # Mount paths inspected by `disk_space` / `system_pressure`.
+  disk_paths:
+    - /
+
+repos:
+  # Opt-in read-only brokered Git repository inspection (`git_inspect`).
+  # Inherits `herdr.allowed_roots` when `allowed_roots` is empty; fail-closed if no roots exist.
+  enabled: false
+  allowed_roots: []

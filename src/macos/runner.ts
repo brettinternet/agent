@@ -4,15 +4,53 @@ export interface CommandResult {
   stderr: string;
 }
 
+export interface CommandExecOptions {
+  stdin?: string;
+  cwd?: string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  /** Strip inherited credentials/SSH agent and pin a minimal non-interactive environment. */
+  sanitizedEnv?: boolean;
+  /** Preserve HOME/PATH when a brokered read-only tool (e.g. brew/mise) needs user config. */
+  preserveUserEnv?: boolean;
+}
+
 export interface CommandRunner {
-  exec(
-    argv: readonly string[],
-    options?: { stdin?: string; cwd?: string; timeoutMs?: number; maxOutputBytes?: number },
-  ): Promise<CommandResult>;
+  exec(argv: readonly string[], options?: CommandExecOptions): Promise<CommandResult>;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+const FORCE_KILL_GRACE_MS = 500;
+
+function buildCommandEnv(options: CommandExecOptions): Record<string, string> {
+  if (options.sanitizedEnv) {
+    const base: Record<string, string> = {
+      HOME: options.preserveUserEnv ? (process.env.HOME ?? "/var/empty") : "/var/empty",
+      LANG: "C",
+      LC_ALL: "C",
+      PATH: options.preserveUserEnv
+        ? (process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        : "/usr/bin:/bin:/usr/sbin:/sbin",
+      TMPDIR: "/tmp",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_PAGER: "cat",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    return base;
+  }
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: process.env.HOME ?? "",
+    LANG: process.env.LANG ?? "en_US.UTF-8",
+  };
+  if (process.env.SSH_AUTH_SOCK) env.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+  return env;
+}
 
 async function readStreamBounded(
   stream: ReadableStream<Uint8Array> | null,
@@ -48,12 +86,7 @@ export const bunCommandRunner: CommandRunner = {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
-    const env: Record<string, string> = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin",
-      HOME: process.env.HOME ?? "",
-      LANG: process.env.LANG ?? "en_US.UTF-8",
-    };
-    if (process.env.SSH_AUTH_SOCK) env.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+    const env = buildCommandEnv(options);
 
     const proc = Bun.spawn([...argv], {
       cwd: options.cwd,
@@ -69,9 +102,18 @@ export const bunCommandRunner: CommandRunner = {
     }
 
     let timedOut = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
-      proc.kill("SIGKILL");
+      proc.kill("SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }, FORCE_KILL_GRACE_MS);
+      forceKillTimer.unref?.();
     }, timeoutMs);
 
     try {
@@ -86,7 +128,18 @@ export const bunCommandRunner: CommandRunner = {
       return { exitCode, stdout, stderr };
     } finally {
       clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
     }
+  },
+};
+
+/**
+ * Sanitized brokered runner for read-only system and Git tools: strips SSH_AUTH_SOCK,
+ * pins HOME=/var/empty and minimal PATH, and disables Git global config/hooks/prompts.
+ */
+export const brokeredCommandRunner: CommandRunner = {
+  exec(argv, options = {}) {
+    return bunCommandRunner.exec(argv, { ...options, sanitizedEnv: true });
   },
 };
 

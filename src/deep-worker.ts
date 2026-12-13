@@ -3,6 +3,7 @@ import {
   getSupportedThinkingLevels,
   type Message,
   type ModelThinkingLevel,
+  StringEnum,
   Type,
 } from "@earendil-works/pi-ai";
 import {
@@ -499,14 +500,7 @@ export function createDeepWorkerTools(
               "Tool group IDs to preload for this worker (e.g. ['watch', 'mcp_watch'] or ['comms', 'notes']). Omit or pass ['all'] for all available tools.",
           }),
         ),
-        thinking: Type.Optional(
-          Type.Union([
-            Type.Literal("low"),
-            Type.Literal("medium"),
-            Type.Literal("high"),
-            Type.Literal("xhigh"),
-          ]),
-        ),
+        thinking: Type.Optional(StringEnum(["low", "medium", "high", "xhigh"] as const)),
       },
       { additionalProperties: false },
     ),

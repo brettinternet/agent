@@ -75,9 +75,22 @@ const STATIC_GROUPS: ReadonlyArray<{
     ],
   },
   {
+    id: "repos",
+    summary: "Read-only brokered Git repository inspection inside allowed roots",
+    tools: ["git_inspect"],
+  },
+  {
     id: "system",
-    summary: "Host clock, Tell notifications, Telegram visual charts/diagrams, agent logs",
-    tools: ["host_time", "tell_notify", "telegram_send_visual", "agent_logs"],
+    summary:
+      "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, visuals, agent logs",
+    tools: [
+      "host_time",
+      "system_info",
+      "system_action",
+      "tell_notify",
+      "telegram_send_visual",
+      "agent_logs",
+    ],
   },
 ];
 

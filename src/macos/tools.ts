@@ -3,7 +3,7 @@ import { constants, existsSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { AgentConfig } from "../config.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
@@ -677,9 +677,7 @@ export function createMacosTools(options: MacosToolsOptions) {
         parameters: Type.Object(
           {
             query: Type.String({ maxLength: 128 }),
-            source: Type.Optional(
-              Type.Union([Type.Literal("all"), Type.Literal("apple"), Type.Literal("vault")]),
-            ),
+            source: Type.Optional(StringEnum(["all", "apple", "vault"] as const)),
             limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 25 })),
           },
           { additionalProperties: false },

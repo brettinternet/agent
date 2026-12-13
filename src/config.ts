@@ -46,6 +46,38 @@ export const InboxConfigSchema = z.object({
 
 export type InboxConfig = z.infer<typeof InboxConfigSchema>;
 
+const LAUNCHD_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+export const SystemConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  outdated_packages: z.boolean().default(false),
+  allow_actions: z.boolean().default(false),
+  allowed_launchd_labels: z
+    .array(z.string().regex(LAUNCHD_LABEL_RE, "invalid launchd label"))
+    .max(32)
+    .default(["com.local.agent"]),
+  disk_paths: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(256)
+        .regex(/^\/[^\0]*$/, "disk path must be an absolute path")
+        .refine((p) => !p.includes(".."), "disk path must not contain '..'"),
+    )
+    .max(16)
+    .default(["/"]),
+});
+
+export type SystemConfig = z.infer<typeof SystemConfigSchema>;
+
+export const ReposConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  allowed_roots: z.array(z.string().min(1).max(256)).max(32).default([]),
+});
+
+export type ReposConfig = z.infer<typeof ReposConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   model: z
     .object({
@@ -102,6 +134,7 @@ export const AgentConfigSchema = z.object({
           "herdr_agent_start",
           "herdr_agent_prompt",
           "herdr_pane_close",
+          "system_action",
         ]),
       allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
       allow_note_folders: z.array(z.string().min(1)).default([]),
@@ -117,6 +150,7 @@ export const AgentConfigSchema = z.object({
         "herdr_agent_start",
         "herdr_agent_prompt",
         "herdr_pane_close",
+        "system_action",
       ],
       allow_reminder_lists: ["Agent", "Watch"],
       allow_note_folders: [],
@@ -279,6 +313,17 @@ export const AgentConfigSchema = z.object({
     port: 8766,
     rate_limit_per_minute: 10,
     retention_days: 30,
+  }),
+  system: SystemConfigSchema.default({
+    enabled: true,
+    outdated_packages: false,
+    allow_actions: false,
+    allowed_launchd_labels: ["com.local.agent"],
+    disk_paths: ["/"],
+  }),
+  repos: ReposConfigSchema.default({
+    enabled: false,
+    allowed_roots: [],
   }),
 });
 

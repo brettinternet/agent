@@ -104,3 +104,19 @@ inbox:
   # port: 8766
   # rate_limit_per_minute: 10
   # retention_days: 30
+
+system:
+  enabled: true
+  outdated_packages: false
+  # Enable approval-gated host actions (keep_awake, sleep_display, service_restart, audio_set).
+  allow_actions: false
+  # allowed_launchd_labels:
+  #   - com.local.agent
+  # disk_paths:
+  #   - /
+
+repos:
+  # Enable read-only brokered `git_inspect` (inherits herdr.allowed_roots when allowed_roots is empty).
+  enabled: false
+  # allowed_roots:
+  #   - ~/dev

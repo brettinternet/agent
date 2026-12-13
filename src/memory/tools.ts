@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import {
   type ConversationId,
   defineTool,
@@ -433,8 +433,8 @@ export function createMemoryTools(memory: MemoryStore) {
     parameters: Type.Object(
       {
         query: Type.String({ maxLength: 200 }),
-        kind: Type.Optional(Type.Union(MEMORY_KINDS.map((k) => Type.Literal(k)))),
-        provenance: Type.Optional(Type.Union(MEMORY_PROVENANCES.map((p) => Type.Literal(p)))),
+        kind: Type.Optional(StringEnum(MEMORY_KINDS)),
+        provenance: Type.Optional(StringEnum(MEMORY_PROVENANCES)),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
       },
       { additionalProperties: false },
@@ -457,8 +457,8 @@ export function createMemoryTools(memory: MemoryStore) {
     parameters: Type.Object(
       {
         id: Type.Optional(Type.String({ minLength: 3, maxLength: 64 })),
-        kind: Type.Union(MEMORY_KINDS.map((k) => Type.Literal(k))),
-        provenance: Type.Union(MEMORY_PROVENANCES.map((p) => Type.Literal(p))),
+        kind: StringEnum(MEMORY_KINDS),
+        provenance: StringEnum(MEMORY_PROVENANCES),
         title: Type.String({ minLength: 1, maxLength: 200 }),
         body: Type.String({ minLength: 1, maxLength: 8000 }),
         tags: Type.Optional(

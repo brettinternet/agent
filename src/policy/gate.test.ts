@@ -88,4 +88,37 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("summarizes system_action approvals and binds grants strictly per action and arguments", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, { ...basePolicy, approve: ["system_action"] });
+      const decision = gate.evaluate("system_action", {
+        action: "keep_awake",
+        duration_minutes: 90,
+      });
+      expect(decision).toEqual({
+        tier: "approve",
+        summary: "Keep host awake for 90 min (caffeinate)",
+      });
+
+      const pending = gate.requestApproval(
+        "system_action",
+        { action: "keep_awake", duration_minutes: 90 },
+        decision.tier === "approve" ? decision.summary : "",
+      );
+      gate.resolve(pending.id, "approved");
+
+      // Approving keep_awake must never authorize sleep_display or a different duration.
+      expect(gate.consumeApproved("system_action", { action: "sleep_display" })).toBeNull();
+      expect(
+        gate.consumeApproved("system_action", { action: "keep_awake", duration_minutes: 120 }),
+      ).toBeNull();
+      expect(
+        gate.consumeApproved("system_action", { action: "keep_awake", duration_minutes: 90 })?.id,
+      ).toBe(pending.id);
+    } finally {
+      db.close();
+    }
+  });
 });

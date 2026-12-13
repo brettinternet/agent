@@ -67,6 +67,27 @@ function summarizeCall(toolName: string, args: Record<string, unknown>): string 
       return `Prompt Herdr agent "${String(args.target ?? "?")}": "${String(args.prompt ?? "").slice(0, 160)}"`;
     case "herdr_pane_close":
       return `Close Herdr pane/agent "${String(args.target ?? "?")}"`;
+    case "system_action": {
+      const action = String(args.action ?? "?");
+      switch (action) {
+        case "keep_awake":
+          return `Keep host awake for ${String(args.duration_minutes ?? 60)} min (caffeinate)`;
+        case "cancel_keep_awake":
+          return "Cancel active agent keep-awake (caffeinate)";
+        case "sleep_display":
+          return "Put host display to sleep now";
+        case "service_restart":
+          return `Restart launchd service "${String(args.label ?? "?")}"`;
+        case "audio_set": {
+          const parts: string[] = [];
+          if (typeof args.volume === "number") parts.push(`volume=${args.volume}%`);
+          if (typeof args.muted === "boolean") parts.push(args.muted ? "muted" : "unmuted");
+          return `Set host audio (${parts.join(", ") || "no change"})`;
+        }
+        default:
+          return `Run system_action(${action})`;
+      }
+    }
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
   }

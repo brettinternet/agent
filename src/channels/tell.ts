@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { AgentConfig } from "../config.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
@@ -56,14 +56,7 @@ export function createTellTools(notifier: TellNotifier) {
       {
         title: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
         body: Type.String({ minLength: 1, maxLength: 1000 }),
-        level: Type.Optional(
-          Type.Union([
-            Type.Literal("low"),
-            Type.Literal("normal"),
-            Type.Literal("high"),
-            Type.Literal("urgent"),
-          ]),
-        ),
+        level: Type.Optional(StringEnum(["low", "normal", "high", "urgent"] as const)),
       },
       { additionalProperties: false },
     ),
