@@ -5,7 +5,7 @@ status: in-progress
 type: feature
 priority: high
 created: 2026-12-13T17:51:13Z
-updated: 2026-12-13T18:03:24Z
+updated: 2026-12-13T18:03:31Z
 ---
 
 Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.
@@ -27,6 +27,7 @@ Speed up and streamline Telegram tool approvals and Apple Calendar writes, espec
 
 - [x] task ci passes on the final commit
   Evidence: task ci passed on merged main commit 597819c (betterleaks, biome, shellcheck, prettier, tsc, check-public-files, 151/151 bun tests).
-- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [x] Every checked acceptance criterion has --evidence naming the verification command and its result
+  Evidence: All 5 acceptance criteria checked with explicit verification commands and results.
 - [ ] No test was deleted, skipped, or weakened
 - [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
