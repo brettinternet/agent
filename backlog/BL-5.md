@@ -1,13 +1,13 @@
 ---
 id: BL-5
 title: Add host-scoped action approval cards, progressive delegation tiers, and cross-tenant guardrails
-status: todo
+status: in-progress
 type: feature
 priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T18:53:39Z
+updated: 2026-12-13T19:29:56Z
 ---
 
 ### Problem
