@@ -62,4 +62,17 @@ describe("markdownToTelegramHtml", () => {
     expect(html).not.toContain("| --- |");
     expect(html).toContain("Compute 2 * 3 * 4 quickly.");
   });
+
+  it("nests bold and italic asterisk combinations without overlapping HTML tags", () => {
+    expect(markdownToTelegramHtml("- ***Title* (2024):** summary")).toBe(
+      "• <b><i>Title</i> (2024):</b> summary",
+    );
+    expect(markdownToTelegramHtml("**Prefix *Title***")).toBe("<b>Prefix <i>Title</i></b>");
+    expect(markdownToTelegramHtml("***One* and *Two***")).toBe("<b><i>One</i> and <i>Two</i></b>");
+    expect(markdownToTelegramHtml("*italic **bold***")).toBe("<i>italic <b>bold</b></i>");
+    expect(markdownToTelegramHtml("***bold** italic*")).toBe("<i><b>bold</b> italic</i>");
+    expect(markdownToTelegramHtml("[**Docs**](https://example.com/*v1*)")).toBe(
+      '<a href="https://example.com/*v1*"><b>Docs</b></a>',
+    );
+  });
 });

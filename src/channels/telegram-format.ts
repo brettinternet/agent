@@ -20,6 +20,97 @@ function isSafeLinkUrl(url: string): boolean {
   return /^(https?:\/\/|mailto:)/i.test(url.trim());
 }
 
+interface EmphasisRun {
+  remaining: number;
+  canOpen: boolean;
+  canClose: boolean;
+  openHtml: string;
+  closeHtml: string;
+}
+
+/**
+ * Parses `*` / `**` / `***` emphasis runs using a delimiter stack so nested
+ * combinations like `***Title* (year):**` and `**Prefix *Title***` always emit
+ * properly nested `<b>`/`<i>` tags (never overlapping tags that Telegram rejects).
+ */
+function formatAsteriskEmphasis(text: string): string {
+  type Token = { kind: "text"; value: string } | { kind: "run"; run: EmphasisRun };
+  const tokens: Token[] = [];
+  const tokenRe = /<[^>]+>|\*+/g;
+  let lastIndex = 0;
+
+  for (let match = tokenRe.exec(text); match !== null; match = tokenRe.exec(text)) {
+    if (match.index > lastIndex) {
+      tokens.push({ kind: "text", value: text.slice(lastIndex, match.index) });
+    }
+    const raw = match[0];
+    if (raw.startsWith("<")) {
+      tokens.push({ kind: "text", value: raw });
+    } else {
+      const prev = match.index > 0 ? (text[match.index - 1] ?? "") : "";
+      const next = text[match.index + raw.length] ?? "";
+      tokens.push({
+        kind: "run",
+        run: {
+          remaining: raw.length,
+          canOpen: next !== "" && !/\s/.test(next),
+          canClose: prev !== "" && !/\s/.test(prev),
+          openHtml: "",
+          closeHtml: "",
+        },
+      });
+    }
+    lastIndex = match.index + raw.length;
+  }
+  if (lastIndex < text.length) {
+    tokens.push({ kind: "text", value: text.slice(lastIndex) });
+  }
+
+  const stack: EmphasisRun[] = [];
+  for (const token of tokens) {
+    if (token.kind !== "run") continue;
+    const closer = token.run;
+
+    if (closer.canClose) {
+      while (closer.remaining > 0 && stack.length > 0) {
+        const opener = stack[stack.length - 1];
+        if (!opener) break;
+
+        const use =
+          opener.remaining === 3 && closer.remaining === 3
+            ? 1
+            : opener.remaining >= 2 && closer.remaining >= 2
+              ? 2
+              : 1;
+        const tag = use === 2 ? "b" : "i";
+        opener.openHtml = `<${tag}>${opener.openHtml}`;
+        closer.closeHtml = `${closer.closeHtml}</${tag}>`;
+        opener.remaining -= use;
+        closer.remaining -= use;
+
+        if (opener.remaining === 0) {
+          stack.pop();
+        }
+      }
+    }
+
+    if (closer.remaining > 0 && closer.canOpen) {
+      stack.push(closer);
+    }
+  }
+
+  let out = "";
+  for (const token of tokens) {
+    if (token.kind === "text") {
+      out += token.value;
+    } else {
+      const { closeHtml, remaining, openHtml } = token.run;
+      out += closeHtml + "*".repeat(remaining) + openHtml;
+    }
+  }
+  return out;
+}
+
 function formatInline(escapedText: string): string {
   let out = escapedText;
 
@@ -33,18 +124,14 @@ function formatInline(escapedText: string): string {
   // Telegram spoilers: ||hidden||
   out = out.replace(/\|\|([^\n|]+?)\|\|/g, "<tg-spoiler>$1</tg-spoiler>");
 
-  // Bold + Italic: ***text***
-  out = out.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<b><i>$1</i></b>");
+  // Asterisk bold / italic (handles nested ***Title* (year):** cleanly)
+  out = formatAsteriskEmphasis(out);
 
-  // Bold: **text** or __text__
-  out = out.replace(/\*\*([^\n*]+?(?:\*(?!\*)[^\n*]*?)*)\*\*/g, "<b>$1</b>");
+  // Underscore bold: __text__
   out = out.replace(/(?<!\w)__([^\n_]+?)__(?!\w)/g, "<b>$1</b>");
 
   // Strikethrough: ~~text~~
   out = out.replace(/~~([^\n~]+?)~~/g, "<s>$1</s>");
-
-  // Italic: *text* (non-space boundaries so `2 * 3` is untouched)
-  out = out.replace(/(?<!\*)\*(?!\s)([^\n*]+?)(?<!\s)\*(?!\*)/g, "<i>$1</i>");
 
   // Italic: _text_ only outside word characters (preserves snake_case_identifiers)
   out = out.replace(/(?<!\w)_(?!\s)([^\n_]+?)(?<!\s)_(?!\w)/g, "<i>$1</i>");
