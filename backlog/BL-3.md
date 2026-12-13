@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:17:22Z
+updated: 2026-12-13T19:17:29Z
 ---
 
 ### Problem
@@ -57,7 +57,8 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
   Evidence: bun test src/watch/ingest.test.ts: passed (buildRemoteReadArgs prefers .state/relay-inbox.json and .state/relay-followups.json with fallback; buildLeaseRenewArgs generates minimal-SSH-PATH bun resolution and exact lease renew args).
 - [x] Durable Pi escalation timers escalate unacknowledged high/emergency proactive Telegram alerts via Tell after configured delays, cancel on user reply/approval//ack, and call TellNotifier.cancelPushoverTag when an active critical alert is acknowledged
   Evidence: bun test src/channels/escalation.test.ts: passed (durable Pi escalation timers recover across restart, escalate via Tell, cancel on reply/approval//ack, and call TellNotifier.cancelPushoverTag for acknowledged critical alerts).
-- [ ] Tests cover delta idempotency, host-token spoofing rejection, proactive NO_REPLY vs Telegram delivery, SSH lease renewal args, and escalation fire/cancel recovery; task ci passes
+- [x] Tests cover delta idempotency, host-token spoofing rejection, proactive NO_REPLY vs Telegram delivery, SSH lease renewal args, and escalation fire/cancel recovery; task ci passes
+  Evidence: task ci: passed on commit 0a9fe82 (betterleaks, biome, shellcheck, prettier, tsc, check-public-files, and 184/184 tests across 35 files).
 
 ## Definition of done
 
