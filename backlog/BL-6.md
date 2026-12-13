@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T19:56:37Z
+updated: 2026-12-13T19:56:44Z
 ---
 
 ### Problem
@@ -53,4 +53,5 @@ However, `agent` still sends context to its configured cloud LLM provider, store
   Evidence: All 5 acceptance criteria checked with --evidence naming task ci and specific passing test suites.
 - [x] No test was deleted, skipped, or weakened
   Evidence: No existing tests were deleted, skipped, or weakened; suite grew from 193 to 199 passing tests (1514 expect() calls).
-- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
+- [x] User-visible behavior changes are reflected in README.md or docs/ in the same change
+  Evidence: Updated README.md, docs/architecture.md, agent.yaml, and agent.example.yaml with restricted trust profile configuration and behavior in commit 4bdc265.
