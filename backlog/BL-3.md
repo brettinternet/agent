@@ -7,7 +7,7 @@ priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:17:15Z
+updated: 2026-12-13T19:17:22Z
 ---
 
 ### Problem
@@ -55,7 +55,8 @@ As a result, remote `../watch` clones continue sending Pushover notifications di
   Evidence: bun test src/watch/ingest.test.ts: passed (createProactiveWatchDeltaHandler wraps qualifying deltas in escaped <watch_delta_event> tags, honors NO_REPLY, and delivers non-silent replies to Telegram).
 - [x] scripts/watch-pull.ts prefers .state/relay-inbox.json and .state/relay-followups.json (falling back to inbox.json/followups.json on standard hosts) and renews the remote lease over SSH via `bun src/lease.ts renew --ttl <N>s --passthrough <prio> --consumer agent` (handling minimal SSH PATH) when lease_ttl_seconds is configured
   Evidence: bun test src/watch/ingest.test.ts: passed (buildRemoteReadArgs prefers .state/relay-inbox.json and .state/relay-followups.json with fallback; buildLeaseRenewArgs generates minimal-SSH-PATH bun resolution and exact lease renew args).
-- [ ] Durable Pi escalation timers escalate unacknowledged high/emergency proactive Telegram alerts via Tell after configured delays, cancel on user reply/approval//ack, and call TellNotifier.cancelPushoverTag when an active critical alert is acknowledged
+- [x] Durable Pi escalation timers escalate unacknowledged high/emergency proactive Telegram alerts via Tell after configured delays, cancel on user reply/approval//ack, and call TellNotifier.cancelPushoverTag when an active critical alert is acknowledged
+  Evidence: bun test src/channels/escalation.test.ts: passed (durable Pi escalation timers recover across restart, escalate via Tell, cancel on reply/approval//ack, and call TellNotifier.cancelPushoverTag for acknowledged critical alerts).
 - [ ] Tests cover delta idempotency, host-token spoofing rejection, proactive NO_REPLY vs Telegram delivery, SSH lease renewal args, and escalation fire/cancel recovery; task ci passes
 
 ## Definition of done
