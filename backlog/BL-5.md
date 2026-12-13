@@ -7,7 +7,7 @@ priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:41:00Z
+updated: 2026-12-13T19:41:08Z
 ---
 
 ### Problem
@@ -40,7 +40,8 @@ Without rich host-tagged approvals, explicit delegation tiers, and cross-tenant 
 
 - [x] PolicyGate approval summaries for host MCP action tools prominently display [host: <tenant>], target/item/draft identifier, and bounded body preview while preserving SHA-256 canonical argument binding
   Evidence: bun test src/policy/gate.test.ts (10/10 pass) & task ci (193/193 pass): verified [host: <tenant>], item/draft/target/emoji identifiers, bounded body preview, and SHA-256 canonical argument tamper rejection
-- [ ] Per-host MCP delegation configuration supports Rungs 0-3 cleanly and fails closed so newly enabled remote write tools require Tier-2 approval unless explicitly auto-allowed
+- [x] Per-host MCP delegation configuration supports Rungs 0-3 cleanly and fails closed so newly enabled remote write tools require Tier-2 approval unless explicitly auto-allowed
+  Evidence: bun test src/config.test.ts src/policy/gate.test.ts & task ci (193/193 pass): verified delegation rungs 0-3 (observe/prepare/approve/bounded_auto), auto_allow_tools validation, and fail-closed Tier-2 gating on write/unclassified remote MCP tools
 - [ ] Cross-host mutation guard forces Tier-2 approval with an explicit CROSS-HOST WARNING banner whenever a turn triggered by watch/inbox events from host X attempts a write on host Y
 - [ ] MemoryStore supports optional tenant provenance metadata (with backward-compatible SQLite migration) and runtime safety instructions enforce cross-company isolation
 - [ ] Tests cover approval formatting, canonical-arg tamper rejection, cross-host escalation guard, and tenant memory tagging; docs updated; task ci passes
