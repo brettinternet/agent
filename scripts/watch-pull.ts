@@ -1,21 +1,35 @@
 #!/usr/bin/env bun
 /**
- * Pulls triaged `.state/{inbox,followups}.json` snapshots read-only over SSH from
- * configured `watch.pull_sources` (in gitignored `agent.local.yaml`) and posts
- * them to this host's local authenticated Watch ingest endpoint.
+ * Pulls triaged `.state/{relay-inbox,relay-followups}.json` (falling back to
+ * `.state/{inbox,followups}.json`) snapshots over SSH from configured
+ * `watch.pull_sources` (in gitignored `agent.local.yaml`) and posts them to
+ * this host's local authenticated Watch ingest endpoint.
  *
- * Keeps `WATCH_INGEST_TOKEN` exclusively on this host, keeps `ingest_bind` on
- * `127.0.0.1`, and does not modify or disturb remote Watch hosts.
+ * When `lease_ttl_seconds > 0` is configured on a pull source, renews the
+ * remote host's consumer lease over SSH after a successful ingest so remote
+ * Watch instances defer routine notifications to this agent while remaining
+ * standalone fail-open whenever the lease expires.
+ *
+ * Keeps `WATCH_INGEST_TOKEN` exclusively on this host and `ingest_bind` on
+ * `127.0.0.1`; remote hosts learn zero hub URLs, tokens, or peer info.
  *
  * Exits 78 (noon noop) when Watch ingest or pull_sources are not configured.
  */
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, type WatchPullSourceConfig } from "../src/config.ts";
 import { buildWatchSnapshot } from "../src/watch/store.ts";
 
 const NOOP_EXIT_CODE = 78;
 const MAX_REMOTE_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB safety bound
 
-function remoteStateFilePath(repoPath: string, filename: "inbox.json" | "followups.json"): string {
+function remoteDirExpr(repoPath: string): string {
+  const clean = repoPath.replace(/\/+$/, "");
+  if (clean.startsWith("~/")) {
+    return `"$HOME/${clean.slice(2)}"`;
+  }
+  return `"${clean}"`;
+}
+
+function remoteStateFilePath(repoPath: string, filename: string): string {
   const clean = repoPath.replace(/\/+$/, "");
   if (clean.startsWith("~/")) {
     return `"$HOME/${clean.slice(2)}/.state/${filename}"`;
@@ -23,25 +37,66 @@ function remoteStateFilePath(repoPath: string, filename: "inbox.json" | "followu
   return `"${clean}/.state/${filename}"`;
 }
 
+export function buildRemoteReadArgs(
+  sshTarget: string,
+  repoPath: string,
+  kind: "inbox" | "followups",
+): string[] {
+  const relayFile = kind === "inbox" ? "relay-inbox.json" : "relay-followups.json";
+  const fallbackFile = kind === "inbox" ? "inbox.json" : "followups.json";
+  const relayPath = remoteStateFilePath(repoPath, relayFile);
+  const fallbackPath = remoteStateFilePath(repoPath, fallbackFile);
+  return [
+    "ssh",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "--",
+    sshTarget,
+    `if [ -f ${relayPath} ]; then cat ${relayPath}; elif [ -f ${fallbackPath} ]; then cat ${fallbackPath}; fi`,
+  ];
+}
+
+export function buildLeaseRenewArgs(
+  source: Pick<
+    WatchPullSourceConfig,
+    "ssh" | "path" | "lease_ttl_seconds" | "passthrough_priority" | "bun_bin"
+  >,
+): string[] | null {
+  if (!source.lease_ttl_seconds || source.lease_ttl_seconds <= 0) {
+    return null;
+  }
+
+  const repoDir = remoteDirExpr(source.path);
+  let resolveBun: string;
+  if (source.bun_bin) {
+    const cleanBin = source.bun_bin.replace(/\/+$/, "");
+    const binExpr = cleanBin.startsWith("~/") ? `"$HOME/${cleanBin.slice(2)}"` : `"${cleanBin}"`;
+    resolveBun = `BUN=${binExpr}`;
+  } else {
+    resolveBun = [
+      "BUN=$(command -v bun 2>/dev/null || true)",
+      'for c in "$HOME/.local/share/mise/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun"; do',
+      'if [ -z "$BUN" ] && [ -x "$c" ]; then BUN="$c"; fi;',
+      "done",
+      'if [ -z "$BUN" ]; then echo "bun not found on remote host" >&2; exit 127; fi',
+    ].join("; ");
+  }
+
+  const leaseCmd = `cd ${repoDir} && "$BUN" src/lease.ts renew --ttl ${source.lease_ttl_seconds}s --passthrough ${source.passthrough_priority} --consumer agent`;
+  const remoteCmd = `${resolveBun}; ${leaseCmd}`;
+
+  return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", source.ssh, remoteCmd];
+}
+
 async function readRemoteFile(
   sshTarget: string,
   repoPath: string,
-  filename: "inbox.json" | "followups.json",
+  kind: "inbox" | "followups",
 ): Promise<string | null> {
-  const remotePath = remoteStateFilePath(repoPath, filename);
-  const proc = Bun.spawn(
-    [
-      "ssh",
-      "-o",
-      "BatchMode=yes",
-      "-o",
-      "ConnectTimeout=8",
-      "--",
-      sshTarget,
-      `if [ -f ${remotePath} ]; then cat ${remotePath}; fi`,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
+  const argv = buildRemoteReadArgs(sshTarget, repoPath, kind);
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
 
   const [stdoutBuf, stderrText, exitCode] = await Promise.all([
     new Response(proc.stdout).arrayBuffer(),
@@ -55,10 +110,24 @@ async function readRemoteFile(
     );
   }
   if (stdoutBuf.byteLength > MAX_REMOTE_FILE_BYTES) {
-    throw new Error(`remote ${filename} exceeds ${MAX_REMOTE_FILE_BYTES} bytes`);
+    throw new Error(`remote ${kind}.json exceeds ${MAX_REMOTE_FILE_BYTES} bytes`);
   }
   if (stdoutBuf.byteLength === 0) return null;
   return new TextDecoder().decode(stdoutBuf);
+}
+
+async function renewRemoteLease(source: WatchPullSourceConfig): Promise<boolean> {
+  const argv = buildLeaseRenewArgs(source);
+  if (!argv) return false;
+
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+  const [stderrText, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  if (exitCode !== 0) {
+    throw new Error(
+      `lease renew on ${source.ssh} failed (exit ${exitCode}): ${stderrText.trim() || "unknown"}`,
+    );
+  }
+  return true;
 }
 
 async function main() {
@@ -83,8 +152,8 @@ async function main() {
   for (const source of config.watch.pull_sources) {
     try {
       const [inboxJson, followupsJson] = await Promise.all([
-        readRemoteFile(source.ssh, source.path, "inbox.json"),
-        readRemoteFile(source.ssh, source.path, "followups.json"),
+        readRemoteFile(source.ssh, source.path, "inbox"),
+        readRemoteFile(source.ssh, source.path, "followups"),
       ]);
       const snapshot = buildWatchSnapshot(source.host, inboxJson, followupsJson);
 
@@ -96,6 +165,7 @@ async function main() {
             sources: snapshot.sources.length,
             items: snapshot.items.length,
             followups: snapshot.followups.length,
+            lease_ttl_seconds: source.lease_ttl_seconds,
           })}\n`,
         );
         succeeded += 1;
@@ -116,6 +186,17 @@ async function main() {
         throw new Error(`ingest returned HTTP ${response.status}`);
       }
 
+      let leaseRenewed = false;
+      if (source.lease_ttl_seconds > 0) {
+        try {
+          leaseRenewed = await renewRemoteLease(source);
+        } catch (leaseError) {
+          process.stderr.write(
+            `watch-pull [${source.host}]: ${leaseError instanceof Error ? leaseError.message : String(leaseError)}\n`,
+          );
+        }
+      }
+
       process.stdout.write(
         `${JSON.stringify({
           host: snapshot.host,
@@ -123,6 +204,7 @@ async function main() {
           sources: snapshot.sources.length,
           items: snapshot.items.length,
           followups: snapshot.followups.length,
+          ...(source.lease_ttl_seconds > 0 ? { lease_renewed: leaseRenewed } : {}),
         })}\n`,
       );
       succeeded += 1;
@@ -139,9 +221,11 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(
-    `watch-pull failed: ${error instanceof Error ? error.message : String(error)}\n`,
-  );
-  process.exitCode = 1;
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    process.stderr.write(
+      `watch-pull failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}

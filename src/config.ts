@@ -256,6 +256,44 @@ export const SkillsConfigSchema = z.object({
 
 export type SkillsConfig = z.infer<typeof SkillsConfigSchema>;
 
+export const WatchPullSourceSchema = z.object({
+  host: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/),
+  ssh: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9@._-]*$/),
+  path: z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^(?:~\/|\/)[a-zA-Z0-9/._-]+$/)
+    .refine((p) => !p.includes(".."), "path must not contain '..'"),
+  lease_ttl_seconds: z.number().int().min(0).max(86_400).default(0),
+  passthrough_priority: z.enum(["none", "low", "normal", "high", "emergency"]).default("emergency"),
+  bun_bin: z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^(?:~\/|\/)?[a-zA-Z0-9][a-zA-Z0-9/._-]*$/, "invalid bun_bin path")
+    .refine((p) => !p.includes(".."), "bun_bin must not contain '..'")
+    .optional(),
+});
+
+export type WatchPullSourceConfig = z.infer<typeof WatchPullSourceSchema>;
+
+export const TellEscalationConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  high_delay_minutes: z.number().positive().max(1440).default(15),
+  emergency_delay_minutes: z.number().positive().max(1440).default(5),
+});
+
+export type TellEscalationConfig = z.infer<typeof TellEscalationConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   model: z
     .object({
@@ -350,28 +388,11 @@ export const AgentConfigSchema = z.object({
       ingest_bind: z.string().min(1).default("127.0.0.1"),
       ingest_port: z.number().int().min(1).max(65535).default(8765),
       retention_days: z.number().int().min(1).max(365).default(14),
-      pull_sources: z
-        .array(
-          z.object({
-            host: z
-              .string()
-              .min(1)
-              .max(64)
-              .regex(/^[a-zA-Z0-9._-]+$/),
-            ssh: z
-              .string()
-              .min(1)
-              .max(128)
-              .regex(/^[a-zA-Z0-9][a-zA-Z0-9@._-]*$/),
-            path: z
-              .string()
-              .min(1)
-              .max(256)
-              .regex(/^(?:~\/|\/)[a-zA-Z0-9/._-]+$/)
-              .refine((p) => !p.includes(".."), "path must not contain '..'"),
-          }),
-        )
-        .default([]),
+      proactive_triage: z.boolean().default(false),
+      proactive_min_priority: z
+        .enum(["none", "low", "normal", "high", "emergency"])
+        .default("normal"),
+      pull_sources: z.array(WatchPullSourceSchema).default([]),
     })
     .default({
       local_path: "",
@@ -379,6 +400,8 @@ export const AgentConfigSchema = z.object({
       ingest_bind: "127.0.0.1",
       ingest_port: 8765,
       retention_days: 14,
+      proactive_triage: false,
+      proactive_min_priority: "normal",
       pull_sources: [],
     }),
   channels: z
@@ -431,8 +454,21 @@ export const AgentConfigSchema = z.object({
               level === "urgent" ? "critical" : level,
             )
             .default("normal"),
+          escalation: TellEscalationConfigSchema.default({
+            enabled: false,
+            high_delay_minutes: 15,
+            emergency_delay_minutes: 5,
+          }),
         })
-        .default({ enabled: true, default_level: "normal" }),
+        .default({
+          enabled: true,
+          default_level: "normal",
+          escalation: {
+            enabled: false,
+            high_delay_minutes: 15,
+            emergency_delay_minutes: 5,
+          },
+        }),
     })
     .default({
       telegram: {
@@ -454,7 +490,15 @@ export const AgentConfigSchema = z.object({
           max_images_per_message: 8,
         },
       },
-      tell: { enabled: true, default_level: "normal" },
+      tell: {
+        enabled: true,
+        default_level: "normal",
+        escalation: {
+          enabled: false,
+          high_delay_minutes: 15,
+          emergency_delay_minutes: 5,
+        },
+      },
     }),
   macos: z
     .object({

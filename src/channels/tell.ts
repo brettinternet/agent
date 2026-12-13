@@ -118,7 +118,10 @@ export class TellNotifier {
   private readonly defaultLevel: TellLevel;
   private readonly runner: CommandRunner;
 
-  constructor(config: AgentConfig["channels"]["tell"], runner: CommandRunner = bunCommandRunner) {
+  constructor(
+    config: Pick<AgentConfig["channels"]["tell"], "enabled" | "default_level">,
+    runner: CommandRunner = bunCommandRunner,
+  ) {
     this.enabled = config.enabled;
     this.defaultLevel = normalizeTellLevel(config.default_level);
     this.runner = runner;

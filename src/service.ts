@@ -20,6 +20,15 @@ import {
   type ToolRegistration,
   type UserInput,
 } from "@earendil-works/pi-durable";
+import {
+  type AcknowledgeEscalationsResult,
+  acknowledgeEscalations,
+  createEscalationTask,
+  type EscalationRecord,
+  listEscalations,
+  type ScheduleEscalationInput,
+  scheduleEscalation,
+} from "./channels/escalation.ts";
 import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
@@ -262,6 +271,9 @@ export interface AgentService {
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
   resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
+  scheduleEscalation(input: ScheduleEscalationInput): Promise<EscalationRecord>;
+  listEscalations(includeInactive?: boolean): Promise<EscalationRecord[]>;
+  acknowledgeEscalations(target?: string, reason?: string): Promise<AcknowledgeEscalationsResult>;
   createSchedule(input: CreateScheduleInput): Promise<ScheduleRecord>;
   updateSchedule(id: string, patch: UpdateScheduleInput): Promise<ScheduleRecord>;
   listSchedules(includeInactive?: boolean): Promise<ScheduleRecord[]>;
@@ -314,6 +326,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   );
   const tell = new TellNotifier(config.channels.tell, options.runner);
+
+  const escalationTask = createEscalationTask({ tell, now: nowFn });
 
   const reminderTask = createReminderTask(async (rem) => {
     if (options.onReminderFired) {
@@ -657,7 +671,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const extension = defineExtension({
     name: "agent",
     tools: allTools,
-    tasks: [reminderTask, deepWorkerTask, scheduleTask],
+    tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
     hooks: [policy.createHook()],
     sections: [
       section("identity", () => soul),
@@ -879,6 +893,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return (await waitForReply(submission))?.text ?? null;
     }
 
+    async function acknowledgeEscalationsForRoot(
+      target = "all",
+      reason = "manual",
+    ): Promise<AcknowledgeEscalationsResult> {
+      return acknowledgeEscalations(root, target, reason, {
+        tell,
+        abortTask: (taskId, ctx) => harness.abortTask(taskId, ctx),
+        now: nowFn,
+      });
+    }
+
     async function resolveApproval(
       id: string,
       decision: "approved" | "denied",
@@ -887,6 +912,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!resolved) {
         return { ok: false, message: `Approval ${id} is not pending or has expired.` };
       }
+      await acknowledgeEscalationsForRoot("all", "approval").catch(() => {});
       if (decision === "denied") {
         return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
       }
@@ -1099,6 +1125,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resolveApproval,
       resolveAllApprovals,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
+      scheduleEscalation: (input) =>
+        scheduleEscalation(root, escalationTask, config.channels.tell.escalation, input, nowFn),
+      listEscalations: (includeInactive = false) => listEscalations(root, includeInactive),
+      acknowledgeEscalations: (target = "all", reason = "manual") =>
+        acknowledgeEscalationsForRoot(target, reason),
       createSchedule: (input) => createSchedule(root, scheduleTask, input, scheduleMutationOptions),
       updateSchedule: (id, patch) =>
         updateSchedule(root, scheduleTask, id, patch, scheduleMutationOptions),
