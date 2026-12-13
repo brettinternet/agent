@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
-import type { AgentConfig } from "../config.ts";
+import type { AgentConfig, McpServerConfig, McpServerConfigInput } from "../config.ts";
+import { collectMcpApprovalTools } from "../mcp/bridge.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -230,11 +231,16 @@ export class PolicyGate {
   constructor(
     db: Database,
     policy: AgentConfig["policy"],
-    options: { ttlMs?: number; onApprovalRequested?: ApprovalRequestHandler } = {},
+    options: {
+      ttlMs?: number;
+      onApprovalRequested?: ApprovalRequestHandler;
+      mcpServers?: Record<string, McpServerConfig | McpServerConfigInput>;
+    } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
-    this.approveSet = new Set(policy.approve);
+    const mcpApprovals = options.mcpServers ? collectMcpApprovalTools(options.mcpServers) : [];
+    this.approveSet = new Set([...policy.approve, ...mcpApprovals]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
     );

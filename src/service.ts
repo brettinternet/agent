@@ -55,7 +55,7 @@ import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
-import { openMcpBridge } from "./mcp/bridge.ts";
+import { collectMcpApprovalTools, openMcpBridge } from "./mcp/bridge.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
@@ -315,14 +315,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     { authStore: store.mcpAuth },
   );
 
+  const effectiveApproveTools = [
+    ...new Set([
+      ...config.policy.approve,
+      ...collectMcpApprovalTools(config.mcp.servers),
+      ...mcpBridge.approvalTools,
+    ]),
+  ];
   const policy = new PolicyGate(
     store.appDb,
     {
       ...config.policy,
-      approve: [...new Set([...config.policy.approve, ...mcpBridge.approvalTools])],
+      approve: effectiveApproveTools,
     },
     {
       onApprovalRequested: options.onApprovalRequested,
+      mcpServers: config.mcp.servers,
     },
   );
   const tell = new TellNotifier(config.channels.tell, options.runner);
@@ -362,9 +370,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ? config.repos.allowed_roots
       : config.herdr.allowed_roots
     : [];
-  const effectiveApproveTools = [
-    ...new Set([...config.policy.approve, ...mcpBridge.approvalTools]),
-  ];
 
   const systemTools = createSystemTools({
     config: config.system,
@@ -466,9 +471,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => ({
             name,
+            ...(srv.host ? { host: srv.host } : {}),
+            lazy: srv.lazy,
             transport: srv.transport,
             authType: srv.auth.type,
             allowTools: srv.allow_tools,
+            approveTools: [...new Set([...srv.approve_tools, ...srv.require_approval])],
             requireApproval: srv.require_approval,
           })),
       },

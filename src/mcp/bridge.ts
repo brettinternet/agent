@@ -134,11 +134,45 @@ export function normalizeMcpToolName(serverName: string, toolName: string): stri
 }
 
 /**
+ * Collects normalized Tier-2 approval-gated MCP tool names (`mcp_<server>_<tool>`)
+ * from all enabled MCP servers (`approve_tools` and legacy `require_approval`).
+ */
+export function collectMcpApprovalTools(
+  servers: Record<string, McpServerConfig | McpServerConfigInput>,
+): string[] {
+  const result = new Set<string>();
+  for (const [serverName, rawCfg] of Object.entries(servers)) {
+    const parsed = McpServerConfigSchema.safeParse(rawCfg);
+    if (!parsed.success) continue;
+    const cfg = parsed.data;
+    if (!cfg.enabled || cfg.allow_tools.length === 0) continue;
+    const allowSet = new Set(cfg.allow_tools);
+    for (const toolName of [...cfg.approve_tools, ...cfg.require_approval]) {
+      if (allowSet.has(toolName)) {
+        result.add(normalizeMcpToolName(serverName, toolName));
+      }
+    }
+  }
+  return [...result];
+}
+
+function formatProvenanceOutput(
+  serverName: string,
+  host: string | undefined,
+  output: string,
+): string {
+  if (!host) return output;
+  return `[host=${host} server=${serverName}]\n${output}`;
+}
+
+/**
  * Minimal, strict JSON-RPC 2.0 stdio MCP client (newline-delimited framing).
- * Keeps child environment minimal and enforces per-call timeouts.
+ * Keeps child environment minimal, enforces per-call timeouts, and supports
+ * lazy startup plus transparent reconnect after child exit / SSH drop.
  */
 export class StdioMcpClient implements McpClient {
-  private proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
+  private proc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null = null;
+  private connectPromise: Promise<void> | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private closed = false;
@@ -151,39 +185,7 @@ export class StdioMcpClient implements McpClient {
   ) {}
 
   async start(): Promise<McpToolDescriptor[]> {
-    if (!this.config.command || this.config.command.length === 0) {
-      throw new Error(`MCP server "${this.serverName}" is missing stdio command`);
-    }
-    const cwd =
-      (this.config.cwd ? resolveLocalPath(this.rootDir, this.config.cwd) : null) ?? this.rootDir;
-    const stored = await this.options.authStore?.get(this.serverName);
-    const storedEnv = stored?.type === "env" ? stored.env : undefined;
-    const env = sanitizeEnv(
-      this.config.env_passthrough,
-      this.config.env_map,
-      storedEnv,
-      this.options.env ?? process.env,
-    );
-    this.proc = Bun.spawn(this.config.command, {
-      cwd,
-      env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    this.consumeStdout(this.proc.stdout);
-    void this.proc.exited.then((code) => {
-      this.failAll(new Error(`MCP server "${this.serverName}" exited (code ${code})`));
-    });
-
-    await this.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "agent", version: "0.1.0" },
-    });
-    this.notify("notifications/initialized", {});
-
+    await this.ensureConnected();
     const listed = (await this.request("tools/list", {})) as {
       tools?: McpToolDescriptor[];
     };
@@ -191,6 +193,7 @@ export class StdioMcpClient implements McpClient {
   }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    await this.ensureConnected();
     const result = (await this.request("tools/call", {
       name,
       arguments: args,
@@ -208,30 +211,148 @@ export class StdioMcpClient implements McpClient {
     if (this.closed) return;
     this.closed = true;
     this.failAll(new Error(`MCP server "${this.serverName}" closed`));
-    if (this.proc) {
-      try {
-        this.proc.stdin.end();
-      } catch {
-        // Ignore already-closed stdin.
-      }
-      try {
-        this.proc.kill();
-      } catch {
-        // Ignore already-exited child.
-      }
-      await Promise.race([this.proc.exited, Bun.sleep(1000)]);
-      this.proc = null;
+    const proc = this.proc;
+    this.proc = null;
+    if (proc) {
+      await this.teardownProc(proc);
+    }
+    if (this.connectPromise) {
+      await this.connectPromise.catch(() => {});
     }
   }
 
-  private notify(method: string, params: Record<string, unknown>): void {
-    if (!this.proc || this.closed) return;
+  private async ensureConnected(): Promise<void> {
+    if (this.closed) {
+      throw new Error(`MCP server "${this.serverName}" is closed`);
+    }
+    if (this.proc) return;
+    if (this.connectPromise) {
+      await this.connectPromise;
+      if (this.closed || !this.proc) {
+        throw new Error(`MCP server "${this.serverName}" is not running`);
+      }
+      return;
+    }
+
+    const attempt = this.spawnAndInitialize();
+    this.connectPromise = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.connectPromise === attempt) {
+        this.connectPromise = null;
+      }
+    }
+  }
+
+  private async spawnAndInitialize(): Promise<void> {
+    if (!this.config.command || this.config.command.length === 0) {
+      throw new Error(`MCP server "${this.serverName}" is missing stdio command`);
+    }
+    const cwd =
+      (this.config.cwd ? resolveLocalPath(this.rootDir, this.config.cwd) : null) ?? this.rootDir;
+    const stored = await this.options.authStore?.get(this.serverName);
+    if (this.closed) {
+      throw new Error(`MCP server "${this.serverName}" is closed`);
+    }
+    const storedEnv = stored?.type === "env" ? stored.env : undefined;
+    const env = sanitizeEnv(
+      this.config.env_passthrough,
+      this.config.env_map,
+      storedEnv,
+      this.options.env ?? process.env,
+    );
+    const proc = Bun.spawn(this.config.command, {
+      cwd,
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+
+    if (this.closed) {
+      await this.teardownProc(proc);
+      throw new Error(`MCP server "${this.serverName}" is closed`);
+    }
+
+    this.proc = proc;
+    this.consumeStdout(proc, proc.stdout);
+    void proc.exited.then((code) => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.failAll(new Error(`MCP server "${this.serverName}" exited (code ${code})`));
+      }
+    });
+
+    try {
+      await this.requestOn(proc, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "agent", version: "0.1.0" },
+      });
+      if (this.closed || this.proc !== proc) {
+        throw new Error(`MCP server "${this.serverName}" closed during initialization`);
+      }
+      this.notifyOn(proc, "notifications/initialized", {});
+    } catch (error) {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.failAll(error instanceof Error ? error : new Error(String(error)));
+      }
+      await this.teardownProc(proc);
+      throw error;
+    }
+  }
+
+  private async teardownProc(proc: Bun.Subprocess<"pipe", "pipe", "ignore">): Promise<void> {
+    try {
+      proc.stdin.end();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    try {
+      proc.kill();
+    } catch {
+      // Ignore already-exited child.
+    }
+    const exited = await Promise.race([
+      proc.exited.then(() => true),
+      Bun.sleep(500).then(() => false),
+    ]);
+    if (!exited) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Ignore already-exited child.
+      }
+      await Promise.race([proc.exited, Bun.sleep(500)]);
+    }
+  }
+
+  private notifyOn(
+    proc: Bun.Subprocess<"pipe", "pipe", "ignore">,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (this.proc !== proc || this.closed) return;
     const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`;
-    this.proc.stdin.write(payload);
+    proc.stdin.write(payload);
   }
 
   private request(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (!this.proc || this.closed) {
+    const proc = this.proc;
+    if (!proc || this.closed) {
+      return Promise.reject(new Error(`MCP server "${this.serverName}" is not running`));
+    }
+    return this.requestOn(proc, method, params);
+  }
+
+  private requestOn(
+    proc: Bun.Subprocess<"pipe", "pipe", "ignore">,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (this.proc !== proc || this.closed) {
       return Promise.reject(new Error(`MCP server "${this.serverName}" is not running`));
     }
     const id = this.nextId++;
@@ -244,7 +365,7 @@ export class StdioMcpClient implements McpClient {
       this.pending.set(id, { resolve, reject, timer });
       try {
         const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
-        this.proc?.stdin.write(line);
+        proc.stdin.write(line);
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -253,7 +374,10 @@ export class StdioMcpClient implements McpClient {
     });
   }
 
-  private consumeStdout(stream: ReadableStream<Uint8Array>): void {
+  private consumeStdout(
+    proc: Bun.Subprocess<"pipe", "pipe", "ignore">,
+    stream: ReadableStream<Uint8Array>,
+  ): void {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -263,22 +387,26 @@ export class StdioMcpClient implements McpClient {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (this.proc !== proc) break;
           buffer += decoder.decode(value, { stream: true });
           for (let nl = buffer.indexOf("\n"); nl !== -1; nl = buffer.indexOf("\n")) {
             const line = buffer.slice(0, nl).trim();
             buffer = buffer.slice(nl + 1);
             if (!line) continue;
-            this.handleMessage(line);
+            this.handleMessage(proc, line);
           }
         }
       } catch {
-        // Stream terminated during shutdown.
+        // Stream terminated during shutdown or remote disconnect.
+      } finally {
+        reader.releaseLock();
       }
     };
     void pump();
   }
 
-  private handleMessage(line: string): void {
+  private handleMessage(proc: Bun.Subprocess<"pipe", "pipe", "ignore">, line: string): void {
+    if (this.proc !== proc) return;
     let parsed: JsonRpcResponseMessage;
     try {
       parsed = JSON.parse(line) as JsonRpcResponseMessage;
@@ -396,6 +524,8 @@ function parseRpcHttpBody(
 export class HttpMcpClient implements McpClient {
   private nextId = 1;
   private sessionId: string | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private closed = false;
   private readonly fetchImpl: FetchFn;
   private readonly env: Record<string, string | undefined>;
@@ -415,7 +545,7 @@ export class HttpMcpClient implements McpClient {
     if (!this.config.url) {
       throw new Error(`MCP server "${this.serverName}" is missing HTTP url`);
     }
-    await this.initializeSession();
+    await this.ensureInitialized();
     const listed = (await this.request("tools/list", {})) as {
       tools?: McpToolDescriptor[];
     };
@@ -423,6 +553,7 @@ export class HttpMcpClient implements McpClient {
   }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    await this.ensureInitialized();
     const result = (await this.request("tools/call", {
       name,
       arguments: args,
@@ -434,6 +565,28 @@ export class HttpMcpClient implements McpClient {
         }
       | undefined;
     return formatMcpToolResult(name, result);
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.closed) {
+      throw new Error(`MCP server "${this.serverName}" is closed`);
+    }
+    if (this.initialized) return;
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
+    }
+    const attempt = this.initializeSession().then(() => {
+      this.initialized = true;
+    });
+    this.initPromise = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.initPromise === attempt) {
+        this.initPromise = null;
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -699,35 +852,53 @@ export async function openMcpBridge(
         ? new HttpMcpClient(serverName, cfg, options)
         : new StdioMcpClient(serverName, cfg, rootDir, options);
 
+    const approvalSet = new Set([...cfg.require_approval, ...cfg.approve_tools]);
+    const labelPrefix = cfg.host ? `[MCP ${serverName} @ ${cfg.host}]` : `[MCP ${serverName}]`;
+
+    const registerTool = (desc: McpToolDescriptor) => {
+      const toolName = normalizeMcpToolName(serverName, desc.name);
+      const needsApproval = approvalSet.has(desc.name);
+      if (needsApproval) approvalTools.push(toolName);
+
+      const rawSchema =
+        desc.inputSchema && typeof desc.inputSchema === "object"
+          ? desc.inputSchema
+          : { type: "object", properties: {}, additionalProperties: true };
+
+      tools.push(
+        defineTool({
+          name: toolName,
+          description: `${labelPrefix} ${desc.description ?? desc.name}`,
+          parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
+          replay: needsApproval ? "unsafe" : "safe",
+          async execute(args) {
+            const output = await client.callTool(desc.name, args ?? {});
+            return {
+              content: [
+                { type: "text", text: formatProvenanceOutput(serverName, cfg.host, output) },
+              ],
+            };
+          },
+        }),
+      );
+    };
+
+    if (cfg.lazy) {
+      clients.push(client);
+      for (const allowedName of new Set(cfg.allow_tools)) {
+        registerTool({ name: allowedName });
+      }
+      continue;
+    }
+
     try {
       const discovered = await client.start();
       clients.push(client);
       const allowSet = new Set(cfg.allow_tools);
-      const approvalSet = new Set(cfg.require_approval);
 
       for (const desc of discovered) {
         if (!allowSet.has(desc.name)) continue;
-        const toolName = normalizeMcpToolName(serverName, desc.name);
-        const needsApproval = approvalSet.has(desc.name);
-        if (needsApproval) approvalTools.push(toolName);
-
-        const rawSchema =
-          desc.inputSchema && typeof desc.inputSchema === "object"
-            ? desc.inputSchema
-            : { type: "object", properties: {} };
-
-        tools.push(
-          defineTool({
-            name: toolName,
-            description: `[MCP ${serverName}] ${desc.description ?? desc.name}`,
-            parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
-            replay: needsApproval ? "unsafe" : "safe",
-            async execute(args) {
-              const output = await client.callTool(desc.name, args ?? {});
-              return { content: [{ type: "text", text: output }] };
-            },
-          }),
-        );
+        registerTool(desc);
       }
     } catch (error) {
       await client.close();

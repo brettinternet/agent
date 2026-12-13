@@ -11,7 +11,7 @@ import {
   assertValidAgentName,
   HerdrClient,
 } from "./client.ts";
-import { HerdrWatcher, type WatchAlertEvent } from "./watcher.ts";
+import { createHerdrAlertHandler, HerdrWatcher, type WatchAlertEvent } from "./watcher.ts";
 
 function baseHerdrConfig(allowedRoots: string[]) {
   return {
@@ -302,5 +302,205 @@ describe("HerdrWatcher socket supervision", () => {
       db.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("migrates legacy herdr_watches schema to (machine, name), validates allowed_machines, and supervises remote hosts with offline backoff", async () => {
+    const db = new Database(":memory:");
+    // Simulate a pre-BL-4 database with the legacy single-column primary key.
+    db.exec(`
+      CREATE TABLE herdr_watches (
+        name TEXT PRIMARY KEY,
+        until_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_notified_seq INTEGER
+      );
+      INSERT INTO herdr_watches (name, until_json, created_at, last_notified_seq)
+        VALUES ('worker-a', '["blocked","done","absent"]', 1000, NULL);
+    `);
+
+    const pollTimestamps: number[] = [];
+    let pollAttempt = 0;
+    const runner: CommandRunner = {
+      async exec(argv) {
+        const joined = argv.join(" ");
+        if (joined.includes("--machine home-server agent list")) {
+          pollAttempt += 1;
+          pollTimestamps.push(Date.now());
+          // First 2 polls simulate host asleep / SSH unreachable -> must back off without alerts.
+          if (pollAttempt <= 2) {
+            return { exitCode: 255, stdout: "", stderr: "ssh: connect to host timed out" };
+          }
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                type: "agent_list",
+                agents: [
+                  {
+                    name: "worker-a",
+                    agent: "pi",
+                    agent_status: "blocked",
+                    pane_id: "w3:p1",
+                    tab_id: "w3:t1",
+                    workspace_id: "w3",
+                    focused: false,
+                    state_change_seq: 7,
+                  },
+                ],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("--machine home-server pane read w3:p1")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                type: "pane_read",
+                read: { pane_id: "w3:p1", text: "Waiting on approval", truncated: false },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("status server")) {
+          return { exitCode: 1, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+      },
+    };
+
+    const alerts: WatchAlertEvent[] = [];
+    const cfg = {
+      ...baseHerdrConfig([]),
+      allowed_machines: ["home-server"],
+    };
+    const client = new HerdrClient(cfg, runner);
+    const watcher = new HerdrWatcher(db, client, {
+      ignoreFocused: true,
+      remotePollIntervalMs: 30,
+      remoteBackoffMs: [40, 90],
+      onAlert: (ev) => {
+        alerts.push(ev);
+      },
+    });
+
+    try {
+      // Legacy local row survived migration with machine = "".
+      expect(watcher.list("")).toHaveLength(1);
+      expect(watcher.list("")[0]?.name).toBe("worker-a");
+      expect(watcher.list("")[0]?.machine).toBe("");
+
+      // Non-allowlisted machine rejected fail-closed.
+      expect(() => watcher.watch(["worker-a"], undefined, "unknown-box")).toThrow(
+        /not allowlisted/,
+      );
+
+      // Watching the same agent name on an allowlisted remote machine coexists cleanly.
+      watcher.watch(["worker-a"], ["blocked", "done"], "home-server");
+      expect(watcher.list()).toHaveLength(2);
+      expect(watcher.list("home-server").map((w) => [w.machine, w.name])).toEqual([
+        ["home-server", "worker-a"],
+      ]);
+
+      await watcher.start();
+      // Wait for initial poll (fail #1) + 40ms backoff (fail #2) + 90ms backoff (success #3).
+      await new Promise((r) => setTimeout(r, 260));
+
+      expect(pollAttempt).toBeGreaterThanOrEqual(3);
+      // Verify exponential backoff between failure #1->#2 (~40ms) and failure #2->#3 (~90ms).
+      const gap1 = (pollTimestamps[1] ?? 0) - (pollTimestamps[0] ?? 0);
+      const gap2 = (pollTimestamps[2] ?? 0) - (pollTimestamps[1] ?? 0);
+      expect(gap2).toBeGreaterThan(gap1);
+
+      // No error/absent spam during offline polls; exactly one blocked alert with machine identity.
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toMatchObject({
+        machine: "home-server",
+        name: "worker-a",
+        status: "blocked",
+        paneId: "w3:p1",
+        tail: "Waiting on approval",
+      });
+
+      // Unwatching remote machine leaves local watch intact.
+      expect(watcher.unwatch(["worker-a"], "home-server")).toBe(1);
+      expect(watcher.list().map((w) => [w.machine, w.name])).toEqual([["", "worker-a"]]);
+    } finally {
+      watcher.stop();
+      db.close();
+    }
+  });
+
+  it("routes Herdr alerts to Telegram first and uses Phase 1 escalation instead of duplicate Tell alerts", async () => {
+    const telegramMessages: string[] = [];
+    const escalations: Array<{ priority: string; title: string; body: string; source: string }> =
+      [];
+    const tellNotifications: Array<{ title: string; body: string; level: string }> = [];
+
+    const handler = createHerdrAlertHandler({
+      deliverToTelegram: async (text) => {
+        telegramMessages.push(text);
+        return true;
+      },
+      scheduleEscalation: async (alert) => {
+        escalations.push(alert);
+      },
+      notifyTell: async (payload) => {
+        tellNotifications.push(payload);
+      },
+    });
+
+    // Routine remote `done` transition -> Telegram with [home-server] header ONLY (no Tell, no escalation).
+    await handler({
+      machine: "home-server",
+      name: "worker-a",
+      status: "done",
+      tail: "All checks green",
+    });
+    expect(telegramMessages).toHaveLength(1);
+    expect(telegramMessages[0]).toContain('[home-server] Herdr agent "worker-a" is done');
+    expect(escalations).toHaveLength(0);
+    expect(tellNotifications).toHaveLength(0);
+
+    // Remote `blocked` transition -> Telegram + Phase 1 escalation (no immediate duplicate Tell).
+    await handler({
+      machine: "home-server",
+      name: "worker-a",
+      status: "blocked",
+      tail: "Needs operator choice",
+    });
+    expect(telegramMessages).toHaveLength(2);
+    expect(escalations).toEqual([
+      {
+        priority: "high",
+        title: '[home-server] Herdr agent "worker-a" is blocked',
+        body: "Needs operator choice",
+        source: "herdr:home-server",
+      },
+    ]);
+    expect(tellNotifications).toHaveLength(0);
+
+    // When Telegram is unavailable, falls back to Tell cleanly.
+    const fallbackHandler = createHerdrAlertHandler({
+      deliverToTelegram: async () => false,
+      notifyTell: async (payload) => {
+        tellNotifications.push(payload);
+      },
+    });
+    await fallbackHandler({
+      machine: "",
+      name: "local-worker",
+      status: "done",
+      tail: "Finished",
+    });
+    expect(tellNotifications).toEqual([
+      {
+        title: 'Herdr agent "local-worker" is done',
+        body: "Finished",
+        level: "normal",
+      },
+    ]);
   });
 });

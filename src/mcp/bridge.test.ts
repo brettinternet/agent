@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -176,6 +177,100 @@ for await (const chunk of Bun.stdin.stream()) {
       await bridge.close();
       await authStore.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports lazy stdio start, host provenance tagging, transparent reconnect after SSH/process drop, and clean teardown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-reconnect-"));
+    const scriptPath = join(dir, "flaky-mcp.ts");
+    const markerPath = join(dir, "spawned.marker");
+
+    await writeFile(
+      scriptPath,
+      `
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(markerPath)}, String(process.pid) + "\\n");
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "flaky", version: "1.0" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_pid" }, { name: "drop_now" }] } }) + "\\n");
+    } else if (msg.method === "tools/call") {
+      if (msg.params.name === "get_pid") {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: String(process.pid) }] } }) + "\\n");
+      } else if (msg.params.name === "drop_now") {
+        // Simulate abrupt SSH disconnect mid-RPC without sending a response.
+        process.exit(1);
+      }
+    }
+  }
+}
+`,
+    );
+
+    const bridge = await openMcpBridge(
+      {
+        home_server: {
+          enabled: true,
+          host: "home-server",
+          lazy: true,
+          command: [process.execPath, scriptPath],
+          allow_tools: ["get_pid", "drop_now"],
+          approve_tools: ["drop_now"],
+          timeout_ms: 5000,
+        },
+      },
+      dir,
+    );
+
+    let pid2 = 0;
+    try {
+      // Lazy server registers allow_tools & approve_tools immediately without spawning a child.
+      expect(bridge.tools.map((t) => t.name).sort()).toEqual([
+        "mcp_home_server_drop_now",
+        "mcp_home_server_get_pid",
+      ]);
+      expect(bridge.approvalTools).toEqual(["mcp_home_server_drop_now"]);
+      expect(existsSync(markerPath)).toBe(false);
+
+      const getPid = bridge.tools.find((t) => t.name === "mcp_home_server_get_pid");
+      const dropNow = bridge.tools.find((t) => t.name === "mcp_home_server_drop_now");
+
+      // First call spawns child and prefixes output with host provenance.
+      const first = await getPid?.execute({}, {} as never, {} as never);
+      const firstText = first?.content?.[0]?.type === "text" ? first.content[0].text : "";
+      expect(firstText).toMatch(/^\[host=home-server server=home_server\]\n\d+$/);
+      const pid1 = Number(firstText.split("\n")[1]);
+      expect(pid1).toBeGreaterThan(0);
+
+      // Abrupt exit mid-RPC fails pending call immediately (well under 5000ms timeout).
+      const dropStart = Date.now();
+      await expect(dropNow?.execute({}, {} as never, {} as never)).rejects.toThrow(/exited/);
+      expect(Date.now() - dropStart).toBeLessThan(2000);
+
+      // Next call transparently respawns a fresh child process.
+      const second = await getPid?.execute({}, {} as never, {} as never);
+      const secondText = second?.content?.[0]?.type === "text" ? second.content[0].text : "";
+      expect(secondText).toMatch(/^\[host=home-server server=home_server\]\n\d+$/);
+      pid2 = Number(secondText.split("\n")[1]);
+      expect(pid2).toBeGreaterThan(0);
+      expect(pid2).not.toBe(pid1);
+    } finally {
+      await bridge.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // Verify child process was reaped and not leaked after close().
+    if (pid2 > 0) {
+      expect(() => process.kill(pid2, 0)).toThrow();
     }
   });
 });

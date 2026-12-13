@@ -146,6 +146,87 @@ Do **not** bind `WATCH_INGEST_BIND=0.0.0.0` on an untrusted network. Use either:
   forward `127.0.0.1:8765` from each remote Watch host over SSH (using
   post-quantum `mlkem768x25519-sha256` KEX where supported).
 
+## Hub-Initiated SSH Stdio MCP Gateways & Multi-Host Herdr Supervision
+
+To supervise remote LAN hosts (for example `home-server` or `work-a`) without
+opening inbound ports, distributing hub tokens, or introducing peer-to-peer host
+knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
+
+- **Resilient SSH stdio MCP (`src/mcp/bridge.ts`):**
+  - Configure `lazy: true` on SSH-backed stdio servers so `agent` registers
+    allowlisted tools immediately without spawning idle SSH sessions at startup.
+  - When a child process exits (for example after laptop sleep or a transient
+    LAN drop), `StdioMcpClient` fails any in-flight RPCs immediately without
+    deadlocking, tears down the child cleanly, and respawns transparently on the
+    next `callTool` invocation with bounded timeouts.
+  - Setting `host: home-server` prefixes tool descriptions and returned outputs
+    with `[host=home-server server=home_server]` provenance metadata so the
+    model and operator always see which machine produced a result.
+  - Per-server `approve_tools` (validated fail-closed against `allow_tools`)
+    merges into `PolicyGate` as `mcp_<server>_<tool>` Tier-2 approval gates
+    alongside global `policy.approve`:
+
+```yaml
+mcp:
+  servers:
+    home_server:
+      enabled: true
+      host: home-server
+      lazy: true
+      command:
+        - ssh
+        - -o
+        - BatchMode=yes
+        - -o
+        - ConnectTimeout=8
+        - -T
+        - --
+        - home-server
+        - mise
+        - exec
+        - bun
+        - --
+        - bun
+        - run
+        - --cwd
+        - ~/dev/watch
+        - relay:mcp
+      allow_tools:
+        - watch_inbox_recent
+        - watch_status
+        - bl_list
+        - bl_show
+        - bl_create
+        - bl_update
+        - hum_list
+        - hum_status
+        - hum_logs
+        - hum_restart
+        - noon_status
+        - noon_list_jobs
+        - noon_run_job
+      approve_tools:
+        - bl_create
+        - bl_update
+        - hum_restart
+        - noon_run_job
+      timeout_ms: 30000
+```
+
+- **Multi-host Herdr supervision (`src/herdr/watcher.ts`,
+  `src/herdr/tools.ts`):**
+  - `herdr_watches` persists watches in SQLite keyed by `(machine, name)` (`""`
+    for local, allowlisted `herdr.allowed_machines` labels for remote hosts).
+  - Local watches subscribe over Herdr's Unix socket; remote machine watches
+    supervise via bounded `herdr --machine <label> agent list` polling with
+    exponential backoff when a remote host is asleep or unreachable (avoiding
+    spammy error or false `absent` alerts).
+  - Herdr watch alerts include `[<machine>]` provenance and route through
+    Telegram first: routine transitions (`done`, `idle`, `absent`) notify
+    Telegram without duplicating Tell, while `blocked` transitions arm Phase 1
+    durable Tell escalations when `channels.tell.escalation.enabled` is `true`
+    (falling back to Tell directly when Telegram is unavailable).
+
 ## Running Continuously on macOS (`launchd`)
 
 Use `hum up --detach` during development. For persistent login/boot execution

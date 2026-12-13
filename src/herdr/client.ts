@@ -185,12 +185,19 @@ export class HerdrClient {
     this.allowedKinds = new Set(config.allowed_kinds);
   }
 
+  assertAllowedMachine(machine?: string): string {
+    const trimmed = machine?.trim() ?? "";
+    if (!trimmed) return "";
+    if (!this.allowedMachines.has(trimmed)) {
+      throw new Error(`Herdr machine not allowlisted: ${trimmed}`);
+    }
+    return trimmed;
+  }
+
   private baseArgv(machine?: string): string[] {
-    if (machine) {
-      if (!this.allowedMachines.has(machine)) {
-        throw new Error(`Herdr machine not allowlisted: ${machine}`);
-      }
-      return ["herdr", "--machine", machine];
+    const allowedMachine = this.assertAllowedMachine(machine);
+    if (allowedMachine) {
+      return ["herdr", "--machine", allowedMachine];
     }
     return ["herdr", "--session", this.config.session];
   }

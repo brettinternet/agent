@@ -33,6 +33,7 @@ export const WebConfigSchema = z.object({
 export type WebConfig = z.infer<typeof WebConfigSchema>;
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const MCP_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HTTP_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,128}$/;
 const FORBIDDEN_MCP_HEADERS = new Set([
   "host",
@@ -109,6 +110,8 @@ export type McpAuthConfig = z.infer<typeof McpAuthConfigSchema>;
 export const McpServerConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
+    host: z.string().regex(MCP_HOST_RE, "invalid MCP host label").optional(),
+    lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
     cwd: z.string().min(1).optional(),
@@ -116,6 +119,7 @@ export const McpServerConfigSchema = z
     allow_insecure_local: z.boolean().default(false),
     auth: McpAuthConfigSchema.default({ type: "none" }),
     allow_tools: z.array(z.string().min(1)).default([]),
+    approve_tools: z.array(z.string().min(1)).default([]),
     require_approval: z.array(z.string().min(1)).default([]),
     timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
     env_passthrough: z
@@ -129,6 +133,17 @@ export const McpServerConfigSchema = z
       .default({}),
   })
   .superRefine((val, ctx) => {
+    const allowSet = new Set(val.allow_tools);
+    for (let i = 0; i < val.approve_tools.length; i++) {
+      const tool = val.approve_tools[i];
+      if (tool && !allowSet.has(tool)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["approve_tools", i],
+          message: `approve_tools entry "${tool}" must also be listed in allow_tools`,
+        });
+      }
+    }
     const transport = val.transport ?? (val.url && !val.command ? "http" : "stdio");
     if (transport === "stdio") {
       if (!val.command || val.command.length === 0) {
