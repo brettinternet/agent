@@ -7,7 +7,7 @@ priority: medium
 labels: [security, phi, policy, phase-4]
 blocked_by: [BL-5]
 created: 2026-12-13T18:42:58Z
-updated: 2026-12-13T18:42:58Z
+updated: 2026-12-13T18:53:48Z
 ---
 
 ### Problem
@@ -21,7 +21,7 @@ However, `agent` still sends context to its configured cloud LLM provider, store
 - **Per-host trust profiles (`src/config.ts`)**:
   - Support `trust_profile: "standard" | "restricted"` (default `"standard"`) on `watch.pull_sources[]`, `mcp.servers.<name>`, and Herdr machine configs (or a clean `hosts.<name>.trust_profile` map referenced by host label).
 - **Fail-closed enforcement for `restricted` hosts**:
-  - **SSH Watch Pull (`scripts/watch-pull.ts`)**: for `restricted` hosts, **require** `.state/relay-inbox.json` (the egress-scrubbed artifact produced by `../watch` BL-32) and refuse to fall back to raw `.state/inbox.json`.
+  - **SSH Watch Pull (`scripts/watch-pull.ts`)**: for `restricted` hosts, **fail closed on both scrubbed artifacts** — require `.state/relay-inbox.json` and read only `.state/relay-followups.json` (treating a missing `.state/relay-followups.json` as empty rather than ever falling back to raw `.state/inbox.json` or raw `.state/followups.json`).
   - **Watch Store retention (`src/watch/store.ts`)**: allow shorter retention TTL (e.g. `restricted_retention_days`, default 1–3 days) or stripping `signals[].text` on ingest for `restricted` hosts as a second safety layer.
   - **Herdr (`src/herdr/client.ts`, `src/policy/gate.ts`)**: hard-deny `herdr_read` on `restricted` machines unless the target pane's `cwd` resolves inside an explicit per-machine `herdr.restricted_read_roots` allowlist (empty by default = hard deny).
   - **MCP & Memory (`src/policy/gate.ts`, `src/memory/tools.ts`)**: default-deny mutating MCP tools on `restricted` hosts unless explicitly listed in `approve_tools` (never auto-allow Tier-1 external writes on a `restricted` host), and warn/block saving `external_observed` memory snippets tagged from a `restricted` host unless `user_stated`.
@@ -30,7 +30,7 @@ However, `agent` still sends context to its configured cloud LLM provider, store
 
 ### Cross-Repo Contract
 
-- Pairs with `../watch` BL-32 (fail-closed host egress policy, local Claude Code/Pi de-identification, deterministic PHI scrubbing, and `.state/relay-inbox.json` export).
+- Pairs with `../watch` BL-32 (fail-closed host egress policy, local Claude Code/Pi de-identification, deterministic PHI scrubbing, and `.state/relay-inbox.json` + `.state/relay-followups.json` exports).
 
 ## Acceptance criteria
 
