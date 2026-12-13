@@ -1,0 +1,48 @@
+---
+id: BL-6
+title: Enforce restricted trust profiles for sensitive (PHI) hosts in agent policy, Herdr, and watch pulls
+status: todo
+type: feature
+priority: medium
+labels: [security, phi, policy, phase-4]
+blocked_by: [BL-5]
+created: 2026-12-13T18:42:58Z
+updated: 2026-12-13T18:42:58Z
+---
+
+### Problem
+
+Primary PHI protection lives on the sensitive remote host itself (`../watch` BL-32, where local Claude Code is permitted to read PHI locally and emit de-identified summaries alongside deterministic scrubbing and per-channel egress rules).
+
+However, `agent` still sends context to its configured cloud LLM provider, stores transcripts in `.state/session.sqlite`, indexes facts in `memory_items`, and relays replies over Telegram. Defense-in-depth requires host-level trust profiles in `agent` so a PHI-bearing host cannot accidentally have raw terminal panes read, raw unredacted `inbox.json` pulled over SSH, or unapproved writes enabled.
+
+### Design & Implementation Guidance
+
+- **Per-host trust profiles (`src/config.ts`)**:
+  - Support `trust_profile: "standard" | "restricted"` (default `"standard"`) on `watch.pull_sources[]`, `mcp.servers.<name>`, and Herdr machine configs (or a clean `hosts.<name>.trust_profile` map referenced by host label).
+- **Fail-closed enforcement for `restricted` hosts**:
+  - **SSH Watch Pull (`scripts/watch-pull.ts`)**: for `restricted` hosts, **require** `.state/relay-inbox.json` (the egress-scrubbed artifact produced by `../watch` BL-32) and refuse to fall back to raw `.state/inbox.json`.
+  - **Watch Store retention (`src/watch/store.ts`)**: allow shorter retention TTL (e.g. `restricted_retention_days`, default 1–3 days) or stripping `signals[].text` on ingest for `restricted` hosts as a second safety layer.
+  - **Herdr (`src/herdr/client.ts`, `src/policy/gate.ts`)**: hard-deny `herdr_read` on `restricted` machines unless the target pane's `cwd` resolves inside an explicit per-machine `herdr.restricted_read_roots` allowlist (empty by default = hard deny).
+  - **MCP & Memory (`src/policy/gate.ts`, `src/memory/tools.ts`)**: default-deny mutating MCP tools on `restricted` hosts unless explicitly listed in `approve_tools` (never auto-allow Tier-1 external writes on a `restricted` host), and warn/block saving `external_observed` memory snippets tagged from a `restricted` host unless `user_stated`.
+- **Observability (`src/doctor.ts`, `src/system/tools.ts`)**:
+  - Surface configured host trust profiles (using synthetic host labels only in docs/tests) in `task doctor` and `system_info`.
+
+### Cross-Repo Contract
+
+- Pairs with `../watch` BL-32 (fail-closed host egress policy, local Claude Code/Pi de-identification, deterministic PHI scrubbing, and `.state/relay-inbox.json` export).
+
+## Acceptance criteria
+
+- [ ] Config supports trust_profile: standard | restricted per remote host across watch pulls, MCP servers, and Herdr machines
+- [ ] scripts/watch-pull.ts fails closed for restricted hosts by requiring .state/relay-inbox.json and never falling back to raw .state/inbox.json
+- [ ] PolicyGate / Herdr hard-deny herdr_read on restricted machines unless the pane cwd is inside an explicitly configured non-sensitive allowlist, and disallow Tier-1 auto-allowed external writes on restricted hosts
+- [ ] WatchStore strips raw signal text previews (or applies short retention) for restricted hosts and blocks auto-persisting external_observed memories from restricted hosts
+- [ ] task doctor and system_info report host trust profiles; tests cover every restricted-host denial path; task ci passes
+
+## Definition of done
+
+- [ ] task ci passes on the final commit
+- [ ] Every checked acceptance criterion has --evidence naming the verification command and its result
+- [ ] No test was deleted, skipped, or weakened
+- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
