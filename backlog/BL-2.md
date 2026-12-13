@@ -6,7 +6,7 @@ type: bug
 priority: high
 labels: [tell, notifications, phase-1]
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:05:50Z
+updated: 2026-12-13T19:05:57Z
 ---
 
 ### Problem
@@ -59,4 +59,5 @@ In addition, `TellNotifier` only passes `--level` and `--title`. To support Phas
   Evidence: All 5 acceptance criteria checked with concrete verification commands and pass counts.
 - [x] No test was deleted, skipped, or weakened
   Evidence: No existing tests were deleted, skipped, or weakened; added 13 new tests in src/channels/tell.test.ts (total 178 pass, 0 fail).
-- [ ] User-visible behavior changes are reflected in README.md or docs/ in the same change
+- [x] User-visible behavior changes are reflected in README.md or docs/ in the same change
+  Evidence: Updated README.md, docs/architecture.md, and agent.yaml in commit dc8416f with Tell level contract, notify.levels routing, rich options, and tell_cancel_alert.
