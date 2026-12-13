@@ -8,7 +8,7 @@ import { AgentConfigSchema } from "../config.ts";
 import { formatTimeHeader, IDLE_ROLLOVER_HANDOFF } from "../context.ts";
 import type { DeepJobCompletion } from "../deep-worker.ts";
 import type { CommandRunner } from "../macos/runner.ts";
-import { recallConversationHistory } from "../memory/tools.ts";
+import { readConversationHistory, recallConversationHistory } from "../memory/tools.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "./test-support.ts";
 
@@ -34,6 +34,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(toolNames).not.toContain("bash");
       expect(toolNames).toContain("memory_search");
       expect(toolNames).toContain("history_recall");
+      expect(toolNames).toContain("history_read");
       expect(toolNames).toContain("watch_sources");
       expect(toolNames).toContain("host_time");
 
@@ -196,6 +197,10 @@ describe("AgentService core durability, security, and approval gates", () => {
         context,
       );
 
+      const outsiderEntries = (await outsider.entries({}, 10, undefined, context)).items;
+      const outsiderEntryId = outsiderEntries[0]?.id;
+      expect(outsiderEntryId).toBeDefined();
+
       const task = await service.root.compact(undefined, context);
       const completed = await service.harness.waitForTask(task, context);
       expect(completed.state.outcome.status).toBe("completed");
@@ -221,29 +226,179 @@ describe("AgentService core durability, security, and approval gates", () => {
         buildModels: () => f.models,
         model: f.model,
       });
+
+      // Multi-term recall scans past all 15 padding turns in a single call.
+      const singleCall = await service.root.commit(
+        (tx) => recallConversationHistory(tx, service.root.id, { query: "amber 7319" }),
+        context,
+      );
+      expect(singleCall.matches).toHaveLength(1);
+      const hit = singleCall.matches[0];
+      if (!hit) throw new Error("Expected recall match");
+      factReference = hit.reference;
+      expect(hit.role).toBe("user");
+      expect(hit.timestamp).not.toBeNull();
+      expect(hit.excerpt).toContain("7319");
+      expect(factReference).not.toBe("");
+
+      // Paginated recall with limit returns every matching entry without skips or duplicates.
+      const seenFillerIds: number[] = [];
       let before: number | undefined;
       let pages = 0;
       for (;;) {
         const page = await service.root.commit(
-          (tx) => recallConversationHistory(tx, service.root.id, { query: "7319", before }),
+          (tx) =>
+            recallConversationHistory(tx, service.root.id, {
+              query: "Synthetic filler",
+              limit: 5,
+              before,
+            }),
           context,
         );
         pages++;
-        if (page.matches.length > 0) {
-          factReference = page.matches[0]?.reference ?? "";
-          expect(page.matches[0]?.excerpt).toContain("7319");
-        }
+        for (const m of page.matches) seenFillerIds.push(m.entryId);
         if (page.next === null) break;
-        before = page.next as number;
+        before = page.next;
       }
       expect(pages).toBeGreaterThan(1);
-      expect(factReference).not.toBe("");
+      expect(new Set(seenFillerIds).size).toBe(15);
+
+      // history_read expands surrounding entries chronologically and isolates other conversations.
+      const expanded = await service.root.commit(
+        (tx) =>
+          readConversationHistory(tx, service.root.id, {
+            entryId: hit.entryId,
+            before: 1,
+            after: 2,
+          }),
+        context,
+      );
+      expect(expanded.found).toBe(true);
+      expect(expanded.entries.length).toBeGreaterThanOrEqual(2);
+      expect(expanded.entries[0]?.entryId).toBe(hit.entryId);
+      expect(expanded.entries[0]?.text).toContain("the amber vault code is 7319");
+      expect(expanded.entries[1]?.role).toBe("assistant");
+      for (let i = 1; i < expanded.entries.length; i++) {
+        const curr = expanded.entries[i];
+        const prev = expanded.entries[i - 1];
+        if (!curr || !prev) throw new Error("Expected expanded entries");
+        expect(curr.entryId).toBeGreaterThan(prev.entryId);
+      }
+
+      if (outsiderEntryId === undefined) throw new Error("Expected outsider entry ID");
+      const isolatedRead = await service.root.commit(
+        (tx) =>
+          readConversationHistory(tx, service.root.id, {
+            entryId: outsiderEntryId,
+          }),
+        context,
+      );
+      expect(isolatedRead.found).toBe(false);
+      expect(isolatedRead.entries).toEqual([]);
 
       const isolated = await service.root.commit(
         (tx) => recallConversationHistory(tx, service.root.id, { query: "cobalt zebra" }),
         context,
       );
       expect(isolated.matches).toEqual([]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("excludes active-turn and self-recall noise and filters history by ISO date range", async () => {
+    const directory = await testDirectory();
+    let clock = Date.parse("2026-04-10T10:00:00Z");
+    const observedRecallResults: string[] = [];
+
+    const f = fake([
+      // Turn 1 (Apr 10)
+      () => fauxAssistantMessage("Noted: phoenix launch is set for Friday."),
+      // Turn 2 (Apr 12)
+      () => fauxAssistantMessage("Noted: orchid budget approved."),
+      // Turn 3 (Apr 14): model calls history_recall for "phoenix"
+      () =>
+        fauxAssistantMessage(fauxToolCall("history_recall", { query: "phoenix" }), {
+          stopReason: "toolUse",
+        }),
+      (ctx) => {
+        const last = ctx.messages[ctx.messages.length - 1];
+        if (last?.role === "toolResult") {
+          const text = last.content
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("\n");
+          observedRecallResults.push(text);
+        }
+        return fauxAssistantMessage("Found the April 10 note.");
+      },
+      // Turn 4 (Apr 14): second recall must not echo Turn 3's history_recall toolResult
+      () =>
+        fauxAssistantMessage(fauxToolCall("history_recall", { query: "phoenix" }), {
+          stopReason: "toolUse",
+        }),
+      (ctx) => {
+        const last = ctx.messages[ctx.messages.length - 1];
+        if (last?.role === "toolResult") {
+          const text = last.content
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("\n");
+          observedRecallResults.push(text);
+        }
+        return fauxAssistantMessage("Still clean.");
+      },
+    ]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      now: () => clock,
+    });
+    try {
+      await service.ask("day1", "Project phoenix kicks off Friday.");
+      clock = Date.parse("2026-04-12T15:30:00Z");
+      await service.ask("day2", "Project orchid budget is ready.");
+      clock = Date.parse("2026-04-14T09:00:00Z");
+      await service.ask("day3", "What did I say about phoenix earlier?");
+      clock = Date.parse("2026-04-14T09:05:00Z");
+      await service.ask("day4", "Check phoenix again please.");
+
+      expect(observedRecallResults).toHaveLength(2);
+      const [firstRaw, secondRaw] = observedRecallResults;
+      if (!firstRaw || !secondRaw) throw new Error("Expected two recall tool results");
+      const firstRecall = JSON.parse(firstRaw) as {
+        matches: Array<{ role: string; excerpt: string; toolName?: string }>;
+      };
+      // Active turn ("What did I say about phoenix earlier?") must be excluded.
+      expect(
+        firstRecall.matches.some((m) => m.excerpt.includes("What did I say about phoenix")),
+      ).toBe(false);
+      expect(firstRecall.matches.some((m) => m.excerpt.includes("Project phoenix"))).toBe(true);
+
+      const secondRecall = JSON.parse(secondRaw) as {
+        matches: Array<{ role: string; excerpt: string; toolName?: string }>;
+      };
+      // Prior history_recall tool results and active turn must never echo back.
+      expect(secondRecall.matches.some((m) => m.toolName === "history_recall")).toBe(false);
+      expect(secondRecall.matches.some((m) => m.excerpt.includes("Check phoenix again"))).toBe(
+        false,
+      );
+
+      // Date-range browsing without a query: bare YYYY-MM-DD until covers the full UTC day.
+      const apr12 = await service.root.commit(
+        (tx) =>
+          recallConversationHistory(tx, service.root.id, {
+            since: "2026-04-12",
+            until: "2026-04-12",
+          }),
+        context,
+      );
+      expect(apr12.matches.length).toBeGreaterThanOrEqual(1);
+      expect(apr12.matches.every((m) => m.timestamp?.startsWith("2026-04-12"))).toBe(true);
+      expect(apr12.matches.some((m) => m.excerpt.includes("orchid"))).toBe(true);
+      expect(apr12.matches.some((m) => m.excerpt.includes("phoenix"))).toBe(false);
     } finally {
       await service.close();
     }

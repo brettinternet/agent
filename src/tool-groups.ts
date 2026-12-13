@@ -25,13 +25,15 @@ const STATIC_GROUPS: ReadonlyArray<{
 }> = [
   {
     id: "memory_admin",
-    summary: "Save/forget durable memories, read/edit core profile files, recall past history",
+    summary:
+      "Save/forget durable memories, read/edit core profile files, search and read past conversation history",
     tools: [
       "memory_save",
       "memory_forget",
       "memory_read_core",
       "memory_update_core",
       "history_recall",
+      "history_read",
     ],
   },
   {
