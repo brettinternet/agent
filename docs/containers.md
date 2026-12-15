@@ -172,6 +172,59 @@ Tailscale sidecar/node hostname (`agent-a.example.ts.net`,
 `UNHARNESS_PUBLIC_URL` values so session cookies and Origins stay strictly
 isolated.
 
+## Mac Host MCP Bridge (SSH stdio)
+
+When running `agent` inside a Linux container while keeping macOS-native
+integrations (Apple Calendar/Reminders/Notes/Mail/Messages, Herdr supervision,
+local Watch inspection, or Tell notifications) on a Mac, expose ONLY explicitly
+allowlisted tool groups from the Mac via `scripts/host-mcp-bridge.ts`:
+
+```sh
+bun scripts/host-mcp-bridge.ts --groups macos,herdr,watch,tell --root /Users/example/dev/agent
+```
+
+The bridge is fail-closed over newline-delimited JSON-RPC 2.0 stdio:
+
+- **Explicit allowlist:** exposes zero tools unless `--groups` (or
+  `HOST_MCP_BRIDGE_GROUPS`) lists one or more of `macos`, `herdr`, `watch`,
+  `tell`, with optional `--allow-tools` narrowing and `policy.deny` filtering.
+  Generic shell execution and arbitrary filesystem tools are never exposed.
+- **Local containment preserved:** `herdr.allowed_roots`,
+  `herdr.restricted_read_roots`, `herdr.ignore_focused`,
+  `trust_profile: restricted`, `O_NOFOLLOW` notes vault confinement, and
+  argv-only subprocess execution all remain enforced inside the bridge process
+  on the Mac.
+
+Configure the containerized Linux agent to invoke the bridge outward over SSH
+using post-quantum `mlkem768x25519-sha256` key exchange:
+
+```yaml
+mcp:
+  servers:
+    mac_host:
+      enabled: true
+      host: mac-host
+      trust_profile: standard
+      lazy: true
+      command:
+        - ssh
+        - -o
+        - BatchMode=yes
+        - -o
+        - KexAlgorithms=mlkem768x25519-sha256
+        - mac-host.example.ts.net
+        - bun /Users/example/dev/agent/scripts/host-mcp-bridge.ts --groups
+          macos,herdr,watch,tell --root /Users/example/dev/agent
+      allow_tools:
+        - host_time
+        - calendar_events
+        - herdr_snapshot
+        - watch_inbox
+        - tell_notify
+      approve_tools:
+        - tell_notify
+```
+
 ## Day-2 operations
 
 ```sh
