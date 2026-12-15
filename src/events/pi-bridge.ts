@@ -46,6 +46,7 @@ function previewArgs(args: Record<string, unknown>): string {
 function classifyRequestIds(requestIds: readonly string[]): {
   trigger: RunTrigger;
   origin: MessageOrigin;
+  channel?: string;
   source?: string;
 } {
   for (const id of requestIds) {
@@ -65,6 +66,9 @@ function classifyRequestIds(requestIds: readonly string[]): {
     }
     if (id.startsWith("schedule:")) {
       return { trigger: "schedule", origin: "schedule", source: id };
+    }
+    if (id.startsWith("tg:")) {
+      return { trigger: "user", origin: "user", channel: "telegram" };
     }
   }
   return { trigger: "user", origin: "user" };
@@ -130,7 +134,9 @@ function extractToolResultInfo(message: Message | undefined): {
 export interface PiEventBridge {
   getActiveRuns(): ActiveRunSummary[];
   getCurrentRunId(): string | undefined;
+  recordPendingRequest(requestId: string): void;
   recordSubmissionRequest(submissionId: number, requestId: string): void;
+  markCurrentRunStopped(): void;
   stop(): Promise<void>;
 }
 
@@ -147,11 +153,13 @@ interface TrackedRun {
   runId: string;
   trigger: RunTrigger;
   origin: MessageOrigin;
+  channel?: string;
   source?: string;
   model: string;
   startedAt: number;
   requestIds: string[];
   failedError?: string;
+  stopped?: boolean;
 }
 
 /**
@@ -170,17 +178,38 @@ export async function attachPiEventBridge(
   );
 
   const requestIdBySubmission = new Map<number, string>();
+  const requestIdByEntry = new Map<number, string>();
+  const pendingUserRequestIds: string[] = [];
   let activeRun: TrackedRun | null = null;
   let currentMessageId: string | null = null;
   const emittedLengths = new Map<number, number>();
   let runCounter = 0;
 
-  const rememberSubmission = (id: number, requestId: string | undefined) => {
+  const rememberSubmission = (
+    id: number,
+    requestId: string | undefined,
+    entryId?: number,
+    fromSubmit = false,
+  ) => {
     if (!requestId) return;
     requestIdBySubmission.set(id, requestId);
     if (requestIdBySubmission.size > 512) {
       const oldest = requestIdBySubmission.keys().next().value;
       if (oldest !== undefined) requestIdBySubmission.delete(oldest);
+    }
+    if (entryId !== undefined) {
+      requestIdByEntry.set(entryId, requestId);
+      if (requestIdByEntry.size > 512) {
+        const oldest = requestIdByEntry.keys().next().value;
+        if (oldest !== undefined) requestIdByEntry.delete(oldest);
+      }
+      const pendingIdx = pendingUserRequestIds.indexOf(requestId);
+      if (pendingIdx !== -1) pendingUserRequestIds.splice(pendingIdx, 1);
+    } else if (fromSubmit) {
+      pendingUserRequestIds.push(requestId);
+      if (pendingUserRequestIds.length > 256) {
+        pendingUserRequestIds.shift();
+      }
     }
   };
 
@@ -225,7 +254,11 @@ export async function attachPiEventBridge(
       }
 
       case "submission": {
-        rememberSubmission(event.record.id, event.record.requestId);
+        const entryId =
+          "entry" in event.record && typeof event.record.entry === "number"
+            ? event.record.entry
+            : undefined;
+        rememberSubmission(event.record.id, event.record.requestId, entryId);
         break;
       }
 
@@ -233,7 +266,7 @@ export async function attachPiEventBridge(
         const requestIds = event.inputs
           .map((id) => requestIdBySubmission.get(id))
           .filter((id): id is string => Boolean(id));
-        const { trigger, origin, source } = classifyRequestIds(requestIds);
+        const { trigger, origin, channel, source } = classifyRequestIds(requestIds);
         const ref = options.getModelRef();
         const model = `${ref.provider}/${ref.modelId}`;
         const runId = `run_${event.inputs[0] ?? ++runCounter}_${randomUUID().slice(0, 6)}`;
@@ -241,6 +274,7 @@ export async function attachPiEventBridge(
           runId,
           trigger,
           origin,
+          channel,
           source,
           model,
           startedAt: now(),
@@ -358,6 +392,11 @@ export async function attachPiEventBridge(
         if (message.role === "user") {
           const parts = extractUserParts(message);
           if (parts.length === 0) break;
+          const requestId =
+            requestIdByEntry.get(event.entry.id) ??
+            pendingUserRequestIds.shift() ??
+            activeRun?.requestIds[0];
+          const channel = requestId?.startsWith("tg:") ? "telegram" : activeRun?.channel;
           const origin: MessageOrigin = activeRun?.origin ?? "user";
           options.bus.emitDurable(
             {
@@ -365,7 +404,9 @@ export async function attachPiEventBridge(
               messageId: `msg_u_${event.entry.id}`,
               role: "user",
               origin,
+              ...(channel ? { channel } : {}),
               entryId: event.entry.id,
+              ...(requestId ? { requestId } : {}),
               ...(activeRun?.source ? { source: activeRun.source } : {}),
               parts,
             },
@@ -459,12 +500,19 @@ export async function attachPiEventBridge(
           activeRun = null;
           currentMessageId = null;
           emittedLengths.clear();
+          const status = finished.stopped
+            ? "stopped"
+            : finished.failedError
+              ? "failed"
+              : "completed";
           options.bus.emitDurable(
             {
               type: "run.finished",
               runId: finished.runId,
-              status: finished.failedError ? "failed" : "completed",
-              ...(finished.failedError ? { error: finished.failedError } : {}),
+              status,
+              ...(status === "failed" && finished.failedError
+                ? { error: finished.failedError }
+                : {}),
             },
             sessionId,
           );
@@ -510,8 +558,20 @@ export async function attachPiEventBridge(
     getCurrentRunId() {
       return activeRun?.runId;
     },
+    recordPendingRequest(requestId: string) {
+      if (!requestId) return;
+      pendingUserRequestIds.push(requestId);
+      if (pendingUserRequestIds.length > 256) {
+        pendingUserRequestIds.shift();
+      }
+    },
     recordSubmissionRequest(submissionId: number, requestId: string) {
       rememberSubmission(submissionId, requestId);
+    },
+    markCurrentRunStopped() {
+      if (activeRun) {
+        activeRun.stopped = true;
+      }
     },
     async stop() {
       await stream.stop().catch(() => {});

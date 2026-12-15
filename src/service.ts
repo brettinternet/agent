@@ -71,7 +71,7 @@ import { createMacosTools } from "./macos/tools.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
-import { type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
+import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
 import {
   createReminderTask,
   createReminderTools,
@@ -356,6 +356,7 @@ export interface AgentService {
   resetContext(handoff?: string): Promise<void>;
   compactContext(instructions?: string): Promise<CompactResult>;
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
+  executeApproved(approval: ApprovalRecord): Promise<ResolveApprovalResult>;
   resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
   scheduleEscalation(input: ScheduleEscalationInput): Promise<EscalationRecord>;
@@ -440,9 +441,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         approvalId: approval.id,
         toolName: approval.toolName,
         argsJson: approval.argsJson,
-        actionHash: `sha256:${approval.argsHash}`,
-        title: approval.summary,
-        risk: approval.summary.startsWith("CROSS-HOST WARNING") ? "high" : "normal",
+        actionHash: approval.actionHash,
+        title: approval.title,
+        risk:
+          approval.warnings.length > 0 || approval.summary.startsWith("CROSS-HOST WARNING")
+            ? "high"
+            : "normal",
+        ...(approval.hostBadge ? { hostBadge: approval.hostBadge } : {}),
+        ...(approval.warnings.length > 0 ? { warnings: approval.warnings } : {}),
         expiresAt: approval.expiresAt,
         ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
       },
@@ -1153,6 +1159,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               if (config.tools.lazy_loading) {
                 await root.configure({ tools: rootTools }, context);
               }
+              events.emitDurable(
+                {
+                  type: "marker.created",
+                  markerId: `mk_${randomUUID().slice(0, 8)}`,
+                  kind: "context_reset",
+                  label: "Idle rollover",
+                },
+                DEFAULT_SESSION_ID,
+              );
             }
           }
           const timeHeader = formatTimeHeader(nowMs, stats.lastUserTimestamp);
@@ -1162,6 +1177,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
+      piBridge.recordPendingRequest(requestId);
       const submission = await root.submit(
         { type: "input", requestId, content: finalContent, whenBusy },
         context,
@@ -1205,29 +1221,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       });
     }
 
-    async function resolveApproval(
-      id: string,
-      decision: "approved" | "denied",
-    ): Promise<ResolveApprovalResult> {
-      const resolved = policy.resolve(id, decision);
-      if (!resolved) {
-        return { ok: false, message: `Approval ${id} is not pending or has expired.` };
-      }
-      events.emitDurable(
-        {
-          type: "approval.resolved",
-          sessionId: DEFAULT_SESSION_ID,
-          approvalId: resolved.id,
-          decision,
-          resolvedAt: resolved.resolvedAt ?? nowFn(),
-        },
-        DEFAULT_SESSION_ID,
-      );
-      await acknowledgeEscalationsForRoot("all", "approval").catch(() => {});
-      if (decision === "denied") {
-        return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
-      }
-
+    async function executeApproved(resolved: ApprovalRecord): Promise<ResolveApprovalResult> {
+      const id = resolved.id;
       const tool = allToolsByName.get(resolved.toolName);
       if (!tool) {
         return {
@@ -1305,6 +1300,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               status: "ok",
               summary: reply.length > 320 ? `${reply.slice(0, 319)}…` : reply,
               approvalId: resolved.id,
+            },
+            DEFAULT_SESSION_ID,
+          );
+          events.emitDurable(
+            {
+              type: "message.created",
+              messageId: `msg_appr_${resolved.id}`,
+              role: "assistant",
+              origin: "user",
+              parts: [{ type: "text", text: reply }],
             },
             DEFAULT_SESSION_ID,
           );
@@ -1391,6 +1396,31 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       };
     }
 
+    async function resolveApproval(
+      id: string,
+      decision: "approved" | "denied",
+    ): Promise<ResolveApprovalResult> {
+      const resolved = policy.resolve(id, decision);
+      if (!resolved) {
+        return { ok: false, message: `Approval ${id} is not pending or has expired.` };
+      }
+      events.emitDurable(
+        {
+          type: "approval.resolved",
+          sessionId: DEFAULT_SESSION_ID,
+          approvalId: resolved.id,
+          decision,
+          resolvedAt: resolved.resolvedAt ?? nowFn(),
+        },
+        DEFAULT_SESSION_ID,
+      );
+      await acknowledgeEscalationsForRoot("all", "approval").catch(() => {});
+      if (decision === "denied") {
+        return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
+      }
+      return executeApproved(resolved);
+    }
+
     async function resolveAllApprovals(
       decision: "approved" | "denied",
     ): Promise<ResolveAllApprovalsResult> {
@@ -1471,6 +1501,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resetContext,
       compactContext,
       resolveApproval,
+      executeApproved,
       resolveAllApprovals,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
       scheduleEscalation: (input) =>
@@ -1487,6 +1518,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       deleteSchedule: (id) => deleteSchedule(root, id, scheduleMutationOptions),
       runScheduleNow: (id) => runScheduleNow(root, scheduleTask, id),
       stop: async (background = false) => {
+        piBridge.markCurrentRunStopped();
         await root.abort(context, { background });
       },
       usage: () => harness.usage(context),

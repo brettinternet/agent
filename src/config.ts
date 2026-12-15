@@ -372,6 +372,26 @@ export const TellEscalationConfigSchema = z.object({
 
 export type TellEscalationConfig = z.infer<typeof TellEscalationConfigSchema>;
 
+export const UnharnessChannelConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  bind: z.string().min(1).default("127.0.0.1"),
+  port: z.number().int().min(1).max(65535).default(4174),
+  backend_id: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/, "invalid backend_id")
+    .default("personal-agent"),
+  display_name: z.string().min(1).max(80).default("Personal Assistant"),
+  public_origin: z.string().max(256).default(""),
+  allowed_origins: z.array(z.string().min(1).max(256)).max(16).default([]),
+  static_dir: z.string().max(512).default(""),
+  when_busy: z.enum(["steer", "follow_up"]).default("steer"),
+  max_attachment_mb: z.number().int().min(1).max(20).default(10),
+});
+
+export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
+
 export const AgentConfigSchema = z
   .object({
     hosts: z
@@ -553,6 +573,18 @@ export const AgentConfigSchema = z
               emergency_delay_minutes: 5,
             },
           }),
+        unharness: UnharnessChannelConfigSchema.default({
+          enabled: false,
+          bind: "127.0.0.1",
+          port: 4174,
+          backend_id: "personal-agent",
+          display_name: "Personal Assistant",
+          public_origin: "",
+          allowed_origins: [],
+          static_dir: "",
+          when_busy: "steer",
+          max_attachment_mb: 10,
+        }),
       })
       .default({
         telegram: {
@@ -582,6 +614,18 @@ export const AgentConfigSchema = z
             high_delay_minutes: 15,
             emergency_delay_minutes: 5,
           },
+        },
+        unharness: {
+          enabled: false,
+          bind: "127.0.0.1",
+          port: 4174,
+          backend_id: "personal-agent",
+          display_name: "Personal Assistant",
+          public_origin: "",
+          allowed_origins: [],
+          static_dir: "",
+          when_busy: "steer",
+          max_attachment_mb: 10,
         },
       }),
     macos: z
@@ -858,6 +902,14 @@ export function loadConfig(
       throw new Error("Invalid AGENT_INBOX_PORT");
     }
     parsed.inbox.port = port;
+  }
+  if (env.UNHARNESS_BIND) parsed.channels.unharness.bind = env.UNHARNESS_BIND;
+  if (env.UNHARNESS_PORT) {
+    const port = Number(env.UNHARNESS_PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("Invalid UNHARNESS_PORT");
+    }
+    parsed.channels.unharness.port = port;
   }
 
   return parsed;
