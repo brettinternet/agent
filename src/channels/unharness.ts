@@ -1,7 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
 import {
@@ -14,8 +11,8 @@ import {
   HistoryQuerySchema,
   type InfoResponse,
   type MessagePart,
-  PairRequestSchema,
-  type PairResponse,
+  PushSubscriptionRequestSchema,
+  type PushSubscriptionResponse,
   ReadCursorRequestSchema,
   ResolveApprovalsRequestSchema,
   type Scope,
@@ -28,12 +25,10 @@ import {
   USP_PROTOCOL_VERSION,
 } from "@unharness/protocol";
 import {
-  ALL_SCOPES,
   buildClearCookieHeader,
   buildSessionCookieHeader,
   constantTimeEqual,
   createStaticBundleHandler,
-  DEFAULT_PAIRING_CODE_TTL_MS,
   type DeviceRecord,
   DeviceRegistry,
   type DeviceStore,
@@ -42,18 +37,36 @@ import {
   jsonResponse,
   type MintedPairingCode,
   type MintPairingCodeOptions,
+  type PairingCodeRecord,
+  type PairingCodeStore,
+  PushDispatcher,
+  type PushSubscriptionRecord,
+  PushSubscriptionRegistry,
+  type PushSubscriptionStore,
+  type PushTransport,
   problemResponse,
   randomBase64Url,
   type SessionEventLog,
   type StaticBundleHandler,
-  sha256Hex,
   UspSessionHub,
+  validateVapidSubject,
 } from "@unharness/protocol/server";
+import { formatHttpEtag } from "../artifacts/store.ts";
 import { DEFAULT_SESSION_ID, type SessionEvent } from "../events/types.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { AgentService } from "../service.ts";
 import { handleSlashCommand } from "./commands.ts";
 import { buildUserInput, prepareImageAttachment } from "./media.ts";
+import {
+  type AudioBufferInput,
+  DEFAULT_MAX_AUDIO_BYTES,
+  normalizeAudioMimeType,
+  transcribeAudioBuffer,
+  type VoiceConfig,
+  type VoiceTranscriberDeps,
+  VoiceTranscriptionError,
+} from "./voice.ts";
+import { createWebPushTransport, loadOrCreateVapidKeys } from "./web-push.ts";
 
 /**
  * Host slash commands exposed in `GET /usp/v0/info`.
@@ -116,8 +129,12 @@ const APPROVAL_OPTIONS: readonly ApprovalOption[] = [
 ];
 
 const MAX_JSON_OVERHEAD_BYTES = 128 * 1024;
-const MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_PAIR_RATE_LIMIT_PER_IP = 10;
+const DEFAULT_PAIR_RATE_LIMIT_GLOBAL = 30;
+const MAX_TRACKED_RATE_LIMIT_IPS = 1_000;
+const ARTIFACT_CACHE_CONTROL = "private, max-age=3600, must-revalidate";
 
 interface DeviceRow {
   device_id: string;
@@ -248,10 +265,11 @@ export class SqliteDeviceStore implements DeviceStore {
 }
 
 /**
- * Durable SQLite pairing-code store so out-of-band CLI tools (`scripts/pair.ts`)
- * can mint single-use expiring 256-bit pairing codes accepted by a running daemon.
+ * Durable SQLite `PairingCodeStore` (`@unharness/protocol/server`) so out-of-band
+ * CLI tools (`scripts/pair.ts`) and `DeviceRegistry` share single-use expiring
+ * 256-bit pairing codes through `app.sqlite`.
  */
-export class SqlitePairingCodeStore {
+export class SqlitePairingCodeStore implements PairingCodeStore {
   private readonly db: Database;
 
   constructor(db: Database) {
@@ -268,63 +286,27 @@ export class SqlitePairingCodeStore {
     `);
   }
 
-  async mint(options: MintPairingCodeOptions = {}): Promise<MintedPairingCode> {
-    const rawScopes = options.scopes ?? ALL_SCOPES;
-    if (rawScopes.length === 0) {
-      throw new TypeError("Pairing code must carry at least one scope");
-    }
-    const scopes: Scope[] = [];
-    for (const scope of rawScopes) {
-      const parsed = ScopeSchema.safeParse(scope);
-      if (!parsed.success) {
-        throw new TypeError(`Invalid USP scope: ${String(scope)}`);
-      }
-      if (!scopes.includes(parsed.data)) {
-        scopes.push(parsed.data);
-      }
-    }
-
-    const ttlMs = options.ttlMs ?? DEFAULT_PAIRING_CODE_TTL_MS;
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new RangeError(`ttlMs must be > 0, got ${String(ttlMs)}`);
-    }
-
-    const nowMs = options.now ?? Date.now();
-    this.pruneExpired(nowMs);
-
-    const code = randomBase64Url(32);
-    const codeHash = await sha256Hex(code);
-    const expiresAtMs = nowMs + ttlMs;
-
+  save(record: PairingCodeRecord): void {
     this.db
       .prepare(
-        `INSERT INTO usp_pairing_codes (code_hash, scopes_json, expires_at_ms, created_at_ms)
+        `INSERT OR REPLACE INTO usp_pairing_codes (code_hash, scopes_json, expires_at_ms, created_at_ms)
          VALUES (?, ?, ?, ?)`,
       )
-      .run(codeHash, JSON.stringify(scopes), expiresAtMs, nowMs);
-
-    return {
-      code,
-      scopes,
-      expires_at: new Date(expiresAtMs).toISOString(),
-      expires_at_ms: expiresAtMs,
-      pair_fragment: `#pair=${code}`,
-    };
+      .run(record.code_hash, JSON.stringify([...record.scopes]), record.expires_at_ms, Date.now());
   }
 
-  /** Atomically consumes a matching, unexpired pairing code in constant time. */
-  async consume(code: string, nowMs = Date.now()): Promise<{ scopes: Scope[] } | null> {
-    if (!code) return null;
-    const candidateHash = await sha256Hex(code);
+  /** Atomically locates and consumes a matching pairing code hash in constant time. */
+  consume(codeHash: string): PairingCodeRecord | null {
+    if (!codeHash) return null;
 
-    const tx = this.db.transaction((): { scopes: Scope[] } | null => {
+    const tx = this.db.transaction((): PairingCodeRecord | null => {
       const rows = this.db
         .prepare("SELECT code_hash, scopes_json, expires_at_ms FROM usp_pairing_codes")
         .all() as PairingCodeRow[];
 
       let matched: PairingCodeRow | null = null;
       for (const row of rows) {
-        if (constantTimeEqual(row.code_hash, candidateHash)) {
+        if (constantTimeEqual(row.code_hash, codeHash)) {
           matched = row;
         }
       }
@@ -335,11 +317,16 @@ export class SqlitePairingCodeStore {
       const deleted = this.db
         .prepare("DELETE FROM usp_pairing_codes WHERE code_hash = ?")
         .run(matched.code_hash);
-      if (deleted.changes !== 1 || nowMs >= matched.expires_at_ms) {
+      if (deleted.changes !== 1) {
         return null;
       }
       const scopes = parseScopesJson(matched.scopes_json);
-      return scopes.length > 0 ? { scopes } : null;
+      if (scopes.length === 0) return null;
+      return {
+        code_hash: matched.code_hash,
+        scopes,
+        expires_at_ms: matched.expires_at_ms,
+      };
     });
 
     return tx();
@@ -350,6 +337,192 @@ export class SqlitePairingCodeStore {
       .prepare("DELETE FROM usp_pairing_codes WHERE expires_at_ms <= ?")
       .run(nowMs);
     return res.changes;
+  }
+}
+
+interface PushSubscriptionRow {
+  subscription_id: string;
+  device_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  expiration_time: number | null;
+  preview_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Durable SQLite `PushSubscriptionStore` backed by `app.sqlite`.
+ * Enforces `(device_id, endpoint)` idempotency and cascading `preview_key`
+ * deletion on update (`null`/omitted), unsubscribe, and device revocation.
+ */
+export class SqlitePushSubscriptionStore implements PushSubscriptionStore {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS usp_push_subscriptions (
+        subscription_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        expiration_time INTEGER,
+        preview_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (device_id, endpoint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_usp_push_subscriptions_device
+        ON usp_push_subscriptions (device_id);
+    `);
+  }
+
+  private rowToRecord(row: PushSubscriptionRow): PushSubscriptionRecord {
+    return {
+      subscription_id: row.subscription_id,
+      device_id: row.device_id,
+      endpoint: row.endpoint,
+      keys: {
+        p256dh: row.p256dh,
+        auth: row.auth,
+      },
+      expirationTime: row.expiration_time,
+      preview_key: row.preview_key,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  save(record: PushSubscriptionRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO usp_push_subscriptions (
+           subscription_id, device_id, endpoint, p256dh, auth,
+           expiration_time, preview_key, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.subscription_id,
+        record.device_id,
+        record.endpoint,
+        record.keys.p256dh,
+        record.keys.auth,
+        record.expirationTime ?? null,
+        record.preview_key ?? null,
+        record.created_at,
+        record.updated_at,
+      );
+  }
+
+  get(subscriptionId: string): PushSubscriptionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM usp_push_subscriptions WHERE subscription_id = ?")
+      .get(subscriptionId) as PushSubscriptionRow | null;
+    return row ? this.rowToRecord(row) : null;
+  }
+
+  getByDeviceAndEndpoint(deviceId: string, endpoint: string): PushSubscriptionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM usp_push_subscriptions WHERE device_id = ? AND endpoint = ?")
+      .get(deviceId, endpoint) as PushSubscriptionRow | null;
+    return row ? this.rowToRecord(row) : null;
+  }
+
+  list(deviceId?: string): PushSubscriptionRecord[] {
+    const rows = (
+      deviceId !== undefined
+        ? this.db
+            .prepare(
+              "SELECT * FROM usp_push_subscriptions WHERE device_id = ? ORDER BY created_at ASC",
+            )
+            .all(deviceId)
+        : this.db.prepare("SELECT * FROM usp_push_subscriptions ORDER BY created_at ASC").all()
+    ) as PushSubscriptionRow[];
+    return rows.map((row) => this.rowToRecord(row));
+  }
+
+  delete(subscriptionId: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM usp_push_subscriptions WHERE subscription_id = ?")
+      .run(subscriptionId);
+    return res.changes === 1;
+  }
+
+  deleteByDevice(deviceId: string): number {
+    const res = this.db
+      .prepare("DELETE FROM usp_push_subscriptions WHERE device_id = ?")
+      .run(deviceId);
+    return res.changes;
+  }
+}
+
+export interface PairRateLimitOptions {
+  readonly windowMs?: number;
+  readonly maxPerIp?: number;
+  readonly maxGlobal?: number;
+}
+
+class SlidingWindowPairRateLimiter {
+  private readonly windowMs: number;
+  private readonly maxPerIp: number;
+  private readonly maxGlobal: number;
+  private globalTimestamps: number[] = [];
+  private readonly perIp = new Map<string, number[]>();
+
+  constructor(options: PairRateLimitOptions = {}) {
+    this.windowMs = Math.max(
+      1_000,
+      Math.floor(options.windowMs ?? DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS),
+    );
+    this.maxPerIp = Math.max(1, Math.floor(options.maxPerIp ?? DEFAULT_PAIR_RATE_LIMIT_PER_IP));
+    this.maxGlobal = Math.max(1, Math.floor(options.maxGlobal ?? DEFAULT_PAIR_RATE_LIMIT_GLOBAL));
+  }
+
+  check(
+    clientIp: string,
+    nowMs: number,
+  ): { allowed: true } | { allowed: false; retryAfterSeconds: number; scope: "ip" | "global" } {
+    const cutoff = nowMs - this.windowMs;
+    this.globalTimestamps = this.globalTimestamps.filter((ts) => ts > cutoff);
+
+    if (this.perIp.size > MAX_TRACKED_RATE_LIMIT_IPS) {
+      for (const [key, list] of this.perIp.entries()) {
+        const fresh = list.filter((ts) => ts > cutoff);
+        if (fresh.length === 0) {
+          this.perIp.delete(key);
+        } else {
+          this.perIp.set(key, fresh);
+        }
+      }
+    }
+
+    const existingIp = (this.perIp.get(clientIp) ?? []).filter((ts) => ts > cutoff);
+    if (existingIp.length === 0) {
+      this.perIp.delete(clientIp);
+    } else {
+      this.perIp.set(clientIp, existingIp);
+    }
+
+    if (this.globalTimestamps.length >= this.maxGlobal) {
+      const oldest = this.globalTimestamps[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+      return { allowed: false, retryAfterSeconds, scope: "global" };
+    }
+
+    if (existingIp.length >= this.maxPerIp) {
+      const oldest = existingIp[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+      return { allowed: false, retryAfterSeconds, scope: "ip" };
+    }
+
+    this.globalTimestamps.push(nowMs);
+    existingIp.push(nowMs);
+    this.perIp.set(clientIp, existingIp);
+    return { allowed: true };
   }
 }
 
@@ -367,11 +540,30 @@ export interface UnharnessChannelOptions {
   displayName?: string;
   defaultBusyMode?: BusyMode;
   maxAttachmentBytes?: number;
+  /** Public reverse-proxy URL/origin (e.g. `https://agent.example.com`). */
+  publicUrl?: string;
+  /** Alias for `publicUrl`. */
   publicOrigin?: string;
   allowedOrigins?: readonly string[];
+  /** Trust `CF-Connecting-IP` / `X-Forwarded-For` headers (defaults to true when `publicUrl`/`publicOrigin` is set). */
+  trustProxy?: boolean;
+  pairRateLimit?: PairRateLimitOptions;
   staticDir?: string | null;
   keepaliveIntervalMs?: number;
-  transcribeAudio?: (audioPath: string) => Promise<string>;
+  /** Voice STT configuration backed by `transcribeAudioBuffer`. */
+  voiceConfig?: VoiceConfig;
+  /** Optional dependency overrides for `transcribeAudioBuffer` (tests). */
+  voiceDeps?: VoiceTranscriberDeps;
+  /** Optional direct buffer transcriber override (tests). */
+  transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
+  /** Explicit VAPID subject (`https://` origin or `mailto:`); defaults to `publicUrl` when HTTPS. */
+  vapidSubject?: string;
+  /** Explicit VAPID P-256 keypair (otherwise loaded from env or persisted in `.state/usp-vapid.json`). */
+  vapidKeys?: { publicKey: string; privateKey: string };
+  /** Pluggable Web Push transport (defaults to pure-WebCrypto RFC 8291/8292 transport). */
+  pushTransport?: PushTransport;
+  /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
+  pushEnabled?: boolean;
   now?: () => number;
 }
 
@@ -422,13 +614,26 @@ function approvalRecordToUspRequest(record: ApprovalRecord, runId?: string): App
   return request;
 }
 
-function audioExtensionForContentType(contentType: string): string {
-  const lower = contentType.toLowerCase();
-  if (lower.includes("mp4") || lower.includes("m4a")) return ".m4a";
-  if (lower.includes("ogg")) return ".ogg";
-  if (lower.includes("wav")) return ".wav";
-  if (lower.includes("mpeg") || lower.includes("mp3")) return ".mp3";
-  return ".webm";
+function normalizeExactOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "*" || trimmed.toLowerCase() === "null") return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function extractMessagePreviewText(parts: readonly MessagePart[]): string {
+  const chunks: string[] = [];
+  for (const part of parts) {
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      chunks.push(part.text.trim());
+    }
+  }
+  return chunks.join(" ").trim();
 }
 
 /**
@@ -445,13 +650,21 @@ export class UnharnessChannel {
   private readonly maxAttachmentBytes: number;
   private readonly publicOrigin: string | null;
   private readonly configuredAllowedOrigins: readonly string[];
+  private readonly trustProxy: boolean;
   private readonly keepaliveIntervalMs?: number;
-  private readonly transcribeAudio?: (audioPath: string) => Promise<string>;
+  private readonly voiceConfig?: VoiceConfig;
+  private readonly voiceDeps?: VoiceTranscriberDeps;
+  private readonly transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
   private readonly now: () => number;
 
   private readonly deviceStore: SqliteDeviceStore;
   private readonly pairingStore: SqlitePairingCodeStore;
   readonly devices: DeviceRegistry;
+  private readonly pushStore: SqlitePushSubscriptionStore;
+  readonly pushRegistry: PushSubscriptionRegistry;
+  private readonly pushDispatcher: PushDispatcher | null;
+  private readonly vapidPublicKey: string | null;
+  private readonly pairRateLimiter: SlidingWindowPairRateLimiter;
   private readonly idempotency: IdempotencyStore;
   readonly hub: UspSessionHub;
   private readonly mainSession: SessionEventLog;
@@ -464,6 +677,7 @@ export class UnharnessChannel {
   private readonly locallyResolvedApprovals = new Set<string>();
   private readonly knownApprovalIds = new Set<string>();
   private pendingRunStart = false;
+  private hydrated = false;
 
   constructor(options: UnharnessChannelOptions) {
     this.service = options.service;
@@ -473,25 +687,70 @@ export class UnharnessChannel {
     this.displayName = options.displayName ?? "Personal Assistant";
     this.defaultBusyMode = options.defaultBusyMode ?? "steer";
     this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
-    this.publicOrigin = options.publicOrigin?.trim() ? options.publicOrigin.trim() : null;
-    this.configuredAllowedOrigins = (options.allowedOrigins ?? [])
-      .map((origin) => origin.trim())
-      .filter(Boolean);
+
+    const rawPublic = options.publicUrl ?? options.publicOrigin;
+    this.publicOrigin = rawPublic?.trim() ? normalizeExactOrigin(rawPublic) : null;
+    if (rawPublic?.trim() && !this.publicOrigin) {
+      throw new TypeError(`Invalid Unharness publicUrl/publicOrigin: "${rawPublic}"`);
+    }
+
+    const allowed: string[] = [];
+    for (const rawOrigin of options.allowedOrigins ?? []) {
+      const normalized = normalizeExactOrigin(rawOrigin);
+      if (normalized && !allowed.includes(normalized)) {
+        allowed.push(normalized);
+      }
+    }
+    this.configuredAllowedOrigins = allowed;
+    this.trustProxy = options.trustProxy ?? Boolean(this.publicOrigin);
     this.keepaliveIntervalMs = options.keepaliveIntervalMs;
-    this.transcribeAudio = options.transcribeAudio;
+    this.voiceConfig = options.voiceConfig;
+    this.voiceDeps = options.voiceDeps;
+    this.transcribeBuffer = options.transcribeBuffer;
     this.now = options.now ?? Date.now;
 
     const db = this.service.store.appDb;
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
     this.pairingStore = new SqlitePairingCodeStore(db);
+    this.pushStore = new SqlitePushSubscriptionStore(db);
+    this.pushRegistry = new PushSubscriptionRegistry({ store: this.pushStore, now: this.now });
+    this.pairRateLimiter = new SlidingWindowPairRateLimiter(options.pairRateLimit);
 
     const secureCookie = this.publicOrigin ? this.publicOrigin.startsWith("https://") : false;
     this.devices = new DeviceRegistry({
       store: this.deviceStore,
+      pairingStore: this.pairingStore,
       cookie: { secure: secureCookie },
       now: this.now,
     });
+
+    const resolvedVapidSubject = this.resolveVapidSubject(options.vapidSubject);
+    if (options.pushEnabled !== false && resolvedVapidSubject !== null) {
+      const vapidKeys = loadOrCreateVapidKeys({
+        stateDir: this.service.store.path,
+        vapidKeys: options.vapidKeys,
+      });
+      this.vapidPublicKey = vapidKeys.publicKey;
+      const transport = options.pushTransport ?? createWebPushTransport({ vapidKeys });
+      const homeOrigin =
+        this.publicOrigin ??
+        (resolvedVapidSubject.startsWith("https://") ? resolvedVapidSubject : this.url);
+      this.pushDispatcher = new PushDispatcher({
+        registry: this.pushRegistry,
+        transport,
+        backendId: this.backendId,
+        displayName: this.displayName,
+        homeOrigin,
+        vapidPublicKey: vapidKeys.publicKey,
+        vapidSubject: resolvedVapidSubject,
+        sealedPreviews: true,
+      });
+    } else {
+      this.vapidPublicKey = null;
+      this.pushDispatcher = null;
+    }
+
     this.idempotency = new IdempotencyStore({ now: this.now });
     this.hub = new UspSessionHub({ now: this.now });
 
@@ -501,6 +760,7 @@ export class UnharnessChannel {
       title: this.displayName,
       default: true,
       epoch: busMeta.epoch,
+      ...(busMeta.prunedThroughSeq > 0 ? { initialLastSeq: busMeta.prunedThroughSeq } : {}),
     });
 
     this.staticBundleHandler = options.staticDir?.trim()
@@ -508,9 +768,84 @@ export class UnharnessChannel {
       : null;
 
     this.hydrateFromBusAndPolicy();
+    this.hydrated = true;
     this.unsubscribeEvents = this.service.events.subscribeSession(DEFAULT_SESSION_ID, (event) => {
       this.handleBusEvent(event);
     });
+  }
+
+  private resolveVapidSubject(explicitSubject?: string): string | null {
+    if (explicitSubject?.trim()) {
+      return validateVapidSubject(explicitSubject.trim());
+    }
+    if (this.publicOrigin?.startsWith("https://")) {
+      try {
+        return validateVapidSubject(this.publicOrigin);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private isVoiceSttEnabled(): boolean {
+    return Boolean(this.transcribeBuffer || this.voiceConfig?.enabled);
+  }
+
+  private getAttentionBadgeCount(): number {
+    return (
+      this.mainSession.getPendingApprovals().length + this.mainSession.getOpenQuestions().length
+    );
+  }
+
+  private dispatchApprovalPush(request: ApprovalRequest): void {
+    if (!this.hydrated || !this.pushDispatcher) return;
+    const badge = this.getAttentionBadgeCount();
+    const hostSuffix = request.host_badge ? ` (${request.host_badge})` : "";
+    void this.pushDispatcher
+      .sendDoorbell({
+        kind: "approval",
+        session_id: DEFAULT_SESSION_ID,
+        target_id: request.approval_id,
+        urgency: "high",
+        expires_at: request.expires_at,
+        badge,
+        preview: {
+          title: request.title,
+          body: `${request.tool_name}${hostSuffix} — review approval`,
+        },
+      })
+      .catch(() => {});
+  }
+
+  private dispatchMessagePush(
+    messageId: string,
+    origin: "proactive" | "schedule",
+    parts: readonly MessagePart[],
+  ): void {
+    if (!this.hydrated || !this.pushDispatcher) return;
+    const badge = this.getAttentionBadgeCount();
+    const previewBody = extractMessagePreviewText(parts) || "New message";
+    void this.pushDispatcher
+      .sendDoorbell({
+        kind: "message",
+        session_id: DEFAULT_SESSION_ID,
+        target_id: messageId,
+        urgency: origin === "proactive" ? "high" : "normal",
+        badge,
+        preview: {
+          title: origin === "schedule" ? `Scheduled · ${this.displayName}` : this.displayName,
+          body: previewBody,
+        },
+      })
+      .catch(() => {});
+  }
+
+  /** Revokes a device credential and cascades deletion of its push subscriptions & preview keys. */
+  revokeDevice(deviceId: string): boolean {
+    const revoked = this.devices.revokeDevice(deviceId);
+    this.pushRegistry.deleteForDevice(deviceId);
+    return revoked;
   }
 
   private initSessionStateSchema(db: Database): void {
@@ -567,6 +902,7 @@ export class UnharnessChannel {
       this.mainSession.appendDurable("approval.requested", req, {
         ts: new Date(record.createdAt).toISOString(),
       });
+      this.dispatchApprovalPush(req);
     }
   }
 
@@ -618,6 +954,7 @@ export class UnharnessChannel {
     }
 
     const ts = new Date(event.ts).toISOString();
+    const durableOpts = event.seq > this.mainSession.getLastSeq() ? { ts, seq: event.seq } : { ts };
     switch (event.data.type) {
       case "run.started": {
         this.pendingRunStart = false;
@@ -628,7 +965,7 @@ export class UnharnessChannel {
             trigger: event.data.trigger,
             ...(event.data.model ? { model: event.data.model } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -641,7 +978,7 @@ export class UnharnessChannel {
             status: event.data.status,
             ...(event.data.error ? { error: event.data.error } : {}),
           },
-          { ts },
+          durableOpts,
         );
         if (event.data.status !== "stopped") {
           this.drainNextQueuedMessage();
@@ -671,8 +1008,14 @@ export class UnharnessChannel {
             ...(event.data.channel ? { channel: event.data.channel } : {}),
             parts,
           },
-          { ts },
+          durableOpts,
         );
+        if (
+          event.data.role === "assistant" &&
+          (event.data.origin === "proactive" || event.data.origin === "schedule")
+        ) {
+          this.dispatchMessagePush(event.data.messageId, event.data.origin, parts);
+        }
         break;
       }
       case "tool.started": {
@@ -687,7 +1030,7 @@ export class UnharnessChannel {
             ...(event.data.approvalId ? { approval_id: event.data.approvalId } : {}),
             ...(event.data.subagentId ? { subagent_id: event.data.subagentId } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -703,7 +1046,7 @@ export class UnharnessChannel {
             ...(event.data.subagentId ? { subagent_id: event.data.subagentId } : {}),
             ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -717,7 +1060,7 @@ export class UnharnessChannel {
             tier: event.data.tier,
             ...(event.data.model ? { model: event.data.model } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -731,7 +1074,7 @@ export class UnharnessChannel {
             summary: event.data.summary,
             ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -751,7 +1094,7 @@ export class UnharnessChannel {
               : {}),
             ...(event.data.draft ? { draft: event.data.draft } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -775,7 +1118,8 @@ export class UnharnessChannel {
               options: APPROVAL_OPTIONS.map((opt) => ({ ...opt })),
               ...(event.data.runId ? { run_id: event.data.runId } : {}),
             };
-        this.mainSession.appendDurable("approval.requested", request, { ts });
+        this.mainSession.appendDurable("approval.requested", request, durableOpts);
+        this.dispatchApprovalPush(request);
         break;
       }
       case "approval.resolved": {
@@ -795,7 +1139,7 @@ export class UnharnessChannel {
               : {}),
             resolved_at: new Date(event.data.resolvedAt).toISOString(),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -807,7 +1151,7 @@ export class UnharnessChannel {
             kind: event.data.kind,
             ...(event.data.label ? { label: event.data.label } : {}),
           },
-          { ts },
+          durableOpts,
         );
         break;
       }
@@ -853,6 +1197,30 @@ export class UnharnessChannel {
     return [...origins];
   }
 
+  private isSecureRequest(request: Request): boolean {
+    if (this.publicOrigin?.startsWith("https://")) return true;
+    if (request.url.startsWith("https://")) return true;
+    const xfp = request.headers.get("x-forwarded-proto");
+    if (xfp) {
+      const firstProto = (xfp.split(",", 1)[0] ?? "").trim().toLowerCase();
+      if (firstProto === "https") return true;
+    }
+    return false;
+  }
+
+  private extractClientIp(request: Request): string {
+    if (this.trustProxy) {
+      const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+      if (cfIp) return cfIp;
+      const xff = request.headers.get("x-forwarded-for");
+      if (xff) {
+        const first = (xff.split(",", 1)[0] ?? "").trim();
+        if (first) return first;
+      }
+    }
+    return this.server?.requestIP(request)?.address ?? "direct";
+  }
+
   get url(): string {
     const port = this.server?.port ?? this.requestedPort;
     return `http://${this.bind}:${port}`;
@@ -862,9 +1230,9 @@ export class UnharnessChannel {
     return this.server?.port ?? this.requestedPort;
   }
 
-  /** Mint a single-use expiring 256-bit pairing code (stored hashed in SQLite). */
+  /** Mint a single-use expiring 256-bit pairing code (stored hashed in SQLite via `DeviceRegistry`). */
   async mintPairingCode(options: MintPairingCodeOptions = {}): Promise<MintedPairingCode> {
-    return this.pairingStore.mint({ ...options, now: options.now ?? this.now() });
+    return this.devices.mintPairingCode({ ...options, now: options.now ?? this.now() });
   }
 
   /** Mint a full `#pair=<code>` pairing URL using `publicOrigin` or the local server URL. */
@@ -974,11 +1342,10 @@ export class UnharnessChannel {
     if (method === "DELETE" && subPath === "/devices/current") {
       const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
       if (!auth.ok) return auth.response();
-      this.devices.revokeDevice(auth.device.device_id);
+      this.revokeDevice(auth.device.device_id);
       const headers: Record<string, string> = {};
       if (auth.authMode === "cookie") {
-        const secure = this.publicOrigin ? this.publicOrigin.startsWith("https://") : false;
-        headers["set-cookie"] = buildClearCookieHeader({ secure });
+        headers["set-cookie"] = buildClearCookieHeader({ secure: this.isSecureRequest(request) });
       }
       return new Response(null, { status: 204, headers });
     }
@@ -1087,15 +1454,14 @@ export class UnharnessChannel {
       return this.handleResolveApprovals(request, auth.device.device_id);
     }
 
-    if (method === "GET" && subPath.startsWith("/artifacts/")) {
+    const artifactMatch = /^\/artifacts\/([^/]+)$/.exec(subPath);
+    if (method === "GET" && artifactMatch?.[1]) {
       const auth = await this.devices.authenticateRequest(request, {
         requiredScope: "read",
         allowedOrigins,
       });
       if (!auth.ok) return auth.response();
-      return problemResponse(501, "capability_unsupported", {
-        detail: "Artifacts are not enabled on this backend",
-      });
+      return this.handleArtifact(request, decodeURIComponent(artifactMatch[1]));
     }
 
     if (method === "POST" && subPath === "/transcribe") {
@@ -1107,18 +1473,26 @@ export class UnharnessChannel {
       return this.handleTranscribe(request);
     }
 
-    if (
-      (method === "POST" && subPath === "/push/subscriptions") ||
-      (method === "DELETE" && subPath.startsWith("/push/subscriptions/"))
-    ) {
+    if (method === "POST" && subPath === "/push/subscriptions") {
       const auth = await this.devices.authenticateRequest(request, {
         requiredScope: "read",
         allowedOrigins,
       });
       if (!auth.ok) return auth.response();
-      return problemResponse(501, "capability_unsupported", {
-        detail: "Web Push is not enabled on this backend",
+      return this.handlePushRegister(request, auth.device.device_id);
+    }
+
+    const pushDeleteMatch = /^\/push\/subscriptions\/([^/]+)$/.exec(subPath);
+    if (method === "DELETE" && pushDeleteMatch?.[1]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "read",
+        allowedOrigins,
       });
+      if (!auth.ok) return auth.response();
+      return this.handlePushUnregister(
+        auth.device.device_id,
+        decodeURIComponent(pushDeleteMatch[1]),
+      );
     }
 
     // Fail closed with 401 on any unknown /usp/v0/* route before returning 404.
@@ -1128,68 +1502,43 @@ export class UnharnessChannel {
   }
 
   private async handlePair(request: Request): Promise<Response> {
+    const nowMs = this.now();
+    const clientIp = this.extractClientIp(request);
+    const rateCheck = this.pairRateLimiter.check(clientIp, nowMs);
+    if (!rateCheck.allowed) {
+      return problemResponse(
+        429,
+        "rate_limited",
+        {
+          title: "Too Many Pairing Attempts",
+          detail:
+            rateCheck.scope === "global"
+              ? "Global pairing rate limit exceeded; retry shortly"
+              : "Too many pairing attempts from this address; retry shortly",
+        },
+        { "retry-after": String(rateCheck.retryAfterSeconds) },
+      );
+    }
+
     const bodyResult = await this.readJsonBody(request, 16 * 1024);
     if (!bodyResult.ok) return bodyResult.response;
 
-    const parsed = PairRequestSchema.safeParse(bodyResult.data);
-    if (!parsed.success) {
-      return problemResponse(400, "invalid_request", {
-        title: "Invalid Pairing Request",
-        detail: "Request must include code, device_name, and credential ('cookie' or 'bearer')",
+    const regResult = await this.devices.exchangePairingCode(bodyResult.data, { now: nowMs });
+    if (!regResult.ok) {
+      return problemResponse(regResult.status, regResult.problem.code, {
+        title: regResult.problem.title,
+        detail: regResult.problem.detail,
       });
     }
 
-    const req = parsed.data;
-    const nowMs = this.now();
-
-    // Support both DeviceRegistry in-memory codes and durable SQLite pairing codes (for CLI).
-    const regResult = await this.devices.exchangePairingCode(req, { now: nowMs });
-    if (regResult.ok) {
-      const headers = regResult.setCookieHeader
-        ? { "set-cookie": regResult.setCookieHeader }
-        : undefined;
-      return jsonResponse(regResult.response, 200, headers);
-    }
-
-    const consumed = await this.pairingStore.consume(req.code, nowMs);
-    if (!consumed) {
-      return problemResponse(401, "pairing_invalid", {
-        title: "Invalid or Expired Pairing Code",
-        detail: "The pairing code is unknown, expired, or has already been used",
+    if (regResult.device.credential === "cookie") {
+      const secure = this.isSecureRequest(request);
+      return jsonResponse(regResult.response, 200, {
+        "set-cookie": buildSessionCookieHeader(regResult.token, { secure }),
       });
     }
 
-    const token = randomBase64Url(32);
-    const tokenHash = await sha256Hex(token);
-    const deviceId = `dev_${randomBase64Url(12)}`;
-    const record: DeviceRecord = {
-      device_id: deviceId,
-      device_name: req.device_name,
-      token_hash: tokenHash,
-      scopes: consumed.scopes,
-      credential: req.credential,
-      created_at: new Date(nowMs).toISOString(),
-      revoked_at: null,
-    };
-    this.deviceStore.save(record);
-
-    if (req.credential === "cookie") {
-      const secure = this.publicOrigin ? this.publicOrigin.startsWith("https://") : false;
-      const body: PairResponse = {
-        device_id: deviceId,
-        scopes: [...consumed.scopes],
-      };
-      return jsonResponse(body, 200, {
-        "set-cookie": buildSessionCookieHeader(token, { secure }),
-      });
-    }
-
-    const body: PairResponse = {
-      device_id: deviceId,
-      token,
-      scopes: [...consumed.scopes],
-    };
-    return jsonResponse(body, 200);
+    return jsonResponse(regResult.response, 200);
   }
 
   private handleInfo(scopes: readonly Scope[]): Response {
@@ -1209,12 +1558,95 @@ export class UnharnessChannel {
         approvals: true,
         batch_approvals: true,
         questions: false,
-        artifacts: false,
-        voice_stt: Boolean(this.transcribeAudio),
-        push: false,
+        artifacts: true,
+        voice_stt: this.isVoiceSttEnabled(),
+        push:
+          this.pushDispatcher && this.vapidPublicKey
+            ? {
+                vapid_public_key: this.vapidPublicKey,
+                sealed_previews: true,
+              }
+            : false,
       },
     };
     return jsonResponse(info);
+  }
+
+  private async handleArtifact(request: Request, artifactId: string): Promise<Response> {
+    let result: Awaited<ReturnType<AgentService["artifacts"]["read"]>>;
+    try {
+      result = await this.service.artifacts.read(artifactId, {
+        ifNoneMatch: request.headers.get("if-none-match"),
+      });
+    } catch {
+      return problemResponse(404, "not_found", {
+        detail: `Artifact "${artifactId}" not found`,
+      });
+    }
+
+    if (!result) {
+      return problemResponse(404, "not_found", {
+        detail: `Artifact "${artifactId}" not found or expired`,
+      });
+    }
+
+    const baseHeaders = {
+      etag: formatHttpEtag(result.etag),
+      "cache-control": ARTIFACT_CACHE_CONTROL,
+      "x-content-type-options": "nosniff",
+    };
+
+    if (result.notModified) {
+      return new Response(null, { status: 304, headers: baseHeaders });
+    }
+
+    return new Response(new Uint8Array(result.data), {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "content-type": result.record.mimeType,
+        "content-length": String(result.data.byteLength),
+      },
+    });
+  }
+
+  private async handlePushRegister(request: Request, deviceId: string): Promise<Response> {
+    if (!this.pushDispatcher) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Web Push is not enabled on this backend",
+      });
+    }
+
+    const bodyResult = await this.readJsonBody(request, 16 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = PushSubscriptionRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        title: "Invalid Push Subscription",
+        detail: parsed.error.message,
+      });
+    }
+
+    const record = this.pushRegistry.register(deviceId, parsed.data);
+    const body: PushSubscriptionResponse = { subscription_id: record.subscription_id };
+    return jsonResponse(body, 200);
+  }
+
+  private handlePushUnregister(deviceId: string, subscriptionId: string): Response {
+    if (!this.pushDispatcher) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Web Push is not enabled on this backend",
+      });
+    }
+
+    const removed = this.pushRegistry.unregister(deviceId, subscriptionId);
+    if (!removed) {
+      return problemResponse(404, "not_found", {
+        detail: `Push subscription "${subscriptionId}" not found`,
+      });
+    }
+    return new Response(null, { status: 204 });
   }
 
   private handleHistory(url: URL): Response {
@@ -1576,31 +2008,79 @@ export class UnharnessChannel {
   }
 
   private async handleTranscribe(request: Request): Promise<Response> {
-    if (!this.transcribeAudio) {
+    if (!this.isVoiceSttEnabled()) {
       return problemResponse(501, "capability_unsupported", {
         detail: "Voice transcription is not enabled on this backend",
       });
     }
 
-    const buf = new Uint8Array(await request.arrayBuffer());
-    if (buf.byteLength === 0) {
-      return problemResponse(400, "invalid_request", { detail: "Empty audio payload" });
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader) {
+      const len = Number(contentLengthHeader);
+      if (Number.isFinite(len) && len > DEFAULT_MAX_AUDIO_BYTES) {
+        return problemResponse(413, "payload_too_large", {
+          detail: `Audio payload exceeds maximum size of ${DEFAULT_MAX_AUDIO_BYTES} bytes`,
+        });
+      }
     }
-    if (buf.byteLength > MAX_TRANSCRIBE_BYTES) {
-      return problemResponse(413, "payload_too_large", {
-        detail: `Audio payload exceeds ${MAX_TRANSCRIBE_BYTES} bytes`,
+
+    const contentType = request.headers.get("content-type") ?? "";
+    try {
+      normalizeAudioMimeType(contentType);
+    } catch (error) {
+      const detail =
+        error instanceof Error ? error.message : "Unsupported audio Content-Type header";
+      return problemResponse(415, "invalid_request", {
+        title: "Unsupported Media Type",
+        detail,
       });
     }
 
-    const tempDir = await mkdtemp(join(tmpdir(), "agent-usp-stt-"));
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.byteLength === 0) {
+      return problemResponse(400, "invalid_request", { detail: "Empty audio payload" });
+    }
+    if (bytes.byteLength > DEFAULT_MAX_AUDIO_BYTES) {
+      return problemResponse(413, "payload_too_large", {
+        detail: `Audio payload exceeds maximum size of ${DEFAULT_MAX_AUDIO_BYTES} bytes`,
+      });
+    }
+
     try {
-      const ext = audioExtensionForContentType(request.headers.get("content-type") ?? "");
-      const audioPath = join(tempDir, `recording${ext}`);
-      await writeFile(audioPath, buf);
-      const text = await this.transcribeAudio(audioPath);
+      const text = this.transcribeBuffer
+        ? await this.transcribeBuffer({ bytes, contentType })
+        : await transcribeAudioBuffer(
+            { bytes, contentType },
+            this.voiceConfig as VoiceConfig,
+            this.voiceDeps,
+          );
       return jsonResponse({ text });
-    } finally {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    } catch (error) {
+      if (error instanceof VoiceTranscriptionError) {
+        switch (error.code) {
+          case "unsupported_media_type":
+            return problemResponse(415, "invalid_request", {
+              title: "Unsupported Media Type",
+              detail: error.message,
+            });
+          case "empty_audio":
+            return problemResponse(400, "invalid_request", { detail: error.message });
+          case "payload_too_large":
+          case "duration_exceeded":
+            return problemResponse(413, "payload_too_large", { detail: error.message });
+          case "provider_unavailable":
+            return problemResponse(501, "capability_unsupported", { detail: error.message });
+          case "transcription_failed":
+            return problemResponse(502, "invalid_request", {
+              title: "Transcription Failed",
+              detail: error.message,
+            });
+        }
+      }
+      return problemResponse(500, "invalid_request", {
+        title: "Transcription Failed",
+        detail: error instanceof Error ? error.message : "Audio transcription failed",
+      });
     }
   }
 }
