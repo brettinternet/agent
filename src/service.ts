@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
@@ -58,6 +59,9 @@ import {
   enqueueDeepJob,
   listDeepJobs,
 } from "./deep-worker.ts";
+import { SessionEventBus, type SessionEventRetentionOptions } from "./events/bus.ts";
+import { attachPiEventBridge, type PiEventBridge } from "./events/pi-bridge.ts";
+import { type ActiveSubagentSummary, DEFAULT_SESSION_ID } from "./events/types.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -197,6 +201,7 @@ export interface OpenServiceOptions {
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
   scheduleMinIntervalMinutes?: number;
+  eventRetention?: SessionEventRetentionOptions;
   now?: () => number;
 }
 
@@ -318,6 +323,7 @@ export interface AgentService {
   readonly harness: Harness;
   readonly root: Conversation;
   readonly store: OwnedStore;
+  readonly events: SessionEventBus;
   readonly memory: MemoryStore;
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
@@ -378,6 +384,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const skills = new SkillCatalog(rootDir, config.skills);
 
   const store = await openStore(options.directory);
+  const events = new SessionEventBus(store.appDb, {
+    now: nowFn,
+    ...options.eventRetention,
+  });
+  const activeSubagents = new Map<string, ActiveSubagentSummary>();
+  let piBridgeRef: PiEventBridge | null = null;
   const memory = new MemoryStore(store.appDb, store.memoryDir, {
     coreFiles: config.memory.core_files,
     maxCoreChars: config.memory.max_core_chars,
@@ -420,6 +432,23 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
     },
   );
+  policy.addApprovalListener((approval) => {
+    events.emitDurable(
+      {
+        type: "approval.requested",
+        sessionId: DEFAULT_SESSION_ID,
+        approvalId: approval.id,
+        toolName: approval.toolName,
+        argsJson: approval.argsJson,
+        actionHash: `sha256:${approval.argsHash}`,
+        title: approval.summary,
+        risk: approval.summary.startsWith("CROSS-HOST WARNING") ? "high" : "normal",
+        expiresAt: approval.expiresAt,
+        ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+      },
+      DEFAULT_SESSION_ID,
+    );
+  });
   const tell = new TellNotifier(config.channels.tell, options.runner);
 
   const escalationTask = createEscalationTask({ tell, now: nowFn });
@@ -441,6 +470,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     const watcher = new HerdrWatcher(store.appDb, client, {
       ignoreFocused: config.herdr.ignore_focused,
       onAlert: options.onHerdrAlert,
+    });
+    watcher.addAlertListener((alert) => {
+      const machinePrefix = alert.machine ? `[${alert.machine}] ` : "";
+      const headline = `${machinePrefix}Herdr agent "${alert.name}" is ${alert.status}`;
+      const text = alert.tail ? `${headline}\n\n${alert.tail.slice(-800)}` : headline;
+      events.emitDurable(
+        {
+          type: "message.created",
+          messageId: `msg_herdr_${randomUUID().slice(0, 8)}`,
+          role: "system",
+          origin: "proactive",
+          source: alert.machine ? `herdr:${alert.machine}` : "herdr:local",
+          parts: [{ type: "text", text }],
+        },
+        DEFAULT_SESSION_ID,
+      );
     });
     herdr = { client, watcher };
   }
@@ -658,6 +703,25 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return { extension: extensionRef, tools: allToolsRef };
     },
     onRunComplete: async (event) => {
+      if (event.outcome !== "suppressed") {
+        const eventBody =
+          event.outcome === "delivered" && event.reply
+            ? `**${event.label}**\n\n${event.reply}`
+            : event.autoPaused
+              ? `**${event.label}** (\`${event.id}\`) was auto-paused after consecutive failures.\nLast error: ${event.error ?? "unknown error"}`
+              : `**${event.label}** (\`${event.id}\`) failed: ${event.error ?? "unknown error"}`;
+        events.emitDurable(
+          {
+            type: "message.created",
+            messageId: `msg_sched_${randomUUID().slice(0, 8)}`,
+            role: "assistant",
+            origin: "schedule",
+            source: `schedule:${event.id}`,
+            parts: [{ type: "text", text: eventBody }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+      }
       if (options.onScheduleRun) {
         const delivered = await options.onScheduleRun(event);
         if (delivered !== false) return;
@@ -734,7 +798,61 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!extensionRef) throw new Error("Agent extension not initialized");
       return { extension: extensionRef, tools: allToolsRef };
     },
-    onComplete: options.onDeepJobComplete,
+    onStart: (started) => {
+      const modelStr = `${started.model.provider}/${started.model.modelId}`;
+      activeSubagents.set(started.id, {
+        subagentId: started.id,
+        label: started.label,
+        tier: "deep",
+        model: modelStr,
+        startedAt: nowFn(),
+      });
+      events.emitDurable(
+        {
+          type: "subagent.started",
+          subagentId: started.id,
+          label: started.label,
+          goal: started.goal,
+          tier: "deep",
+          model: modelStr,
+          ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+        },
+        DEFAULT_SESSION_ID,
+      );
+    },
+    onComplete: async (completion) => {
+      activeSubagents.delete(completion.id);
+      const rawSummary =
+        completion.status === "completed"
+          ? (completion.text ?? "(No output returned.)")
+          : `Failed: ${completion.error ?? "unknown error"}`;
+      events.emitDurable(
+        {
+          type: "subagent.completed",
+          subagentId: completion.id,
+          label: completion.label,
+          status: completion.status === "completed" ? "ok" : "error",
+          summary: rawSummary.length > 600 ? `${rawSummary.slice(0, 599)}…` : rawSummary,
+        },
+        DEFAULT_SESSION_ID,
+      );
+      if (options.onDeepJobComplete) {
+        await options.onDeepJobComplete(completion);
+      }
+    },
+    onAbort: (aborted) => {
+      activeSubagents.delete(aborted.id);
+      events.emitDurable(
+        {
+          type: "subagent.completed",
+          subagentId: aborted.id,
+          label: aborted.label,
+          status: "canceled",
+          summary: "Aborted",
+        },
+        DEFAULT_SESSION_ID,
+      );
+    },
     recordPassiveResult: async ({ jobId, label, status, summary, timestamp }) => {
       if (!rootRef || closing) return;
       const prefix =
@@ -891,6 +1009,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       context,
     );
     rootRef = root;
+    const piBridge = await attachPiEventBridge({
+      harness,
+      conversationId: root.id,
+      bus: events,
+      getModelRef: () => options.model,
+      sessionId: DEFAULT_SESSION_ID,
+      now: nowFn,
+    });
+    piBridgeRef = piBridge;
+    events.setSnapshotStateProvider(() => ({
+      pendingApprovals: policy.listPending(),
+      activeRuns: piBridge.getActiveRuns(),
+      activeSubagents: [...activeSubagents.values()],
+    }));
     harness.resume();
 
     async function contextStats(): Promise<ContextStats> {
@@ -908,6 +1040,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (config.tools.lazy_loading) {
         await root.configure({ tools: rootTools }, context);
       }
+      events.emitDurable(
+        {
+          type: "marker.created",
+          markerId: `mk_${randomUUID().slice(0, 8)}`,
+          kind: "context_reset",
+          ...(note ? { label: note } : {}),
+        },
+        DEFAULT_SESSION_ID,
+      );
     }
 
     async function setThinkingLevel(level: ModelThinkingLevel): Promise<void> {
@@ -1021,7 +1162,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
-      return root.submit({ type: "input", requestId, content: finalContent, whenBusy }, context);
+      const submission = await root.submit(
+        { type: "input", requestId, content: finalContent, whenBusy },
+        context,
+      );
+      piBridge.recordSubmissionRequest(submission.id, requestId);
+      return submission;
     }
 
     async function waitForReply(
@@ -1067,6 +1213,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!resolved) {
         return { ok: false, message: `Approval ${id} is not pending or has expired.` };
       }
+      events.emitDurable(
+        {
+          type: "approval.resolved",
+          sessionId: DEFAULT_SESSION_ID,
+          approvalId: resolved.id,
+          decision,
+          resolvedAt: resolved.resolvedAt ?? nowFn(),
+        },
+        DEFAULT_SESSION_ID,
+      );
       await acknowledgeEscalationsForRoot("all", "approval").catch(() => {});
       if (decision === "denied") {
         return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
@@ -1123,10 +1279,35 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           };
         }
 
+        events.emitDurable(
+          {
+            type: "tool.started",
+            toolCallId: resolved.id,
+            name: resolved.toolName,
+            label: resolved.summary,
+            argsPreview:
+              resolved.argsJson.length > 240
+                ? `${resolved.argsJson.slice(0, 239)}…`
+                : resolved.argsJson,
+            approvalId: resolved.id,
+          },
+          DEFAULT_SESSION_ID,
+        );
         try {
           const result = await tool.execute(validatedArgs as never, undefined as never, context);
           const rawOutput = extractToolResultText(result);
           const reply = formatDirectApprovalReply(resolved.toolName, resolved.summary, rawOutput);
+          events.emitDurable(
+            {
+              type: "tool.completed",
+              toolCallId: resolved.id,
+              name: resolved.toolName,
+              status: "ok",
+              summary: reply.length > 320 ? `${reply.slice(0, 319)}…` : reply,
+              approvalId: resolved.id,
+            },
+            DEFAULT_SESSION_ID,
+          );
           const passiveBody = rawOutput.length > 2000 ? `${rawOutput.slice(0, 1999)}…` : rawOutput;
           await root.submit(
             {
@@ -1152,6 +1333,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           };
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error);
+          events.emitDurable(
+            {
+              type: "tool.completed",
+              toolCallId: resolved.id,
+              name: resolved.toolName,
+              status: "error",
+              summary: errMsg.length > 320 ? `${errMsg.slice(0, 319)}…` : errMsg,
+              approvalId: resolved.id,
+            },
+            DEFAULT_SESSION_ID,
+          );
           await root
             .submit(
               {
@@ -1251,6 +1443,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       harness,
       root,
       store,
+      events,
       memory,
       watch,
       policy,
@@ -1301,6 +1494,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         closing = true;
         systemTools.controller.dispose();
         herdr?.watcher.stop();
+        await piBridge.stop();
         await harness.close(context);
         await mcpBridge.close();
         await store.release();
@@ -1308,6 +1502,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     };
   } catch (error) {
     systemTools.controller.dispose();
+    await piBridgeRef?.stop().catch(() => {});
     await mcpBridge.close();
     await harness.close(context);
     await store.release();

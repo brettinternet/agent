@@ -1,0 +1,215 @@
+import type { ApprovalRecord } from "../policy/gate.ts";
+
+export const DEFAULT_SESSION_ID = "main";
+
+export type MessagePart = { type: "text"; text: string } | { type: "thinking"; text: string };
+
+export type RunTrigger = "user" | "schedule" | "event";
+export type MessageOrigin = "user" | "schedule" | "proactive";
+
+export type DurableEventPayload =
+  | {
+      type: "run.started";
+      runId: string;
+      trigger: RunTrigger;
+      model?: string;
+      requestIds?: string[];
+    }
+  | {
+      type: "run.finished";
+      runId: string;
+      status: "completed" | "stopped" | "failed";
+      error?: string;
+    }
+  | {
+      type: "message.created";
+      messageId: string;
+      role: "user" | "assistant" | "system";
+      origin: MessageOrigin;
+      channel?: string;
+      runId?: string;
+      entryId?: number;
+      requestId?: string;
+      source?: string;
+      parts: MessagePart[];
+    }
+  | {
+      type: "tool.started";
+      toolCallId: string;
+      name: string;
+      label: string;
+      argsPreview: string;
+      runId?: string;
+      approvalId?: string;
+      subagentId?: string;
+    }
+  | {
+      type: "tool.completed";
+      toolCallId: string;
+      name: string;
+      status: "ok" | "error" | "denied" | "canceled";
+      summary: string;
+      runId?: string;
+      approvalId?: string;
+      subagentId?: string;
+    }
+  | {
+      type: "subagent.started";
+      subagentId: string;
+      label: string;
+      goal: string;
+      tier: "fast" | "deep";
+      model?: string;
+      runId?: string;
+    }
+  | {
+      type: "subagent.completed";
+      subagentId: string;
+      label: string;
+      status: "ok" | "error" | "canceled";
+      summary: string;
+      runId?: string;
+    }
+  | {
+      type: "approval.requested";
+      sessionId: string;
+      approvalId: string;
+      toolName: string;
+      argsJson: string;
+      actionHash: string;
+      title: string;
+      risk: "normal" | "high";
+      expiresAt: number;
+      runId?: string;
+    }
+  | {
+      type: "approval.resolved";
+      sessionId: string;
+      approvalId: string;
+      decision: "approved" | "denied" | "expired";
+      resolvedAt: number;
+    }
+  | {
+      type: "marker.created";
+      markerId: string;
+      kind: "context_reset" | "context_compacted";
+      label?: string;
+    };
+
+export type LiveEventPayload =
+  | {
+      type: "text.delta";
+      runId: string;
+      messageId: string;
+      delta: string;
+    }
+  | {
+      type: "thinking.delta";
+      runId: string;
+      messageId: string;
+      delta: string;
+    }
+  | {
+      type: "tool.progress";
+      toolCallId: string;
+      name: string;
+      text: string;
+      runId?: string;
+    };
+
+export type DurableSessionEvent<T extends DurableEventPayload = DurableEventPayload> =
+  T extends DurableEventPayload
+    ? {
+        readonly kind: "durable";
+        readonly sessionId: string;
+        readonly epoch: string;
+        readonly seq: number;
+        readonly ts: number;
+        readonly type: T["type"];
+        readonly data: T;
+      }
+    : never;
+
+export type LiveSessionEvent<T extends LiveEventPayload = LiveEventPayload> =
+  T extends LiveEventPayload
+    ? {
+        readonly kind: "live";
+        readonly sessionId: string;
+        readonly ts: number;
+        readonly type: T["type"];
+        readonly data: T;
+      }
+    : never;
+
+export type SessionEvent = DurableSessionEvent | LiveSessionEvent;
+
+export type SessionEventListener = (event: SessionEvent) => void;
+
+export interface SessionEventMeta {
+  readonly sessionId: string;
+  readonly epoch: string;
+  readonly lastSeq: number;
+  readonly prunedThroughSeq: number;
+  readonly updatedAt: number;
+}
+
+export interface ReplayCursor {
+  readonly epoch: string;
+  readonly lastSeq: number;
+}
+
+export interface ActiveRunSummary {
+  readonly runId: string;
+  readonly trigger: RunTrigger;
+  readonly model?: string;
+  readonly startedAt: number;
+}
+
+export interface ActiveSubagentSummary {
+  readonly subagentId: string;
+  readonly label: string;
+  readonly tier: "fast" | "deep";
+  readonly model?: string;
+  readonly startedAt: number;
+}
+
+export interface SessionSnapshotState {
+  readonly pendingApprovals?: readonly ApprovalRecord[];
+  readonly activeRuns?: readonly ActiveRunSummary[];
+  readonly activeSubagents?: readonly ActiveSubagentSummary[];
+}
+
+export interface SessionSnapshot {
+  readonly sessionId: string;
+  readonly epoch: string;
+  readonly lastSeq: number;
+  readonly minRetainedSeq: number | null;
+  readonly events: readonly DurableSessionEvent[];
+  readonly pendingApprovals: readonly ApprovalRecord[];
+  readonly activeRuns: readonly ActiveRunSummary[];
+  readonly activeSubagents: readonly ActiveSubagentSummary[];
+}
+
+export type SnapshotFallbackReason = "cold_start" | "epoch_mismatch" | "cursor_ahead" | "truncated";
+
+export type ReplayResult =
+  | {
+      readonly kind: "replay";
+      readonly sessionId: string;
+      readonly epoch: string;
+      readonly lastSeq: number;
+      readonly events: readonly DurableSessionEvent[];
+      readonly hasMore: boolean;
+    }
+  | {
+      readonly kind: "snapshot";
+      readonly reason: SnapshotFallbackReason;
+      readonly snapshot: SessionSnapshot;
+    };
+
+export interface HistoryPage {
+  readonly sessionId: string;
+  readonly epoch: string;
+  readonly events: readonly DurableSessionEvent[];
+  readonly hasMore: boolean;
+}

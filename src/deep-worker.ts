@@ -90,6 +90,16 @@ export type DeepWorkerResult = {
   error?: string;
 };
 
+export interface DeepJobStartEvent {
+  id: string;
+  label: string;
+  goal: string;
+  model: ModelRef;
+  thinkingLevel: ModelThinkingLevel;
+}
+
+export type DeepJobStartHandler = (started: DeepJobStartEvent) => Promise<void> | void;
+
 export interface DeepJobCompletion {
   id: string;
   label: string;
@@ -102,6 +112,7 @@ export interface DeepJobCompletion {
 }
 
 export type DeepJobCompleteHandler = (completion: DeepJobCompletion) => Promise<void> | void;
+export type DeepJobAbortHandler = (aborted: { id: string; label: string }) => Promise<void> | void;
 
 type DeepWorkerCheckpoint =
   | { phase: "start" }
@@ -193,7 +204,9 @@ export interface CreateDeepWorkerTaskOptions {
     readonly extension: Extension;
     readonly tools: readonly ToolRegistration[];
   };
+  readonly onStart?: DeepJobStartHandler;
   readonly onComplete?: DeepJobCompleteHandler;
+  readonly onAbort?: DeepJobAbortHandler;
   readonly recordPassiveResult?: (input: {
     jobId: string;
     label: string;
@@ -252,6 +265,20 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
             checkpoint: { phase: "run", childConversationId: child.id },
           };
         }, taskContext);
+
+        if (options.onStart) {
+          try {
+            await options.onStart({
+              id: task.input.jobId,
+              label: task.input.label,
+              goal: task.input.goal,
+              model: options.deepModel,
+              thinkingLevel: effectiveThinking,
+            });
+          } catch {
+            // Start notification error must not block durable execution.
+          }
+        }
       },
 
       run: async (task, runtime, taskContext) => {
@@ -388,6 +415,17 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
         pruneTerminalJobs(doc.items);
         return { status: "terminal", outcome: { status: "aborted" } };
       }, taskContext);
+
+      if (options.onAbort) {
+        try {
+          await options.onAbort({
+            id: task.input.jobId,
+            label: task.input.label,
+          });
+        } catch {
+          // Abort notification error must not block terminal state.
+        }
+      }
     },
   });
 }
