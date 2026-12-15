@@ -79,6 +79,8 @@ export type DurableEventPayload =
       actionHash: string;
       title: string;
       risk: "normal" | "high";
+      hostBadge?: string | null;
+      warnings?: string[];
       expiresAt: number;
       runId?: string;
     }

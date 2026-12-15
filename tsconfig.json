@@ -5,9 +5,23 @@
     "moduleResolution": "bundler",
     "strict": true,
     "noEmit": true,
-    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "types": ["bun"]
+    "allowImportingTsExtensions": true,
+    "types": ["bun"],
+    "paths": {
+      "@unharness/protocol": [
+        "../unharness/packages/protocol/src/index.ts",
+        "../../../unharness/packages/protocol/src/index.ts"
+      ],
+      "@unharness/protocol/server": [
+        "../unharness/packages/protocol/src/server/index.ts",
+        "../../../unharness/packages/protocol/src/server/index.ts"
+      ],
+      "@unharness/protocol/conformance": [
+        "../unharness/packages/protocol/src/conformance/index.ts",
+        "../../../unharness/packages/protocol/src/conformance/index.ts"
+      ]
+    }
   },
   "include": ["src/**/*.ts", "scripts/**/*.ts"]
 }

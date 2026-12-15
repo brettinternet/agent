@@ -113,6 +113,21 @@ channels:
       enabled: false
       high_delay_minutes: 15
       emergency_delay_minutes: 5
+  unharness:
+    # Optional Unharness Session Protocol (USP v0) HTTP + resumable SSE channel.
+    # Bind to 127.0.0.1 behind Tailscale Serve HTTPS for same-origin PWA serving.
+    enabled: false
+    bind: 127.0.0.1
+    port: 4174
+    backend_id: personal-agent
+    display_name: Personal Assistant
+    # Optional public HTTPS origin (e.g. https://agent.example.ts.net) for pairing links and cookie Origin validation.
+    public_origin: ""
+    allowed_origins: []
+    # Optional built Unharness PWA dist directory (e.g. ../unharness/apps/web/dist) for same-origin serving.
+    static_dir: ""
+    when_busy: steer
+    max_attachment_mb: 10
 
 macos:
   # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.

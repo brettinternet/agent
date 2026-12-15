@@ -8,8 +8,9 @@ import {
 } from "./channels/commands.ts";
 import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
+import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, resolveLocalPath } from "./config.ts";
 import { createHerdrAlertHandler } from "./herdr/watcher.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
@@ -237,6 +238,28 @@ async function main() {
     });
   }
 
+  let unharness: UnharnessChannel | null = null;
+  if (config.channels.unharness.enabled) {
+    const uhCfg = config.channels.unharness;
+    const staticDir = uhCfg.static_dir ? resolveLocalPath(process.cwd(), uhCfg.static_dir) : null;
+    unharness = new UnharnessChannel({
+      service,
+      bind: uhCfg.bind,
+      port: uhCfg.port,
+      backendId: uhCfg.backend_id,
+      displayName: uhCfg.display_name,
+      defaultBusyMode: uhCfg.when_busy,
+      maxAttachmentBytes: uhCfg.max_attachment_mb * 1024 * 1024,
+      publicOrigin: uhCfg.public_origin || undefined,
+      allowedOrigins: uhCfg.allowed_origins,
+      staticDir,
+      transcribeAudio: config.channels.telegram.voice.enabled
+        ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
+        : undefined,
+    });
+    unharness.start();
+  }
+
   if (service.herdr) {
     service.herdr.watcher.setAlertHandler(
       createHerdrAlertHandler({
@@ -271,6 +294,7 @@ async function main() {
 
       // Phase 1: Stop accepting new ingress and flush already-received messages.
       if (telegram) await telegram.stopPolling();
+      if (unharness) await unharness.stop();
       if (watchServer) await watchServer.stop();
       if (inboxServer) await inboxServer.stop();
 
@@ -314,13 +338,16 @@ async function main() {
     deepThinkingLevel: deep.thinkingLevel,
     lazyTools: config.tools.lazy_loading,
     telegram: Boolean(telegram),
+    unharness: unharness ? unharness.url : false,
     watchIngest: watchServer ? watchServer.url : false,
     inbox: inboxServer ? inboxServer.mcpUrl : false,
     herdr: Boolean(service.herdr),
   });
 
   // Headless NDJSON stdin control loop (also keeps daemon alive when running under Hum/launchd).
-  const keepAliveForServices = Boolean(telegram || watchServer || inboxServer || service.herdr);
+  const keepAliveForServices = Boolean(
+    telegram || unharness || watchServer || inboxServer || service.herdr,
+  );
   try {
     let pending = "";
     process.stdin.setEncoding("utf8");

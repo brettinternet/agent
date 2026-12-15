@@ -67,6 +67,14 @@ channels:
     #   enabled: true
     #   high_delay_minutes: 15
     #   emergency_delay_minutes: 5
+  unharness:
+    # Optional Unharness Session Protocol (USP v0) channel running alongside Telegram.
+    # Mint a 90s single-use pairing link with `task pair`.
+    enabled: false
+    # bind: 127.0.0.1
+    # port: 4174
+    # public_origin: https://agent.example.ts.net
+    # static_dir: ../unharness/apps/web/dist
 
 macos:
   # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.

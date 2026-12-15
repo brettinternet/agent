@@ -34,6 +34,10 @@ tasks:
       Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
     cmd: "{{.ENV_RUN}} -- mise exec -- bun src/login.ts"
 
+  pair:
+    desc: Mint a single-use 90s Unharness USP pairing link (#pair=<code>)
+    cmd: mise exec bun -- bun scripts/pair.ts {{.CLI_ARGS}}
+
   mcp:login:
     desc:
       Authenticate a configured MCP server (OAuth 2.1 PKCE, bearer, headers, or
