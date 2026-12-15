@@ -874,9 +874,41 @@ function parseYamlFile(path: string): unknown {
   return parsed ?? {};
 }
 
+export interface LoadConfigOptions {
+  platform?: NodeJS.Platform;
+}
+
+function normalizeHttpOrigin(raw: string, envName: string): string {
+  const trimmed = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${envName}: must be a valid http(s) origin`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`Invalid ${envName}: protocol must be http: or https:`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`Invalid ${envName}: must not contain embedded credentials`);
+  }
+  if ((url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) {
+    throw new Error(`Invalid ${envName}: must be an origin without path, query, or fragment`);
+  }
+  return url.origin;
+}
+
+function parseBooleanEnv(raw: string, envName: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1") return true;
+  if (normalized === "false" || normalized === "0") return false;
+  throw new Error(`Invalid ${envName}: expected true/false or 1/0`);
+}
+
 export function loadConfig(
   rootDir: string = process.cwd(),
   env: Record<string, string | undefined> = process.env,
+  options: LoadConfigOptions = {},
 ): AgentConfig {
   const basePath = join(rootDir, "agent.yaml");
   const localPath = join(rootDir, "agent.local.yaml");
@@ -886,7 +918,20 @@ export function loadConfig(
   const merged = deepMerge(base, local);
   const parsed = AgentConfigSchema.parse(merged);
 
-  // Environment variables override bind/port safely without placing secrets in YAML.
+  // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
+  // `notes_vault_dir` remains usable cross-platform as a plain read-only Markdown directory.
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") {
+    parsed.macos.calendar = false;
+    parsed.macos.reminders = false;
+    parsed.macos.contacts = false;
+    parsed.macos.notes = false;
+    parsed.macos.mail = false;
+    parsed.macos.imessage_read = false;
+    parsed.macos.imessage_send = false;
+  }
+
+  // Environment variables override bind/port/origin safely without placing secrets in YAML.
   if (env.WATCH_INGEST_BIND) parsed.watch.ingest_bind = env.WATCH_INGEST_BIND;
   if (env.WATCH_INGEST_PORT) {
     const port = Number(env.WATCH_INGEST_PORT);
@@ -903,6 +948,9 @@ export function loadConfig(
     }
     parsed.inbox.port = port;
   }
+  if (env.UNHARNESS_ENABLED?.trim()) {
+    parsed.channels.unharness.enabled = parseBooleanEnv(env.UNHARNESS_ENABLED, "UNHARNESS_ENABLED");
+  }
   if (env.UNHARNESS_BIND) parsed.channels.unharness.bind = env.UNHARNESS_BIND;
   if (env.UNHARNESS_PORT) {
     const port = Number(env.UNHARNESS_PORT);
@@ -910,6 +958,25 @@ export function loadConfig(
       throw new Error("Invalid UNHARNESS_PORT");
     }
     parsed.channels.unharness.port = port;
+  }
+  if (env.UNHARNESS_PUBLIC_URL?.trim()) {
+    parsed.channels.unharness.public_origin = normalizeHttpOrigin(
+      env.UNHARNESS_PUBLIC_URL,
+      "UNHARNESS_PUBLIC_URL",
+    );
+  }
+  if (env.UNHARNESS_WEB_DIST_DIR?.trim()) {
+    parsed.channels.unharness.static_dir = env.UNHARNESS_WEB_DIST_DIR.trim();
+  }
+  if (env.UNHARNESS_ALLOWED_ORIGINS?.trim()) {
+    const origins = env.UNHARNESS_ALLOWED_ORIGINS.split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => normalizeHttpOrigin(entry, "UNHARNESS_ALLOWED_ORIGINS"));
+    if (origins.length > 16) {
+      throw new Error("Invalid UNHARNESS_ALLOWED_ORIGINS: maximum 16 origins allowed");
+    }
+    parsed.channels.unharness.allowed_origins = origins;
   }
 
   return parsed;

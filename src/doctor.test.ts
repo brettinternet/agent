@@ -236,4 +236,70 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("succeeds cleanly on non-Darwin with macos.* auto-disabled and validates Unharness static_dir", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-linux-"));
+    try {
+      const pwaDir = join(dir, "pwa-dist");
+      await mkdir(pwaDir, { mode: 0o755 });
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "model:",
+          "  provider: openrouter",
+          "channels:",
+          "  tell:",
+          "    enabled: false",
+          "macos:",
+          "  calendar: true",
+          "  reminders: true",
+          "  imessage_read: true",
+        ].join("\n"),
+      );
+      await writeFile(join(dir, "agent.local.yaml"), "model:\n  provider: openrouter\n");
+      const envPath = join(dir, ".env.local");
+      await writeFile(envPath, "");
+      await chmod(envPath, 0o600);
+
+      const checks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {
+          OPENROUTER_API_KEY: "test-placeholder",
+          UNHARNESS_ENABLED: "true",
+          UNHARNESS_BIND: "0.0.0.0",
+          UNHARNESS_PORT: "4174",
+          UNHARNESS_PUBLIC_URL: "https://agent-a.example.com",
+          UNHARNESS_WEB_DIST_DIR: pwaDir,
+        },
+      });
+
+      const byName = new Map(checks.map((c) => [c.name, c]));
+      expect(checks.filter((c) => c.status === "fail")).toHaveLength(0);
+      expect(byName.get("macos")?.status).toBe("info");
+      expect(byName.get("macos")?.detail).toContain("linux");
+      expect(byName.has("macos:imessage")).toBe(false);
+      expect(byName.get("service")?.status).toBe("info");
+      expect(byName.get("service")?.detail).toContain("linux");
+      expect(byName.get("unharness")?.status).toBe("pass");
+      expect(byName.get("unharness")?.detail).toContain("origin=https://agent-a.example.com");
+
+      // Missing UNHARNESS_WEB_DIST_DIR fails closed in doctor.
+      const missingPwaChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {
+          OPENROUTER_API_KEY: "test-placeholder",
+          UNHARNESS_ENABLED: "true",
+          UNHARNESS_WEB_DIST_DIR: join(dir, "does-not-exist"),
+        },
+      });
+      const missingByName = new Map(missingPwaChecks.map((c) => [c.name, c]));
+      expect(missingByName.get("unharness")?.status).toBe("fail");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

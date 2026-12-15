@@ -565,4 +565,59 @@ describe("macOS host tools safety and boundaries", () => {
       span: "this",
     });
   });
+
+  it("registers zero Apple-native tools and never invokes osascript on non-Darwin platforms", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-non-darwin-vault-"));
+    try {
+      await writeFile(join(dir, "note.md"), "# Hello Linux\n");
+      const calls: string[][] = [];
+      const runner: CommandRunner = {
+        async exec(argv) {
+          calls.push([...argv]);
+          return { exitCode: 1, stdout: "", stderr: "should never be invoked on Linux" };
+        },
+      };
+
+      const tools = createMacosTools({
+        config: {
+          app_name: "Personal Agent",
+          calendar: true,
+          reminders: true,
+          contacts: true,
+          notes: true,
+          mail: true,
+          imessage_read: true,
+          imessage_send: true,
+          notes_vault_dir: dir,
+        },
+        platform: "linux",
+        notesVaultDir: dir,
+        runner,
+      });
+
+      const names = tools.map((t) => t.name).sort();
+      expect(names).toEqual(["host_time", "notes_read_vault", "notes_search"]);
+
+      // Searching notes on Linux queries only the Markdown vault and never calls osascript.
+      const searchTool = tools.find((t) => t.name === "notes_search");
+      expect(searchTool).toBeDefined();
+      if (!searchTool) throw new Error("notes_search missing");
+      const res = await searchTool.execute(
+        { query: "Linux", source: "all" } as never,
+        {} as never,
+        {} as never,
+      );
+      const first = res.content?.[0];
+      expect(first?.type).toBe("text");
+      const parsed = JSON.parse(first && first.type === "text" ? first.text : "{}") as {
+        apple?: unknown[];
+        vault?: Array<{ path: string }>;
+      };
+      expect(parsed.apple).toBeUndefined();
+      expect(parsed.vault?.map((v) => v.path)).toEqual(["note.md"]);
+      expect(calls).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -193,6 +193,7 @@ export interface OpenServiceOptions {
   rootDir?: string;
   soulPrompt?: string;
   runner?: CommandRunner;
+  platform?: NodeJS.Platform;
   chatDbPath?: string;
   onApprovalRequested?: ApprovalRequestHandler;
   onReminderFired?: ReminderNotifyFn;
@@ -376,6 +377,8 @@ export interface AgentService {
 
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
   const rootDir = options.rootDir ?? process.cwd();
+  const platform = options.platform ?? process.platform;
+  const isDarwin = platform === "darwin";
   const config = options.config ?? AgentConfigSchema.parse({});
   let currentThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
   const deepModel: ModelRef = options.deepModel ?? options.model;
@@ -513,6 +516,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     config: config.system,
     rootDir,
     runner: options.runner,
+    platform,
     now: nowFn,
     getServiceMeta: async () => ({
       pendingApprovals: policy.listPending().length,
@@ -564,13 +568,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       integrations: {
         macos: {
-          calendar: config.macos.calendar,
-          reminders: config.macos.reminders,
-          contacts: config.macos.contacts,
-          notes: config.macos.notes,
-          mail: config.macos.mail,
-          imessageRead: config.macos.imessage_read,
-          imessageSend: config.macos.imessage_send,
+          calendar: isDarwin && config.macos.calendar,
+          reminders: isDarwin && config.macos.reminders,
+          contacts: isDarwin && config.macos.contacts,
+          notes: isDarwin && config.macos.notes,
+          mail: isDarwin && config.macos.mail,
+          imessageRead: isDarwin && config.macos.imessage_read,
+          imessageSend: isDarwin && config.macos.imessage_send,
           notesVault: Boolean(notesVaultDir),
         },
         watch: {
@@ -654,13 +658,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
     ...createWatchTools(watch),
     ...createCalendarAgendaTool({
-      macosCalendarEnabled: config.macos.calendar,
+      macosCalendarEnabled: isDarwin && config.macos.calendar,
       localWatchPath,
       pullSources: config.watch.pull_sources,
       runner: options.runner,
     }),
     ...createMacosTools({
       config: config.macos,
+      platform,
       allowReminderLists: config.policy.allow_reminder_lists,
       allowCalendars: config.policy.allow_calendars,
       notesVaultDir,

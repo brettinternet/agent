@@ -27,6 +27,7 @@ export interface DoctorCheck {
 export interface DoctorOptions {
   rootDir?: string;
   env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
   offline?: boolean;
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
 }
@@ -77,9 +78,9 @@ function readWatchHostsSummary(appDbPath: string): string | null {
   }
 }
 
-function checkLaunchdService(): DoctorCheck {
-  if (process.platform !== "darwin") {
-    return { name: "service", status: "info", detail: `non-macOS (${process.platform})` };
+function checkLaunchdService(platform: NodeJS.Platform): DoctorCheck {
+  if (platform !== "darwin") {
+    return { name: "service", status: "info", detail: `non-macOS (${platform})` };
   }
   const plistPath = join(homedir(), "Library", "LaunchAgents", "com.local.agent.plist");
   if (!existsSync(plistPath)) {
@@ -113,6 +114,7 @@ function checkLaunchdService(): DoctorCheck {
 export async function runDoctorChecks(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
   const rootDir = options.rootDir ?? process.cwd();
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const offline = options.offline ?? false;
   const fetchImpl = options.fetchImpl ?? fetch;
   const checks: DoctorCheck[] = [];
@@ -120,7 +122,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   // 1. Config
   let config: AgentConfig;
   try {
-    config = loadConfig(rootDir, env);
+    config = loadConfig(rootDir, env, { platform });
     const hasLocal = existsSync(join(rootDir, "agent.local.yaml"));
     checks.push({
       name: "config",
@@ -344,6 +346,41 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     checks.push({ name: "telegram", status: "info", detail: "disabled" });
   }
 
+  // 5b. Unharness (USP v0)
+  if (config.channels.unharness.enabled) {
+    const uh = config.channels.unharness;
+    const staticDir = uh.static_dir ? resolveLocalPath(rootDir, uh.static_dir) : null;
+    if (staticDir && !existsSync(staticDir)) {
+      checks.push({
+        name: "unharness",
+        status: "fail",
+        detail: `enabled but static_dir "${uh.static_dir}" not found (${staticDir})`,
+      });
+    } else {
+      let health = "offline";
+      if (!offline) {
+        const probeHost = uh.bind === "0.0.0.0" || uh.bind === "::" ? "127.0.0.1" : uh.bind;
+        try {
+          const res = await fetchImpl(`http://${probeHost}:${uh.port}/healthz`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          health = res.ok ? "listening" : `HTTP ${res.status}`;
+        } catch {
+          health = "not listening";
+        }
+      }
+      const originNote = uh.public_origin ? `; origin=${uh.public_origin}` : "";
+      const staticNote = staticDir ? `; pwa=${uh.static_dir}` : "";
+      checks.push({
+        name: "unharness",
+        status: "pass",
+        detail: `${uh.bind}:${uh.port} (${health}${originNote}${staticNote})`,
+      });
+    }
+  } else {
+    checks.push({ name: "unharness", status: "info", detail: "disabled" });
+  }
+
   // 6. Watch (local + ingest + pull_sources)
   const localWatch = resolveLocalPath(rootDir, config.watch.local_path);
   if (localWatch) {
@@ -454,6 +491,14 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  if (platform !== "darwin") {
+    checks.push({
+      name: "macos",
+      status: "info",
+      detail: `disabled on non-macOS (${platform})`,
+    });
+  }
+
   const vaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
   if (vaultDir) {
     checks.push({
@@ -465,7 +510,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     });
   }
 
-  if (config.macos.imessage_read) {
+  if (platform === "darwin" && config.macos.imessage_read) {
     const chatDb = join(homedir(), "Library", "Messages", "chat.db");
     let readable = false;
     try {
@@ -649,7 +694,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   }
 
   // 9. Service
-  checks.push(checkLaunchdService());
+  checks.push(checkLaunchdService(platform));
 
   return checks;
 }
