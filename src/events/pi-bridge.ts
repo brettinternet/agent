@@ -185,6 +185,24 @@ export interface AttachPiEventBridgeOptions {
   readonly now?: () => number;
 }
 
+const SYNTHETIC_PROMPT_PREFIXES = [
+  "A scheduled durable follow-up is now due.",
+  "<watch_delta",
+  "<inbox_event",
+  "<scheduled_task",
+] as const;
+
+function isSyntheticHarnessPrompt(parts: readonly MessagePart[]): boolean {
+  for (const part of parts) {
+    if (part.type !== "text") continue;
+    const trimmed = part.text.trimStart();
+    for (const prefix of SYNTHETIC_PROMPT_PREFIXES) {
+      if (trimmed.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
 interface TrackedRun {
   runId: string;
   trigger: RunTrigger;
@@ -194,6 +212,7 @@ interface TrackedRun {
   model: string;
   startedAt: number;
   requestIds: string[];
+  visualArtifactIds: string[];
   failedError?: string;
   stopped?: boolean;
 }
@@ -315,6 +334,7 @@ export async function attachPiEventBridge(
           model,
           startedAt: now(),
           requestIds,
+          visualArtifactIds: [],
         };
         currentMessageId = null;
         emittedLengths.clear();
@@ -404,6 +424,16 @@ export async function attachPiEventBridge(
           const origin: MessageOrigin = activeRun?.origin ?? "user";
           const suppressedProactive = origin === "proactive" && isNoReply(plainText);
 
+          // Attach any visual PNG artifacts rendered during this run so clients render them inline.
+          if (activeRun && activeRun.visualArtifactIds.length > 0 && !suppressedProactive) {
+            const attached = activeRun.visualArtifactIds.splice(0);
+            for (const artifactId of attached) {
+              if (!parts.some((p) => p.type === "artifact" && p.artifactId === artifactId)) {
+                parts.push({ type: "artifact", artifactId });
+              }
+            }
+          }
+
           if (!suppressedProactive && parts.length > 0) {
             const draftRecords: ArtifactRecord[] = [];
             if (options.artifacts) {
@@ -469,14 +499,18 @@ export async function attachPiEventBridge(
         if (message.role === "user") {
           const parts = extractUserParts(message);
           if (parts.length === 0) break;
+          // Synthetic reminder/watch/inbox/schedule prompts can arrive before `submission`/`run_start`;
+          // never render them as user chat bubbles.
+          if (isSyntheticHarnessPrompt(parts)) break;
           const requestId =
             requestIdByEntry.get(event.entry.id) ??
             pendingUserRequestIds.shift() ??
             activeRun?.requestIds[0];
+          // USP user messages are persisted directly by UnharnessChannel via `service.events.emitDurable`
+          // with their exact idempotency_key, disposition, and clean text.
+          if (requestId?.startsWith("usp:")) break;
           const classified = requestId ? classifyRequestIds([requestId]) : undefined;
           const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
-          // Internal proactive/schedule triggers (reminders, watch deltas, inbox, schedules)
-          // are synthetic harness prompts — never render them as user chat bubbles.
           if (origin !== "user") break;
           const channel = requestId?.startsWith("tg:") ? "telegram" : activeRun?.channel;
           options.bus.emitDurable(
@@ -556,7 +590,15 @@ export async function attachPiEventBridge(
         } else {
           status = "ok";
         }
-        let artifactId = extractVisualArtifactId(event.toolName, info.text);
+        const visualArtifactId = extractVisualArtifactId(event.toolName, info.text);
+        if (
+          visualArtifactId &&
+          activeRun &&
+          !activeRun.visualArtifactIds.includes(visualArtifactId)
+        ) {
+          activeRun.visualArtifactIds.push(visualArtifactId);
+        }
+        let artifactId = visualArtifactId;
         if (
           !artifactId &&
           options.artifacts &&
@@ -623,6 +665,24 @@ export async function attachPiEventBridge(
           activeRun = null;
           currentMessageId = null;
           emittedLengths.clear();
+          // If the run produced visual PNG artifacts without a trailing assistant message, attach them now.
+          if (finished.visualArtifactIds.length > 0) {
+            options.bus.emitDurable(
+              {
+                type: "message.created",
+                messageId: `msg_vis_${randomUUID().slice(0, 8)}`,
+                role: "assistant",
+                origin: finished.origin,
+                runId: finished.runId,
+                ...(finished.source ? { source: finished.source } : {}),
+                parts: finished.visualArtifactIds.map((artifactId) => ({
+                  type: "artifact" as const,
+                  artifactId,
+                })),
+              },
+              sessionId,
+            );
+          }
           const status = finished.stopped
             ? "stopped"
             : finished.failedError

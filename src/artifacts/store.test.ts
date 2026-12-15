@@ -439,8 +439,15 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
           ev.type === "message.created" &&
           ev.data.messageId === draftData.messageId,
       );
+      const imageArtifactId =
+        imageArtifactEv.data.type === "artifact.created" ? imageArtifactEv.data.artifactId : "";
       expect(assistantMsgEv).toBeDefined();
       if (assistantMsgEv?.data.type === "message.created") {
+        expect(
+          assistantMsgEv.data.parts.some(
+            (p) => p.type === "artifact" && p.artifactId === imageArtifactId,
+          ),
+        ).toBe(true);
         expect(
           assistantMsgEv.data.parts.some(
             (p) => p.type === "artifact" && p.artifactId === draftData.artifactId,

@@ -815,7 +815,9 @@ export class UnharnessChannel {
           body: `${request.tool_name}${hostSuffix} — review approval`,
         },
       })
-      .catch(() => {});
+      .catch((error) => {
+        console.error("[unharness] approval push dispatch failed:", error);
+      });
   }
 
   private dispatchMessagePush(
@@ -838,7 +840,9 @@ export class UnharnessChannel {
           body: previewBody,
         },
       })
-      .catch(() => {});
+      .catch((error) => {
+        console.error("[unharness] message push dispatch failed:", error);
+      });
   }
 
   /** Revokes a device credential and cascades deletion of its push subscriptions & preview keys. */
@@ -1006,6 +1010,8 @@ export class UnharnessChannel {
             role: event.data.role,
             origin: event.data.origin,
             ...(event.data.channel ? { channel: event.data.channel } : {}),
+            ...(event.data.idempotencyKey ? { idempotency_key: event.data.idempotencyKey } : {}),
+            ...(event.data.disposition ? { disposition: event.data.disposition } : {}),
             parts,
           },
           durableOpts,
@@ -1016,6 +1022,17 @@ export class UnharnessChannel {
         ) {
           this.dispatchMessagePush(event.data.messageId, event.data.origin, parts);
         }
+        break;
+      }
+      case "message.updated": {
+        this.mainSession.appendDurable(
+          "message.updated",
+          {
+            message_id: event.data.messageId,
+            status: event.data.status,
+          },
+          durableOpts,
+        );
         break;
       }
       case "tool.started": {
@@ -1164,11 +1181,14 @@ export class UnharnessChannel {
     if (!next) return;
 
     this.pendingRunStart = true;
-    this.emittedUspRequestIds.add(next.requestId);
-    this.mainSession.appendDurable("message.updated", {
-      message_id: next.messageId,
-      status: "started",
-    });
+    this.service.events.emitDurable(
+      {
+        type: "message.updated",
+        messageId: next.messageId,
+        status: "started",
+      },
+      DEFAULT_SESSION_ID,
+    );
 
     void this.service
       .submit(next.requestId, next.content, "followUp", { conversational: true })
@@ -1708,28 +1728,34 @@ export class UnharnessChannel {
       async () => {
         const rawText = req.text ?? "";
         const messageId = `msg_u_${randomBase64Url(8)}`;
-        const userParts: MessagePart[] = rawText
-          ? [{ type: "text", text: rawText }]
-          : [{ type: "text", text: "[Attachment]" }];
+        const busUserParts = [{ type: "text" as const, text: rawText || "[Attachment]" }];
 
         // Host slash commands (excluding /approve, /deny, /approvals) run without a model turn.
         const slash = rawText ? parseSlashCommandText(rawText) : null;
         if (slash) {
-          this.mainSession.appendDurable("message.created", {
-            message_id: messageId,
-            role: "user",
-            origin: "user",
-            idempotency_key: req.idempotency_key,
-            disposition: "handled",
-            parts: userParts,
-          });
+          this.service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId,
+              role: "user",
+              origin: "user",
+              idempotencyKey: req.idempotency_key,
+              disposition: "handled",
+              parts: busUserParts,
+            },
+            DEFAULT_SESSION_ID,
+          );
           const reply = await handleSlashCommand(this.service, slash.name, slash.args);
-          this.mainSession.appendDurable("message.created", {
-            message_id: `msg_sys_${randomBase64Url(8)}`,
-            role: "system",
-            origin: "user",
-            parts: [{ type: "text", text: reply ?? "Done." }],
-          });
+          this.service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId: `msg_sys_${randomBase64Url(8)}`,
+              role: "system",
+              origin: "user",
+              parts: [{ type: "text", text: reply ?? "Done." }],
+            },
+            DEFAULT_SESSION_ID,
+          );
           return { message_id: messageId, disposition: "handled" };
         }
 
@@ -1744,14 +1770,18 @@ export class UnharnessChannel {
 
         if (busy && mode === "follow_up") {
           this.queuedMessages.push({ messageId, requestId, content });
-          this.mainSession.appendDurable("message.created", {
-            message_id: messageId,
-            role: "user",
-            origin: "user",
-            idempotency_key: req.idempotency_key,
-            disposition: "queued",
-            parts: userParts,
-          });
+          this.service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId,
+              role: "user",
+              origin: "user",
+              idempotencyKey: req.idempotency_key,
+              disposition: "queued",
+              parts: busUserParts,
+            },
+            DEFAULT_SESSION_ID,
+          );
           return { message_id: messageId, disposition: "queued" };
         }
 
@@ -1759,15 +1789,18 @@ export class UnharnessChannel {
         if (!busy) {
           this.pendingRunStart = true;
         }
-        this.emittedUspRequestIds.add(requestId);
-        this.mainSession.appendDurable("message.created", {
-          message_id: messageId,
-          role: "user",
-          origin: "user",
-          idempotency_key: req.idempotency_key,
-          disposition,
-          parts: userParts,
-        });
+        this.service.events.emitDurable(
+          {
+            type: "message.created",
+            messageId,
+            role: "user",
+            origin: "user",
+            idempotencyKey: req.idempotency_key,
+            disposition,
+            parts: busUserParts,
+          },
+          DEFAULT_SESSION_ID,
+        );
 
         // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
         // a send-only automation token must never silence escalations.
@@ -1843,10 +1876,14 @@ export class UnharnessChannel {
           );
           if (queuedIdx !== -1) {
             this.queuedMessages.splice(queuedIdx, 1);
-            this.mainSession.appendDurable("message.updated", {
-              message_id: req.target_id,
-              status: "canceled",
-            });
+            this.service.events.emitDurable(
+              {
+                type: "message.updated",
+                messageId: req.target_id,
+                status: "canceled",
+              },
+              DEFAULT_SESSION_ID,
+            );
             return { stopped: true, target_id: req.target_id };
           }
           const matchingRun = this.mainSession

@@ -97,6 +97,8 @@ jobs:
           build-contexts: |
             unharness-protocol=unharness/packages/protocol
             unharness-web=unharness/apps/web/dist
+          build-args: |
+            AGENT_GIT_SHA=${{ github.sha }}
           platforms:
             ${{ github.event_name == 'pull_request' && 'linux/amd64' ||
             'linux/amd64,linux/arm64' }}
