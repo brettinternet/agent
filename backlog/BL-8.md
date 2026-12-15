@@ -1,12 +1,12 @@
 ---
 id: BL-8
 title: Add structured PolicyGate approval metadata and expectedHash verification
-status: todo
+status: in-progress
 priority: high
 labels: [policy, security]
 milestone: unharness-prep
 created: 2026-12-14T21:51:00Z
-updated: 2026-12-14T21:51:00Z
+updated: 2026-12-15T01:56:30Z
 ---
 
 Upgrade `PolicyGate` (`src/policy/gate.ts`) and `ApprovalRecord` so pending approvals store structured presentation fields (`title`, `hostBadge`, `warnings[]` such as `CROSS-HOST WARNING` or `RESTRICTED`, and bounded structured `previewJson`) alongside `argsHash` (`SHA-256(toolName + canonicalArgs)`). Add optional `expectedHash` enforcement on approval resolution returning an explicit mismatch error (`action_hash_mismatch`) to prevent TOCTOU races, while keeping Telegram formatting unchanged.
