@@ -523,7 +523,7 @@ export const AgentConfigSchema = z
               enabled: true,
               provider: "auto",
               mlx_model: "mlx-community/whisper-small.en-mlx",
-              openrouter_model: "openai/gpt-4o-mini-transcribe",
+              openrouter_model: "openai/whisper-large-v3-turbo",
               openai_model: "gpt-4o-mini-transcribe",
               allow_cloud_fallback: false,
             }),
@@ -543,7 +543,7 @@ export const AgentConfigSchema = z
               enabled: true,
               provider: "auto",
               mlx_model: "mlx-community/whisper-small.en-mlx",
-              openrouter_model: "openai/gpt-4o-mini-transcribe",
+              openrouter_model: "openai/whisper-large-v3-turbo",
               openai_model: "gpt-4o-mini-transcribe",
               allow_cloud_fallback: false,
             },
@@ -1003,6 +1003,12 @@ export function loadConfig(
       env.AGENT_VOICE_ALLOW_CLOUD_FALLBACK,
       "AGENT_VOICE_ALLOW_CLOUD_FALLBACK",
     );
+  }
+  if (env.AGENT_VOICE_OPENROUTER_MODEL?.trim()) {
+    parsed.channels.telegram.voice.openrouter_model = env.AGENT_VOICE_OPENROUTER_MODEL.trim();
+  }
+  if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
+    parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
   }
 
   return parsed;

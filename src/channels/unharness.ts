@@ -2098,6 +2098,10 @@ export class UnharnessChannel {
           );
       return jsonResponse({ text });
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(
+        `[unharness] /transcribe failed (${contentType}, ${bytes.byteLength} bytes): ${detail}`,
+      );
       if (error instanceof VoiceTranscriptionError) {
         switch (error.code) {
           case "unsupported_media_type":

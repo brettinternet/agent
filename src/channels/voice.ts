@@ -203,6 +203,40 @@ function isTransientNetworkError(error: unknown): boolean {
   return TRANSIENT_NETWORK_RE.test(error.message);
 }
 
+const DEFAULT_OPENROUTER_STT_MODEL = "openai/whisper-large-v3-turbo";
+
+async function extractCloudErrorDetail(response: Response): Promise<string> {
+  try {
+    const raw = (await response.text()).trim();
+    if (!raw) return "";
+    let detail = raw;
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: { message?: unknown } | string;
+        message?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        detail = parsed.error.trim();
+      } else if (
+        parsed.error &&
+        typeof parsed.error === "object" &&
+        typeof parsed.error.message === "string" &&
+        parsed.error.message.trim()
+      ) {
+        detail = parsed.error.message.trim();
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        detail = parsed.message.trim();
+      }
+    } catch {
+      // Non-JSON error body; keep trimmed raw text.
+    }
+    const compact = detail.replace(/\s+/g, " ").trim();
+    return compact.length > 240 ? `${compact.slice(0, 237)}...` : compact;
+  } catch {
+    return "";
+  }
+}
+
 async function transcribeWithCloudEndpoint(
   endpoint: string,
   providerLabel: string,
@@ -230,9 +264,11 @@ async function transcribeWithCloudEndpoint(
         keepalive: false,
       });
       if (!response.ok) {
+        const detail = await extractCloudErrorDetail(response);
+        const suffix = detail ? `: ${detail}` : "";
         throw new VoiceTranscriptionError(
           "transcription_failed",
-          `${providerLabel} transcription failed (HTTP ${response.status})`,
+          `${providerLabel} transcription failed (HTTP ${response.status})${suffix}`,
         );
       }
       const json = (await response.json()) as { text?: string };
@@ -421,7 +457,7 @@ export async function transcribeAudioFile(
       resolvedPath,
       format.mimeType,
       key,
-      config.openrouter_model ?? "openai/gpt-4o-mini-transcribe",
+      config.openrouter_model ?? DEFAULT_OPENROUTER_STT_MODEL,
       fetchImpl,
     );
   };
@@ -481,10 +517,24 @@ export async function transcribeAudioFile(
       const wcpp = await tryWhisperCpp();
       if (wcpp !== null) return wcpp;
       if (config.allow_cloud_fallback) {
-        const openRouter = await tryOpenRouter();
-        if (openRouter !== null) return openRouter;
+        let openRouterError: unknown;
+        try {
+          const openRouter = await tryOpenRouter();
+          if (openRouter !== null) return openRouter;
+        } catch (error) {
+          openRouterError = error;
+        }
         const openAi = await tryOpenAi();
-        if (openAi !== null) return openAi;
+        if (openAi !== null) {
+          if (openRouterError) {
+            console.warn(
+              "[voice] OpenRouter transcription failed; fell back to OpenAI:",
+              openRouterError instanceof Error ? openRouterError.message : String(openRouterError),
+            );
+          }
+          return openAi;
+        }
+        if (openRouterError) throw openRouterError;
       }
       throw new VoiceTranscriptionError(
         "provider_unavailable",
