@@ -26,6 +26,7 @@ import {
 } from "@unharness/protocol";
 import {
   buildClearCookieHeader,
+  buildRefreshCookieHeader,
   buildSessionCookieHeader,
   constantTimeEqual,
   createStaticBundleHandler,
@@ -1356,7 +1357,11 @@ export class UnharnessChannel {
     if (method === "GET" && subPath === "/info") {
       const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
       if (!auth.ok) return auth.response();
-      return this.handleInfo(auth.device.scopes);
+      const refreshCookie =
+        auth.authMode === "cookie"
+          ? buildRefreshCookieHeader(request, { secure: this.isSecureRequest(request) })
+          : null;
+      return this.handleInfo(auth.device.scopes, refreshCookie);
     }
 
     if (method === "DELETE" && subPath === "/devices/current") {
@@ -1561,7 +1566,7 @@ export class UnharnessChannel {
     return jsonResponse(regResult.response, 200);
   }
 
-  private handleInfo(scopes: readonly Scope[]): Response {
+  private handleInfo(scopes: readonly Scope[], refreshCookie: string | null = null): Response {
     const info: InfoResponse = {
       protocol: USP_PROTOCOL_VERSION,
       backend_id: this.backendId,
@@ -1589,7 +1594,7 @@ export class UnharnessChannel {
             : false,
       },
     };
-    return jsonResponse(info);
+    return jsonResponse(info, 200, refreshCookie ? { "set-cookie": refreshCookie } : undefined);
   }
 
   private async handleArtifact(request: Request, artifactId: string): Promise<Response> {

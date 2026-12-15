@@ -1398,12 +1398,14 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(pairRes.status).toBe(200);
       const setCookie = pairRes.headers.get("set-cookie") ?? "";
+      expect(setCookie).toContain("Path=/usp");
+      expect(setCookie).toContain("Max-Age=31536000");
       expect(setCookie).toContain("HttpOnly");
       expect(setCookie).toContain("SameSite=Strict");
       expect(setCookie).toContain("Secure");
       const cookiePair = setCookie.split(";", 1)[0] ?? "";
 
-      // Exact matching Origin succeeds.
+      // Exact matching Origin succeeds and refreshes the persistent session cookie.
       const okOriginRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: {
           Cookie: cookiePair,
@@ -1412,6 +1414,10 @@ describe("UnharnessChannel (USP v0)", () => {
         },
       });
       expect(okOriginRes.status).toBe(200);
+      const refreshedCookie = okOriginRes.headers.get("set-cookie") ?? "";
+      expect(refreshedCookie).toContain(cookiePair);
+      expect(refreshedCookie).toContain("Path=/usp");
+      expect(refreshedCookie).toContain("Max-Age=31536000");
 
       // Mismatched Origin and wildcard Origin are rejected with 403 forbidden.
       const badOriginRes = await fetch(`${channel.url}/usp/v1/info`, {

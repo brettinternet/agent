@@ -75,6 +75,10 @@ Core runtime rules:
   to `SHA-256(toolName + canonicalArgs)` and consume once.
 - `watch` (`../watch`) and `tell` (`../tell`) are optional integrations. The
   agent must function cleanly without either installed or running.
+- Unharness (`src/channels/unharness.ts`) is in pre-release, single-user
+  development on `usp/1` (`/usp/v1`): do not bump the protocol version or add
+  backwards-compatibility shims for pre-release changes until an explicit public
+  release freezes the contract.
 
 ## Backlog
 
