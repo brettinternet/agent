@@ -73,14 +73,14 @@ services:
     labels:
       traefik.enable: "true"
 
-      # Primary router: static PWA + /usp/v0/* API & resumable SSE
+      # Primary router: static PWA + /usp/v1/* API & resumable SSE
       traefik.http.routers.agent-member-a.rule: "Host(`agent-a.${PUBLIC_DOMAIN:-example.com}`)"
       traefik.http.routers.agent-member-a.entrypoints: "web"
       traefik.http.routers.agent-member-a.service: "agent-member-a"
 
-      # Tighter rate limit on the only unauthenticated API endpoint (POST /usp/v0/pair)
+      # Tighter rate limit on the only unauthenticated API endpoint (POST /usp/v1/pair)
       traefik.http.routers.agent-member-a-pair.rule:
-        "Host(`agent-a.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v0/pair`)"
+        "Host(`agent-a.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v1/pair`)"
       traefik.http.routers.agent-member-a-pair.entrypoints: "web"
       traefik.http.routers.agent-member-a-pair.priority: "100"
       traefik.http.routers.agent-member-a-pair.middlewares: "agent-pair-ratelimit"
@@ -131,7 +131,7 @@ services:
       traefik.http.routers.agent-member-b.service: "agent-member-b"
 
       traefik.http.routers.agent-member-b-pair.rule:
-        "Host(`agent-b.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v0/pair`)"
+        "Host(`agent-b.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v1/pair`)"
       traefik.http.routers.agent-member-b-pair.entrypoints: "web"
       traefik.http.routers.agent-member-b-pair.priority: "100"
       traefik.http.routers.agent-member-b-pair.middlewares: "agent-pair-ratelimit"

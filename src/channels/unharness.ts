@@ -69,10 +69,10 @@ import {
 import { createWebPushTransport, loadOrCreateVapidKeys } from "./web-push.ts";
 
 /**
- * Host slash commands exposed in `GET /usp/v0/info`.
+ * Host slash commands exposed in `GET /usp/v1/info`.
  *
  * Intentionally excludes `/approve`, `/deny`, and `/approvals`: per USP §4–5,
- * approvals MUST only resolve through `POST /usp/v0/approvals/resolve` with an
+ * approvals MUST only resolve through `POST /usp/v1/approvals/resolve` with an
  * echoed `action_hash`.
  */
 export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
@@ -637,7 +637,7 @@ function extractMessagePreviewText(parts: readonly MessagePart[]): string {
 }
 
 /**
- * First-class Unharness Session Protocol (`usp/0`) channel wired to the personal
+ * First-class Unharness Session Protocol (`usp/1`) channel wired to the personal
  * durable agent alongside Telegram via `SessionEventBus` and `PolicyGate`.
  */
 export class UnharnessChannel {
@@ -1515,7 +1515,7 @@ export class UnharnessChannel {
       );
     }
 
-    // Fail closed with 401 on any unknown /usp/v0/* route before returning 404.
+    // Fail closed with 401 on any unknown /usp/v1/* route before returning 404.
     const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
     if (!auth.ok) return auth.response();
     return problemResponse(404, "not_found", { detail: `Unknown USP route: ${method} ${subPath}` });

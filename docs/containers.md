@@ -118,14 +118,14 @@ Traefik v3 and `cloudflared`:
 
 1. Build the Unharness web PWA bundle (`apps/web/dist`) and point
    `UNHARNESS_WEB_DIST_DIR` at it so each container serves the PWA same-origin
-   at `/` alongside `/usp/v0/*`.
+   at `/` alongside `/usp/v1/*`.
 2. Route `agent-a.example.com` and `agent-b.example.com` in your Cloudflare
    Tunnel to `http://traefik:80`.
 3. Keep the two critical Traefik labels on every member service:
    - `responseforwarding.flushinterval: "100ms"` so SSE text/thinking deltas
      stream without proxy buffering.
    - A dedicated higher-priority router (`priority: "100"`) for
-     `Path(\`/usp/v0/pair\`)` with rate limiting (`average: 5`, `burst:
+     `Path(\`/usp/v1/pair\`)` with rate limiting (`average: 5`, `burst:
      10`, `period: 1m`), protecting the only unauthenticated API endpoint.
 4. Start the stack:
 
