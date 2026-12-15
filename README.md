@@ -168,4 +168,8 @@ WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \
 ```
 
 See [docs/architecture.md](docs/architecture.md) for storage durability, prompt
-injection defenses, macOS TCC/FDA notes, and `launchd` setup.
+injection defenses, macOS TCC/FDA notes, and `launchd` setup, and
+[docs/containers.md](docs/containers.md) +
+[docker-compose.example.yaml](docker-compose.example.yaml) for hardened Linux
+container and isolated household deployments behind Traefik + Cloudflare Tunnel
+or Tailscale Serve HTTPS.

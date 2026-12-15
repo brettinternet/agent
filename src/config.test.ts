@@ -373,4 +373,78 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping notes_vault_dir", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-linux-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "macos:",
+          "  calendar: true",
+          "  reminders: true",
+          "  contacts: true",
+          "  notes: true",
+          "  mail: true",
+          "  imessage_read: true",
+          "  imessage_send: true",
+          "  notes_vault_dir: ../vault",
+        ].join("\n"),
+      );
+      const linuxCfg = loadConfig(dir, {}, { platform: "linux" });
+      expect(linuxCfg.macos.calendar).toBe(false);
+      expect(linuxCfg.macos.reminders).toBe(false);
+      expect(linuxCfg.macos.contacts).toBe(false);
+      expect(linuxCfg.macos.notes).toBe(false);
+      expect(linuxCfg.macos.mail).toBe(false);
+      expect(linuxCfg.macos.imessage_read).toBe(false);
+      expect(linuxCfg.macos.imessage_send).toBe(false);
+      expect(linuxCfg.macos.notes_vault_dir).toBe("../vault");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies and validates UNHARNESS_* container environment overrides", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-unharness-env-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      const cfg = loadConfig(
+        dir,
+        {
+          UNHARNESS_ENABLED: "true",
+          UNHARNESS_BIND: "0.0.0.0",
+          UNHARNESS_PORT: "4175",
+          UNHARNESS_PUBLIC_URL: "https://agent-a.example.com/",
+          UNHARNESS_WEB_DIST_DIR: "/srv/unharness-web",
+          UNHARNESS_ALLOWED_ORIGINS: "https://agent-a.example.com, https://agent-a.example.ts.net/",
+        },
+        { platform: "linux" },
+      );
+      expect(cfg.channels.unharness.enabled).toBe(true);
+      expect(cfg.channels.unharness.bind).toBe("0.0.0.0");
+      expect(cfg.channels.unharness.port).toBe(4175);
+      expect(cfg.channels.unharness.public_origin).toBe("https://agent-a.example.com");
+      expect(cfg.channels.unharness.static_dir).toBe("/srv/unharness-web");
+      expect(cfg.channels.unharness.allowed_origins).toEqual([
+        "https://agent-a.example.com",
+        "https://agent-a.example.ts.net",
+      ]);
+
+      expect(() => loadConfig(dir, { UNHARNESS_ENABLED: "maybe" }, { platform: "linux" })).toThrow(
+        /UNHARNESS_ENABLED/,
+      );
+      expect(() =>
+        loadConfig(dir, { UNHARNESS_PUBLIC_URL: "https://user:pass@example.com" }),
+      ).toThrow(/UNHARNESS_PUBLIC_URL/);
+      expect(() =>
+        loadConfig(dir, { UNHARNESS_PUBLIC_URL: "https://example.com/subpath" }),
+      ).toThrow(/UNHARNESS_PUBLIC_URL/);
+      expect(() => loadConfig(dir, { UNHARNESS_PUBLIC_URL: "ftp://example.com" })).toThrow(
+        /UNHARNESS_PUBLIC_URL/,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

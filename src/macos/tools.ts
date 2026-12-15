@@ -1215,6 +1215,7 @@ export function queryRecentIMessages(
 
 export interface MacosToolsOptions {
   config: AgentConfig["macos"];
+  platform?: NodeJS.Platform;
   allowReminderLists?: readonly string[];
   allowCalendars?: readonly string[];
   notesVaultDir?: string | null;
@@ -1224,7 +1225,19 @@ export interface MacosToolsOptions {
 
 export function createMacosTools(options: MacosToolsOptions) {
   const runner = options.runner ?? bunCommandRunner;
-  const cfg = options.config;
+  const isDarwin = (options.platform ?? process.platform) === "darwin";
+  const cfg: AgentConfig["macos"] = isDarwin
+    ? options.config
+    : {
+        ...options.config,
+        calendar: false,
+        reminders: false,
+        contacts: false,
+        notes: false,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+      };
   const chatDbPath = options.chatDbPath ?? join(homedir(), "Library/Messages/chat.db");
 
   const hostTime = defineTool({

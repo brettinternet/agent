@@ -891,7 +891,7 @@ export async function runSystemInfo(
             sanitizedEnv: true,
           })
         : Promise.resolve({ exitCode: 1, stdout: "", stderr: "" }),
-      runDoctorChecks({ rootDir, offline: true }),
+      runDoctorChecks({ rootDir, offline: true, platform }),
       options.getServiceMeta ? options.getServiceMeta() : Promise.resolve(null),
     ]);
     const rss = formatBytes(process.memoryUsage().rss);

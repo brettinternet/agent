@@ -708,6 +708,11 @@ describe("UnharnessChannel (USP v0)", () => {
     channel.start();
 
     try {
+      // Unauthenticated liveness probe returns 200 without leaking state.
+      const healthRes = await fetch(`${channel.url}/healthz`);
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({ ok: true });
+
       // Static root serves index.html with strict CSP headers.
       const indexRes = await fetch(`${channel.url}/`);
       expect(indexRes.status).toBe(200);

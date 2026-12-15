@@ -920,6 +920,10 @@ export class UnharnessChannel {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
+    if (request.method === "GET" && pathname === "/healthz") {
+      return jsonResponse({ ok: true });
+    }
+
     if (!pathname.startsWith(`${USP_BASE_PATH}/`) && pathname !== USP_BASE_PATH) {
       if (this.staticBundleHandler) {
         const staticRes = await this.staticBundleHandler(request);

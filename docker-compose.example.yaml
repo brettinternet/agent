@@ -1,0 +1,149 @@
+# Public-safe household deployment example for `agent` behind Traefik + Cloudflare Tunnel.
+#
+# Isolation model:
+#   - One container, one 0700 `.state/` volume, one `agent.local.yaml` (with scoped MCP
+#     servers), and one HTTPS origin per household member.
+#   - Same-origin Unharness PWA served read-only from `/srv/unharness-web`.
+#   - For Tailscale Serve HTTPS instead of Traefik + Cloudflare Tunnel, see docs/containers.md.
+#
+# All hostnames, paths, and env names below are synthetic placeholders (`example.com`).
+
+services:
+  traefik:
+    image: traefik:v3.4
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      # Trust X-Forwarded-* headers from cloudflared on the private Docker network
+      - --entrypoints.web.forwardedHeaders.trustedIPs=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - edge
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.0
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN}"
+    depends_on:
+      - traefik
+    networks:
+      - edge
+
+  agent-member-a:
+    image: "${AGENT_IMAGE:-personal-agent:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      additional_contexts:
+        unharness-protocol: "${UNHARNESS_PROTOCOL_DIR:-../unharness/packages/protocol}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    environment:
+      TZ: "${TIMEZONE:-UTC}"
+      AGENT_STATE_DIR: /app/.state
+      AGENT_SHUTDOWN_DRAIN_MS: "25000"
+      ANTHROPIC_API_KEY: "${MEMBER_A_ANTHROPIC_API_KEY:-}"
+      OPENROUTER_API_KEY: "${MEMBER_A_OPENROUTER_API_KEY:-}"
+      UNHARNESS_ENABLED: "true"
+      UNHARNESS_BIND: "0.0.0.0"
+      UNHARNESS_PORT: "4174"
+      UNHARNESS_PUBLIC_URL: "https://agent-a.${PUBLIC_DOMAIN:-example.com}"
+      UNHARNESS_WEB_DIST_DIR: "/srv/unharness-web"
+    volumes:
+      - agent_member_a_state:/app/.state
+      # Member-specific config (scoped MCP servers, model, policy) and persona:
+      - "${MEMBER_A_CONFIG_DIR:-./deploy/member-a}/agent.local.yaml:/app/agent.local.yaml:ro"
+      - "${MEMBER_A_CONFIG_DIR:-./deploy/member-a}/SOUL.local.md:/app/SOUL.local.md:ro"
+      # Shared read-only Unharness PWA bundle served same-origin:
+      - "${UNHARNESS_WEB_DIST_DIR:-../unharness/apps/web/dist}:/srv/unharness-web:ro"
+    networks:
+      - edge
+    labels:
+      traefik.enable: "true"
+
+      # Primary router: static PWA + /usp/v0/* API & resumable SSE
+      traefik.http.routers.agent-member-a.rule: "Host(`agent-a.${PUBLIC_DOMAIN:-example.com}`)"
+      traefik.http.routers.agent-member-a.entrypoints: "web"
+      traefik.http.routers.agent-member-a.service: "agent-member-a"
+
+      # Tighter rate limit on the only unauthenticated API endpoint (POST /usp/v0/pair)
+      traefik.http.routers.agent-member-a-pair.rule:
+        "Host(`agent-a.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v0/pair`)"
+      traefik.http.routers.agent-member-a-pair.entrypoints: "web"
+      traefik.http.routers.agent-member-a-pair.priority: "100"
+      traefik.http.routers.agent-member-a-pair.middlewares: "agent-pair-ratelimit"
+      traefik.http.routers.agent-member-a-pair.service: "agent-member-a"
+      traefik.http.middlewares.agent-pair-ratelimit.ratelimit.average: "5"
+      traefik.http.middlewares.agent-pair-ratelimit.ratelimit.burst: "10"
+      traefik.http.middlewares.agent-pair-ratelimit.ratelimit.period: "1m"
+
+      # Flush SSE text/thinking deltas promptly without proxy buffering
+      traefik.http.services.agent-member-a.loadbalancer.server.port: "4174"
+      traefik.http.services.agent-member-a.loadbalancer.responseforwarding.flushinterval: "100ms"
+
+  # Second household member: fully isolated container, .state/ volume, MCP config, and subdomain.
+  agent-member-b:
+    image: "${AGENT_IMAGE:-personal-agent:local}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    environment:
+      TZ: "${TIMEZONE:-UTC}"
+      AGENT_STATE_DIR: /app/.state
+      AGENT_SHUTDOWN_DRAIN_MS: "25000"
+      ANTHROPIC_API_KEY: "${MEMBER_B_ANTHROPIC_API_KEY:-}"
+      OPENROUTER_API_KEY: "${MEMBER_B_OPENROUTER_API_KEY:-}"
+      UNHARNESS_ENABLED: "true"
+      UNHARNESS_BIND: "0.0.0.0"
+      UNHARNESS_PORT: "4174"
+      UNHARNESS_PUBLIC_URL: "https://agent-b.${PUBLIC_DOMAIN:-example.com}"
+      UNHARNESS_WEB_DIST_DIR: "/srv/unharness-web"
+    volumes:
+      - agent_member_b_state:/app/.state
+      - "${MEMBER_B_CONFIG_DIR:-./deploy/member-b}/agent.local.yaml:/app/agent.local.yaml:ro"
+      - "${MEMBER_B_CONFIG_DIR:-./deploy/member-b}/SOUL.local.md:/app/SOUL.local.md:ro"
+      - "${UNHARNESS_WEB_DIST_DIR:-../unharness/apps/web/dist}:/srv/unharness-web:ro"
+    networks:
+      - edge
+    labels:
+      traefik.enable: "true"
+
+      traefik.http.routers.agent-member-b.rule: "Host(`agent-b.${PUBLIC_DOMAIN:-example.com}`)"
+      traefik.http.routers.agent-member-b.entrypoints: "web"
+      traefik.http.routers.agent-member-b.service: "agent-member-b"
+
+      traefik.http.routers.agent-member-b-pair.rule:
+        "Host(`agent-b.${PUBLIC_DOMAIN:-example.com}`) && Path(`/usp/v0/pair`)"
+      traefik.http.routers.agent-member-b-pair.entrypoints: "web"
+      traefik.http.routers.agent-member-b-pair.priority: "100"
+      traefik.http.routers.agent-member-b-pair.middlewares: "agent-pair-ratelimit"
+      traefik.http.routers.agent-member-b-pair.service: "agent-member-b"
+
+      traefik.http.services.agent-member-b.loadbalancer.server.port: "4174"
+      traefik.http.services.agent-member-b.loadbalancer.responseforwarding.flushinterval: "100ms"
+
+networks:
+  edge:
+    driver: bridge
+
+volumes:
+  agent_member_a_state:
+  agent_member_b_state:

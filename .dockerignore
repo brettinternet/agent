@@ -1,0 +1,24 @@
+# Keep private host state, secrets, local overrides, and dev artifacts out of the Docker build context.
+.git
+.gitignore
+.worktrees
+.state
+.local
+.env
+.env.*
+!.env.schema
+agent.local.yaml
+SOUL.local.md
+AGENTS.local.md
+backlog
+backlog.yaml
+backlog.local.yaml
+node_modules
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+docker-compose*.yaml
+docker-compose*.yml
+docs
+README.md
