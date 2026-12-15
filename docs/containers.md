@@ -15,8 +15,19 @@ development stay untouched:
 ```sh
 docker buildx build \
   --build-context unharness-protocol=../unharness/packages/protocol \
+  --build-context unharness-web=../unharness/apps/web/dist \
   -t personal-agent:local .
 ```
+
+The optional `unharness-web` context bakes the built Unharness PWA bundle into
+`/srv/unharness-web` so the image is self-contained (default
+`UNHARNESS_WEB_DIST_DIR=/srv/unharness-web`). Omit
+`--build-context unharness-web=...` or mount a volume over `/srv/unharness-web`
+if you prefer to supply static assets externally.
+
+Automated multi-arch (`linux/amd64`, `linux/arm64`) images are built and pushed
+to GitHub Container Registry (`ghcr.io/<owner>/agent`) by
+`.github/workflows/container.yaml` on pushes to `main` and `v*` tags.
 
 Or build directly through Docker Compose (requires Docker Compose v2 with the
 `buildx` plugin):

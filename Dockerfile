@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1.7
 # Hardened multi-stage Linux container for `agent` (Bun + Pi Durable + Unharness USP v0).
 #
-# Build with the sibling `@unharness/protocol` package via BuildKit named context:
-#   docker build \
+# Build with the sibling `@unharness/protocol` package (and optional built PWA
+# bundle `apps/web/dist`) via BuildKit named contexts:
+#   docker buildx build \
 #     --build-context unharness-protocol=../unharness/packages/protocol \
+#     --build-context unharness-web=../unharness/apps/web/dist \
 #     -t personal-agent:local .
 
 FROM scratch AS unharness-protocol
+FROM scratch AS unharness-web
 
 FROM oven/bun:1.4.5-slim AS deps
 WORKDIR /app
@@ -36,8 +39,13 @@ RUN if [ ! -f /unharness/packages/protocol/src/index.ts ]; then \
     && chown bun:bun /app/.state \
     && chmod 0700 /app/.state
 
+# Optional self-contained Unharness PWA bundle (baked in by CI or passed via
+# `--build-context unharness-web=../unharness/apps/web/dist`). Empty when omitted.
+COPY --from=unharness-web . /srv/unharness-web
+
 ENV NODE_ENV=production \
-    AGENT_STATE_DIR=/app/.state
+    AGENT_STATE_DIR=/app/.state \
+    UNHARNESS_WEB_DIST_DIR=/srv/unharness-web
 
 USER bun
 EXPOSE 4174
