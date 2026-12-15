@@ -2,7 +2,26 @@ import type { ApprovalRecord } from "../policy/gate.ts";
 
 export const DEFAULT_SESSION_ID = "main";
 
-export type MessagePart = { type: "text"; text: string } | { type: "thinking"; text: string };
+export type ArtifactKind =
+  | "markdown"
+  | "html"
+  | "svg"
+  | "diff"
+  | "image"
+  | "json"
+  | "text"
+  | "draft";
+
+export interface ArtifactDraft {
+  readonly channel: "email" | "sms" | "other";
+  readonly to?: string;
+  readonly subject?: string;
+}
+
+export type MessagePart =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
+  | { type: "artifact"; artifactId: string };
 
 export type RunTrigger = "user" | "schedule" | "event";
 export type MessageOrigin = "user" | "schedule" | "proactive";
@@ -52,6 +71,7 @@ export type DurableEventPayload =
       runId?: string;
       approvalId?: string;
       subagentId?: string;
+      artifactId?: string;
     }
   | {
       type: "subagent.started";
@@ -69,6 +89,21 @@ export type DurableEventPayload =
       status: "ok" | "error" | "canceled";
       summary: string;
       runId?: string;
+      artifactId?: string;
+    }
+  | {
+      type: "artifact.created";
+      artifactId: string;
+      messageId?: string;
+      toolCallId?: string;
+      runId?: string;
+      kind: ArtifactKind;
+      title: string;
+      mimeType: string;
+      byteSize: number;
+      etag: string;
+      inlinePreview?: string;
+      draft?: ArtifactDraft;
     }
   | {
       type: "approval.requested";

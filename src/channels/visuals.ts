@@ -75,6 +75,17 @@ export type VisualSpec =
 
 export type VisualSender = (png: Uint8Array, caption?: string) => Promise<void>;
 
+export interface VisualArtifactInput {
+  readonly png: Uint8Array;
+  readonly type: VisualSpec["type"];
+  readonly title: string;
+  readonly caption?: string;
+}
+
+export interface CreateVisualToolsOptions {
+  readonly saveArtifact?: (input: VisualArtifactInput) => Promise<{ artifactId: string }>;
+}
+
 function esc(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -445,7 +456,10 @@ const AccentSchema = Type.Union([
   Type.Literal("violet"),
 ]);
 
-export function createVisualTools(sendVisual: VisualSender) {
+export function createVisualTools(
+  sendVisual?: VisualSender,
+  options: CreateVisualToolsOptions = {},
+) {
   const telegramSendVisual = defineTool({
     name: "telegram_send_visual",
     description:
@@ -583,12 +597,23 @@ export function createVisualTools(sendVisual: VisualSender) {
       }
 
       const png = renderVisualToPng(spec);
-      await sendVisual(png, args.caption);
+      const title = args.title?.trim() || args.caption?.trim() || `${args.type} visual`;
+      const saved = options.saveArtifact
+        ? await options.saveArtifact({ png, type: args.type, title, caption: args.caption })
+        : undefined;
+      if (sendVisual) {
+        await sendVisual(png, args.caption);
+      }
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({ sent: true, type: args.type, bytes: png.byteLength }),
+            text: JSON.stringify({
+              sent: Boolean(sendVisual),
+              type: args.type,
+              bytes: png.byteLength,
+              ...(saved ? { artifact_id: saved.artifactId } : {}),
+            }),
           },
         ],
       };
