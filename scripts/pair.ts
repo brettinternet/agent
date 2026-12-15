@@ -5,6 +5,7 @@ import type { Scope } from "@unharness/protocol";
 import {
   ALL_SCOPES,
   DEFAULT_PAIRING_CODE_TTL_MS,
+  DeviceRegistry,
   formatPairingUrl,
 } from "@unharness/protocol/server";
 import { SqlitePairingCodeStore } from "../src/channels/unharness.ts";
@@ -99,8 +100,8 @@ async function main(): Promise<void> {
   const db = new Database(dbPath, { create: true });
   try {
     db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    const store = new SqlitePairingCodeStore(db);
-    const minted = await store.mint({
+    const registry = new DeviceRegistry({ pairingStore: new SqlitePairingCodeStore(db) });
+    const minted = await registry.mintPairingCode({
       scopes: args.scopes,
       ttlMs: args.ttlSeconds * 1000,
     });

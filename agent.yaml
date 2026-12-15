@@ -124,6 +124,8 @@ channels:
     # Optional public HTTPS origin (e.g. https://agent.example.ts.net) for pairing links and cookie Origin validation.
     public_origin: ""
     allowed_origins: []
+    # Optional VAPID subject (https:// origin or mailto: address; defaults to public_origin when HTTPS).
+    vapid_subject: ""
     # Optional built Unharness PWA dist directory (e.g. ../unharness/apps/web/dist) for same-origin serving.
     static_dir: ""
     when_busy: steer

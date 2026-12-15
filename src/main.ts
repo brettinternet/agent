@@ -252,9 +252,10 @@ async function main() {
       maxAttachmentBytes: uhCfg.max_attachment_mb * 1024 * 1024,
       publicOrigin: uhCfg.public_origin || undefined,
       allowedOrigins: uhCfg.allowed_origins,
+      vapidSubject: uhCfg.vapid_subject || undefined,
       staticDir,
-      transcribeAudio: config.channels.telegram.voice.enabled
-        ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
+      voiceConfig: config.channels.telegram.voice.enabled
+        ? config.channels.telegram.voice
         : undefined,
     });
     unharness.start();

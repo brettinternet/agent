@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import {
@@ -10,12 +10,24 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { parseSseStream, type RawSseFrame } from "@unharness/protocol";
 import { generateUuidV7, runConformanceSuite } from "@unharness/protocol/conformance";
-import { computeActionHash, STRICT_CSP_HEADER } from "@unharness/protocol/server";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  computeActionHash,
+  DeviceRegistry,
+  openPreview,
+  type PushSendInput,
+  randomBase64Url,
+  randomBytes,
+  STRICT_CSP_HEADER,
+} from "@unharness/protocol/server";
 import { AgentConfigSchema } from "../config.ts";
+import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { SqlitePairingCodeStore, UnharnessChannel } from "./unharness.ts";
+import { createWebPushTransport, generateVapidKeyPairSync } from "./web-push.ts";
 
 async function waitFor<T>(check: () => T | undefined | false, timeoutMs = 4_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -719,9 +731,11 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(indexRes.headers.get("content-security-policy")).toBe(STRICT_CSP_HEADER);
       expect(await indexRes.text()).toContain("<title>Unharness</title>");
 
-      // Out-of-band CLI pairing code minted via SqlitePairingCodeStore works against the running channel.
-      const cliStore = new SqlitePairingCodeStore(service.store.appDb);
-      const minted = await cliStore.mint({ scopes: ["read"] });
+      // Out-of-band CLI pairing code minted via DeviceRegistry + SqlitePairingCodeStore works against the running channel.
+      const cliRegistry = new DeviceRegistry({
+        pairingStore: new SqlitePairingCodeStore(service.store.appDb),
+      });
+      const minted = await cliRegistry.mintPairingCode({ scopes: ["read"] });
       const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -743,6 +757,791 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(row?.token_hash).not.toBe(token);
     } finally {
       await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("serves lazy GET /usp/v0/artifacts/:id with read-scope auth, ETag/304, nosniff, and 404 Problem Details", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake();
+    let nowMs = 1_700_000_000_000;
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      now: () => nowMs,
+    });
+    channel.start();
+
+    try {
+      const pair = async (scopes: Array<"read" | "send" | "approve">) => {
+        const minted = await channel.mintPairingCode({ scopes });
+        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: minted.code, device_name: "Art", credential: "bearer" }),
+        });
+        return ((await res.json()) as { token: string }).token;
+      };
+      const readToken = await pair(["read"]);
+      const sendToken = await pair(["send"]);
+
+      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { artifacts: boolean } };
+      expect(info.capabilities.artifacts).toBe(true);
+
+      const artifact = await service.artifacts.put({
+        kind: "markdown",
+        title: "Summary",
+        mimeType: "text/markdown; charset=utf-8",
+        data: "# Hello artifact\n",
+      });
+
+      // send-only token is rejected with 403 forbidden.
+      const forbiddenRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+        headers: { Authorization: `Bearer ${sendToken}` },
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // 200 OK with ETag, Cache-Control, Content-Type, X-Content-Type-Options: nosniff.
+      const okRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+      expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(okRes.headers.get("cache-control")).toContain("private");
+      const etag = okRes.headers.get("etag");
+      expect(etag).toBe(`"${artifact.etag}"`);
+      expect(await okRes.text()).toBe("# Hello artifact\n");
+
+      // Matching If-None-Match returns 304 Not Modified with empty body.
+      const notModRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+        headers: {
+          Authorization: `Bearer ${readToken}`,
+          "If-None-Match": etag ?? "",
+        },
+      });
+      expect(notModRes.status).toBe(304);
+      expect(notModRes.headers.get("etag")).toBe(etag);
+      expect(notModRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await notModRes.text()).toBe("");
+
+      // Missing artifact returns 404 Problem Details.
+      const missingRes = await fetch(`${channel.url}/usp/v0/artifacts/art_missing123`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      expect(missingRes.status).toBe(404);
+      expect(missingRes.headers.get("content-type")).toContain("application/problem+json");
+      const missingProblem = (await missingRes.json()) as { code: string; status: number };
+      expect(missingProblem.code).toBe("not_found");
+      expect(missingProblem.status).toBe(404);
+
+      // Expired artifact returns 404 Problem Details.
+      const shortLived = await service.artifacts.put({
+        kind: "text",
+        title: "Ephemeral",
+        mimeType: "text/plain",
+        data: "bye",
+        ttlMs: 1,
+      });
+      await Bun.sleep(5);
+      const expiredRes = await fetch(`${channel.url}/usp/v0/artifacts/${shortLived.id}`, {
+        headers: { Authorization: `Bearer ${readToken}` },
+      });
+      expect(expiredRes.status).toBe(404);
+      nowMs += 1_000;
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("wires POST /usp/v0/transcribe with transcribeAudioBuffer (Opus + MP4/AAC + OGG + 415/413/501)", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+
+    const seenFiles: string[] = [];
+    const sttRunner: CommandRunner = {
+      exec: async (argv) => {
+        const audioArg = argv[1] ?? "";
+        seenFiles.push(audioArg);
+        return { exitCode: 0, stdout: `transcribed:${audioArg.split(".").pop()}`, stderr: "" };
+      },
+    };
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      voiceConfig: {
+        enabled: true,
+        provider: "mlx_whisper",
+        mlx_model: "mlx-community/whisper-small.en-mlx",
+        openai_model: "gpt-4o-mini-transcribe",
+        allow_cloud_fallback: false,
+      },
+      voiceDeps: {
+        runner: sttRunner,
+        which: (bin) => (bin === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+      },
+    });
+    channel.start();
+
+    try {
+      const pair = async (scopes: Array<"read" | "send" | "approve">) => {
+        const minted = await channel.mintPairingCode({ scopes });
+        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: minted.code, device_name: "STT", credential: "bearer" }),
+        });
+        return ((await res.json()) as { token: string }).token;
+      };
+      const sendToken = await pair(["send"]);
+      const readToken = await pair(["read"]);
+
+      // Dynamically advertises capabilities.voice_stt = true.
+      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: { Authorization: `Bearer ${sendToken}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { voice_stt: boolean } };
+      expect(info.capabilities.voice_stt).toBe(true);
+
+      // read-only token is rejected with 403.
+      const noSendRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${readToken}`,
+          "Content-Type": "audio/webm;codecs=opus",
+        },
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(noSendRes.status).toBe(403);
+
+      // audio/webm;codecs=opus succeeds.
+      const opusRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sendToken}`,
+          "Content-Type": "audio/webm;codecs=opus",
+        },
+        body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]),
+      });
+      expect(opusRes.status).toBe(200);
+      expect(await opusRes.json()).toEqual({ text: "transcribed:webm" });
+
+      // audio/mp4 (Safari AAC) succeeds.
+      const mp4Res = await fetch(`${channel.url}/usp/v0/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sendToken}`,
+          "Content-Type": "audio/mp4",
+        },
+        body: new Uint8Array([0x00, 0x00, 0x00, 0x18]),
+      });
+      expect(mp4Res.status).toBe(200);
+      expect(await mp4Res.json()).toEqual({ text: "transcribed:mp4" });
+
+      // audio/ogg succeeds.
+      const oggRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sendToken}`,
+          "Content-Type": "audio/ogg",
+        },
+        body: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+      });
+      expect(oggRes.status).toBe(200);
+      expect(await oggRes.json()).toEqual({ text: "transcribed:ogg" });
+      expect(seenFiles.length).toBe(3);
+
+      // Unsupported MIME type returns 415 Problem Details.
+      const badTypeRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sendToken}`,
+          "Content-Type": "text/plain",
+        },
+        body: "not audio",
+      });
+      expect(badTypeRes.status).toBe(415);
+      expect(badTypeRes.headers.get("content-type")).toContain("application/problem+json");
+      const badTypeBody = (await badTypeRes.json()) as { code: string; status: number };
+      expect(badTypeBody.code).toBe("invalid_request");
+
+      // Oversized Content-Length returns 413 Problem Details.
+      const tooLargeRes = await channel.handleRequest(
+        new Request(`${channel.url}/usp/v0/transcribe`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${sendToken}`,
+            "Content-Type": "audio/mp4",
+            "Content-Length": String(30 * 1024 * 1024),
+          },
+          body: new Uint8Array([1, 2, 3]),
+        }),
+      );
+      expect(tooLargeRes.status).toBe(413);
+      const tooLargeBody = (await tooLargeRes.json()) as { code: string; status: number };
+      expect(tooLargeBody.code).toBe("payload_too_large");
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("manages VAPID push subscriptions, cascading preview_key deletion, declarative doorbells + sealed previews, and RFC 8291/8292 crypto", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+
+    const dispatched: PushSendInput[] = [];
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://agent.example.com",
+      pushTransport: async (input) => {
+        dispatched.push(input);
+        return { ok: true, status: 201 };
+      },
+    });
+    channel.start();
+
+    try {
+      // Auto-generated VAPID key file exists with owner-only 0600 permissions.
+      const vapidStat = await stat(join(dir, "usp-vapid.json"));
+      expect(vapidStat.mode & 0o777).toBe(0o600);
+
+      const pairDevice = async (name: string) => {
+        const minted = await channel.mintPairingCode();
+        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
+        });
+        return (await res.json()) as { device_id: string; token: string };
+      };
+
+      const dev1 = await pairDevice("Phone 1");
+      const dev2 = await pairDevice("Phone 2");
+
+      // GET /info advertises capabilities.push with VAPID public key + sealed_previews.
+      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: { Authorization: `Bearer ${dev1.token}` },
+      });
+      const info = (await infoRes.json()) as {
+        capabilities: {
+          push: { vapid_public_key: string; sealed_previews: boolean } | false;
+        };
+      };
+      expect(info.capabilities.push).not.toBe(false);
+      if (info.capabilities.push !== false) {
+        expect(base64UrlToBytes(info.capabilities.push.vapid_public_key).byteLength).toBe(65);
+        expect(info.capabilities.push.sealed_previews).toBe(true);
+      }
+
+      const previewKey1 = randomBase64Url(32);
+      const previewKey2 = randomBase64Url(32);
+      const subPayload = {
+        endpoint: "https://web.push.apple.com/QExampleEndpoint1",
+        keys: {
+          p256dh: generateVapidKeyPairSync().publicKey,
+          auth: bytesToBase64Url(randomBytes(16)),
+        },
+        preview_key: previewKey1,
+      };
+
+      // POST /push/subscriptions is idempotent by (device_id, endpoint).
+      const subRes1 = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev1.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(subPayload),
+      });
+      expect(subRes1.status).toBe(200);
+      const { subscription_id: subId1 } = (await subRes1.json()) as { subscription_id: string };
+
+      const subRes1Again = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev1.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(subPayload),
+      });
+      expect(subRes1Again.status).toBe(200);
+      expect(((await subRes1Again.json()) as { subscription_id: string }).subscription_id).toBe(
+        subId1,
+      );
+
+      // Register dev2 with its own preview_key.
+      const subRes2 = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev2.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...subPayload,
+          endpoint: "https://web.push.apple.com/QExampleEndpoint2",
+          preview_key: previewKey2,
+        }),
+      });
+      expect(subRes2.status).toBe(200);
+      const { subscription_id: subId2 } = (await subRes2.json()) as { subscription_id: string };
+
+      // 1. Trigger approval.requested -> declarative doorbell + sealed preview dispatched!
+      const appr = service.policy.requestApproval(
+        "reminders_add",
+        { list: "Work", title: "Ship BL-13" },
+        'Add reminder in "Work": Ship BL-13',
+      );
+      channel.syncPendingApprovals();
+
+      await waitFor(() => dispatched.length >= 2);
+      const dev1ApprPush = dispatched.find((d) => d.subscription.subscription_id === subId1);
+      expect(dev1ApprPush).toBeDefined();
+      if (!dev1ApprPush) throw new Error("Expected approval push for dev1");
+      expect(dev1ApprPush.message.web_push).toBe(8030);
+      expect(dev1ApprPush.message.mutable).toBe(true);
+      expect(dev1ApprPush.message.app_badge).toBe(1);
+      expect(dev1ApprPush.message.notification.navigate).toBe(
+        `https://agent.example.com/#open=main/${encodeURIComponent(appr.id)}`,
+      );
+      expect(dev1ApprPush.message.notification.data.kind).toBe("approval");
+      expect(dev1ApprPush.message.notification.data.sealed).toBeDefined();
+
+      // Decrypt sealed preview with dev1's preview_key (and fail with wrong key).
+      const opened = await openPreview(previewKey1, dev1ApprPush.message.notification.data);
+      expect(opened?.title).toContain("Ship BL-13");
+      expect(await openPreview(previewKey2, dev1ApprPush.message.notification.data)).toBeNull();
+
+      // 2. Trigger proactive message.created -> declarative doorbell dispatched!
+      dispatched.length = 0;
+      service.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_proactive_1",
+          role: "assistant",
+          origin: "proactive",
+          parts: [{ type: "text", text: "Server disk usage crossed 90%." }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      await waitFor(() => dispatched.length >= 2);
+      const proactivePush = dispatched.find((d) => d.subscription.subscription_id === subId1);
+      expect(proactivePush).toBeDefined();
+      if (!proactivePush) throw new Error("Expected proactive push for dev1");
+      expect(proactivePush.message.notification.data.kind).toBe("message");
+      expect(proactivePush.message.notification.data.target_id).toBe("msg_proactive_1");
+      expect(proactivePush.urgency).toBe("high");
+      const openedProactive = await openPreview(
+        previewKey1,
+        proactivePush.message.notification.data,
+      );
+      expect(openedProactive?.body).toContain("Server disk usage crossed 90%");
+
+      // 3. Re-registering with preview_key: null immediately clears preview_key in SQLite.
+      const clearPreviewRes = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev1.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ...subPayload, preview_key: null }),
+      });
+      expect(clearPreviewRes.status).toBe(200);
+      const rowAfterClear = service.store.appDb
+        .prepare("SELECT preview_key FROM usp_push_subscriptions WHERE subscription_id = ?")
+        .get(subId1) as { preview_key: string | null } | null;
+      expect(rowAfterClear?.preview_key).toBeNull();
+
+      // 4. DELETE /push/subscriptions/:id removes row & preview_key (and rejects cross-device delete).
+      const crossDelRes = await fetch(`${channel.url}/usp/v0/push/subscriptions/${subId2}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${dev1.token}` },
+      });
+      expect(crossDelRes.status).toBe(404);
+
+      const delRes = await fetch(`${channel.url}/usp/v0/push/subscriptions/${subId1}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${dev1.token}` },
+      });
+      expect(delRes.status).toBe(204);
+      expect(channel.pushRegistry.get(subId1)).toBeNull();
+
+      // 5. Device revocation (DELETE /devices/current) cascades push subscription + preview_key deletion.
+      const revokeRes = await fetch(`${channel.url}/usp/v0/devices/current`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${dev2.token}` },
+      });
+      expect(revokeRes.status).toBe(204);
+      expect(channel.pushRegistry.listForDevice(dev2.device_id)).toHaveLength(0);
+
+      // 6. Verify pure-WebCrypto RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) transport round-trip!
+      const uaKeyPair = await crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveBits"],
+      );
+      const uaPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", uaKeyPair.publicKey));
+      const uaAuth = randomBytes(16);
+      const testVapid = generateVapidKeyPairSync();
+
+      let capturedAuth = "";
+      let capturedBody = new Uint8Array();
+      let capturedHeaders = new Headers();
+      const realTransport = createWebPushTransport({
+        vapidKeys: testVapid,
+        fetchImpl: async (_url, init) => {
+          capturedHeaders = new Headers(init?.headers);
+          capturedAuth = capturedHeaders.get("authorization") ?? "";
+          capturedBody = new Uint8Array(init?.body as ArrayBuffer);
+          return new Response(null, { status: 201 });
+        },
+      });
+
+      const sendResult = await realTransport({
+        subscription: {
+          subscription_id: "sub_crypto_test",
+          device_id: "dev_crypto",
+          endpoint: "https://web.push.apple.com/QTestCrypto",
+          keys: {
+            p256dh: bytesToBase64Url(uaPubRaw),
+            auth: bytesToBase64Url(uaAuth),
+          },
+          expirationTime: null,
+          preview_key: null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        message: dev1ApprPush.message,
+        urgency: "high",
+        ttlSeconds: 300,
+        vapidSubject: "https://agent.example.com",
+        vapidPublicKey: testVapid.publicKey,
+      });
+      expect(sendResult).toEqual({ ok: true, status: 201 });
+      expect(capturedHeaders.get("content-encoding")).toBe("aes128gcm");
+      expect(capturedHeaders.get("urgency")).toBe("high");
+      expect(capturedHeaders.get("ttl")).toBe("300");
+
+      // Verify RFC 8292 VAPID ES256 JWT signature with VAPID public key.
+      const vapidMatch = /^vapid t=([^,]+), k=(.+)$/.exec(capturedAuth);
+      expect(vapidMatch).not.toBeNull();
+      expect(vapidMatch?.[2]).toBe(testVapid.publicKey);
+      const [hdr, pay, sig] = (vapidMatch?.[1] ?? "").split(".");
+      const verifyKey = await crypto.subtle.importKey(
+        "raw",
+        base64UrlToBytes(testVapid.publicKey) as Uint8Array<ArrayBuffer>,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"],
+      );
+      const sigValid = await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        verifyKey,
+        base64UrlToBytes(sig ?? "") as Uint8Array<ArrayBuffer>,
+        new TextEncoder().encode(`${hdr}.${pay}`),
+      );
+      expect(sigValid).toBe(true);
+
+      // Decrypt RFC 8291 aes128gcm payload with subscriber's ECDH private key + auth secret.
+      const salt = capturedBody.subarray(0, 16);
+      const idLen = capturedBody[20] ?? 0;
+      expect(idLen).toBe(65);
+      const asPubRaw = capturedBody.subarray(21, 21 + idLen);
+      const ciphertext = capturedBody.subarray(21 + idLen);
+
+      const asPubKey = await crypto.subtle.importKey(
+        "raw",
+        new Uint8Array(asPubRaw),
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        [],
+      );
+      const sharedSecret = new Uint8Array(
+        await crypto.subtle.deriveBits(
+          { name: "ECDH", public: asPubKey },
+          uaKeyPair.privateKey,
+          256,
+        ),
+      );
+      const keyInfoPrefix = new TextEncoder().encode("WebPush: info\0");
+      const keyInfo = new Uint8Array(
+        keyInfoPrefix.byteLength + uaPubRaw.byteLength + asPubRaw.byteLength,
+      );
+      keyInfo.set(keyInfoPrefix, 0);
+      keyInfo.set(uaPubRaw, keyInfoPrefix.byteLength);
+      keyInfo.set(asPubRaw, keyInfoPrefix.byteLength + uaPubRaw.byteLength);
+
+      const sharedHkdf = await crypto.subtle.importKey("raw", sharedSecret, "HKDF", false, [
+        "deriveBits",
+      ]);
+      const ikm = new Uint8Array(
+        await crypto.subtle.deriveBits(
+          { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(uaAuth), info: keyInfo },
+          sharedHkdf,
+          256,
+        ),
+      );
+      const ikmHkdf = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+      const cek = new Uint8Array(
+        await crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: new Uint8Array(salt),
+            info: new TextEncoder().encode("Content-Encoding: aes128gcm\0"),
+          },
+          ikmHkdf,
+          128,
+        ),
+      );
+      const nonce = new Uint8Array(
+        await crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: new Uint8Array(salt),
+            info: new TextEncoder().encode("Content-Encoding: nonce\0"),
+          },
+          ikmHkdf,
+          96,
+        ),
+      );
+      const aesKey = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, [
+        "decrypt",
+      ]);
+      const decryptedPadded = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: nonce },
+          aesKey,
+          new Uint8Array(ciphertext),
+        ),
+      );
+      expect(decryptedPadded[decryptedPadded.byteLength - 1]).toBe(0x02);
+      const recovered = JSON.parse(
+        new TextDecoder().decode(decryptedPadded.subarray(0, decryptedPadded.byteLength - 1)),
+      ) as { web_push: number; app_badge: number };
+      expect(recovered.web_push).toBe(8030);
+      expect(recovered.app_badge).toBe(1);
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("enforces publicUrl allowedOrigins, Secure cookies behind X-Forwarded-Proto: https, and POST /pair 429 rate limiting", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake();
+    let nowMs = 1_700_000_000_000;
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+
+    // 1. Public reverse-proxy channel (Traefik + Cloudflare Tunnel) with tight rate limits.
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://agent.example.com",
+      allowedOrigins: ["*", "https://agent.example.com"],
+      pairRateLimit: { windowMs: 60_000, maxPerIp: 2, maxGlobal: 4 },
+      pushEnabled: false,
+      now: () => nowMs,
+    });
+    channel.start();
+
+    try {
+      // Wildcards are stripped; only exact configured origins remain.
+      expect(channel.getAllowedOrigins()).toEqual(["https://agent.example.com"]);
+
+      // Cookie issued over publicUrl https:// has Secure; HttpOnly; SameSite=Strict.
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Proxy Browser",
+          credential: "cookie",
+        }),
+      });
+      expect(pairRes.status).toBe(200);
+      const setCookie = pairRes.headers.get("set-cookie") ?? "";
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Strict");
+      expect(setCookie).toContain("Secure");
+      const cookiePair = setCookie.split(";", 1)[0] ?? "";
+
+      // Exact matching Origin succeeds.
+      const okOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: {
+          Cookie: cookiePair,
+          Origin: "https://agent.example.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(okOriginRes.status).toBe(200);
+
+      // Mismatched Origin and wildcard Origin are rejected with 403 forbidden.
+      const badOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: {
+          Cookie: cookiePair,
+          Origin: "https://evil.example.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(badOriginRes.status).toBe(403);
+
+      const wildcardOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+        headers: {
+          Cookie: cookiePair,
+          Origin: "*",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      });
+      expect(wildcardOriginRes.status).toBe(403);
+
+      // Per-client-IP rate limit on POST /pair (maxPerIp = 2; 1 already used by 203.0.113.10).
+      const attempt2 = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Attacker", credential: "bearer" }),
+      });
+      expect(attempt2.status).toBe(401);
+
+      const attempt3 = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Attacker", credential: "bearer" }),
+      });
+      expect(attempt3.status).toBe(429);
+      expect(attempt3.headers.get("retry-after")).toBeTruthy();
+      const rateBody = (await attempt3.json()) as { code: string; status: number };
+      expect(rateBody.code).toBe("rate_limited");
+      expect(rateBody.status).toBe(429);
+
+      // Different IP succeeds until global limit (maxGlobal = 4) is reached.
+      const ip2a = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.2, 10.0.0.1",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Other", credential: "bearer" }),
+      });
+      expect(ip2a.status).toBe(401);
+
+      const ip2b = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.2, 10.0.0.1",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Other", credential: "bearer" }),
+      });
+      expect(ip2b.status).toBe(401);
+
+      const ip3GlobalLimit = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "192.0.2.55",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Third", credential: "bearer" }),
+      });
+      expect(ip3GlobalLimit.status).toBe(429);
+      expect(((await ip3GlobalLimit.json()) as { code: string }).code).toBe("rate_limited");
+
+      // Window expires after 60s and allows pairing again.
+      nowMs += 61_000;
+      const afterWindow = await fetch(`${channel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Retry", credential: "bearer" }),
+      });
+      expect(afterWindow.status).toBe(401);
+    } finally {
+      await channel.stop();
+    }
+
+    // 2. Plain loopback http:// channel issues Secure cookie when X-Forwarded-Proto: https is set,
+    // and omits Secure only on plain http:// without X-Forwarded-Proto.
+    const devChannel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      pushEnabled: false,
+    });
+    devChannel.start();
+    try {
+      const m1 = await devChannel.mintPairingCode();
+      const plainRes = await fetch(`${devChannel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: m1.code, device_name: "Local Dev", credential: "cookie" }),
+      });
+      expect(plainRes.status).toBe(200);
+      const plainCookie = plainRes.headers.get("set-cookie") ?? "";
+      expect(plainCookie).toContain("HttpOnly");
+      expect(plainCookie).toContain("SameSite=Strict");
+      expect(plainCookie).not.toContain("Secure");
+
+      const m2 = await devChannel.mintPairingCode();
+      const xfpRes = await fetch(`${devChannel.url}/usp/v0/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-Proto": "https",
+        },
+        body: JSON.stringify({ code: m2.code, device_name: "Proxied Dev", credential: "cookie" }),
+      });
+      expect(xfpRes.status).toBe(200);
+      const xfpCookie = xfpRes.headers.get("set-cookie") ?? "";
+      expect(xfpCookie).toContain("HttpOnly");
+      expect(xfpCookie).toContain("SameSite=Strict");
+      expect(xfpCookie).toContain("Secure");
+    } finally {
+      await devChannel.stop();
       await service.close();
     }
   });

@@ -385,6 +385,7 @@ export const UnharnessChannelConfigSchema = z.object({
   display_name: z.string().min(1).max(80).default("Personal Assistant"),
   public_origin: z.string().max(256).default(""),
   allowed_origins: z.array(z.string().min(1).max(256)).max(16).default([]),
+  vapid_subject: z.string().max(256).default(""),
   static_dir: z.string().max(512).default(""),
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
   max_attachment_mb: z.number().int().min(1).max(20).default(10),
@@ -581,6 +582,7 @@ export const AgentConfigSchema = z
           display_name: "Personal Assistant",
           public_origin: "",
           allowed_origins: [],
+          vapid_subject: "",
           static_dir: "",
           when_busy: "steer",
           max_attachment_mb: 10,
@@ -623,6 +625,7 @@ export const AgentConfigSchema = z
           display_name: "Personal Assistant",
           public_origin: "",
           allowed_origins: [],
+          vapid_subject: "",
           static_dir: "",
           when_busy: "steer",
           max_attachment_mb: 10,
@@ -916,7 +919,7 @@ export function loadConfig(
   const base = existsSync(basePath) ? parseYamlFile(basePath) : {};
   const local = existsSync(localPath) ? parseYamlFile(localPath) : {};
   const merged = deepMerge(base, local);
-  const parsed = AgentConfigSchema.parse(merged);
+  const parsed = structuredClone(AgentConfigSchema.parse(merged));
 
   // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
   // `notes_vault_dir` remains usable cross-platform as a plain read-only Markdown directory.
@@ -977,6 +980,9 @@ export function loadConfig(
       throw new Error("Invalid UNHARNESS_ALLOWED_ORIGINS: maximum 16 origins allowed");
     }
     parsed.channels.unharness.allowed_origins = origins;
+  }
+  if (env.UNHARNESS_VAPID_SUBJECT?.trim()) {
+    parsed.channels.unharness.vapid_subject = env.UNHARNESS_VAPID_SUBJECT.trim();
   }
 
   return parsed;
