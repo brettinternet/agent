@@ -186,23 +186,46 @@ export function createReminderTools(
   const reminderSchedule = defineTool({
     name: "reminder_schedule",
     description:
-      "Schedule a one-shot durable agent wake-up/follow-up at an ISO-8601 timestamp (survives restarts). Use for deferred agent actions, conditional check-ins, or ephemeral Telegram nudges—NOT for personal to-dos that belong in Apple Reminders.",
+      "Schedule a one-shot durable agent wake-up/follow-up (survives restarts). For relative delays ('in 1 minute', 'in 30 minutes'), ALWAYS pass `delay_seconds` instead of computing `due_iso`. For absolute wall-clock times, pass an ISO-8601 `due_iso` in the future. Use for deferred agent actions, conditional check-ins, or ephemeral nudges—NOT for personal to-dos that belong in Apple Reminders.",
     parameters: Type.Object(
       {
-        due_iso: Type.String({
-          minLength: 10,
-          maxLength: 64,
-          description: "ISO-8601 timestamp with timezone, e.g. 2026-05-01T15:00:00Z",
-        }),
+        delay_seconds: Type.Optional(
+          Type.Integer({
+            minimum: 1,
+            maximum: 31_536_000,
+            description: "Relative delay in seconds from now (preferred for 'in X minutes/hours').",
+          }),
+        ),
+        due_iso: Type.Optional(
+          Type.String({
+            minLength: 10,
+            maxLength: 64,
+            description:
+              "Future ISO-8601 timestamp with timezone, e.g. 2026-05-01T15:00:00Z (omit when using delay_seconds).",
+          }),
+        ),
         text: Type.String({ minLength: 1, maxLength: 1000 }),
       },
       { additionalProperties: false },
     ),
     replay: "unsafe",
     async execute(args, api, taskContext) {
-      const due = Date.parse(args.due_iso);
-      if (!Number.isSafeInteger(due) || due < 0) {
-        throw new Error("Invalid ISO-8601 timestamp for due_iso");
+      const nowMs = Date.now();
+      let due: number;
+      if (typeof args.delay_seconds === "number") {
+        due = nowMs + args.delay_seconds * 1000;
+      } else if (typeof args.due_iso === "string" && args.due_iso.trim()) {
+        due = Date.parse(args.due_iso);
+        if (!Number.isSafeInteger(due) || due < 0) {
+          throw new Error("Invalid ISO-8601 timestamp for due_iso");
+        }
+        if (due <= nowMs) {
+          throw new Error(
+            `due_iso (${args.due_iso}) is in the past; current UTC time is ${new Date(nowMs).toISOString()}. Pass delay_seconds for relative delays.`,
+          );
+        }
+      } else {
+        throw new Error("Provide either delay_seconds or a future due_iso timestamp");
       }
       const reminderId = `rem_${crypto.randomUUID().slice(0, 8)}`;
       const record = await api.commit(async (tx) => {

@@ -473,8 +473,12 @@ export async function attachPiEventBridge(
             requestIdByEntry.get(event.entry.id) ??
             pendingUserRequestIds.shift() ??
             activeRun?.requestIds[0];
+          const classified = requestId ? classifyRequestIds([requestId]) : undefined;
+          const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
+          // Internal proactive/schedule triggers (reminders, watch deltas, inbox, schedules)
+          // are synthetic harness prompts — never render them as user chat bubbles.
+          if (origin !== "user") break;
           const channel = requestId?.startsWith("tg:") ? "telegram" : activeRun?.channel;
-          const origin: MessageOrigin = activeRun?.origin ?? "user";
           options.bus.emitDurable(
             {
               type: "message.created",
@@ -494,6 +498,7 @@ export async function attachPiEventBridge(
       }
 
       case "tool_execution_start": {
+        if (event.toolName === "<harness>") break;
         options.bus.emitDurable(
           {
             type: "tool.started",
@@ -509,6 +514,7 @@ export async function attachPiEventBridge(
       }
 
       case "tool_execution_update": {
+        if (event.toolName === "<harness>") break;
         const text =
           event.output && "append" in event.output
             ? event.output.append
@@ -531,8 +537,11 @@ export async function attachPiEventBridge(
       }
 
       case "tool_execution_end": {
+        if (event.toolName === "<harness>") break;
         const resultMsg = event.entry?.model?.[0];
         const info = extractToolResultInfo(resultMsg);
+        // Approval blocks already emit a dedicated approval.created card; omit redundant harness error rows.
+        if (info.isError && info.text.includes("Approval required (")) break;
         let status: "ok" | "error" | "denied" | "canceled";
         if (!event.entry) {
           status = "canceled";

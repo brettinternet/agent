@@ -94,8 +94,9 @@ channels:
     when_busy: steer
     voice:
       enabled: true
-      provider: auto # auto | mlx_whisper | whisper_cpp | openai
+      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
       mlx_model: mlx-community/whisper-small.en-mlx
+      openrouter_model: openai/gpt-4o-mini-transcribe
       openai_model: gpt-4o-mini-transcribe
       allow_cloud_fallback: false
     media:

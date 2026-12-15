@@ -47,6 +47,7 @@ export interface VoiceTranscriberDeps {
   runner?: CommandRunner;
   which?: (bin: string) => string | null;
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+  openRouterApiKey?: string;
   openAiApiKey?: string;
   tempRoot?: string;
 }
@@ -202,7 +203,9 @@ function isTransientNetworkError(error: unknown): boolean {
   return TRANSIENT_NETWORK_RE.test(error.message);
 }
 
-async function transcribeWithOpenAi(
+async function transcribeWithCloudEndpoint(
+  endpoint: string,
+  providerLabel: string,
   audioPath: string,
   mimeType: SupportedAudioMimeType,
   apiKey: string,
@@ -220,7 +223,7 @@ async function transcribeWithOpenAi(
       form.append("file", new Blob([bytes], { type: uploadMimeType }), fileName);
       form.append("model", model);
 
-      const response = await fetchImpl("https://api.openai.com/v1/audio/transcriptions", {
+      const response = await fetchImpl(endpoint, {
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}` },
         body: form,
@@ -229,7 +232,7 @@ async function transcribeWithOpenAi(
       if (!response.ok) {
         throw new VoiceTranscriptionError(
           "transcription_failed",
-          `OpenAI transcription failed (HTTP ${response.status})`,
+          `${providerLabel} transcription failed (HTTP ${response.status})`,
         );
       }
       const json = (await response.json()) as { text?: string };
@@ -409,10 +412,32 @@ export async function transcribeAudioFile(
     }
   };
 
+  const tryOpenRouter = async (): Promise<string | null> => {
+    const key = deps.openRouterApiKey ?? process.env.OPENROUTER_API_KEY?.trim();
+    if (!key) return null;
+    return transcribeWithCloudEndpoint(
+      "https://openrouter.ai/api/v1/audio/transcriptions",
+      "OpenRouter",
+      resolvedPath,
+      format.mimeType,
+      key,
+      config.openrouter_model ?? "openai/gpt-4o-mini-transcribe",
+      fetchImpl,
+    );
+  };
+
   const tryOpenAi = async (): Promise<string | null> => {
     const key = deps.openAiApiKey ?? process.env.OPENAI_API_KEY?.trim();
     if (!key) return null;
-    return transcribeWithOpenAi(resolvedPath, format.mimeType, key, config.openai_model, fetchImpl);
+    return transcribeWithCloudEndpoint(
+      "https://api.openai.com/v1/audio/transcriptions",
+      "OpenAI",
+      resolvedPath,
+      format.mimeType,
+      key,
+      config.openai_model,
+      fetchImpl,
+    );
   };
 
   switch (config.provider) {
@@ -427,6 +452,16 @@ export async function transcribeAudioFile(
       const text = await tryWhisperCpp();
       if (text === null) {
         throw new VoiceTranscriptionError("provider_unavailable", "whisper-cli not found on PATH");
+      }
+      return text;
+    }
+    case "openrouter": {
+      const text = await tryOpenRouter();
+      if (text === null) {
+        throw new VoiceTranscriptionError(
+          "provider_unavailable",
+          "OPENROUTER_API_KEY is required for openrouter voice provider",
+        );
       }
       return text;
     }
@@ -446,12 +481,14 @@ export async function transcribeAudioFile(
       const wcpp = await tryWhisperCpp();
       if (wcpp !== null) return wcpp;
       if (config.allow_cloud_fallback) {
-        const cloud = await tryOpenAi();
-        if (cloud !== null) return cloud;
+        const openRouter = await tryOpenRouter();
+        if (openRouter !== null) return openRouter;
+        const openAi = await tryOpenAi();
+        if (openAi !== null) return openAi;
       }
       throw new VoiceTranscriptionError(
         "provider_unavailable",
-        "No local Whisper CLI found (`mlx_whisper` or `whisper-cli`). Install via `uv tool install mlx-whisper` or `brew install whisper-cpp`, or set `channels.telegram.voice.allow_cloud_fallback: true`.",
+        "No local Whisper CLI found (`mlx_whisper` or `whisper-cli`). Install via `uv tool install mlx-whisper` or `brew install whisper-cpp`, or set `channels.telegram.voice.allow_cloud_fallback: true` (or `AGENT_VOICE_ALLOW_CLOUD_FALLBACK=true`) with `OPENROUTER_API_KEY` or `OPENAI_API_KEY`.",
       );
     }
   }

@@ -53,9 +53,9 @@ Write for fast mobile scanning without sounding robotic:
   lists, raw excerpts, logs, or secondary details into
   `<details><summary>Title</summary>...</details>` so Telegram folds them
   cleanly.
-- Avoid wide Markdown tables and horizontal rules; when `telegram_send_visual`
-  is available and a day timeline, chart, or diagram is clearer than prose, send
-  a visual alongside a 1-line takeaway.
+- Avoid wide Markdown tables, ASCII charts, and horizontal rules; when
+  `telegram_send_visual` is available and a day timeline, chart, or diagram is
+  clearer than prose, render a PNG visual alongside a 1-line takeaway.
 - When writing text meant to be copied verbatim (reply drafts, iMessages,
   emails, PR/issue/Linear comments, or snippets), keep any commentary outside
   and wrap the copyable text in `<copy>...</copy>` so Telegram delivers it as

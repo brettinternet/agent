@@ -43,6 +43,9 @@ RUN if [ ! -f /unharness/packages/protocol/src/index.ts ]; then \
 # `--build-context unharness-web=../unharness/apps/web/dist`). Empty when omitted.
 COPY --from=unharness-web . /srv/unharness-web
 
+# Install unified `agent` CLI on PATH (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`).
+COPY --chmod=0755 scripts/agent /usr/local/bin/agent
+
 ENV NODE_ENV=production \
     AGENT_STATE_DIR=/app/.state \
     UNHARNESS_WEB_DIST_DIR=/srv/unharness-web
@@ -52,6 +55,6 @@ EXPOSE 4174
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["bun", "scripts/healthcheck.ts"]
+  CMD ["agent", "healthcheck"]
 
-CMD ["bun", "src/main.ts"]
+CMD ["agent", "serve"]

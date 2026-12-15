@@ -463,7 +463,7 @@ export function createVisualTools(
   const telegramSendVisual = defineTool({
     name: "telegram_send_visual",
     description:
-      "Render a crisp dark-mode PNG visual (bar chart, line chart, calendar day timeline, flow diagram, or safe static SVG) and send it inline in Telegram with an optional caption. Use for schedules, comparisons, trends, and diagrams where an image is clearer than text.",
+      "Render a crisp PNG visual (bar chart, line chart, calendar day timeline, flow diagram, or safe static SVG) and attach it inline as an image artifact in Unharness (and send to Telegram when active). Always prefer this over ASCII art for charts, timelines, comparisons, trends, and diagrams.",
     parameters: Type.Object(
       {
         type: Type.Union([
