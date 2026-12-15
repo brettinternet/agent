@@ -1,0 +1,520 @@
+import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import {
+  type AgentEvent,
+  type AgentEventStream,
+  type ConversationId,
+  type Harness,
+  type ModelRef,
+  watchEvents,
+} from "@earendil-works/pi-durable";
+import { isNoReply } from "../inbox/store.ts";
+import type { SessionEventBus } from "./bus.ts";
+import {
+  type ActiveRunSummary,
+  DEFAULT_SESSION_ID,
+  type MessageOrigin,
+  type MessagePart,
+  type RunTrigger,
+} from "./types.ts";
+
+const PASSIVE_ENTRY_KINDS = new Set([
+  "agent.schedule_result",
+  "agent.deep_result",
+  "agent.approval_result",
+]);
+
+const MAX_ARGS_PREVIEW_CHARS = 240;
+const MAX_TOOL_SUMMARY_CHARS = 320;
+
+function truncate(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function previewArgs(args: Record<string, unknown>): string {
+  if (!args || Object.keys(args).length === 0) return "{}";
+  try {
+    return truncate(JSON.stringify(args), MAX_ARGS_PREVIEW_CHARS);
+  } catch {
+    return "{}";
+  }
+}
+
+function classifyRequestIds(requestIds: readonly string[]): {
+  trigger: RunTrigger;
+  origin: MessageOrigin;
+  source?: string;
+} {
+  for (const id of requestIds) {
+    if (id.startsWith("watch:")) {
+      const host = id.split(":")[1];
+      return {
+        trigger: "event",
+        origin: "proactive",
+        source: host ? `watch:${host}` : "watch",
+      };
+    }
+    if (id.startsWith("inbox:")) {
+      return { trigger: "event", origin: "proactive", source: id };
+    }
+    if (id.startsWith("reminder:")) {
+      return { trigger: "event", origin: "proactive", source: id };
+    }
+    if (id.startsWith("schedule:")) {
+      return { trigger: "schedule", origin: "schedule", source: id };
+    }
+  }
+  return { trigger: "user", origin: "user" };
+}
+
+function extractUserParts(message: Message): MessagePart[] {
+  if (typeof message.content === "string") {
+    const text = message.content.trim();
+    return text ? [{ type: "text", text }] : [];
+  }
+  if (!Array.isArray(message.content)) return [];
+  const parts: MessagePart[] = [];
+  for (const block of message.content) {
+    if (
+      typeof block === "object" &&
+      block !== null &&
+      block.type === "text" &&
+      typeof block.text === "string" &&
+      block.text.trim()
+    ) {
+      parts.push({ type: "text", text: block.text.trim() });
+    }
+  }
+  return parts;
+}
+
+function extractAssistantParts(message: AssistantMessage): {
+  parts: MessagePart[];
+  plainText: string;
+} {
+  const parts: MessagePart[] = [];
+  const texts: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "thinking" && block.thinking.trim()) {
+      parts.push({ type: "thinking", text: block.thinking });
+    } else if (block.type === "text" && block.text.trim()) {
+      parts.push({ type: "text", text: block.text });
+      texts.push(block.text.trim());
+    }
+  }
+  return { parts, plainText: texts.join("\n\n") };
+}
+
+function extractToolResultInfo(message: Message | undefined): {
+  isError: boolean;
+  text: string;
+} {
+  if (message?.role !== "toolResult") {
+    return { isError: false, text: "" };
+  }
+  const parts: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+      parts.push(block.text.trim());
+    }
+  }
+  return {
+    isError: Boolean(message.isError),
+    text: parts.join("\n"),
+  };
+}
+
+export interface PiEventBridge {
+  getActiveRuns(): ActiveRunSummary[];
+  getCurrentRunId(): string | undefined;
+  recordSubmissionRequest(submissionId: number, requestId: string): void;
+  stop(): Promise<void>;
+}
+
+export interface AttachPiEventBridgeOptions {
+  readonly harness: Harness;
+  readonly conversationId: ConversationId;
+  readonly bus: SessionEventBus;
+  readonly getModelRef: () => ModelRef;
+  readonly sessionId?: string;
+  readonly now?: () => number;
+}
+
+interface TrackedRun {
+  runId: string;
+  trigger: RunTrigger;
+  origin: MessageOrigin;
+  source?: string;
+  model: string;
+  startedAt: number;
+  requestIds: string[];
+  failedError?: string;
+}
+
+/**
+ * Bridges `@earendil-works/pi-durable`'s `watchEvents` stream for the root conversation
+ * into `SessionEventBus` durable and live events.
+ */
+export async function attachPiEventBridge(
+  options: AttachPiEventBridgeOptions,
+): Promise<PiEventBridge> {
+  const sessionId = options.sessionId ?? DEFAULT_SESSION_ID;
+  const now = options.now ?? Date.now;
+  const stream: AgentEventStream = await watchEvents(
+    options.harness,
+    options.conversationId,
+    context,
+  );
+
+  const requestIdBySubmission = new Map<number, string>();
+  let activeRun: TrackedRun | null = null;
+  let currentMessageId: string | null = null;
+  const emittedLengths = new Map<number, number>();
+  let runCounter = 0;
+
+  const rememberSubmission = (id: number, requestId: string | undefined) => {
+    if (!requestId) return;
+    requestIdBySubmission.set(id, requestId);
+    if (requestIdBySubmission.size > 512) {
+      const oldest = requestIdBySubmission.keys().next().value;
+      if (oldest !== undefined) requestIdBySubmission.delete(oldest);
+    }
+  };
+
+  const emitBlockDelta = (
+    runId: string,
+    messageId: string,
+    contentIndex: number,
+    block: AssistantMessage["content"][number] | undefined,
+  ) => {
+    if (!block) return;
+    if (block.type === "text") {
+      const prev = emittedLengths.get(contentIndex) ?? 0;
+      if (block.text.length > prev) {
+        const delta = block.text.slice(prev);
+        emittedLengths.set(contentIndex, block.text.length);
+        options.bus.emitLive({ type: "text.delta", runId, messageId, delta }, sessionId);
+      }
+    } else if (block.type === "thinking") {
+      const prev = emittedLengths.get(contentIndex) ?? 0;
+      if (block.thinking.length > prev) {
+        const delta = block.thinking.slice(prev);
+        emittedLengths.set(contentIndex, block.thinking.length);
+        options.bus.emitLive({ type: "thinking.delta", runId, messageId, delta }, sessionId);
+      }
+    }
+  };
+
+  const ensureRunId = (): string => activeRun?.runId ?? `run_orphan_${++runCounter}`;
+  const ensureMessageId = (): string => {
+    if (!currentMessageId) {
+      currentMessageId = `msg_${randomUUID().slice(0, 8)}`;
+      emittedLengths.clear();
+    }
+    return currentMessageId;
+  };
+
+  const handleEvent = (event: AgentEvent): void => {
+    switch (event.type) {
+      case "snapshot": {
+        emittedLengths.clear();
+        break;
+      }
+
+      case "submission": {
+        rememberSubmission(event.record.id, event.record.requestId);
+        break;
+      }
+
+      case "run_start": {
+        const requestIds = event.inputs
+          .map((id) => requestIdBySubmission.get(id))
+          .filter((id): id is string => Boolean(id));
+        const { trigger, origin, source } = classifyRequestIds(requestIds);
+        const ref = options.getModelRef();
+        const model = `${ref.provider}/${ref.modelId}`;
+        const runId = `run_${event.inputs[0] ?? ++runCounter}_${randomUUID().slice(0, 6)}`;
+        activeRun = {
+          runId,
+          trigger,
+          origin,
+          source,
+          model,
+          startedAt: now(),
+          requestIds,
+        };
+        currentMessageId = null;
+        emittedLengths.clear();
+        options.bus.emitDurable(
+          {
+            type: "run.started",
+            runId,
+            trigger,
+            model,
+            ...(requestIds.length > 0 ? { requestIds } : {}),
+          },
+          sessionId,
+        );
+        break;
+      }
+
+      case "message_start": {
+        if (event.message.role !== "assistant") break;
+        const runId = ensureRunId();
+        const messageId = `msg_${randomUUID().slice(0, 8)}`;
+        currentMessageId = messageId;
+        emittedLengths.clear();
+        for (const [idx, block] of event.message.content.entries()) {
+          emitBlockDelta(runId, messageId, idx, block);
+        }
+        break;
+      }
+
+      case "message_update": {
+        const runId = ensureRunId();
+        const messageId = ensureMessageId();
+        for (const change of event.changes) {
+          switch (change.type) {
+            case "text_start":
+            case "thinking_start":
+            case "block": {
+              emitBlockDelta(runId, messageId, change.contentIndex, change.block);
+              break;
+            }
+            case "text_delta": {
+              if (!change.delta) break;
+              const prev = emittedLengths.get(change.contentIndex) ?? 0;
+              emittedLengths.set(change.contentIndex, prev + change.delta.length);
+              options.bus.emitLive(
+                { type: "text.delta", runId, messageId, delta: change.delta },
+                sessionId,
+              );
+              break;
+            }
+            case "thinking_delta": {
+              if (!change.delta) break;
+              const prev = emittedLengths.get(change.contentIndex) ?? 0;
+              emittedLengths.set(change.contentIndex, prev + change.delta.length);
+              options.bus.emitLive(
+                { type: "thinking.delta", runId, messageId, delta: change.delta },
+                sessionId,
+              );
+              break;
+            }
+            case "message": {
+              for (const [idx, block] of change.message.content.entries()) {
+                emitBlockDelta(runId, messageId, idx, block);
+              }
+              break;
+            }
+            case "toolcall_start":
+            case "toolcall_delta":
+              break;
+          }
+        }
+        break;
+      }
+
+      case "message_end": {
+        if (PASSIVE_ENTRY_KINDS.has(event.entry.kind)) break;
+        const message = event.entry.model?.[0];
+        if (!message) break;
+
+        if (message.role === "assistant") {
+          const runId = ensureRunId();
+          const messageId = ensureMessageId();
+          for (const [idx, block] of message.content.entries()) {
+            emitBlockDelta(runId, messageId, idx, block);
+          }
+
+          const { parts, plainText } = extractAssistantParts(message);
+          const origin: MessageOrigin = activeRun?.origin ?? "user";
+          const suppressedProactive = origin === "proactive" && isNoReply(plainText);
+
+          if (!suppressedProactive && parts.length > 0) {
+            options.bus.emitDurable(
+              {
+                type: "message.created",
+                messageId,
+                role: "assistant",
+                origin,
+                ...(activeRun ? { runId: activeRun.runId } : {}),
+                entryId: event.entry.id,
+                ...(activeRun?.source ? { source: activeRun.source } : {}),
+                parts,
+              },
+              sessionId,
+            );
+          }
+
+          currentMessageId = null;
+          emittedLengths.clear();
+          break;
+        }
+
+        if (message.role === "user") {
+          const parts = extractUserParts(message);
+          if (parts.length === 0) break;
+          const origin: MessageOrigin = activeRun?.origin ?? "user";
+          options.bus.emitDurable(
+            {
+              type: "message.created",
+              messageId: `msg_u_${event.entry.id}`,
+              role: "user",
+              origin,
+              entryId: event.entry.id,
+              ...(activeRun?.source ? { source: activeRun.source } : {}),
+              parts,
+            },
+            sessionId,
+          );
+        }
+        break;
+      }
+
+      case "tool_execution_start": {
+        options.bus.emitDurable(
+          {
+            type: "tool.started",
+            toolCallId: event.toolCallId,
+            name: event.toolName,
+            label: event.toolName,
+            argsPreview: previewArgs(event.args),
+            ...(activeRun ? { runId: activeRun.runId } : {}),
+          },
+          sessionId,
+        );
+        break;
+      }
+
+      case "tool_execution_update": {
+        const text =
+          event.output && "append" in event.output
+            ? event.output.append
+            : event.output && "set" in event.output
+              ? event.output.set
+              : undefined;
+        if (text) {
+          options.bus.emitLive(
+            {
+              type: "tool.progress",
+              toolCallId: event.toolCallId,
+              name: event.toolName,
+              text,
+              ...(activeRun ? { runId: activeRun.runId } : {}),
+            },
+            sessionId,
+          );
+        }
+        break;
+      }
+
+      case "tool_execution_end": {
+        const resultMsg = event.entry?.model?.[0];
+        const info = extractToolResultInfo(resultMsg);
+        let status: "ok" | "error" | "denied" | "canceled";
+        if (!event.entry) {
+          status = "canceled";
+        } else if (
+          info.isError &&
+          (info.text.includes("Approval required (") ||
+            /^(Tool blocked|Denied|Blocked)/i.test(info.text))
+        ) {
+          status = "denied";
+        } else if (info.isError) {
+          status = "error";
+        } else {
+          status = "ok";
+        }
+        options.bus.emitDurable(
+          {
+            type: "tool.completed",
+            toolCallId: event.toolCallId,
+            name: event.toolName,
+            status,
+            summary: truncate(
+              info.text || (status === "ok" ? "ok" : status),
+              MAX_TOOL_SUMMARY_CHARS,
+            ),
+            ...(activeRun ? { runId: activeRun.runId } : {}),
+          },
+          sessionId,
+        );
+        break;
+      }
+
+      case "task_failed": {
+        if (activeRun) {
+          activeRun.failedError = event.message;
+        }
+        break;
+      }
+
+      case "run_end": {
+        if (activeRun) {
+          const finished = activeRun;
+          activeRun = null;
+          currentMessageId = null;
+          emittedLengths.clear();
+          options.bus.emitDurable(
+            {
+              type: "run.finished",
+              runId: finished.runId,
+              status: finished.failedError ? "failed" : "completed",
+              ...(finished.failedError ? { error: finished.failedError } : {}),
+            },
+            sessionId,
+          );
+        }
+        break;
+      }
+
+      case "compaction_end": {
+        options.bus.emitDurable(
+          {
+            type: "marker.created",
+            markerId: `mk_${randomUUID().slice(0, 8)}`,
+            kind: "context_compacted",
+          },
+          sessionId,
+        );
+        break;
+      }
+
+      default:
+        break;
+    }
+  };
+
+  stream.start(async (events) => {
+    for (const ev of events) {
+      handleEvent(ev);
+    }
+  });
+
+  return {
+    getActiveRuns() {
+      if (!activeRun) return [];
+      return [
+        {
+          runId: activeRun.runId,
+          trigger: activeRun.trigger,
+          model: activeRun.model,
+          startedAt: activeRun.startedAt,
+        },
+      ];
+    },
+    getCurrentRunId() {
+      return activeRun?.runId;
+    },
+    recordSubmissionRequest(submissionId: number, requestId: string) {
+      rememberSubmission(submissionId, requestId);
+    },
+    async stop() {
+      await stream.stop().catch(() => {});
+    },
+  };
+}

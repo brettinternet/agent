@@ -820,6 +820,7 @@ export class PolicyGate {
   private readonly allowCalendars: ReadonlySet<string>;
   private readonly ttlMs: number;
   private onRequest?: ApprovalRequestHandler;
+  private readonly approvalListeners = new Set<ApprovalRequestHandler>();
 
   constructor(
     db: Database,
@@ -876,6 +877,13 @@ export class PolicyGate {
 
   setApprovalRequestHandler(handler: ApprovalRequestHandler | undefined): void {
     this.onRequest = handler;
+  }
+
+  addApprovalListener(listener: ApprovalRequestHandler): () => void {
+    this.approvalListeners.add(listener);
+    return () => {
+      this.approvalListeners.delete(listener);
+    };
   }
 
   private initSchema(): void {
@@ -1270,6 +1278,13 @@ export class PolicyGate {
     const pending = this.requestApproval(call.name, args, decision.summary, Date.now(), {
       evalContext,
     });
+    for (const listener of this.approvalListeners) {
+      try {
+        await listener(pending);
+      } catch {
+        // Never bypass approval if a listener fails.
+      }
+    }
     if (this.onRequest) {
       try {
         await this.onRequest(pending);

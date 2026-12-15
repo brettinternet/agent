@@ -139,6 +139,7 @@ export class HerdrWatcher {
   private readonly remotePollIntervalMs: number;
   private readonly remoteBackoffMs: readonly number[];
   private onAlert?: WatchAlertHandler;
+  private readonly alertListeners = new Set<WatchAlertHandler>();
   private socketOverride?: string;
   private socket: net.Socket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -162,6 +163,13 @@ export class HerdrWatcher {
 
   setAlertHandler(handler: WatchAlertHandler | undefined): void {
     this.onAlert = handler;
+  }
+
+  addAlertListener(listener: WatchAlertHandler): () => void {
+    this.alertListeners.add(listener);
+    return () => {
+      this.alertListeners.delete(listener);
+    };
   }
 
   private initSchema(): void {
@@ -484,6 +492,13 @@ export class HerdrWatcher {
   }
 
   private async deliver(event: WatchAlertEvent): Promise<void> {
+    for (const listener of this.alertListeners) {
+      try {
+        await listener(event);
+      } catch {
+        // Alert listener failure must never crash the socket loop.
+      }
+    }
     if (!this.onAlert) return;
     try {
       await this.onAlert(event);
