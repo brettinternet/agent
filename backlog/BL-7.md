@@ -6,14 +6,15 @@ priority: high
 labels: [runtime, streaming]
 milestone: unharness-prep
 created: 2026-12-14T21:50:52Z
-updated: 2026-12-15T01:56:21Z
+updated: 2026-12-15T02:07:48Z
 ---
 
 Decouple `AgentService` from Telegram's turn-final text model by adding an in-process live event bus and durable `session_events` table in `.state/app.sqlite` with strictly increasing per-session `seq` IDs. Emit real-time structured events for runs (`run.started`/`finished`), streaming model text and thinking deltas, tool call lifecycles (`tool.started`/`completed`), background deep-worker subagents (`subagent.started`/`completed`), approvals, and unsolicited proactive/schedule turns, with bounded retention and snapshot fallback for truncated cursors.
 
 ## Acceptance criteria
 
-- [ ] `app.sqlite` persists `session_events` with monotonic per-session `seq`, indexed replay queries (`seq > lastSeq`), and bounded retention cleanup
+- [x] `app.sqlite` persists `session_events` with monotonic per-session `seq`, indexed replay queries (`seq > lastSeq`), and bounded retention cleanup
+  Evidence: SessionEventBus (src/events/bus.ts) creates session_event_meta and session_events in .state/app.sqlite with PRIMARY KEY (session_id, seq), indexed replay (seq > lastSeq), and count/age bounded retention; verified via `bun test src/events/bus.test.ts` (EXPLAIN QUERY PLAN confirms index scan) and `task ci` (204 pass, 0 fail).
 - [ ] `AgentService` emits live text, thinking, tool, deep-worker subagent, approval, and unsolicited schedule/Watch/Herdr events without breaking existing Telegram or CLI behavior
 - [ ] Unit tests verify monotonic `seq` ordering, replay from cursor, truncated-cursor snapshot fallback, and crash safety across restarts
 
