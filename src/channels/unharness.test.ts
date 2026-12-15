@@ -257,7 +257,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
     try {
       const minted = await channel.mintPairingCode();
-      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -268,7 +268,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       const { token } = (await pairRes.json()) as { token: string };
 
-      const stream = await openTestStream(`${channel.url}/usp/v0/sessions/main/events`, token);
+      const stream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
       try {
         await stream.waitForFrame((f) => f.event === "replay.complete", "replay.complete");
 
@@ -301,7 +301,7 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(sawThinkingDelta).toBe(true);
 
         // Host /new command returns disposition="handled", system reply, and marker.created.
-        const cmdRes = await fetch(`${channel.url}/usp/v0/sessions/main/messages`, {
+        const cmdRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -346,14 +346,14 @@ describe("UnharnessChannel (USP v0)", () => {
 
     try {
       const minted = await channel.mintPairingCode();
-      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: minted.code, device_name: "Cmd Test", credential: "bearer" }),
       });
       const { token } = (await pairRes.json()) as { token: string };
 
-      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const info = (await infoRes.json()) as {
@@ -369,7 +369,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(cmdNames).not.toContain("approvals");
       expect(info.capabilities.questions).toBe(false);
 
-      const statusRes = await fetch(`${channel.url}/usp/v0/sessions/main/messages`, {
+      const statusRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -430,7 +430,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
     try {
       const minted = await channel.mintPairingCode();
-      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -441,7 +441,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       const { token } = (await pairRes.json()) as { token: string };
 
-      const stream = await openTestStream(`${channel.url}/usp/v0/sessions/main/events`, token);
+      const stream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
       try {
         await stream.waitForFrame((f) => f.event === "replay.complete", "replay.complete");
 
@@ -455,7 +455,7 @@ describe("UnharnessChannel (USP v0)", () => {
         channel.syncPendingApprovals();
 
         // Wrong action_hash must fail without consuming the approval.
-        const badRes = await fetch(`${channel.url}/usp/v0/approvals/resolve`, {
+        const badRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -482,7 +482,7 @@ describe("UnharnessChannel (USP v0)", () => {
         const computedHash = await computeActionHash("reminders_add", directArgs);
         expect(computedHash).toBe(directApproval.actionHash);
 
-        const okRes = await fetch(`${channel.url}/usp/v0/approvals/resolve`, {
+        const okRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -541,7 +541,7 @@ describe("UnharnessChannel (USP v0)", () => {
         );
         channel.syncPendingApprovals();
 
-        const retryRes = await fetch(`${channel.url}/usp/v0/approvals/resolve`, {
+        const retryRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -596,7 +596,7 @@ describe("UnharnessChannel (USP v0)", () => {
       // Mint a send-only token, a read-only token, and a full token.
       const pairToken = async (scopes: Array<"read" | "send" | "approve">) => {
         const minted = await channel.mintPairingCode({ scopes });
-        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+        const res = await fetch(`${channel.url}/usp/v1/pair`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -623,7 +623,7 @@ describe("UnharnessChannel (USP v0)", () => {
         delayMs: 600_000,
       });
 
-      const sendRes = await fetch(`${channel.url}/usp/v0/sessions/main/messages`, {
+      const sendRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sendToken}`,
@@ -642,7 +642,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
       // Advance read cursor with read-only token -> MUST acknowledge escalation #1!
       const lastSeq = channel.hub.getSession("main")?.getLastSeq() ?? 1;
-      const readRes = await fetch(`${channel.url}/usp/v0/sessions/main/read`, {
+      const readRes = await fetch(`${channel.url}/usp/v1/sessions/main/read`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${readToken}`,
@@ -671,7 +671,7 @@ describe("UnharnessChannel (USP v0)", () => {
       );
       channel.syncPendingApprovals();
 
-      const apprRes = await fetch(`${channel.url}/usp/v0/approvals/resolve`, {
+      const apprRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${approveToken}`,
@@ -736,7 +736,7 @@ describe("UnharnessChannel (USP v0)", () => {
         pairingStore: new SqlitePairingCodeStore(service.store.appDb),
       });
       const minted = await cliRegistry.mintPairingCode({ scopes: ["read"] });
-      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -761,7 +761,7 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
-  test("serves lazy GET /usp/v0/artifacts/:id with read-scope auth, ETag/304, nosniff, and 404 Problem Details", async () => {
+  test("serves lazy GET /usp/v1/artifacts/:id with read-scope auth, ETag/304, nosniff, and 404 Problem Details", async () => {
     const dir = await testDirectory();
     const { models, model } = fake();
     let nowMs = 1_700_000_000_000;
@@ -782,7 +782,7 @@ describe("UnharnessChannel (USP v0)", () => {
     try {
       const pair = async (scopes: Array<"read" | "send" | "approve">) => {
         const minted = await channel.mintPairingCode({ scopes });
-        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+        const res = await fetch(`${channel.url}/usp/v1/pair`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: minted.code, device_name: "Art", credential: "bearer" }),
@@ -792,7 +792,7 @@ describe("UnharnessChannel (USP v0)", () => {
       const readToken = await pair(["read"]);
       const sendToken = await pair(["send"]);
 
-      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: { Authorization: `Bearer ${readToken}` },
       });
       const info = (await infoRes.json()) as { capabilities: { artifacts: boolean } };
@@ -806,13 +806,13 @@ describe("UnharnessChannel (USP v0)", () => {
       });
 
       // send-only token is rejected with 403 forbidden.
-      const forbiddenRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+      const forbiddenRes = await fetch(`${channel.url}/usp/v1/artifacts/${artifact.id}`, {
         headers: { Authorization: `Bearer ${sendToken}` },
       });
       expect(forbiddenRes.status).toBe(403);
 
       // 200 OK with ETag, Cache-Control, Content-Type, X-Content-Type-Options: nosniff.
-      const okRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+      const okRes = await fetch(`${channel.url}/usp/v1/artifacts/${artifact.id}`, {
         headers: { Authorization: `Bearer ${readToken}` },
       });
       expect(okRes.status).toBe(200);
@@ -824,7 +824,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(await okRes.text()).toBe("# Hello artifact\n");
 
       // Matching If-None-Match returns 304 Not Modified with empty body.
-      const notModRes = await fetch(`${channel.url}/usp/v0/artifacts/${artifact.id}`, {
+      const notModRes = await fetch(`${channel.url}/usp/v1/artifacts/${artifact.id}`, {
         headers: {
           Authorization: `Bearer ${readToken}`,
           "If-None-Match": etag ?? "",
@@ -836,7 +836,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(await notModRes.text()).toBe("");
 
       // Missing artifact returns 404 Problem Details.
-      const missingRes = await fetch(`${channel.url}/usp/v0/artifacts/art_missing123`, {
+      const missingRes = await fetch(`${channel.url}/usp/v1/artifacts/art_missing123`, {
         headers: { Authorization: `Bearer ${readToken}` },
       });
       expect(missingRes.status).toBe(404);
@@ -854,7 +854,7 @@ describe("UnharnessChannel (USP v0)", () => {
         ttlMs: 1,
       });
       await Bun.sleep(5);
-      const expiredRes = await fetch(`${channel.url}/usp/v0/artifacts/${shortLived.id}`, {
+      const expiredRes = await fetch(`${channel.url}/usp/v1/artifacts/${shortLived.id}`, {
         headers: { Authorization: `Bearer ${readToken}` },
       });
       expect(expiredRes.status).toBe(404);
@@ -865,7 +865,7 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
-  test("wires POST /usp/v0/transcribe with transcribeAudioBuffer (Opus + MP4/AAC + OGG + 415/413/501)", async () => {
+  test("wires POST /usp/v1/transcribe with transcribeAudioBuffer (Opus + MP4/AAC + OGG + 415/413/501)", async () => {
     const dir = await testDirectory();
     const { models, model } = fake();
     const service = await openService({
@@ -904,7 +904,7 @@ describe("UnharnessChannel (USP v0)", () => {
     try {
       const pair = async (scopes: Array<"read" | "send" | "approve">) => {
         const minted = await channel.mintPairingCode({ scopes });
-        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+        const res = await fetch(`${channel.url}/usp/v1/pair`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: minted.code, device_name: "STT", credential: "bearer" }),
@@ -915,14 +915,14 @@ describe("UnharnessChannel (USP v0)", () => {
       const readToken = await pair(["read"]);
 
       // Dynamically advertises capabilities.voice_stt = true.
-      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: { Authorization: `Bearer ${sendToken}` },
       });
       const info = (await infoRes.json()) as { capabilities: { voice_stt: boolean } };
       expect(info.capabilities.voice_stt).toBe(true);
 
       // read-only token is rejected with 403.
-      const noSendRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+      const noSendRes = await fetch(`${channel.url}/usp/v1/transcribe`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${readToken}`,
@@ -933,7 +933,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(noSendRes.status).toBe(403);
 
       // audio/webm;codecs=opus succeeds.
-      const opusRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+      const opusRes = await fetch(`${channel.url}/usp/v1/transcribe`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sendToken}`,
@@ -945,7 +945,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(await opusRes.json()).toEqual({ text: "transcribed:webm" });
 
       // audio/mp4 (Safari AAC) succeeds.
-      const mp4Res = await fetch(`${channel.url}/usp/v0/transcribe`, {
+      const mp4Res = await fetch(`${channel.url}/usp/v1/transcribe`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sendToken}`,
@@ -957,7 +957,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(await mp4Res.json()).toEqual({ text: "transcribed:mp4" });
 
       // audio/ogg succeeds.
-      const oggRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+      const oggRes = await fetch(`${channel.url}/usp/v1/transcribe`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sendToken}`,
@@ -970,7 +970,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(seenFiles.length).toBe(3);
 
       // Unsupported MIME type returns 415 Problem Details.
-      const badTypeRes = await fetch(`${channel.url}/usp/v0/transcribe`, {
+      const badTypeRes = await fetch(`${channel.url}/usp/v1/transcribe`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sendToken}`,
@@ -985,7 +985,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
       // Oversized Content-Length returns 413 Problem Details.
       const tooLargeRes = await channel.handleRequest(
-        new Request(`${channel.url}/usp/v0/transcribe`, {
+        new Request(`${channel.url}/usp/v1/transcribe`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${sendToken}`,
@@ -1034,7 +1034,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
       const pairDevice = async (name: string) => {
         const minted = await channel.mintPairingCode();
-        const res = await fetch(`${channel.url}/usp/v0/pair`, {
+        const res = await fetch(`${channel.url}/usp/v1/pair`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
@@ -1046,7 +1046,7 @@ describe("UnharnessChannel (USP v0)", () => {
       const dev2 = await pairDevice("Phone 2");
 
       // GET /info advertises capabilities.push with VAPID public key + sealed_previews.
-      const infoRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: { Authorization: `Bearer ${dev1.token}` },
       });
       const info = (await infoRes.json()) as {
@@ -1072,7 +1072,7 @@ describe("UnharnessChannel (USP v0)", () => {
       };
 
       // POST /push/subscriptions is idempotent by (device_id, endpoint).
-      const subRes1 = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+      const subRes1 = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${dev1.token}`,
@@ -1083,7 +1083,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(subRes1.status).toBe(200);
       const { subscription_id: subId1 } = (await subRes1.json()) as { subscription_id: string };
 
-      const subRes1Again = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+      const subRes1Again = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${dev1.token}`,
@@ -1097,7 +1097,7 @@ describe("UnharnessChannel (USP v0)", () => {
       );
 
       // Register dev2 with its own preview_key.
-      const subRes2 = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+      const subRes2 = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${dev2.token}`,
@@ -1164,7 +1164,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(openedProactive?.body).toContain("Server disk usage crossed 90%");
 
       // 3. Re-registering with preview_key: null immediately clears preview_key in SQLite.
-      const clearPreviewRes = await fetch(`${channel.url}/usp/v0/push/subscriptions`, {
+      const clearPreviewRes = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${dev1.token}`,
@@ -1179,13 +1179,13 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(rowAfterClear?.preview_key).toBeNull();
 
       // 4. DELETE /push/subscriptions/:id removes row & preview_key (and rejects cross-device delete).
-      const crossDelRes = await fetch(`${channel.url}/usp/v0/push/subscriptions/${subId2}`, {
+      const crossDelRes = await fetch(`${channel.url}/usp/v1/push/subscriptions/${subId2}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${dev1.token}` },
       });
       expect(crossDelRes.status).toBe(404);
 
-      const delRes = await fetch(`${channel.url}/usp/v0/push/subscriptions/${subId1}`, {
+      const delRes = await fetch(`${channel.url}/usp/v1/push/subscriptions/${subId1}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${dev1.token}` },
       });
@@ -1193,7 +1193,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(channel.pushRegistry.get(subId1)).toBeNull();
 
       // 5. Device revocation (DELETE /devices/current) cascades push subscription + preview_key deletion.
-      const revokeRes = await fetch(`${channel.url}/usp/v0/devices/current`, {
+      const revokeRes = await fetch(`${channel.url}/usp/v1/devices/current`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${dev2.token}` },
       });
@@ -1384,7 +1384,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
       // Cookie issued over publicUrl https:// has Secure; HttpOnly; SameSite=Strict.
       const minted = await channel.mintPairingCode();
-      const pairRes = await fetch(`${channel.url}/usp/v0/pair`, {
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1404,7 +1404,7 @@ describe("UnharnessChannel (USP v0)", () => {
       const cookiePair = setCookie.split(";", 1)[0] ?? "";
 
       // Exact matching Origin succeeds.
-      const okOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const okOriginRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: {
           Cookie: cookiePair,
           Origin: "https://agent.example.com",
@@ -1414,7 +1414,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(okOriginRes.status).toBe(200);
 
       // Mismatched Origin and wildcard Origin are rejected with 403 forbidden.
-      const badOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const badOriginRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: {
           Cookie: cookiePair,
           Origin: "https://evil.example.com",
@@ -1423,7 +1423,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(badOriginRes.status).toBe(403);
 
-      const wildcardOriginRes = await fetch(`${channel.url}/usp/v0/info`, {
+      const wildcardOriginRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: {
           Cookie: cookiePair,
           Origin: "*",
@@ -1433,7 +1433,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(wildcardOriginRes.status).toBe(403);
 
       // Per-client-IP rate limit on POST /pair (maxPerIp = 2; 1 already used by 203.0.113.10).
-      const attempt2 = await fetch(`${channel.url}/usp/v0/pair`, {
+      const attempt2 = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1443,7 +1443,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(attempt2.status).toBe(401);
 
-      const attempt3 = await fetch(`${channel.url}/usp/v0/pair`, {
+      const attempt3 = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1458,7 +1458,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(rateBody.status).toBe(429);
 
       // Different IP succeeds until global limit (maxGlobal = 4) is reached.
-      const ip2a = await fetch(`${channel.url}/usp/v0/pair`, {
+      const ip2a = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1468,7 +1468,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(ip2a.status).toBe(401);
 
-      const ip2b = await fetch(`${channel.url}/usp/v0/pair`, {
+      const ip2b = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1478,7 +1478,7 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(ip2b.status).toBe(401);
 
-      const ip3GlobalLimit = await fetch(`${channel.url}/usp/v0/pair`, {
+      const ip3GlobalLimit = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1491,7 +1491,7 @@ describe("UnharnessChannel (USP v0)", () => {
 
       // Window expires after 60s and allows pairing again.
       nowMs += 61_000;
-      const afterWindow = await fetch(`${channel.url}/usp/v0/pair`, {
+      const afterWindow = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1515,7 +1515,7 @@ describe("UnharnessChannel (USP v0)", () => {
     devChannel.start();
     try {
       const m1 = await devChannel.mintPairingCode();
-      const plainRes = await fetch(`${devChannel.url}/usp/v0/pair`, {
+      const plainRes = await fetch(`${devChannel.url}/usp/v1/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: m1.code, device_name: "Local Dev", credential: "cookie" }),
@@ -1527,7 +1527,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(plainCookie).not.toContain("Secure");
 
       const m2 = await devChannel.mintPairingCode();
-      const xfpRes = await fetch(`${devChannel.url}/usp/v0/pair`, {
+      const xfpRes = await fetch(`${devChannel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

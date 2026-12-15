@@ -43,7 +43,7 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
   (rendered PNG visuals, `<copy>` drafts, and oversized `>4 KiB` tool outputs)
   read and written with canonical path containment and `O_NOFOLLOW`, served
-  lazily over `GET /usp/v0/artifacts/:id` with `ETag` / `304 Not Modified` and
+  lazily over `GET /usp/v1/artifacts/:id` with `ETag` / `304 Not Modified` and
   `X-Content-Type-Options: nosniff`.
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) persists
   hashed device tokens (`usp_devices`), single-use pairing code hashes
@@ -51,10 +51,10 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   `.state/app.sqlite`, auto-generates owner-only (`0600`) P-256 VAPID keys in
   `.state/usp-vapid.json` (or loads `UNHARNESS_VAPID_*` env overrides) for
   pure-WebCrypto RFC 8291/8292 declarative push doorbells + AES-256-GCM sealed
-  previews, exposes `POST /usp/v0/transcribe` (Opus/MP4/M4A/OGG), and enforces
+  previews, exposes `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG), and enforces
   exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict` cookies behind
   HTTPS / `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate
-  limiting on `POST /usp/v0/pair`.
+  limiting on `POST /usp/v1/pair`.
 
 ## Threat Model & Prompt Injection Defenses
 
