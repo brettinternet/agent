@@ -9,10 +9,17 @@ import {
   type ModelRef,
   watchEvents,
 } from "@earendil-works/pi-durable";
+import {
+  type ArtifactRecord,
+  type ArtifactStore,
+  extractCopyDrafts,
+  MAX_INLINE_PREVIEW_BYTES,
+} from "../artifacts/store.ts";
 import { isNoReply } from "../inbox/store.ts";
 import type { SessionEventBus } from "./bus.ts";
 import {
   type ActiveRunSummary,
+  type ArtifactKind,
   DEFAULT_SESSION_ID,
   type MessageOrigin,
   type MessagePart,
@@ -131,6 +138,34 @@ function extractToolResultInfo(message: Message | undefined): {
   };
 }
 
+function detectToolOutputFormat(text: string): { kind: ArtifactKind; mimeType: string } {
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      JSON.parse(trimmed);
+      return { kind: "json", mimeType: "application/json; charset=utf-8" };
+    } catch {
+      // Fall through to plain text.
+    }
+  }
+  return { kind: "text", mimeType: "text/plain; charset=utf-8" };
+}
+
+function extractVisualArtifactId(toolName: string, text: string): string | undefined {
+  if (toolName !== "telegram_send_visual") return undefined;
+  try {
+    const parsed = JSON.parse(text) as { artifact_id?: unknown };
+    return typeof parsed.artifact_id === "string" && parsed.artifact_id
+      ? parsed.artifact_id
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface PiEventBridge {
   getActiveRuns(): ActiveRunSummary[];
   getCurrentRunId(): string | undefined;
@@ -144,6 +179,7 @@ export interface AttachPiEventBridgeOptions {
   readonly harness: Harness;
   readonly conversationId: ConversationId;
   readonly bus: SessionEventBus;
+  readonly artifacts?: ArtifactStore;
   readonly getModelRef: () => ModelRef;
   readonly sessionId?: string;
   readonly now?: () => number;
@@ -246,7 +282,7 @@ export async function attachPiEventBridge(
     return currentMessageId;
   };
 
-  const handleEvent = (event: AgentEvent): void => {
+  const handleEvent = async (event: AgentEvent): Promise<void> => {
     switch (event.type) {
       case "snapshot": {
         emittedLengths.clear();
@@ -369,6 +405,28 @@ export async function attachPiEventBridge(
           const suppressedProactive = origin === "proactive" && isNoReply(plainText);
 
           if (!suppressedProactive && parts.length > 0) {
+            const draftRecords: ArtifactRecord[] = [];
+            if (options.artifacts) {
+              const drafts = extractCopyDrafts(plainText);
+              for (const [idx, draftText] of drafts.entries()) {
+                try {
+                  const title = drafts.length === 1 ? "Copy draft" : `Copy draft ${idx + 1}`;
+                  const record = await options.artifacts.put({
+                    sessionId,
+                    kind: "draft",
+                    title,
+                    mimeType: "text/plain; charset=utf-8",
+                    data: draftText,
+                    inlinePreview: draftText,
+                  });
+                  draftRecords.push(record);
+                  parts.push({ type: "artifact", artifactId: record.id });
+                } catch {
+                  // Do not block message delivery if artifact persistence fails.
+                }
+              }
+            }
+
             options.bus.emitDurable(
               {
                 type: "message.created",
@@ -382,6 +440,25 @@ export async function attachPiEventBridge(
               },
               sessionId,
             );
+
+            for (const record of draftRecords) {
+              options.bus.emitDurable(
+                {
+                  type: "artifact.created",
+                  artifactId: record.id,
+                  messageId,
+                  ...(activeRun ? { runId: activeRun.runId } : {}),
+                  kind: record.kind,
+                  title: record.title,
+                  mimeType: record.mimeType,
+                  byteSize: record.sizeBytes,
+                  etag: record.etag,
+                  ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+                  draft: { channel: "other" },
+                },
+                sessionId,
+              );
+            }
           }
 
           currentMessageId = null;
@@ -470,6 +547,42 @@ export async function attachPiEventBridge(
         } else {
           status = "ok";
         }
+        let artifactId = extractVisualArtifactId(event.toolName, info.text);
+        if (
+          !artifactId &&
+          options.artifacts &&
+          Buffer.byteLength(info.text, "utf8") > MAX_INLINE_PREVIEW_BYTES
+        ) {
+          try {
+            const { kind, mimeType } = detectToolOutputFormat(info.text);
+            const record = await options.artifacts.put({
+              sessionId,
+              kind,
+              title: `${event.toolName} output`,
+              mimeType,
+              data: info.text,
+              inlinePreview: info.text,
+            });
+            artifactId = record.id;
+            options.bus.emitDurable(
+              {
+                type: "artifact.created",
+                artifactId: record.id,
+                toolCallId: event.toolCallId,
+                ...(activeRun ? { runId: activeRun.runId } : {}),
+                kind: record.kind,
+                title: record.title,
+                mimeType: record.mimeType,
+                byteSize: record.sizeBytes,
+                etag: record.etag,
+                ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+              },
+              sessionId,
+            );
+          } catch {
+            // Do not block tool.completed emission if artifact persistence fails.
+          }
+        }
         options.bus.emitDurable(
           {
             type: "tool.completed",
@@ -481,6 +594,7 @@ export async function attachPiEventBridge(
               MAX_TOOL_SUMMARY_CHARS,
             ),
             ...(activeRun ? { runId: activeRun.runId } : {}),
+            ...(artifactId ? { artifactId } : {}),
           },
           sessionId,
         );
@@ -539,7 +653,7 @@ export async function attachPiEventBridge(
 
   stream.start(async (events) => {
     for (const ev of events) {
-      handleEvent(ev);
+      await handleEvent(ev);
     }
   });
 

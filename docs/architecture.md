@@ -10,6 +10,7 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
                                         │            + exclusive lock (.state/owner.sqlite)
                                         │            + app DB (.state/app.sqlite)
                                         ├── SessionEventBus (live pub/sub + durable session_events replay log)
+                                        ├── ArtifactStore (.state/artifacts/ blobs + app.sqlite metadata)
                                         ├── PolicyGate (beforeTool hook: Tier 1/2/3 + SHA-256 approvals)
                                         ├── MemoryStore (curated Markdown + daily notes + SQLite FTS5)
                                         ├── Reminders (one-shot durable Pi tasks with runtime.sleep)
@@ -33,10 +34,15 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   (`src/tests/recovery.test.ts`).
 - `.state/app.sqlite` holds non-transcript structured tables: `memory_items` +
   `memory_fts`, `approvals`, `watch_hosts` / `watch_items` / `watch_followups`,
-  `channel_state` (Telegram durable update offset and last active chat ID), and
+  `channel_state` (Telegram durable update offset and last active chat ID),
   `session_event_meta` / `session_events` (channel-neutral Live Event Bus
   durable replay log with monotonic per-session `seq`, indexed `seq > lastSeq`
-  replay, bounded retention, and truncated-cursor snapshot fallback).
+  replay, bounded retention, and truncated-cursor snapshot fallback), and
+  `artifacts` (channel-neutral Artifact Store metadata with SHA-256 ETags, 4 KiB
+  UTF-8 inline previews, and TTL/count retention).
+- `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
+  (rendered PNG visuals, `<copy>` drafts, and oversized `>4 KiB` tool outputs)
+  read and written with canonical path containment and `O_NOFOLLOW`.
 
 ## Threat Model & Prompt Injection Defenses
 

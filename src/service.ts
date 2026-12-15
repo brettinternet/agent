@@ -23,6 +23,13 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import {
+  type ArtifactRecord,
+  ArtifactStore,
+  type ArtifactStoreOptions,
+  extractCopyDrafts,
+  MAX_INLINE_PREVIEW_BYTES,
+} from "./artifacts/store.ts";
+import {
   type AcknowledgeEscalationsResult,
   acknowledgeEscalations,
   createEscalationTask,
@@ -61,7 +68,11 @@ import {
 } from "./deep-worker.ts";
 import { SessionEventBus, type SessionEventRetentionOptions } from "./events/bus.ts";
 import { attachPiEventBridge, type PiEventBridge } from "./events/pi-bridge.ts";
-import { type ActiveSubagentSummary, DEFAULT_SESSION_ID } from "./events/types.ts";
+import {
+  type ActiveSubagentSummary,
+  DEFAULT_SESSION_ID,
+  type MessagePart,
+} from "./events/types.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -203,6 +214,7 @@ export interface OpenServiceOptions {
   onSendVisual?: VisualSender;
   scheduleMinIntervalMinutes?: number;
   eventRetention?: SessionEventRetentionOptions;
+  artifactRetention?: ArtifactStoreOptions;
   now?: () => number;
 }
 
@@ -325,6 +337,7 @@ export interface AgentService {
   readonly root: Conversation;
   readonly store: OwnedStore;
   readonly events: SessionEventBus;
+  readonly artifacts: ArtifactStore;
   readonly memory: MemoryStore;
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
@@ -391,6 +404,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const events = new SessionEventBus(store.appDb, {
     now: nowFn,
     ...options.eventRetention,
+  });
+  const artifacts = new ArtifactStore(store.appDb, store.artifactsDir, {
+    now: nowFn,
+    ...options.artifactRetention,
   });
   const activeSubagents = new Map<string, ActiveSubagentSummary>();
   let piBridgeRef: PiEventBridge | null = null;
@@ -675,7 +692,35 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...systemTools.tools,
     ...createGitInspectTools(repoAllowedRoots, options.runner),
     ...createTellTools(tell),
-    ...(options.onSendVisual ? createVisualTools(options.onSendVisual) : []),
+    ...(options.onSendVisual || config.channels.unharness.enabled
+      ? createVisualTools(options.onSendVisual, {
+          saveArtifact: async ({ png, title, caption }) => {
+            const record = await artifacts.put({
+              sessionId: DEFAULT_SESSION_ID,
+              kind: "image",
+              title,
+              mimeType: "image/png",
+              data: png,
+              ...(caption ? { inlinePreview: caption } : {}),
+            });
+            events.emitDurable(
+              {
+                type: "artifact.created",
+                artifactId: record.id,
+                ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+                kind: record.kind,
+                title: record.title,
+                mimeType: record.mimeType,
+                byteSize: record.sizeBytes,
+                etag: record.etag,
+                ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+              },
+              DEFAULT_SESSION_ID,
+            );
+            return { artifactId: record.id };
+          },
+        })
+      : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
     ...createSkillTools(skills),
     ...createWebTools(config.web),
@@ -721,17 +766,53 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             : event.autoPaused
               ? `**${event.label}** (\`${event.id}\`) was auto-paused after consecutive failures.\nLast error: ${event.error ?? "unknown error"}`
               : `**${event.label}** (\`${event.id}\`) failed: ${event.error ?? "unknown error"}`;
+        const messageId = `msg_sched_${randomUUID().slice(0, 8)}`;
+        const parts: MessagePart[] = [{ type: "text", text: eventBody }];
+        const draftRecords: ArtifactRecord[] = [];
+        for (const [idx, draftText] of extractCopyDrafts(eventBody).entries()) {
+          try {
+            const record = await artifacts.put({
+              sessionId: DEFAULT_SESSION_ID,
+              kind: "draft",
+              title: idx === 0 ? "Copy draft" : `Copy draft ${idx + 1}`,
+              mimeType: "text/plain; charset=utf-8",
+              data: draftText,
+              inlinePreview: draftText,
+            });
+            draftRecords.push(record);
+            parts.push({ type: "artifact", artifactId: record.id });
+          } catch {
+            // Do not block schedule message emission if artifact persistence fails.
+          }
+        }
         events.emitDurable(
           {
             type: "message.created",
-            messageId: `msg_sched_${randomUUID().slice(0, 8)}`,
+            messageId,
             role: "assistant",
             origin: "schedule",
             source: `schedule:${event.id}`,
-            parts: [{ type: "text", text: eventBody }],
+            parts,
           },
           DEFAULT_SESSION_ID,
         );
+        for (const record of draftRecords) {
+          events.emitDurable(
+            {
+              type: "artifact.created",
+              artifactId: record.id,
+              messageId,
+              kind: record.kind,
+              title: record.title,
+              mimeType: record.mimeType,
+              byteSize: record.sizeBytes,
+              etag: record.etag,
+              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+              draft: { channel: "other" },
+            },
+            DEFAULT_SESSION_ID,
+          );
+        }
       }
       if (options.onScheduleRun) {
         const delivered = await options.onScheduleRun(event);
@@ -1024,6 +1105,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       harness,
       conversationId: root.id,
       bus: events,
+      artifacts,
       getModelRef: () => options.model,
       sessionId: DEFAULT_SESSION_ID,
       now: nowFn,
@@ -1297,6 +1379,51 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           const result = await tool.execute(validatedArgs as never, undefined as never, context);
           const rawOutput = extractToolResultText(result);
           const reply = formatDirectApprovalReply(resolved.toolName, resolved.summary, rawOutput);
+          let artifactId: string | undefined;
+          if (Buffer.byteLength(rawOutput, "utf8") > MAX_INLINE_PREVIEW_BYTES) {
+            try {
+              const trimmedOut = rawOutput.trim();
+              let kind: "json" | "text" = "text";
+              let mimeType = "text/plain; charset=utf-8";
+              if (
+                (trimmedOut.startsWith("{") && trimmedOut.endsWith("}")) ||
+                (trimmedOut.startsWith("[") && trimmedOut.endsWith("]"))
+              ) {
+                try {
+                  JSON.parse(trimmedOut);
+                  kind = "json";
+                  mimeType = "application/json; charset=utf-8";
+                } catch {
+                  // Plain text fallback.
+                }
+              }
+              const record = await artifacts.put({
+                sessionId: DEFAULT_SESSION_ID,
+                kind,
+                title: `${resolved.toolName} output`,
+                mimeType,
+                data: rawOutput,
+                inlinePreview: rawOutput,
+              });
+              artifactId = record.id;
+              events.emitDurable(
+                {
+                  type: "artifact.created",
+                  artifactId: record.id,
+                  toolCallId: resolved.id,
+                  kind: record.kind,
+                  title: record.title,
+                  mimeType: record.mimeType,
+                  byteSize: record.sizeBytes,
+                  etag: record.etag,
+                  ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+                },
+                DEFAULT_SESSION_ID,
+              );
+            } catch {
+              // Do not block approved tool completion if artifact persistence fails.
+            }
+          }
           events.emitDurable(
             {
               type: "tool.completed",
@@ -1305,6 +1432,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               status: "ok",
               summary: reply.length > 320 ? `${reply.slice(0, 319)}…` : reply,
               approvalId: resolved.id,
+              ...(artifactId ? { artifactId } : {}),
             },
             DEFAULT_SESSION_ID,
           );
@@ -1479,6 +1607,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       root,
       store,
       events,
+      artifacts,
       memory,
       watch,
       policy,

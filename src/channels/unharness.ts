@@ -657,10 +657,11 @@ export class UnharnessChannel {
           this.emittedUspRequestIds.delete(event.data.requestId);
           break;
         }
-        const parts: MessagePart[] = event.data.parts.map((part) => ({
-          type: part.type,
-          text: part.text,
-        }));
+        const parts: MessagePart[] = event.data.parts.map((part) =>
+          part.type === "artifact"
+            ? { type: "artifact", artifact_id: part.artifactId }
+            : { type: part.type, text: part.text },
+        );
         this.mainSession.appendDurable(
           "message.created",
           {
@@ -700,6 +701,7 @@ export class UnharnessChannel {
             ...(event.data.runId ? { run_id: event.data.runId } : {}),
             ...(event.data.approvalId ? { approval_id: event.data.approvalId } : {}),
             ...(event.data.subagentId ? { subagent_id: event.data.subagentId } : {}),
+            ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
           },
           { ts },
         );
@@ -727,6 +729,27 @@ export class UnharnessChannel {
             subagent_id: event.data.subagentId,
             status: event.data.status,
             summary: event.data.summary,
+            ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
+          },
+          { ts },
+        );
+        break;
+      }
+      case "artifact.created": {
+        this.mainSession.appendDurable(
+          "artifact.created",
+          {
+            artifact_id: event.data.artifactId,
+            ...(event.data.messageId ? { message_id: event.data.messageId } : {}),
+            ...(event.data.runId ? { run_id: event.data.runId } : {}),
+            kind: event.data.kind,
+            title: event.data.title,
+            mime_type: event.data.mimeType,
+            byte_size: event.data.byteSize,
+            ...(event.data.inlinePreview !== undefined
+              ? { inline_preview: event.data.inlinePreview }
+              : {}),
+            ...(event.data.draft ? { draft: event.data.draft } : {}),
           },
           { ts },
         );

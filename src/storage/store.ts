@@ -22,8 +22,8 @@ async function assertPrivateTree(dir: string, depth = 0): Promise<void> {
       throw new Error("State files must be private regular files with one link");
     }
     if (stat.isDirectory()) {
-      // Only allow the managed memory subdirectory inside the state root.
-      if (depth === 0 && (name === "memory" || name === "daily")) {
+      // Only allow the managed memory and artifacts subdirectories inside the state root.
+      if (depth === 0 && (name === "memory" || name === "daily" || name === "artifacts")) {
         await assertPrivateTree(full, depth + 1);
         continue;
       }
@@ -42,6 +42,7 @@ async function assertPrivateTree(dir: string, depth = 0): Promise<void> {
 export interface OwnedStore {
   readonly path: string;
   readonly memoryDir: string;
+  readonly artifactsDir: string;
   readonly storage: SqliteStorage;
   readonly appDb: Database;
   readonly credentials: ReturnType<typeof credentialsForOwnedStore>["credentials"];
@@ -73,6 +74,9 @@ export async function openStore(directory: string): Promise<OwnedStore> {
   await mkdir(memoryDir, { recursive: true, mode: 0o700 });
   await mkdir(join(memoryDir, "daily"), { recursive: true, mode: 0o700 });
 
+  const artifactsDir = join(path, "artifacts");
+  await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+
   // A separate SQLite EXCLUSIVE transaction is the process lock.
   // The OS releases it automatically on SIGKILL; never unlink it or steal stale locks.
   const lock = new Database(join(path, "owner.sqlite"), { create: true });
@@ -100,6 +104,7 @@ export async function openStore(directory: string): Promise<OwnedStore> {
       return {
         path,
         memoryDir,
+        artifactsDir,
         storage,
         appDb,
         credentials: auth.credentials,
