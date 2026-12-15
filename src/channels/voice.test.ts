@@ -485,4 +485,55 @@ describe("Channel-neutral audio buffer transcription", () => {
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("falls back to OpenAI when OpenRouter fails in auto mode and surfaces error detail otherwise", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-fallback-"));
+    const fetchImpl = async (url: string) => {
+      if (url.includes("openrouter.ai")) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "0 endpoints available: ZDR violation (account settings)" },
+          }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ text: "openai fallback ok" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const recovered = await transcribeAudioBuffer(
+        { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/webm" },
+        { ...baseConfig, allow_cloud_fallback: true },
+        {
+          tempRoot,
+          which: () => null,
+          openRouterApiKey: "sk-or-test-key",
+          openAiApiKey: "sk-openai-test-key",
+          fetchImpl,
+        },
+      );
+      expect(recovered).toBe("openai fallback ok");
+
+      await expect(
+        transcribeAudioBuffer(
+          { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/webm" },
+          { ...baseConfig, allow_cloud_fallback: true },
+          {
+            tempRoot,
+            which: () => null,
+            openRouterApiKey: "sk-or-test-key",
+            openAiApiKey: "",
+            fetchImpl,
+          },
+        ),
+      ).rejects.toThrow(
+        /OpenRouter transcription failed \(HTTP 404\): 0 endpoints available: ZDR violation/,
+      );
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
