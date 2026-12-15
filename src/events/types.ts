@@ -49,8 +49,15 @@ export type DurableEventPayload =
       runId?: string;
       entryId?: number;
       requestId?: string;
+      idempotencyKey?: string;
+      disposition?: "started" | "steered" | "queued" | "handled";
       source?: string;
       parts: MessagePart[];
+    }
+  | {
+      type: "message.updated";
+      messageId: string;
+      status: "started" | "canceled";
     }
   | {
       type: "tool.started";

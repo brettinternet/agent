@@ -16,10 +16,23 @@ Commands:
   pair           Mint a single-use Unharness pairing URL
   doctor         Run configuration and readiness diagnostics
   healthcheck    Probe daemon health (container HEALTHCHECK)
+  version        Show build version / Git SHA
   help           Show this help message
 
 Run `agent <command> --help` for subcommand flags.
 EOF
+}
+
+print_version() {
+  if [ -f "$APP_ROOT/.version" ]; then
+    cat "$APP_ROOT/.version"
+    return
+  fi
+  if command -v git >/dev/null 2>&1 && git -C "$APP_ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+    printf 'agent %s\n' "$(git -C "$APP_ROOT" rev-parse --short HEAD)"
+    return
+  fi
+  printf 'agent dev\n'
 }
 
 cmd="${1:-help}"
@@ -36,10 +49,14 @@ case "$cmd" in
     exec bun scripts/pair.ts "$@"
     ;;
   doctor)
-    exec bun scripts/doctor.ts "$@"
+    exec bun src/doctor.ts "$@"
     ;;
   healthcheck)
     exec bun scripts/healthcheck.ts "$@"
+    ;;
+  version|-v|--version)
+    print_version
+    exit 0
     ;;
   help|-h|--help)
     usage

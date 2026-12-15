@@ -43,7 +43,9 @@ RUN if [ ! -f /unharness/packages/protocol/src/index.ts ]; then \
 # `--build-context unharness-web=../unharness/apps/web/dist`). Empty when omitted.
 COPY --from=unharness-web . /srv/unharness-web
 
-# Install unified `agent` CLI on PATH (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`).
+# Bake build revision for `agent version` and install unified `agent` CLI on PATH.
+ARG AGENT_GIT_SHA=dev
+RUN printf 'agent %s\n' "${AGENT_GIT_SHA}" > /app/.version
 COPY --chmod=0755 scripts/agent /usr/local/bin/agent
 
 ENV NODE_ENV=production \
