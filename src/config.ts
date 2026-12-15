@@ -7,9 +7,10 @@ const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh
 
 export const TelegramVoiceConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openai"]).default("auto"),
+  provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openrouter", "openai"]).default("auto"),
   mlx_model: z.string().min(1).default("mlx-community/whisper-small.en-mlx"),
   whisper_cpp_model: z.string().min(1).optional(),
+  openrouter_model: z.string().min(1).optional(),
   openai_model: z.string().min(1).default("gpt-4o-mini-transcribe"),
   allow_cloud_fallback: z.boolean().default(false),
 });
@@ -522,6 +523,7 @@ export const AgentConfigSchema = z
               enabled: true,
               provider: "auto",
               mlx_model: "mlx-community/whisper-small.en-mlx",
+              openrouter_model: "openai/gpt-4o-mini-transcribe",
               openai_model: "gpt-4o-mini-transcribe",
               allow_cloud_fallback: false,
             }),
@@ -541,6 +543,7 @@ export const AgentConfigSchema = z
               enabled: true,
               provider: "auto",
               mlx_model: "mlx-community/whisper-small.en-mlx",
+              openrouter_model: "openai/gpt-4o-mini-transcribe",
               openai_model: "gpt-4o-mini-transcribe",
               allow_cloud_fallback: false,
             },
@@ -983,6 +986,23 @@ export function loadConfig(
   }
   if (env.UNHARNESS_VAPID_SUBJECT?.trim()) {
     parsed.channels.unharness.vapid_subject = env.UNHARNESS_VAPID_SUBJECT.trim();
+  }
+  if (env.AGENT_VOICE_PROVIDER?.trim()) {
+    const provider = TelegramVoiceConfigSchema.shape.provider.safeParse(
+      env.AGENT_VOICE_PROVIDER.trim(),
+    );
+    if (!provider.success) {
+      throw new Error(
+        "Invalid AGENT_VOICE_PROVIDER: expected auto, mlx_whisper, whisper_cpp, openrouter, or openai",
+      );
+    }
+    parsed.channels.telegram.voice.provider = provider.data;
+  }
+  if (env.AGENT_VOICE_ALLOW_CLOUD_FALLBACK?.trim()) {
+    parsed.channels.telegram.voice.allow_cloud_fallback = parseBooleanEnv(
+      env.AGENT_VOICE_ALLOW_CLOUD_FALLBACK,
+      "AGENT_VOICE_ALLOW_CLOUD_FALLBACK",
+    );
   }
 
   return parsed;

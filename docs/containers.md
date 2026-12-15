@@ -42,7 +42,11 @@ Hardening baked into `Dockerfile`:
 - **Pinned base image:** `oven/bun:1.4.5-slim` (matches `package.json`).
 - **Non-root user:** runs as `bun` (UID 1000) with root-owned read-only app
   files under `/app` and an owner-only `0700` `/app/.state` directory.
-- **Healthcheck:** `scripts/healthcheck.ts` probes `GET /healthz` when an HTTP
+- **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
+  (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
+  `agent help`), using `exec bun` so the daemon stays PID 1 with zero wrapper
+  overhead.
+- **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
 - **Clean `SIGTERM` shutdown:** `STOPSIGNAL SIGTERM` with exec-form `CMD` drains

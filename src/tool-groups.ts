@@ -20,6 +20,7 @@ const CORE_TOOL_NAMES = new Set([
   "web_fetch",
   "skill_read",
   "enable_tools",
+  "telegram_send_visual",
   "run_deep_task",
   "deep_task_status",
 ]);
@@ -101,14 +102,13 @@ const STATIC_GROUPS: ReadonlyArray<{
   {
     id: "system",
     summary:
-      "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, visuals, agent logs",
+      "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",
     tools: [
       "host_time",
       "system_info",
       "system_action",
       "tell_notify",
       "tell_cancel_alert",
-      "telegram_send_visual",
       "agent_logs",
     ],
   },

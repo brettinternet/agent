@@ -439,4 +439,50 @@ describe("Channel-neutral audio buffer transcription", () => {
       await rm(modelDir, { recursive: true, force: true });
     }
   });
+
+  it("prioritizes OpenRouter over OpenAI for cloud STT fallback when both keys are present", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-cloud-"));
+    const endpoints: string[] = [];
+    const fetchImpl = async (url: string) => {
+      endpoints.push(url);
+      return new Response(JSON.stringify({ text: `from:${url}` }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const viaOpenRouter = await transcribeAudioBuffer(
+        { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/mp4" },
+        { ...baseConfig, allow_cloud_fallback: true },
+        {
+          tempRoot,
+          which: () => null,
+          openRouterApiKey: "sk-or-test-key",
+          openAiApiKey: "sk-openai-test-key",
+          fetchImpl,
+        },
+      );
+      expect(viaOpenRouter).toBe("from:https://openrouter.ai/api/v1/audio/transcriptions");
+
+      const viaOpenAi = await transcribeAudioBuffer(
+        { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/mp4" },
+        { ...baseConfig, allow_cloud_fallback: true },
+        {
+          tempRoot,
+          which: () => null,
+          openRouterApiKey: "",
+          openAiApiKey: "sk-openai-test-key",
+          fetchImpl,
+        },
+      );
+      expect(viaOpenAi).toBe("from:https://api.openai.com/v1/audio/transcriptions");
+      expect(endpoints).toEqual([
+        "https://openrouter.ai/api/v1/audio/transcriptions",
+        "https://api.openai.com/v1/audio/transcriptions",
+      ]);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

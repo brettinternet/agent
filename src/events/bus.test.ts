@@ -536,6 +536,24 @@ describe("AgentService live event bus integration", () => {
           ev.data.source === "watch:work-a",
       );
       expect(watchAssistantMsgs).toHaveLength(1);
+      // Internal proactive/schedule prompts must never leak as user bubbles or `<harness>` tool rows.
+      expect(
+        observed.some(
+          (ev) =>
+            ev.kind === "durable" &&
+            ev.type === "message.created" &&
+            ev.data.role === "user" &&
+            ev.data.origin !== "user",
+        ),
+      ).toBe(false);
+      expect(
+        observed.some(
+          (ev) =>
+            ev.kind === "durable" &&
+            (ev.type === "tool.started" || ev.type === "tool.completed") &&
+            ev.data.name === "<harness>",
+        ),
+      ).toBe(false);
 
       // 6. Unsolicited Herdr socket alert.
       expect(service.herdr).not.toBeNull();

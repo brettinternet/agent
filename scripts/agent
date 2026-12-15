@@ -1,0 +1,53 @@
+#!/bin/sh
+# Unified `agent` CLI entrypoint for container and host operations.
+set -eu
+
+APP_ROOT="${AGENT_APP_ROOT:-/app}"
+if [ ! -d "$APP_ROOT/src" ]; then
+  APP_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: agent <command> [options]
+
+Commands:
+  serve          Start the durable agent daemon
+  pair           Mint a single-use Unharness pairing URL
+  doctor         Run configuration and readiness diagnostics
+  healthcheck    Probe daemon health (container HEALTHCHECK)
+  help           Show this help message
+
+Run `agent <command> --help` for subcommand flags.
+EOF
+}
+
+cmd="${1:-help}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+cd "$APP_ROOT"
+case "$cmd" in
+  serve)
+    exec bun src/main.ts "$@"
+    ;;
+  pair)
+    exec bun scripts/pair.ts "$@"
+    ;;
+  doctor)
+    exec bun scripts/doctor.ts "$@"
+    ;;
+  healthcheck)
+    exec bun scripts/healthcheck.ts "$@"
+    ;;
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    printf 'Unknown command: %s\n\n' "$cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
