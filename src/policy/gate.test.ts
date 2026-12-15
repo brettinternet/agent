@@ -1,7 +1,14 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { formatApprovalsCommand } from "../channels/commands.ts";
 import { classifyMcpTool } from "../mcp/bridge.ts";
-import { type ApprovalRecord, hashToolInvocation, PolicyGate } from "./gate.ts";
+import {
+  type ApprovalRecord,
+  canonicalJson,
+  hashToolAction,
+  hashToolInvocation,
+  PolicyGate,
+} from "./gate.ts";
 
 describe("PolicyGate 3-tier enforcement", () => {
   const basePolicy = {
@@ -720,6 +727,364 @@ describe("PolicyGate 3-tier enforcement", () => {
           body: "Allowed for standard host.",
         }),
       ).toEqual({ tier: "allow" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("persists structured title, hostBadge, warnings, and bounded previewJson across macOS, Herdr, schedule, and MCP tools", async () => {
+    const db = new Database(":memory:");
+    try {
+      const requested: ApprovalRecord[] = [];
+      const gate = new PolicyGate(
+        db,
+        {
+          ...basePolicy,
+          approve: [
+            "imessage_send",
+            "calendar_create",
+            "herdr_agent_start",
+            "schedule_create",
+            "schedule_update",
+          ],
+        },
+        {
+          onApprovalRequested: (rec) => {
+            requested.push(rec);
+          },
+          hostTrustProfiles: new Map([
+            ["work-phi", "restricted"],
+            ["work-b", "standard"],
+          ]),
+          mcpServers: {
+            work_b: {
+              enabled: true,
+              host: "work-b",
+              delegation: "bounded_auto",
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["slack_mark_read", "slack_reply_item"],
+            },
+            work_phi: {
+              enabled: true,
+              host: "work-phi",
+              delegation: "approve",
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["draft_send"],
+              approve_tools: ["draft_send"],
+            },
+          },
+        },
+      );
+
+      // 1. macOS tool (imessage_send)
+      await gate.checkToolCall({
+        type: "toolCall",
+        id: "call_mac_1",
+        name: "imessage_send",
+        arguments: { to: "+15550199", text: "On my way" },
+      });
+      const macRec = gate.get(requested[0]?.id ?? "");
+      expect(macRec?.title).toBe("Send iMessage to +15550199");
+      expect(macRec?.hostBadge).toBe("local");
+      expect(macRec?.warnings).toEqual([]);
+      expect(macRec?.actionHash).toBe(
+        hashToolAction("imessage_send", { to: "+15550199", text: "On my way" }),
+      );
+      expect(JSON.parse(macRec?.previewJson ?? "{}")).toEqual({
+        text: "On my way",
+        to: "+15550199",
+      });
+
+      // 2. Herdr tool targeting a restricted remote machine
+      await gate.checkToolCall({
+        type: "toolCall",
+        id: "call_herdr_1",
+        name: "herdr_agent_start",
+        arguments: {
+          name: "triage",
+          kind: "pi",
+          machine: "work-phi",
+          cwd: "/srv/app",
+          prompt: "Inspect build failure",
+        },
+      });
+      const herdrRec = gate.get(requested[1]?.id ?? "");
+      expect(herdrRec?.title).toBe('Start Herdr pi agent "triage"');
+      expect(herdrRec?.hostBadge).toBe("work-phi");
+      expect(herdrRec?.warnings).toEqual(["RESTRICTED"]);
+      expect(JSON.parse(herdrRec?.previewJson ?? "{}")).toMatchObject({
+        cwd: "/srv/app",
+        kind: "pi",
+        machine: "work-phi",
+        name: "triage",
+        prompt: "Inspect build failure",
+      });
+
+      // 3. Schedule tool (schedule_create)
+      await gate.checkToolCall({
+        type: "toolCall",
+        id: "call_sched_1",
+        name: "schedule_create",
+        arguments: {
+          label: "Morning Brief",
+          cron: "0 8 * * 1-5",
+          timezone: "America/Los_Angeles",
+          goal: "Summarize overnight inbox",
+        },
+      });
+      const schedRec = gate.get(requested[2]?.id ?? "");
+      expect(schedRec?.title).toBe('Create schedule "Morning Brief"');
+      expect(schedRec?.hostBadge).toBe("local");
+      expect(schedRec?.warnings).toEqual([]);
+      expect(JSON.parse(schedRec?.previewJson ?? "{}")).toMatchObject({
+        cron: "0 8 * * 1-5",
+        goal: "Summarize overnight inbox",
+        label: "Morning Brief",
+        timezone: "America/Los_Angeles",
+      });
+
+      // 4. Cross-host MCP mutation (work-a -> work-b)
+      await gate.checkToolCall(
+        {
+          type: "toolCall",
+          id: "call_mcp_cross",
+          name: "mcp_work_b_slack_mark_read",
+          arguments: { item_key: "slack:C2:2.0" },
+        },
+        { sourceHost: "work-a" },
+      );
+      const crossRec = gate.get(requested[3]?.id ?? "");
+      expect(crossRec?.title).toBe("slack_mark_read on work-b");
+      expect(crossRec?.hostBadge).toBe("work-b");
+      expect(crossRec?.warnings).toEqual(["CROSS-HOST WARNING (source: work-a -> target: work-b)"]);
+      expect(JSON.parse(crossRec?.previewJson ?? "{}")).toEqual({
+        item_key: "slack:C2:2.0",
+      });
+
+      // 5. Restricted + cross-host MCP tool with oversized payload (previewJson stays bounded valid JSON)
+      const hugeText = "x".repeat(5_000);
+      await gate.checkToolCall(
+        {
+          type: "toolCall",
+          id: "call_mcp_phi",
+          name: "mcp_work_phi_draft_send",
+          arguments: {
+            draft_id: "draft_99",
+            text: hugeText,
+            items: Array.from({ length: 20 }, (_, i) => `item-${i}-${"y".repeat(80)}`),
+          },
+        },
+        { sourceHost: "work-a" },
+      );
+      const phiRec = gate.get(requested[4]?.id ?? "");
+      expect(phiRec?.title).toBe("draft_send on work-phi");
+      expect(phiRec?.hostBadge).toBe("work-phi");
+      expect(phiRec?.warnings).toEqual([
+        "CROSS-HOST WARNING (source: work-a -> target: work-phi)",
+        "RESTRICTED",
+      ]);
+      expect((phiRec?.previewJson ?? "").length).toBeLessThanOrEqual(1024);
+      expect(() => JSON.parse(phiRec?.previewJson ?? "")).not.toThrow();
+
+      // listPending() returns persisted structured metadata identically.
+      const pending = gate.listPending();
+      expect(pending.length).toBe(5);
+      expect(pending.map((p) => p.hostBadge)).toEqual([
+        "local",
+        "work-phi",
+        "local",
+        "work-b",
+        "work-phi",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("aligns JCS canonicalJson and actionHash with Unharness and migrates legacy approvals tables", () => {
+    // RFC 8785 JCS semantics: omit undefined keys, null undefined array items, normalize -0, reject non-finite.
+    expect(canonicalJson({ b: undefined, a: 1, z: -0 })).toBe('{"a":1,"z":0}');
+    expect(canonicalJson([1, undefined, 2])).toBe("[1,null,2]");
+    expect(() => canonicalJson(Number.NaN)).toThrow(TypeError);
+    expect(() => canonicalJson(Number.POSITIVE_INFINITY)).toThrow(TypeError);
+    expect(hashToolAction("mail_send", { b: 2, a: 1 })).toBe(
+      `sha256:${hashToolInvocation("mail_send", { a: 1, b: 2 })}`,
+    );
+
+    // Legacy approvals table (without title/host_badge/warnings_json/preview_json) migrates cleanly.
+    const db = new Database(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE approvals (
+          id TEXT PRIMARY KEY,
+          tool_name TEXT NOT NULL,
+          args_json TEXT NOT NULL,
+          args_hash TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          resolved_at INTEGER
+        );
+      `);
+      const legacyHash = hashToolInvocation("imessage_send", { to: "+15550100", text: "Hi" });
+      db.prepare(
+        `INSERT INTO approvals (id, tool_name, args_json, args_hash, summary, status, created_at, expires_at, resolved_at)
+         VALUES ('appr_legacy', 'imessage_send', '{"text":"Hi","to":"+15550100"}', ?, 'Legacy summary', 'pending', 1000, 9999999999999, NULL)`,
+      ).run(legacyHash);
+
+      const gate = new PolicyGate(db, basePolicy);
+      const legacy = gate.get("appr_legacy");
+      expect(legacy?.title).toBe("Legacy summary");
+      expect(legacy?.hostBadge).toBeNull();
+      expect(legacy?.warnings).toEqual([]);
+      expect(legacy?.previewJson).toBe("{}");
+      expect(legacy?.actionHash).toBe(`sha256:${legacyHash}`);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces expectedHash fail-closed without consuming the approval and keeps duplicate/expired resolutions atomic", () => {
+    const db = new Database(":memory:");
+    try {
+      const now = 1_700_000_000_000;
+      const gate = new PolicyGate(db, basePolicy, { ttlMs: 60_000 });
+      const args = { to: "+15550100", text: "Confirm appointment" };
+      const pending = gate.requestApproval("imessage_send", args, "Send iMessage", now);
+
+      // Mismatched hash (wrong hex, wrong prefix, or tampered args) fails closed without consuming.
+      const wrongHex = "0".repeat(64);
+      expect(
+        gate.resolveWithResult(pending.id, "approved", {
+          expectedHash: `sha256:${wrongHex}`,
+          now: now + 1000,
+        }),
+      ).toEqual({ ok: false, error: "action_hash_mismatch" });
+      expect(
+        gate.resolveWithResult(pending.id, "approved", {
+          expectedHash: `md5:${pending.argsHash}`,
+          now: now + 1000,
+        }),
+      ).toEqual({ ok: false, error: "action_hash_mismatch" });
+      expect(
+        gate.resolve(pending.id, "approved", {
+          expectedHash: hashToolAction("imessage_send", { to: "+15550100", text: "Tampered" }),
+          now: now + 1000,
+        }),
+      ).toBeNull();
+
+      // Approval MUST still be pending after mismatched attempts.
+      expect(gate.get(pending.id)?.status).toBe("pending");
+
+      // Matching canonical actionHash (`sha256:<hex>`) resolves cleanly once.
+      const resolved = gate.resolveWithResult(pending.id, "approved", {
+        expectedHash: pending.actionHash,
+        now: now + 2000,
+      });
+      expect(resolved.ok).toBe(true);
+      if (resolved.ok) {
+        expect(resolved.approval.status).toBe("approved");
+        expect(resolved.approval.resolvedAt).toBe(now + 2000);
+      }
+
+      // Duplicate resolution fails atomically with `already_resolved`.
+      expect(
+        gate.resolveWithResult(pending.id, "denied", {
+          expectedHash: pending.actionHash,
+          now: now + 3000,
+        }),
+      ).toEqual({ ok: false, error: "already_resolved" });
+      expect(gate.get(pending.id)?.status).toBe("approved");
+
+      // Matching raw argsHash (`<64-hex>`) also succeeds.
+      const second = gate.requestApproval(
+        "imessage_send",
+        { to: "+15550101", text: "Second" },
+        "Send second",
+        now,
+      );
+      const secondResolved = gate.resolveWithResult(second.id, "denied", {
+        expectedHash: second.argsHash,
+        now: now + 4000,
+      });
+      expect(secondResolved.ok).toBe(true);
+      if (secondResolved.ok) {
+        expect(secondResolved.approval.status).toBe("denied");
+      }
+
+      // Expired approval fails atomically with `expired` even with exact expectedHash.
+      const expiring = gate.requestApproval(
+        "imessage_send",
+        { to: "+15550102", text: "Late" },
+        "Send late",
+        now,
+      );
+      expect(
+        gate.resolveWithResult(expiring.id, "approved", {
+          expectedHash: expiring.actionHash,
+          now: now + 60_000,
+        }),
+      ).toEqual({ ok: false, error: "expired" });
+      expect(gate.get(expiring.id)?.status).toBe("expired");
+
+      // Unknown approval ID returns `not_found`.
+      expect(
+        gate.resolveWithResult("appr_missing", "approved", {
+          expectedHash: pending.actionHash,
+          now: now + 1000,
+        }),
+      ).toEqual({ ok: false, error: "not_found" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("preserves Telegram approval summary and /approvals formatting backward compatibility", async () => {
+    const db = new Database(":memory:");
+    try {
+      const now = 1_700_000_000_000;
+      const gate = new PolicyGate(db, basePolicy, {
+        ttlMs: 15 * 60_000,
+        mcpServers: {
+          work_b: {
+            enabled: true,
+            host: "work-b",
+            delegation: "approve",
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["slack_reply_item"],
+          },
+        },
+      });
+
+      const decision = gate.evaluate(
+        "mcp_work_b_slack_reply_item",
+        { item_key: "slack:C9:9.0", text: "Sounds good" },
+        { sourceHost: "work-a" },
+      );
+      expect(decision.tier).toBe("approve");
+      if (decision.tier !== "approve") return;
+
+      const record = gate.requestApproval(
+        "mcp_work_b_slack_reply_item",
+        { item_key: "slack:C9:9.0", text: "Sounds good" },
+        decision.summary,
+        now,
+        { evalContext: { sourceHost: "work-a" } },
+      );
+
+      // Summary keeps the exact legacy Telegram banner + [host: ...] formatting.
+      expect(record.summary).toBe(
+        'CROSS-HOST WARNING (source: work-a -> target: work-b)\n[host: work-b] slack_reply_item · item=slack:C9:9.0 · "Sounds good"',
+      );
+      // Telegram /approvals command renders identically using record.id, expiresAt, and summary.
+      const rendered = formatApprovalsCommand([record], now + 3 * 60_000);
+      expect(rendered).toContain(`- \`${record.id}\` · expires in 12m`);
+      expect(rendered).toContain(record.summary);
+      expect(rendered).toContain("Reply `/approve <id>` or `/deny <id>`.");
     } finally {
       db.close();
     }

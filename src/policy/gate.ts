@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
@@ -27,30 +27,84 @@ export type TurnSourceHostsResolver = (
   context: Context,
 ) => Promise<readonly string[]> | readonly string[];
 
+export interface ApprovalPresentation {
+  title: string;
+  hostBadge: string | null;
+  warnings: string[];
+  previewJson: string;
+}
+
 export interface ApprovalRecord {
   id: string;
   toolName: string;
   argsJson: string;
   argsHash: string;
+  actionHash: string;
   summary: string;
+  title: string;
+  hostBadge: string | null;
+  warnings: string[];
+  previewJson: string;
   status: "pending" | "approved" | "denied" | "consumed" | "expired";
   createdAt: number;
   expiresAt: number;
   resolvedAt: number | null;
 }
 
+export type ApprovalResolveError =
+  | "not_found"
+  | "already_resolved"
+  | "expired"
+  | "action_hash_mismatch";
+
+export type ApprovalResolveResult =
+  | { ok: true; approval: ApprovalRecord }
+  | { ok: false; error: ApprovalResolveError };
+
+export interface ResolveApprovalOptions {
+  expectedHash?: string;
+  now?: number;
+}
+
 export type ApprovalRequestHandler = (approval: ApprovalRecord) => Promise<void> | void;
 
 const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+const PREFIXED_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const MAX_PREVIEW_JSON_CHARS = 1024;
+const MAX_PREVIEW_STRING_CHARS = 160;
+const MAX_PREVIEW_ARRAY_ITEMS = 6;
+const MAX_PREVIEW_OBJECT_KEYS = 12;
+const MAX_PREVIEW_DEPTH = 4;
 
-/** Canonical deterministic JSON representation for tamper-resistant approval binding. */
+/**
+ * Canonical deterministic JSON representation per RFC 8785 (JCS)
+ * for tamper-resistant approval binding (aligned with Unharness USP `action_hash`).
+ */
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  if (value === null) return "null";
+  switch (typeof value) {
+    case "boolean":
+      return value ? "true" : "false";
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new TypeError(`Cannot canonicalize non-finite number: ${String(value)}`);
+      }
+      return Object.is(value, -0) ? "0" : JSON.stringify(value);
+    case "string":
+      return JSON.stringify(value);
+    case "object": {
+      if (Array.isArray(value)) {
+        return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+      }
+      const entries = Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+    }
+    default:
+      throw new TypeError(`Unsupported value type for JCS canonicalization: ${typeof value}`);
+  }
 }
 
 export function hashToolInvocation(toolName: string, args: unknown): string {
@@ -59,6 +113,33 @@ export function hashToolInvocation(toolName: string, args: unknown): string {
     .update("\0")
     .update(canonicalJson(args ?? {}))
     .digest("hex");
+}
+
+/** Formats a 64-char hex digest as a canonical USP `action_hash` (`sha256:<hex>`). */
+export function formatActionHash(argsHash: string): string {
+  return argsHash.startsWith("sha256:") ? argsHash : `sha256:${argsHash}`;
+}
+
+/** Computes the canonical USP `action_hash` (`sha256:<hex>`) for a tool invocation. */
+export function hashToolAction(toolName: string, args: unknown): string {
+  return `sha256:${hashToolInvocation(toolName, args)}`;
+}
+
+function constantTimeEqualUtf8(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a, "utf8");
+  const bBuf = Buffer.from(b, "utf8");
+  if (aBuf.byteLength !== bBuf.byteLength) return false;
+  return timingSafeEqual(aBuf, bBuf);
+}
+
+function matchesExpectedHash(argsHash: string, expectedHash: string): boolean {
+  if (PREFIXED_HASH_RE.test(expectedHash)) {
+    return constantTimeEqualUtf8(`sha256:${argsHash}`, expectedHash);
+  }
+  if (HEX_64_RE.test(expectedHash)) {
+    return constantTimeEqualUtf8(argsHash, expectedHash);
+  }
+  return false;
 }
 
 const MAX_MCP_PREVIEW_CHARS = 160;
@@ -323,16 +404,385 @@ function summarizeCall(
   }
 }
 
+function sanitizePreviewValue(value: unknown, maxStrChars: number, depth = 0): unknown {
+  if (value === null) return null;
+  switch (typeof value) {
+    case "boolean":
+      return value;
+    case "number":
+      if (!Number.isFinite(value)) return String(value);
+      return Object.is(value, -0) ? 0 : value;
+    case "string":
+      return trimBounded(value, maxStrChars);
+    case "object": {
+      if (Array.isArray(value)) {
+        if (depth >= MAX_PREVIEW_DEPTH) {
+          return `[${value.length} items]`;
+        }
+        const sliced = value
+          .slice(0, MAX_PREVIEW_ARRAY_ITEMS)
+          .map((item) =>
+            item === undefined ? null : sanitizePreviewValue(item, maxStrChars, depth + 1),
+          );
+        if (value.length > MAX_PREVIEW_ARRAY_ITEMS) {
+          sliced.push(`… (+${value.length - MAX_PREVIEW_ARRAY_ITEMS} more)`);
+        }
+        return sliced;
+      }
+      if (depth >= MAX_PREVIEW_DEPTH) {
+        return { _truncated: true };
+      }
+      const entries = Object.entries(value as Record<string, unknown>).filter(
+        ([, v]) => v !== undefined,
+      );
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of entries.slice(0, MAX_PREVIEW_OBJECT_KEYS)) {
+        out[k] = sanitizePreviewValue(v, maxStrChars, depth + 1);
+      }
+      if (entries.length > MAX_PREVIEW_OBJECT_KEYS) {
+        out._more_keys = entries.length - MAX_PREVIEW_OBJECT_KEYS;
+      }
+      return out;
+    }
+    default:
+      return String(value);
+  }
+}
+
+function buildBoundedPreview(raw: Record<string, unknown>): string {
+  for (const strLimit of [MAX_PREVIEW_STRING_CHARS, 64, 24]) {
+    const candidate = canonicalJson(sanitizePreviewValue(raw, strLimit));
+    if (candidate.length <= MAX_PREVIEW_JSON_CHARS) {
+      return candidate;
+    }
+  }
+  const keys = Object.keys(raw)
+    .slice(0, MAX_PREVIEW_OBJECT_KEYS)
+    .map((k) => trimBounded(k, 48));
+  return canonicalJson({ _truncated: true, keys });
+}
+
+function detectCrossHostSource(
+  mcpMeta: McpResolvedToolPolicy | undefined,
+  evalContext?: PolicyEvalContext,
+): string | null {
+  if (!mcpMeta?.isMutating) return null;
+  const sourceHosts: string[] = [];
+  if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
+  if (evalContext?.sourceHosts) {
+    for (const host of evalContext.sourceHosts) {
+      if (host.trim()) sourceHosts.push(host.trim());
+    }
+  }
+  const targetLower = mcpMeta.host.trim().toLowerCase();
+  return sourceHosts.find((src) => src.toLowerCase() !== targetLower) ?? null;
+}
+
+function dedupeWarnings(warnings: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const w of warnings) {
+    const trimmed = w.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function buildApprovalPresentation(
+  toolName: string,
+  args: Record<string, unknown>,
+  summary: string,
+  mcpMeta: McpResolvedToolPolicy | undefined,
+  restrictedHosts: ReadonlySet<string>,
+  evalContext?: PolicyEvalContext,
+): ApprovalPresentation {
+  const warnings: string[] = [];
+  const crossHostSource = detectCrossHostSource(mcpMeta, evalContext);
+  if (crossHostSource && mcpMeta) {
+    warnings.push(`CROSS-HOST WARNING (source: ${crossHostSource} -> target: ${mcpMeta.host})`);
+  } else if (summary.startsWith("CROSS-HOST WARNING")) {
+    const firstLine = summary.split("\n", 1)[0]?.trim();
+    if (firstLine) warnings.push(firstLine);
+  }
+
+  if (mcpMeta) {
+    if (mcpMeta.trustProfile === "restricted") {
+      warnings.push("RESTRICTED");
+    }
+    return {
+      title: `${mcpMeta.rawToolName} on ${mcpMeta.host}`,
+      hostBadge: mcpMeta.host,
+      warnings: dedupeWarnings(warnings),
+      previewJson: buildBoundedPreview(args),
+    };
+  }
+
+  switch (toolName) {
+    case "imessage_send":
+      return {
+        title: `Send iMessage to ${trimBounded(String(args.to ?? "?"), 64)}`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({ to: args.to, text: args.text }),
+      };
+    case "calendar_create": {
+      const topCal = typeof args.calendar === "string" ? args.calendar.trim() : "";
+      if (Array.isArray(args.events) && args.events.length > 0) {
+        const items = args.events.filter(
+          (item): item is Record<string, unknown> =>
+            typeof item === "object" && item !== null && !Array.isArray(item),
+        );
+        const calendars = new Set(
+          items
+            .map((item) =>
+              typeof item.calendar === "string" && item.calendar.trim()
+                ? item.calendar.trim()
+                : topCal,
+            )
+            .filter(Boolean),
+        );
+        const calLabel =
+          calendars.size === 1
+            ? ` in "${[...calendars][0]}"`
+            : calendars.size > 1
+              ? ` across ${calendars.size} calendars`
+              : "";
+        return {
+          title: `Create ${items.length} calendar event${items.length === 1 ? "" : "s"}${calLabel}`,
+          hostBadge: "local",
+          warnings: dedupeWarnings(warnings),
+          previewJson: buildBoundedPreview({
+            calendar: topCal || undefined,
+            count: items.length,
+            events: items.map((item) => ({
+              title: item.title,
+              calendar: item.calendar,
+              start_iso: item.start_iso,
+              end_iso: item.end_iso,
+            })),
+          }),
+        };
+      }
+      return {
+        title: `Create calendar event "${trimBounded(String(args.title ?? "?"), 64)}"`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          title: args.title,
+          calendar: topCal || undefined,
+          start_iso: args.start_iso,
+          end_iso: args.end_iso,
+          location: args.location,
+          notes: args.notes,
+        }),
+      };
+    }
+    case "calendar_update": {
+      const label =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${trimBounded(args.title, 60)}"`
+          : `event ${trimBounded(String(args.id ?? "?"), 36)}`;
+      return {
+        title: `Update calendar ${label}`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          id: args.id,
+          title: args.title,
+          calendar: args.calendar,
+          target_calendar: args.target_calendar,
+          start_iso: args.start_iso,
+          end_iso: args.end_iso,
+          span: args.span,
+        }),
+      };
+    }
+    case "calendar_delete": {
+      const label =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${trimBounded(args.title, 60)}"`
+          : `event ${trimBounded(String(args.id ?? "?"), 36)}`;
+      return {
+        title: `Delete calendar ${label}`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          id: args.id,
+          title: args.title,
+          calendar: args.calendar,
+          span: args.span,
+        }),
+      };
+    }
+    case "reminders_add":
+      return {
+        title: `Add reminder "${trimBounded(String(args.title ?? "?"), 64)}"`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          list: args.list ?? "default",
+          title: args.title,
+          due_iso: args.due_iso,
+          notes: args.notes,
+        }),
+      };
+    case "reminders_complete":
+      return {
+        title: `Complete reminder ${trimBounded(String(args.id ?? "?"), 48)}`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          id: args.id,
+          list: args.list ?? "default",
+        }),
+      };
+    case "notes_append":
+      return {
+        title: `Append to Apple Note "${trimBounded(String(args.title ?? "?"), 64)}"`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          folder: args.folder ?? "Notes",
+          title: args.title,
+          text: args.text ?? args.body,
+        }),
+      };
+    case "system_action":
+      return {
+        title: summarizeCall(toolName, args),
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          action: args.action,
+          duration_minutes: args.duration_minutes,
+          label: args.label,
+          volume: args.volume,
+          muted: args.muted,
+        }),
+      };
+    case "herdr_agent_start": {
+      const machine =
+        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
+      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
+        warnings.push("RESTRICTED");
+      }
+      const worktree =
+        args.use_primary_checkout === true
+          ? "primary checkout"
+          : String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`);
+      return {
+        title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimBounded(String(args.name ?? "?"), 48)}"`,
+        hostBadge: machine,
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          name: args.name,
+          kind: args.kind ?? "pi",
+          machine: machine === "local" ? undefined : machine,
+          cwd: args.cwd,
+          worktree,
+          prompt: args.prompt,
+        }),
+      };
+    }
+    case "herdr_agent_prompt": {
+      const machine =
+        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
+      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
+        warnings.push("RESTRICTED");
+      }
+      return {
+        title: `Prompt Herdr agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
+        hostBadge: machine,
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          target: args.target,
+          machine: machine === "local" ? undefined : machine,
+          prompt: args.prompt,
+        }),
+      };
+    }
+    case "herdr_pane_close": {
+      const machine =
+        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
+      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
+        warnings.push("RESTRICTED");
+      }
+      return {
+        title: `Close Herdr pane/agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
+        hostBadge: machine,
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          target: args.target,
+          machine: machine === "local" ? undefined : machine,
+        }),
+      };
+    }
+    case "schedule_create":
+      return {
+        title: `Create schedule "${trimBounded(String(args.label ?? "?"), 64)}"`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          label: args.label,
+          cron: args.cron,
+          timezone: args.timezone,
+          every_minutes: args.every_minutes,
+          model: args.model,
+          goal: args.goal,
+        }),
+      };
+    case "schedule_update":
+      return {
+        title: `Update schedule ${trimBounded(String(args.id ?? "?"), 48)}`,
+        hostBadge: "local",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          id: args.id,
+          label: args.label,
+          cron: args.cron,
+          timezone: args.timezone,
+          every_minutes: args.every_minutes,
+          model: args.model,
+          goal: args.goal,
+        }),
+      };
+    default:
+      return {
+        title: `Run ${toolName}`,
+        hostBadge: null,
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview(args),
+      };
+  }
+}
+
 interface ApprovalRow {
   id: string;
   tool_name: string;
   args_json: string;
   args_hash: string;
   summary: string;
+  title: string;
+  host_badge: string | null;
+  warnings_json: string;
+  preview_json: string;
   status: ApprovalRecord["status"];
   created_at: number;
   expires_at: number;
   resolved_at: number | null;
+}
+
+function parseWarningsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 function rowToApproval(row: ApprovalRow): ApprovalRecord {
@@ -341,7 +791,12 @@ function rowToApproval(row: ApprovalRow): ApprovalRecord {
     toolName: row.tool_name,
     argsJson: row.args_json,
     argsHash: row.args_hash,
+    actionHash: formatActionHash(row.args_hash),
     summary: row.summary,
+    title: row.title || row.summary,
+    hostBadge: row.host_badge ?? null,
+    warnings: parseWarningsJson(row.warnings_json),
+    previewJson: row.preview_json || "{}",
     status: row.status,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
@@ -431,6 +886,10 @@ export class PolicyGate {
         args_json TEXT NOT NULL,
         args_hash TEXT NOT NULL,
         summary TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        host_badge TEXT,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        preview_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
@@ -439,6 +898,26 @@ export class PolicyGate {
       CREATE INDEX IF NOT EXISTS approvals_lookup_idx
         ON approvals (tool_name, args_hash, status);
     `);
+
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(approvals)").all() as Array<{
+          name: string;
+        }>
+      ).map((col) => col.name),
+    );
+    if (!columns.has("title")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+    }
+    if (!columns.has("host_badge")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN host_badge TEXT");
+    }
+    if (!columns.has("warnings_json")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!columns.has("preview_json")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'");
+    }
   }
 
   evaluate(
@@ -498,23 +977,13 @@ export class PolicyGate {
     // Cross-host mutation guard: if a turn triggered by watch/inbox events from host X
     // attempts a mutating MCP write on host Y !== X, always force Tier-2 approval with
     // an explicit CROSS-HOST WARNING banner (even if otherwise Tier-1 allowed).
-    if (mcpMeta?.isMutating) {
-      const sourceHosts: string[] = [];
-      if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
-      if (evalContext?.sourceHosts) {
-        for (const host of evalContext.sourceHosts) {
-          if (host.trim()) sourceHosts.push(host.trim());
-        }
-      }
-      const targetLower = mcpMeta.host.trim().toLowerCase();
-      const mismatchSource = sourceHosts.find((src) => src.toLowerCase() !== targetLower);
-      if (mismatchSource) {
-        const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${mcpMeta.host})`;
-        return {
-          tier: "approve",
-          summary: `${banner}\n${summarizeCall(toolName, rawArgs, mcpMeta)}`,
-        };
-      }
+    const mismatchSource = detectCrossHostSource(mcpMeta, evalContext);
+    if (mismatchSource && mcpMeta) {
+      const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${mcpMeta.host})`;
+      return {
+        tier: "approve",
+        summary: `${banner}\n${summarizeCall(toolName, rawArgs, mcpMeta)}`,
+      };
     }
 
     if (!this.approveSet.has(toolName)) {
@@ -613,9 +1082,29 @@ export class PolicyGate {
     args: Record<string, unknown>,
     summary: string,
     now = Date.now(),
+    options: { evalContext?: PolicyEvalContext; presentation?: Partial<ApprovalPresentation> } = {},
   ): ApprovalRecord {
     this.expireStale(now);
     const argsHash = hashToolInvocation(toolName, args);
+    const mcpMeta = this.mcpToolPolicies.get(toolName);
+    const derived = buildApprovalPresentation(
+      toolName,
+      args,
+      summary,
+      mcpMeta,
+      this.restrictedHosts,
+      options.evalContext,
+    );
+    const presentation: ApprovalPresentation = {
+      title: options.presentation?.title ?? derived.title,
+      hostBadge:
+        options.presentation?.hostBadge !== undefined
+          ? options.presentation.hostBadge
+          : derived.hostBadge,
+      warnings: dedupeWarnings(options.presentation?.warnings ?? derived.warnings),
+      previewJson: options.presentation?.previewJson ?? derived.previewJson,
+    };
+
     const existing = this.db
       .prepare(
         `SELECT * FROM approvals
@@ -624,14 +1113,20 @@ export class PolicyGate {
       )
       .get(toolName, argsHash, now) as ApprovalRow | null;
     if (existing) {
-      if (
+      const existingRecord = rowToApproval(existing);
+      const upgradeSummary =
         summary.startsWith("CROSS-HOST WARNING") &&
-        !existing.summary.startsWith("CROSS-HOST WARNING")
-      ) {
-        this.db.prepare("UPDATE approvals SET summary = ? WHERE id = ?").run(summary, existing.id);
-        return { ...rowToApproval(existing), summary };
+        !existing.summary.startsWith("CROSS-HOST WARNING");
+      const mergedWarnings = dedupeWarnings([...existingRecord.warnings, ...presentation.warnings]);
+      const warningsChanged = mergedWarnings.length !== existingRecord.warnings.length;
+      if (upgradeSummary || warningsChanged) {
+        const nextSummary = upgradeSummary ? summary : existingRecord.summary;
+        this.db
+          .prepare("UPDATE approvals SET summary = ?, warnings_json = ? WHERE id = ?")
+          .run(nextSummary, JSON.stringify(mergedWarnings), existing.id);
+        return { ...existingRecord, summary: nextSummary, warnings: mergedWarnings };
       }
-      return rowToApproval(existing);
+      return existingRecord;
     }
 
     const record: ApprovalRecord = {
@@ -639,7 +1134,12 @@ export class PolicyGate {
       toolName,
       argsJson: canonicalJson(args),
       argsHash,
+      actionHash: formatActionHash(argsHash),
       summary,
+      title: presentation.title,
+      hostBadge: presentation.hostBadge,
+      warnings: presentation.warnings,
+      previewJson: presentation.previewJson,
       status: "pending",
       createdAt: now,
       expiresAt: now + this.ttlMs,
@@ -647,8 +1147,12 @@ export class PolicyGate {
     };
     this.db
       .prepare(
-        `INSERT INTO approvals (id, tool_name, args_json, args_hash, summary, status, created_at, expires_at, resolved_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO approvals (
+           id, tool_name, args_json, args_hash, summary,
+           title, host_badge, warnings_json, preview_json,
+           status, created_at, expires_at, resolved_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.id,
@@ -656,6 +1160,10 @@ export class PolicyGate {
         record.argsJson,
         record.argsHash,
         record.summary,
+        record.title,
+        record.hostBadge,
+        JSON.stringify(record.warnings),
+        record.previewJson,
         record.status,
         record.createdAt,
         record.expiresAt,
@@ -663,16 +1171,72 @@ export class PolicyGate {
     return record;
   }
 
-  resolve(id: string, decision: "approved" | "denied", now = Date.now()): ApprovalRecord | null {
-    this.expireStale(now);
-    const res = this.db
-      .prepare(
-        `UPDATE approvals SET status = ?, resolved_at = ?
-         WHERE id = ? AND status = 'pending' AND expires_at > ?`,
-      )
-      .run(decision, now, id, now);
-    if (res.changes !== 1) return null;
-    return this.get(id);
+  /**
+   * Atomically resolves a pending approval with optional `expectedHash` enforcement.
+   *
+   * Returns an explicit error (`not_found`, `expired`, `already_resolved`, or
+   * `action_hash_mismatch`) on failure without consuming the approval.
+   */
+  resolveWithResult(
+    id: string,
+    decision: "approved" | "denied",
+    options: ResolveApprovalOptions = {},
+  ): ApprovalResolveResult {
+    const now = options.now ?? Date.now();
+    const expectedHash = options.expectedHash;
+
+    const run = this.db.transaction((): ApprovalResolveResult => {
+      this.expireStale(now);
+      const row = this.db
+        .prepare("SELECT * FROM approvals WHERE id = ?")
+        .get(id) as ApprovalRow | null;
+      if (!row) {
+        return { ok: false, error: "not_found" };
+      }
+      if (row.status === "expired" || row.expires_at <= now) {
+        return { ok: false, error: "expired" };
+      }
+      if (row.status !== "pending") {
+        return { ok: false, error: "already_resolved" };
+      }
+      if (expectedHash !== undefined && !matchesExpectedHash(row.args_hash, expectedHash)) {
+        return { ok: false, error: "action_hash_mismatch" };
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE approvals SET status = ?, resolved_at = ?
+           WHERE id = ? AND status = 'pending' AND expires_at > ? AND args_hash = ?`,
+        )
+        .run(decision, now, id, now, row.args_hash);
+      if (res.changes !== 1) {
+        const latest = this.db
+          .prepare("SELECT status, expires_at FROM approvals WHERE id = ?")
+          .get(id) as { status: ApprovalRecord["status"]; expires_at: number } | null;
+        if (!latest) return { ok: false, error: "not_found" };
+        if (latest.status === "expired" || latest.expires_at <= now) {
+          return { ok: false, error: "expired" };
+        }
+        return { ok: false, error: "already_resolved" };
+      }
+      return {
+        ok: true,
+        approval: { ...rowToApproval(row), status: decision, resolvedAt: now },
+      };
+    });
+
+    return run();
+  }
+
+  resolve(
+    id: string,
+    decision: "approved" | "denied",
+    nowOrOptions: number | ResolveApprovalOptions = Date.now(),
+  ): ApprovalRecord | null {
+    const options: ResolveApprovalOptions =
+      typeof nowOrOptions === "number" ? { now: nowOrOptions } : nowOrOptions;
+    const result = this.resolveWithResult(id, decision, options);
+    return result.ok ? result.approval : null;
   }
 
   get(id: string): ApprovalRecord | null {
@@ -703,7 +1267,9 @@ export class PolicyGate {
     const granted = this.consumeApproved(call.name, args);
     if (granted) return undefined;
 
-    const pending = this.requestApproval(call.name, args, decision.summary);
+    const pending = this.requestApproval(call.name, args, decision.summary, Date.now(), {
+      evalContext,
+    });
     if (this.onRequest) {
       try {
         await this.onRequest(pending);
