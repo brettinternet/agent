@@ -1,10 +1,15 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TelegramChannel } from "./telegram.ts";
-import { transcribeAudioFile } from "./voice.ts";
+import {
+  normalizeAudioMimeType,
+  transcribeAudioBuffer,
+  transcribeAudioFile,
+  VoiceTranscriptionError,
+} from "./voice.ts";
 
 describe("Telegram voice note transcription", () => {
   it("transcribes with whisper-cli via ffmpeg conversion and enforces cloud fallback opt-in", async () => {
@@ -186,6 +191,252 @@ describe("Telegram voice note transcription", () => {
       expect(keepaliveFlags.every((flag) => flag === false)).toBe(true);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("Channel-neutral audio buffer transcription", () => {
+  const baseConfig = {
+    enabled: true,
+    provider: "auto" as const,
+    mlx_model: "mlx-community/whisper-small.en-mlx",
+    openai_model: "gpt-4o-mini-transcribe",
+    allow_cloud_fallback: false,
+  };
+
+  it("normalizes supported browser and Telegram MIME types and rejects unsupported ones", () => {
+    expect(normalizeAudioMimeType("audio/webm;codecs=opus")).toEqual({
+      mimeType: "audio/webm",
+      extension: ".webm",
+    });
+    expect(normalizeAudioMimeType("Audio/WebM; codecs=opus")).toEqual({
+      mimeType: "audio/webm",
+      extension: ".webm",
+    });
+    expect(normalizeAudioMimeType('audio/mp4; codecs="mp4a.40.2"')).toEqual({
+      mimeType: "audio/mp4",
+      extension: ".mp4",
+    });
+    expect(normalizeAudioMimeType("audio/m4a")).toEqual({
+      mimeType: "audio/m4a",
+      extension: ".m4a",
+    });
+    expect(normalizeAudioMimeType("audio/x-m4a")).toEqual({
+      mimeType: "audio/m4a",
+      extension: ".m4a",
+    });
+    expect(normalizeAudioMimeType("audio/ogg; codecs=opus")).toEqual({
+      mimeType: "audio/ogg",
+      extension: ".ogg",
+    });
+
+    for (const bad of ["", "text/plain", "audio/mpeg", "video/mp4", "audio/webm\r\n;x=1"]) {
+      let caught: unknown;
+      try {
+        normalizeAudioMimeType(bad);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(VoiceTranscriptionError);
+      expect((caught as VoiceTranscriptionError).code).toBe("unsupported_media_type");
+    }
+  });
+
+  it("passes through browser Opus to mlx_whisper and transcodes iOS Safari AAC via ffmpeg + whisper-cli", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-buf-"));
+    const modelDir = await mkdtemp(join(tmpdir(), "agent-voice-model-"));
+    const modelPath = join(modelDir, "ggml-base.en.bin");
+    await writeFile(modelPath, "synthetic-model");
+
+    try {
+      const mlxCalls: string[][] = [];
+      const opusText = await transcribeAudioBuffer(
+        {
+          bytes: new Uint8Array([1, 2, 3, 4]),
+          contentType: "audio/webm;codecs=opus",
+        },
+        baseConfig,
+        {
+          tempRoot,
+          which: (bin) => (bin === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+          runner: {
+            exec: async (argv) => {
+              mlxCalls.push([...argv]);
+              return { exitCode: 0, stdout: "browser opus transcript\n", stderr: "" };
+            },
+          },
+        },
+      );
+      expect(opusText).toBe("browser opus transcript");
+      expect(mlxCalls.length).toBe(1);
+      expect(mlxCalls[0]?.[0]).toBe("/usr/local/bin/mlx_whisper");
+      expect(mlxCalls[0]?.[1]).toMatch(/\.webm$/);
+      expect(await readdir(tempRoot)).toEqual([]);
+
+      const wcppCalls: string[][] = [];
+      const aacText = await transcribeAudioBuffer(
+        {
+          bytes: new Uint8Array([5, 6, 7, 8]),
+          contentType: "audio/mp4",
+        },
+        { ...baseConfig, whisper_cpp_model: modelPath },
+        {
+          tempRoot,
+          which: (bin) => (bin === "whisper-cli" || bin === "ffmpeg" ? `/usr/bin/${bin}` : null),
+          runner: {
+            exec: async (argv) => {
+              wcppCalls.push([...argv]);
+              if (argv[0]?.endsWith("whisper-cli")) {
+                return { exitCode: 0, stdout: "safari aac transcript\n", stderr: "" };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            },
+          },
+        },
+      );
+      expect(aacText).toBe("safari aac transcript");
+      expect(wcppCalls.length).toBe(2);
+      expect(wcppCalls[0]?.[0]).toBe("/usr/bin/ffmpeg");
+      expect(wcppCalls[0]?.[5]).toMatch(/\.mp4$/);
+      expect(wcppCalls[1]?.[0]).toBe("/usr/bin/whisper-cli");
+      expect(await readdir(tempRoot)).toEqual([]);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+      await rm(modelDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects empty payloads, byte-cap overflows, and duration overflows before spawning transcription", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-bounds-"));
+    let execCalled = false;
+
+    try {
+      const runner = {
+        exec: async () => {
+          execCalled = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      };
+
+      const expectErrorCode = async (
+        fn: () => Promise<unknown>,
+        code: VoiceTranscriptionError["code"],
+      ) => {
+        let caught: unknown;
+        try {
+          await fn();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(VoiceTranscriptionError);
+        expect((caught as VoiceTranscriptionError).code).toBe(code);
+      };
+
+      await expectErrorCode(
+        () =>
+          transcribeAudioBuffer(
+            { bytes: new Uint8Array(0), contentType: "audio/ogg" },
+            baseConfig,
+            { tempRoot, runner },
+          ),
+        "empty_audio",
+      );
+
+      await expectErrorCode(
+        () =>
+          transcribeAudioBuffer(
+            { bytes: new Uint8Array(1025), contentType: "audio/webm;codecs=opus" },
+            baseConfig,
+            { tempRoot, runner },
+            { maxBytes: 1024 },
+          ),
+        "payload_too_large",
+      );
+
+      await expectErrorCode(
+        () =>
+          transcribeAudioBuffer(
+            { bytes: new Uint8Array(16), contentType: "audio/mp4", durationSeconds: 301 },
+            baseConfig,
+            { tempRoot, runner },
+            { maxDurationSeconds: 300 },
+          ),
+        "duration_exceeded",
+      );
+
+      expect(execCalled).toBe(false);
+      expect(await readdir(tempRoot)).toEqual([]);
+
+      // Duration probed via ffprobe also enforces maxDurationSeconds and cleans up temp files.
+      await expectErrorCode(
+        () =>
+          transcribeAudioBuffer(
+            { bytes: new Uint8Array(16), contentType: "audio/m4a" },
+            baseConfig,
+            {
+              tempRoot,
+              which: (bin) =>
+                bin === "ffprobe" || bin === "mlx_whisper" ? `/usr/bin/${bin}` : null,
+              runner: {
+                exec: async (argv) => {
+                  if (argv[0]?.endsWith("ffprobe")) {
+                    return { exitCode: 0, stdout: "420.5\n", stderr: "" };
+                  }
+                  throw new Error("mlx_whisper should not run when duration exceeds limit");
+                },
+              },
+            },
+            { maxDurationSeconds: 300 },
+          ),
+        "duration_exceeded",
+      );
+      expect(await readdir(tempRoot)).toEqual([]);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("guarantees temp-file cleanup when ffmpeg or transcriber subprocesses fail", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-cleanup-"));
+    const modelDir = await mkdtemp(join(tmpdir(), "agent-voice-cleanup-model-"));
+    const modelPath = join(modelDir, "ggml-base.en.bin");
+    await writeFile(modelPath, "synthetic-model");
+
+    try {
+      await expect(
+        transcribeAudioBuffer(
+          { bytes: new Uint8Array([9, 8, 7]), contentType: "audio/webm;codecs=opus" },
+          { ...baseConfig, whisper_cpp_model: modelPath },
+          {
+            tempRoot,
+            which: (bin) => (bin === "whisper-cli" || bin === "ffmpeg" ? `/usr/bin/${bin}` : null),
+            runner: {
+              exec: async () => ({ exitCode: 1, stdout: "", stderr: "corrupt stream" }),
+            },
+          },
+        ),
+      ).rejects.toThrow(/ffmpeg audio conversion failed/);
+      expect(await readdir(tempRoot)).toEqual([]);
+
+      await expect(
+        transcribeAudioBuffer(
+          { bytes: new Uint8Array([9, 8, 7]), contentType: "audio/ogg" },
+          { ...baseConfig, provider: "mlx_whisper" },
+          {
+            tempRoot,
+            which: (bin) => (bin === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+            runner: {
+              exec: async () => {
+                throw new Error("subprocess crashed");
+              },
+            },
+          },
+        ),
+      ).rejects.toThrow(/subprocess crashed/);
+      expect(await readdir(tempRoot)).toEqual([]);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+      await rm(modelDir, { recursive: true, force: true });
     }
   });
 });
