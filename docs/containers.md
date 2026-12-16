@@ -264,6 +264,7 @@ mcp:
       enabled: true
       host: mac-host
       trust_profile: standard
+      macos_bridge: true
       lazy: true
       command:
         - ssh
@@ -279,6 +280,12 @@ mcp:
       allow_tools:
         - host_time
         - calendar_events
+        - calendar_create
+        - calendar_update
+        - calendar_delete
+        - reminders_add
+        - reminders_complete
+        - notes_append
         - herdr_snapshot
         - watch_inbox
         - tell_notify
@@ -286,6 +293,22 @@ mcp:
       approve_tools:
         - tell_notify
 ```
+
+Setting `macos_bridge: true` on an enabled, non-restricted MCP server enables
+two Linux-container ergonomics that match native macOS mode without weakening
+fail-closed policy gates:
+
+- **Unified calendar agenda & free slots:** when native macOS Calendar is
+  disabled (on Linux), `calendar_agenda` and `calendar_free_slots` merge Apple
+  Calendar events queried via the bridge's read-allowed `calendar_events` tool
+  alongside remote Watch Outlook calendars under source `"apple"`.
+- **Personal write allowlists:** `PolicyGate` evaluates `policy.allow_calendars`
+  (`calendar_create`, `calendar_update`), `policy.allow_reminder_lists`
+  (`reminders_add`, `reminders_complete`), and `policy.allow_note_folders`
+  (`notes_append`) for that bridge's write tools. `calendar_delete`, non-bridge
+  MCP servers, non-allowlisted targets, cross-host mutation warnings,
+  `restricted` hosts, delegation rungs (`observe`/`prepare`), and `policy.deny`
+  remain strictly enforced.
 
 For one-shot local testing without the LaunchAgent daemon, direct stdio mode
 remains available:

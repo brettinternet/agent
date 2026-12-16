@@ -109,7 +109,7 @@ import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
-import { createCalendarAgendaTool } from "./watch/calendar.ts";
+import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
 import { createWebTools } from "./web/tools.ts";
@@ -646,6 +646,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               ...(srv.host ? { host: srv.host } : {}),
               trustProfile: effectiveTrust,
               ...(srv.delegation ? { delegation: srv.delegation } : {}),
+              ...(srv.macos_bridge ? { macosBridge: true } : {}),
               lazy: srv.lazy,
               transport: srv.transport,
               authType: srv.auth.type,
@@ -665,6 +666,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
   });
 
+  const bridgedAppleCalendar =
+    isDarwin && config.macos.calendar
+      ? null
+      : resolveBridgedAppleCalendarSource(
+          config.mcp.servers,
+          config.policy.deny,
+          hostTrustProfiles,
+          mcpBridge,
+        );
+
   const baseTools = [
     ...createMemoryTools(memory, { restrictedHosts }),
     ...createReminderTools(reminderTask, {
@@ -676,6 +687,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createWatchTools(watch),
     ...createCalendarAgendaTool({
       macosCalendarEnabled: isDarwin && config.macos.calendar,
+      bridgedAppleCalendar,
       localWatchPath,
       pullSources: config.watch.pull_sources,
       runner: options.runner,

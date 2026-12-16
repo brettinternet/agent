@@ -139,6 +139,7 @@ export const McpServerConfigSchema = z
     host: z.string().regex(MCP_HOST_RE, "invalid MCP host label").optional(),
     trust_profile: TrustProfileSchema.optional(),
     delegation: McpDelegationRungSchema.optional(),
+    macos_bridge: z.boolean().default(false),
     lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),

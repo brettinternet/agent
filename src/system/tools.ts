@@ -154,6 +154,7 @@ export interface ServiceConfigSummary {
       host?: string;
       trustProfile?: TrustProfile;
       delegation?: string;
+      macosBridge?: boolean;
       lazy?: boolean;
       transport?: "stdio" | "http";
       authType?: string;

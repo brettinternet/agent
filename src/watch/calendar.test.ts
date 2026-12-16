@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { McpServerConfigSchema } from "../config.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import {
   createCalendarAgendaTool,
@@ -9,6 +10,7 @@ import {
   findUnifiedCalendarFreeSlots,
   parseCalendarDate,
   queryUnifiedCalendarAgenda,
+  resolveBridgedAppleCalendarSource,
 } from "./calendar.ts";
 
 describe("unified calendar_agenda across Apple Calendar and Watch Outlook sources", () => {
@@ -324,5 +326,261 @@ describe("unified calendar_agenda across Apple Calendar and Watch Outlook source
         workEnd: "09:00",
       }),
     ).rejects.toThrow(/work_end must be later/);
+  });
+
+  it("merges bridged macOS MCP calendar_events with Watch Outlook on Linux for calendar_agenda and calendar_free_slots", async () => {
+    const localIso = (hour: number, minute = 0) =>
+      new Date(2026, 11, 14, hour, minute, 0, 0).toISOString();
+
+    const bridgeCalls: Array<{
+      from_iso: string;
+      to_iso: string;
+      calendar?: string;
+      limit: number;
+    }> = [];
+    const runnerCalls: string[][] = [];
+
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        runnerCalls.push([...argv]);
+        if (argv[0] === "ssh" && argv[6] === "work-a") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                title: "Standup",
+                start: localIso(10, 45),
+                end: localIso(11, 30),
+                calendar: "me@work.example",
+                response: "Yes",
+                source: "acme",
+              },
+              {
+                title: "Optional Declined",
+                start: localIso(14, 0),
+                end: localIso(15, 0),
+                calendar: "me@work.example",
+                response: "Declined",
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    };
+
+    const opts = {
+      macosCalendarEnabled: false,
+      bridgedAppleCalendar: {
+        serverName: "mac_host",
+        async queryEvents(args: {
+          from_iso: string;
+          to_iso: string;
+          calendar?: string;
+          limit: number;
+        }) {
+          bridgeCalls.push(args);
+          return JSON.stringify([
+            {
+              id: "evt-bridged-busy",
+              calendar: "Personal",
+              summary: "Dentist",
+              start: localIso(10, 0),
+              end: localIso(11, 0),
+              location: "Downtown",
+              all_day: false,
+              availability: "busy",
+            },
+            {
+              id: "evt-bridged-free",
+              calendar: "Personal",
+              summary: "Reminder block",
+              start: localIso(12, 0),
+              end: localIso(13, 0),
+              location: "",
+              all_day: false,
+              availability: "free",
+            },
+            {
+              id: "evt-bridged-allday",
+              calendar: "Holidays",
+              summary: "PTO",
+              start: localIso(0, 0),
+              end: new Date(2026, 11, 15, 0, 0, 0, 0).toISOString(),
+              location: "",
+              all_day: true,
+            },
+          ]);
+        },
+      },
+      pullSources: [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }],
+      runner: mockRunner,
+    };
+
+    // Registers both tools on Linux with bridged Apple Calendar even when pullSources is empty.
+    expect(
+      createCalendarAgendaTool({
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: opts.bridgedAppleCalendar,
+        pullSources: [],
+      }).map((t) => t.name),
+    ).toEqual(["calendar_agenda", "calendar_free_slots"]);
+
+    const tools = createCalendarAgendaTool(opts);
+    expect(tools[0]?.description).toContain("apple, work-a");
+
+    // Unified agenda merges bridged Apple events with Watch Outlook without invoking osascript.
+    const agenda = await queryUnifiedCalendarAgenda(opts, {
+      date: "2026-12-14",
+      calendar: "Personal",
+    });
+    expect(runnerCalls.some((argv) => argv[0] === "/usr/bin/osascript")).toBe(false);
+    expect(bridgeCalls).toHaveLength(1);
+    expect(bridgeCalls[0]?.calendar).toBe("Personal");
+    expect(bridgeCalls[0]?.limit).toBe(50);
+    expect(agenda.sources).toEqual([
+      { source: "apple", kind: "macos_calendar", ok: true, count: 3 },
+      { source: "work-a", kind: "watch_outlook", ok: true, count: 0 },
+    ]);
+    expect(agenda.events.map((e) => `${e.source}:${e.title}`)).toEqual([
+      "apple:PTO",
+      "apple:Dentist",
+      "apple:Reminder block",
+    ]);
+
+    // Unified free slots merges bridged Apple + Watch Outlook busy intervals with buffer padding.
+    const slots = await findUnifiedCalendarFreeSlots(opts, {
+      date: "2026-12-14",
+      durationMinutes: 45,
+      workStart: "09:00",
+      workEnd: "17:00",
+      bufferMinutes: 15,
+    });
+    expect(slots.sources_queried).toEqual(["apple", "work-a"]);
+    expect(slots.total_slots).toBe(2);
+    expect(slots.slots).toEqual([
+      {
+        date: "2026-12-14",
+        start: localIso(9, 0),
+        end: localIso(9, 45),
+        duration_minutes: 45,
+      },
+      {
+        date: "2026-12-14",
+        start: localIso(11, 45),
+        end: localIso(17, 0),
+        duration_minutes: 315,
+      },
+    ]);
+    expect(slots.all_day_events).toEqual([
+      {
+        date: "2026-12-14",
+        title: "PTO",
+        source: "apple",
+        calendar: "Holidays",
+      },
+    ]);
+
+    // Bridge failures are isolated per source so remote Watch Outlook still succeeds.
+    const faultIsolated = await queryUnifiedCalendarAgenda(
+      {
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: {
+          serverName: "mac_host",
+          async queryEvents() {
+            throw new Error("SSH bridge timed out");
+          },
+        },
+        pullSources: [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }],
+        runner: mockRunner,
+      },
+      { date: "2026-12-14" },
+    );
+    expect(faultIsolated.sources).toEqual([
+      {
+        source: "apple",
+        kind: "macos_calendar",
+        ok: false,
+        count: 0,
+        error: "SSH bridge timed out",
+      },
+      { source: "work-a", kind: "watch_outlook", ok: true, count: 2 },
+    ]);
+    expect(faultIsolated.events.map((e) => e.title)).toEqual(["Standup", "Optional Declined"]);
+  });
+
+  it("resolveBridgedAppleCalendarSource selects only explicitly configured macos_bridge servers with read-allowed calendar_events", async () => {
+    const called: Array<{ server: string; tool: string; args: Record<string, unknown> }> = [];
+    const mockBridge = {
+      hasTool: (server: string, tool: string) =>
+        tool === "calendar_events" && (server === "other_mcp" || server === "mac_host"),
+      callTool: async (server: string, tool: string, args: Record<string, unknown> = {}) => {
+        called.push({ server, tool, args });
+        return "[]";
+      },
+    };
+
+    const nonBridgeOnly = {
+      other_mcp: McpServerConfigSchema.parse({
+        enabled: true,
+        command: ["echo"],
+        allow_tools: ["calendar_events"],
+      }),
+    };
+    expect(resolveBridgedAppleCalendarSource(nonBridgeOnly, [], new Map(), mockBridge)).toBeNull();
+
+    const approvedCalendarEvents = {
+      mac_host: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "mac-host",
+        macos_bridge: true,
+        command: ["echo"],
+        allow_tools: ["calendar_events"],
+        approve_tools: ["calendar_events"],
+      }),
+    };
+    expect(
+      resolveBridgedAppleCalendarSource(approvedCalendarEvents, [], new Map(), mockBridge),
+    ).toBeNull();
+
+    const validBridge = {
+      other_mcp: nonBridgeOnly.other_mcp,
+      mac_host: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "mac-host",
+        macos_bridge: true,
+        command: ["echo"],
+        allow_tools: ["calendar_events", "calendar_create"],
+      }),
+    };
+    // Respects policy.deny on the normalized MCP tool name.
+    expect(
+      resolveBridgedAppleCalendarSource(
+        validBridge,
+        ["mcp_mac_host_calendar_events"],
+        new Map(),
+        mockBridge,
+      ),
+    ).toBeNull();
+
+    const resolved = resolveBridgedAppleCalendarSource(validBridge, [], new Map(), mockBridge);
+    expect(resolved?.serverName).toBe("mac_host");
+    await resolved?.queryEvents({
+      from_iso: "2026-12-14T00:00:00.000Z",
+      to_iso: "2026-12-14T23:59:59.999Z",
+      limit: 50,
+    });
+    expect(called).toEqual([
+      {
+        server: "mac_host",
+        tool: "calendar_events",
+        args: {
+          from_iso: "2026-12-14T00:00:00.000Z",
+          to_iso: "2026-12-14T23:59:59.999Z",
+          limit: 50,
+        },
+      },
+    ]);
   });
 });

@@ -1089,4 +1089,278 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("evaluates personal allowlists for explicitly configured macos_bridge MCP write tools while keeping non-allowlisted and non-bridge targets Tier-2", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(
+        db,
+        {
+          ...basePolicy,
+          allow_calendars: ["Personal", "Side"],
+          allow_reminder_lists: ["Agent", "Watch"],
+          allow_note_folders: ["Scratch"],
+        },
+        {
+          mcpServers: {
+            mac_host: {
+              enabled: true,
+              host: "mac-host",
+              macos_bridge: true,
+              lazy: true,
+              command: ["echo"],
+              allow_tools: [
+                "calendar_events",
+                "calendar_create",
+                "calendar_update",
+                "calendar_delete",
+                "reminders_add",
+                "reminders_complete",
+                "notes_append",
+                "imessage_send",
+              ],
+              approve_tools: [
+                "calendar_create",
+                "calendar_update",
+                "calendar_delete",
+                "reminders_add",
+                "reminders_complete",
+                "notes_append",
+                "imessage_send",
+              ],
+            },
+            ext_mcp: {
+              enabled: true,
+              host: "ext-host",
+              macos_bridge: false,
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["calendar_create", "reminders_add", "notes_append"],
+            },
+          },
+        },
+      );
+
+      // Bridged macOS calendar_create: allowlisted single & batch auto-allow; non-allowlisted, omitted, or mixed batch require Tier-2.
+      expect(
+        gate.evaluate("mcp_mac_host_calendar_create", {
+          calendar: "personal",
+          title: "Gym",
+          start_iso: "2026-12-14T15:00:00Z",
+          end_iso: "2026-12-14T16:00:00Z",
+        }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("mcp_mac_host_calendar_create", {
+          events: [
+            {
+              calendar: "Personal",
+              title: "A",
+              start_iso: "2026-12-14T15:00:00Z",
+              end_iso: "2026-12-14T15:30:00Z",
+            },
+            {
+              calendar: "side",
+              title: "B",
+              start_iso: "2026-12-14T16:00:00Z",
+              end_iso: "2026-12-14T16:30:00Z",
+            },
+          ],
+        }),
+      ).toEqual({ tier: "allow" });
+      const mixedBatch = gate.evaluate("mcp_mac_host_calendar_create", {
+        calendar: "Personal",
+        events: [
+          {
+            title: "A",
+            start_iso: "2026-12-14T15:00:00Z",
+            end_iso: "2026-12-14T15:30:00Z",
+          },
+          {
+            calendar: "Shared Work",
+            title: "B",
+            start_iso: "2026-12-14T16:00:00Z",
+            end_iso: "2026-12-14T16:30:00Z",
+          },
+        ],
+      });
+      expect(mixedBatch.tier).toBe("approve");
+      if (mixedBatch.tier === "approve") {
+        expect(mixedBatch.summary).toContain("[host: mac-host] calendar_create");
+      }
+      expect(gate.evaluate("mcp_mac_host_calendar_create", { title: "No cal" }).tier).toBe(
+        "approve",
+      );
+
+      // Bridged macOS calendar_update: allowlisted source & target auto-allow; non-allowlisted target requires Tier-2.
+      expect(
+        gate.evaluate("mcp_mac_host_calendar_update", {
+          id: "evt-1",
+          calendar: "Personal",
+          target_calendar: "Side",
+        }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("mcp_mac_host_calendar_update", {
+          id: "evt-1",
+          calendar: "Personal",
+          target_calendar: "Shared Work",
+        }).tier,
+      ).toBe("approve");
+
+      // Bridged macOS calendar_delete & imessage_send ALWAYS require Tier-2 approval.
+      expect(
+        gate.evaluate("mcp_mac_host_calendar_delete", {
+          id: "evt-1",
+          calendar: "Personal",
+        }).tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("mcp_mac_host_imessage_send", {
+          to: "+15550100",
+          text: "Hi",
+        }).tier,
+      ).toBe("approve");
+
+      // Bridged macOS reminders_add / reminders_complete & notes_append respect allowlists case-insensitively.
+      expect(
+        gate.evaluate("mcp_mac_host_reminders_add", { list: "agent", title: "Buy milk" }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("mcp_mac_host_reminders_complete", { list: "Watch", id: "rem-1" }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("mcp_mac_host_reminders_add", { list: "Work", title: "Escalate" }).tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("mcp_mac_host_notes_append", {
+          folder: "scratch",
+          title: "Log",
+          text: "Entry",
+        }),
+      ).toEqual({ tier: "allow" });
+      expect(
+        gate.evaluate("mcp_mac_host_notes_append", {
+          folder: "Private",
+          title: "Log",
+          text: "Entry",
+        }).tier,
+      ).toBe("approve");
+
+      // Non-bridge external MCP server with identical tool names NEVER receives personal allowlist auto-allow.
+      expect(
+        gate.evaluate("mcp_ext_mcp_calendar_create", { calendar: "Personal", title: "External" })
+          .tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("mcp_ext_mcp_reminders_add", { list: "Agent", title: "External" }).tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("mcp_ext_mcp_notes_append", { folder: "Scratch", title: "External" }).tier,
+      ).toBe("approve");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("never weakens cross-host warnings, restricted-host rules, delegation rungs, or policy.deny for bridged macOS allowlists", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(
+        db,
+        {
+          ...basePolicy,
+          deny: ["mcp_mac_host_notes_append"],
+          allow_calendars: ["Personal"],
+          allow_reminder_lists: ["Agent"],
+          allow_note_folders: ["Scratch"],
+        },
+        {
+          hostTrustProfiles: new Map([
+            ["mac-host", "standard"],
+            ["mac-restricted", "restricted"],
+          ]),
+          mcpServers: {
+            mac_host: {
+              enabled: true,
+              host: "mac-host",
+              macos_bridge: true,
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["calendar_create", "reminders_add", "notes_append"],
+            },
+            mac_restricted: {
+              enabled: true,
+              host: "mac-restricted",
+              macos_bridge: true,
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["calendar_create", "reminders_add"],
+              approve_tools: ["calendar_create"],
+            },
+            mac_observe: {
+              enabled: true,
+              host: "mac-observe",
+              macos_bridge: true,
+              delegation: "observe",
+              lazy: true,
+              command: ["echo"],
+              allow_tools: ["calendar_create"],
+            },
+          },
+        },
+      );
+
+      // Same-host turn allows allowlisted calendar write, while cross-host turn forces Tier-2 with CROSS-HOST WARNING.
+      expect(
+        gate.evaluate(
+          "mcp_mac_host_calendar_create",
+          { calendar: "Personal", title: "Dentist" },
+          { sourceHost: "mac-host" },
+        ),
+      ).toEqual({ tier: "allow" });
+      const crossHost = gate.evaluate(
+        "mcp_mac_host_calendar_create",
+        { calendar: "Personal", title: "Dentist" },
+        { sourceHost: "work-a" },
+      );
+      expect(crossHost.tier).toBe("approve");
+      if (crossHost.tier === "approve") {
+        expect(crossHost.summary).toContain(
+          "CROSS-HOST WARNING (source: work-a -> target: mac-host)",
+        );
+      }
+
+      // Restricted host never auto-allows via personal allowlists: approve_tools stays Tier-2, unlisted writes stay Tier-3 deny.
+      const restrictedApprove = gate.evaluate("mcp_mac_restricted_calendar_create", {
+        calendar: "Personal",
+        title: "Dentist",
+      });
+      expect(restrictedApprove.tier).toBe("approve");
+      if (restrictedApprove.tier === "approve") {
+        expect(restrictedApprove.summary).toContain("[host: mac-restricted | restricted]");
+      }
+      expect(
+        gate.evaluate("mcp_mac_restricted_reminders_add", { list: "Agent", title: "Task" }).tier,
+      ).toBe("deny");
+
+      // Delegation rung "observe" stays hard-denied even with macos_bridge: true and allowlisted target.
+      expect(
+        gate.evaluate("mcp_mac_observe_calendar_create", {
+          calendar: "Personal",
+          title: "Blocked",
+        }).tier,
+      ).toBe("deny");
+
+      // policy.deny stays hard-denied even with macos_bridge: true and allowlisted folder.
+      expect(
+        gate.evaluate("mcp_mac_host_notes_append", {
+          folder: "Scratch",
+          title: "Blocked",
+        }).tier,
+      ).toBe("deny");
+    } finally {
+      db.close();
+    }
+  });
 });
