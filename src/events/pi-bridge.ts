@@ -438,16 +438,15 @@ export async function attachPiEventBridge(
             const draftRecords: ArtifactRecord[] = [];
             if (options.artifacts) {
               const drafts = extractCopyDrafts(plainText);
-              for (const [idx, draftText] of drafts.entries()) {
+              for (const draft of drafts) {
                 try {
-                  const title = drafts.length === 1 ? "Copy draft" : `Copy draft ${idx + 1}`;
                   const record = await options.artifacts.put({
                     sessionId,
                     kind: "draft",
-                    title,
+                    title: draft.title,
                     mimeType: "text/plain; charset=utf-8",
-                    data: draftText,
-                    inlinePreview: draftText,
+                    data: draft.text,
+                    inlinePreview: draft.text,
                   });
                   draftRecords.push(record);
                   parts.push({ type: "artifact", artifactId: record.id });

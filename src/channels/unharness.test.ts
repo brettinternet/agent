@@ -1130,7 +1130,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(dev1ApprPush.message.mutable).toBe(true);
       expect(dev1ApprPush.message.app_badge).toBe(1);
       expect(dev1ApprPush.message.notification.navigate).toBe(
-        `https://agent.example.com/#open=main/${encodeURIComponent(appr.id)}`,
+        `https://agent.example.com/s/main/${encodeURIComponent(appr.id)}`,
       );
       expect(dev1ApprPush.message.notification.data.kind).toBe("approval");
       expect(dev1ApprPush.message.notification.data.sealed).toBeDefined();

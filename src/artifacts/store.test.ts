@@ -13,6 +13,7 @@ import { openStore } from "../storage/store.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import {
   ArtifactStore,
+  extractCopyDrafts,
   formatHttpEtag,
   MAX_INLINE_PREVIEW_BYTES,
   matchesEtag,
@@ -495,5 +496,35 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
       unsubscribe();
       await service.close();
     }
+  });
+
+  test("extractCopyDrafts skips standalone fenced code/mermaid blocks and infers clean titles", () => {
+    const reply = [
+      "Here is the diagram:",
+      "<copy>",
+      "```mermaid",
+      "graph TD",
+      "  A --> B",
+      "```",
+      "</copy>",
+      '<copy title="Reply to Pat">Sounds good, see you Tuesday.</copy>',
+      "<copy>To: team@example.com\nSubject: Q3 Launch Update\n\nAll green.</copy>",
+      "<copy># Release Notes\n\n- Shipped USP</copy>",
+      "<copy>Quick note with code:\n```ts\nconst ok = true;\n```</copy>",
+    ].join("\n\n");
+
+    expect(extractCopyDrafts(reply)).toEqual([
+      { title: "Reply to Pat", text: "Sounds good, see you Tuesday." },
+      {
+        title: "Q3 Launch Update",
+        text: "To: team@example.com\nSubject: Q3 Launch Update\n\nAll green.",
+      },
+      { title: "Release Notes", text: "# Release Notes\n\n- Shipped USP" },
+      { title: "Draft 4", text: "Quick note with code:\n```ts\nconst ok = true;\n```" },
+    ]);
+
+    expect(extractCopyDrafts("<copy>Single unnamed draft.</copy>")).toEqual([
+      { title: "Draft", text: "Single unnamed draft." },
+    ]);
   });
 });

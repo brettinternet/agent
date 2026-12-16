@@ -769,15 +769,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   }) => {
     const parts: MessagePart[] = [{ type: "text", text: input.text }];
     const draftRecords: ArtifactRecord[] = [];
-    for (const [idx, draftText] of extractCopyDrafts(input.text).entries()) {
+    for (const draft of extractCopyDrafts(input.text)) {
       try {
         const record = await artifacts.put({
           sessionId: DEFAULT_SESSION_ID,
           kind: "draft",
-          title: idx === 0 ? "Copy draft" : `Copy draft ${idx + 1}`,
+          title: draft.title,
           mimeType: "text/plain; charset=utf-8",
-          data: draftText,
-          inlinePreview: draftText,
+          data: draft.text,
+          inlinePreview: draft.text,
         });
         draftRecords.push(record);
         parts.push({ type: "artifact", artifactId: record.id });

@@ -11,10 +11,11 @@ const EXPANDABLE_QUOTE_CHARS = 240;
 export interface TelegramSegment {
   readonly kind: "markdown" | "copy";
   readonly text: string;
+  readonly title?: string;
 }
 
 const FENCED_CODE_RE = /```[a-zA-Z0-9_+-]*[ \t]*\n[\s\S]*?```/g;
-const COPY_BLOCK_RE = /<copy>([\s\S]*?)<\/copy>/gi;
+const COPY_BLOCK_RE = /<copy(?:\s+title=(?:"([^"]*)"|'([^']*)'))?\s*>([\s\S]*?)<\/copy>/gi;
 
 function maskFencedCode(text: string): { masked: string; restore: (input: string) => string } {
   const blocks: string[] = [];
@@ -50,9 +51,14 @@ export function splitTelegramMessages(text: string): TelegramSegment[] {
     if (before) {
       segments.push({ kind: "markdown", text: before });
     }
-    const copyBody = restore(match[1] ?? "").trim();
+    const rawTitle = (match[1] ?? match[2] ?? "").trim();
+    const copyBody = restore(match[3] ?? "").trim();
     if (copyBody) {
-      segments.push({ kind: "copy", text: copyBody });
+      segments.push(
+        rawTitle
+          ? { kind: "copy", text: copyBody, title: rawTitle }
+          : { kind: "copy", text: copyBody },
+      );
     }
     lastIndex = match.index + match[0].length;
   }
@@ -68,12 +74,15 @@ export function splitTelegramMessages(text: string): TelegramSegment[] {
 /** Strips `<copy>`/`</copy>` wrappers for non-Telegram channels while preserving fenced code blocks. */
 export function stripCopyTags(text: string): string {
   const normalized = text.replace(/\r\n/g, "\n");
-  if (!/<copy>/i.test(normalized)) return text;
+  if (!/<copy(?:\s|>)/i.test(normalized)) return text;
   const { masked, restore } = maskFencedCode(normalized);
-  const stripped = masked.replace(COPY_BLOCK_RE, (_m, body: string) => {
-    const trimmed = body.trim();
-    return trimmed ? `\n\n${trimmed}\n\n` : "";
-  });
+  const stripped = masked.replace(
+    COPY_BLOCK_RE,
+    (_m, _doubleTitle: string | undefined, _singleTitle: string | undefined, body: string) => {
+      const trimmed = body.trim();
+      return trimmed ? `\n\n${trimmed}\n\n` : "";
+    },
+  );
   return restore(stripped)
     .replace(/\n{3,}/g, "\n\n")
     .trim();

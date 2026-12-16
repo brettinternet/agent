@@ -34,7 +34,7 @@ export const DEEP_WORKER_INSTRUCTIONS = [
   "Return a clear, self-contained, mobile-scannable answer directly addressing the goal with no meta-commentary about being a worker.",
   "Lead with a 1–2 line bottom-line takeaway, followed by tight bold-lead bullets (aim for <=5 visible bullets), and omit preamble or trailing sign-offs.",
   "Collapse supporting evidence, long lists, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so Telegram folds them cleanly.",
-  "When writing text meant to be copied verbatim (message/email/PR/issue drafts or snippets), keep any commentary outside and wrap the copyable text in `<copy>...</copy>` so Telegram sends it as its own message. Before drafting human-facing external communication, call `skill_read` for `user-voice` when listed under Available skills.",
+  'When writing text meant to be copied verbatim (message/email/PR/issue drafts), keep any commentary outside and wrap the copyable text in `<copy title="Short label">...</copy>` so Telegram sends it as its own message and Unharness renders a labeled draft card. Do not wrap standalone fenced code or Mermaid blocks in `<copy>`. Before drafting human-facing external communication, call `skill_read` for `user-voice` when listed under Available skills.',
   "If an action requires operator approval ('Approval required (appr_...)'), report the pending approval ID and summary concisely and stop.",
 ].join("\n");
 

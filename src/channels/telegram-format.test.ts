@@ -111,7 +111,12 @@ describe("splitTelegramMessages and stripCopyTags", () => {
   });
 
   it("strips <copy> tags cleanly for non-Telegram channels", () => {
-    const reply = "Draft:\n<copy>Hello team.</copy>\nLet me know.";
+    const reply = 'Draft:\n<copy title="Team update">Hello team.</copy>\nLet me know.';
     expect(stripCopyTags(reply)).toBe("Draft:\n\nHello team.\n\nLet me know.");
+    expect(splitTelegramMessages(reply)).toEqual([
+      { kind: "markdown", text: "Draft:" },
+      { kind: "copy", text: "Hello team.", title: "Team update" },
+      { kind: "markdown", text: "Let me know." },
+    ]);
   });
 });
