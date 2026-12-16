@@ -77,23 +77,18 @@ import {
   DEFAULT_SESSION_ID,
   type MessagePart,
 } from "./events/types.ts";
-import { createGithubTools } from "./github/tools.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
-import { createHomeAssistantTools } from "./home-assistant/tools.ts";
-import { createHomelabTools, HOMELAB_SUBSYSTEMS } from "./homelab/tools.ts";
+import { createIntegrationTools, getIntegrationStatusSummary } from "./integrations/registry.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
-import { createMealieTools } from "./mealie/tools.ts";
-import { createMediaTools, MEDIA_SUBSYSTEMS } from "./media/tools.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
-import { createLinkdingTools, createMinifluxTools } from "./reading/tools.ts";
 import {
   createReminderTask,
   createReminderTools,
@@ -117,7 +112,6 @@ import {
   updateSchedule,
 } from "./schedules/schedules.ts";
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
-import { createSparkyFitnessTools } from "./sparkyfitness/tools.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
@@ -431,8 +425,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       mcpServers: config.mcp.servers,
       hostTrustProfiles,
       herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
-      homeAssistant: config.home_assistant,
-      github: config.github,
+      integrations: config,
     },
   );
   policy.addApprovalListener((approval) => {
@@ -588,22 +581,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           searchEnabled: config.web.search_enabled,
           fetchEnabled: config.web.fetch_enabled,
         },
-        mealie: {
-          enabled: config.mealie.enabled,
-          allowMutations: config.mealie.allow_mutations,
-          configured: Boolean(config.mealie.base_url.trim()),
-        },
-        sparkyfitness: {
-          enabled: config.sparkyfitness.enabled,
-          allowMutations: config.sparkyfitness.allow_mutations,
-          configured: Boolean(config.sparkyfitness.base_url.trim()),
-        },
-        github: {
-          enabled: config.github.enabled,
-          allowMutations: config.github.allow_mutations,
-          allowedOwnerCount: config.github.allowed_owners.length,
-          allowedRepoCount: config.github.allowed_repos.length,
-        },
         inbox: {
           enabled: config.inbox.enabled,
           retentionDays: config.inbox.retention_days,
@@ -614,28 +591,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           outdatedPackages: config.system.outdated_packages,
           allowedLaunchdLabels: config.system.allowed_launchd_labels,
         },
-        homeAssistant: {
-          enabled: config.home_assistant.enabled,
-          allowedDomainsCount: config.home_assistant.allowed_domains.length,
-          allowServicesCount: config.home_assistant.allow_services.length,
-        },
-        homelab: {
-          enabled: config.homelab.enabled,
-          enabledSubsystems: HOMELAB_SUBSYSTEMS.filter((sub) => config.homelab[sub].enabled),
-        },
-        miniflux: {
-          enabled: config.miniflux.enabled,
-          configured: Boolean(config.miniflux.base_url.trim()),
-        },
-        linkding: {
-          enabled: config.linkding.enabled,
-          configured: Boolean(config.linkding.base_url.trim()),
-        },
-        media: {
-          enabled: config.media.enabled,
-          enabledSubsystems: MEDIA_SUBSYSTEMS.filter((sub) => config.media[sub].enabled),
-          seerrAllowMutations: config.media.seerr.allow_mutations,
-        },
+        ...getIntegrationStatusSummary(config),
         mcpServers: Object.entries(config.mcp.servers)
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => {
@@ -740,14 +696,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createLogTools(join(rootDir, ".local", "logs")),
     ...createSkillTools(skills),
     ...createWebTools(config.web),
-    ...createHomeAssistantTools({ config: config.home_assistant }),
-    ...createMealieTools(config.mealie),
-    ...createSparkyFitnessTools(config.sparkyfitness),
-    ...createHomelabTools({ config: config.homelab }),
-    ...createGithubTools(config.github),
-    ...createMinifluxTools({ config: config.miniflux }),
-    ...createLinkdingTools({ config: config.linkding }),
-    ...createMediaTools(config.media),
+    ...createIntegrationTools({ config }),
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];

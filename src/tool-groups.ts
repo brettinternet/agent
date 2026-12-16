@@ -1,11 +1,9 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
+import { getIntegrationToolGroups } from "./integrations/registry.ts";
+import type { ToolGroupSpec } from "./integrations/types.ts";
 
-export interface ToolGroupSpec {
-  readonly id: string;
-  readonly summary: string;
-  readonly tools: readonly string[];
-}
+export type { ToolGroupSpec };
 
 const CORE_TOOL_NAMES = new Set([
   "memory_search",
@@ -100,82 +98,6 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["git_inspect"],
   },
   {
-    id: "home_assistant",
-    summary:
-      "Read-only Home Assistant state, summary, presence, and history queries (`ha_query`) and Tier-2 approval-gated allowlisted service calls (`ha_call_service`)",
-    tools: ["ha_query", "ha_call_service"],
-  },
-  {
-    id: "mealie",
-    summary:
-      "Search Mealie recipes, read recipe ingredients, inspect upcoming meal plans and shopping lists, and optionally add meal-plan or shopping-list items",
-    tools: [
-      "mealie_recipes_search",
-      "mealie_recipe_get",
-      "mealie_mealplans_list",
-      "mealie_shopping_lists",
-      "mealie_mealplan_add",
-      "mealie_shopping_item_add",
-    ],
-  },
-  {
-    id: "sparkyfitness",
-    summary:
-      "Read SparkyFitness nutrition, workout, and goal summaries, and optionally log health entries or workouts with Tier-2 approval",
-    tools: [
-      "sparkyfitness_nutrition_summary",
-      "sparkyfitness_workout_summary",
-      "sparkyfitness_goals_summary",
-      "sparkyfitness_log_entry",
-      "sparkyfitness_log_workout",
-    ],
-  },
-  {
-    id: "homelab",
-    summary:
-      "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary)",
-    tools: ["homelab_health"],
-  },
-  {
-    id: "github",
-    summary:
-      "Read-only personal GitHub inspection (repos, issues, PRs, CI checks/workflow runs, notifications) scoped to allowed owners/repos, plus optional Tier-2 approval-gated writes",
-    tools: [
-      "github_repos_list",
-      "github_issues_list",
-      "github_prs_list",
-      "github_checks_list",
-      "github_notifications_list",
-      "github_comment_create",
-      "github_issue_create",
-      "github_issue_edit",
-      "github_pr_create",
-      "github_pr_edit",
-      "github_labels_add",
-      "github_reaction_add",
-    ],
-  },
-  {
-    id: "reading",
-    summary:
-      "Read-only self-hosted reading lists: Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`) and Linkding saved bookmarks/tags (`linkding_bookmarks`, `linkding_tags`)",
-    tools: ["miniflux_entries", "miniflux_feeds", "linkding_bookmarks", "linkding_tags"],
-  },
-  {
-    id: "media",
-    summary:
-      "Read-only Plex library search and recently added media, Tautulli playback activity/history, Seerr request status/search, and Tier-2 approval-gated Seerr media requests",
-    tools: [
-      "plex_library_search",
-      "plex_recently_added",
-      "tautulli_activity",
-      "seerr_requests_list",
-      "seerr_search",
-      "seerr_request_create",
-      "seerr_request_modify",
-    ],
-  },
-  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",
@@ -223,7 +145,7 @@ export function buildToolCatalog(
     }
   }
 
-  for (const spec of STATIC_GROUPS) {
+  for (const spec of [...STATIC_GROUPS, ...getIntegrationToolGroups()]) {
     const present = spec.tools.filter((name) => registeredSet.has(name));
     if (present.length === 0) continue;
     for (const name of present) assigned.add(name);

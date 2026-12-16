@@ -1,16 +1,78 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { HA_DOMAIN_RE, HA_ENTITY_ID_RE, HA_SERVICE_REF_RE } from "./home-assistant/tools.ts";
-import { validateHomelabStatusFilePath } from "./homelab/tools.ts";
-import { validateHomelabEndpointUrl } from "./integrations/http.ts";
+import {
+  type GithubConfig,
+  GithubConfigSchema,
+  validateGithubApiBaseUrl,
+  validateGithubOwner,
+  validateGithubRepoRef,
+} from "./github/config.ts";
+import {
+  type HomeAssistantConfig,
+  HomeAssistantConfigSchema,
+} from "./home-assistant/integration.ts";
+import {
+  HomelabAdguardConfigSchema,
+  type HomelabConfig,
+  HomelabConfigSchema,
+  HomelabResticConfigSchema,
+} from "./homelab/integration.ts";
+import {
+  applyIntegrationEnvOverrides,
+  getIntegrationMutatingToolNames,
+} from "./integrations/registry.ts";
+import {
+  type MealieConfig,
+  MealieConfigSchema,
+  validateMealieBaseUrl,
+} from "./mealie/integration.ts";
+import {
+  type MediaConfig,
+  MediaConfigSchema,
+  MediaSeerrConfigSchema,
+} from "./media/integration.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
+import { type LinkdingConfig, LinkdingConfigSchema } from "./reading/linkding.ts";
+import { type MinifluxConfig, MinifluxConfigSchema } from "./reading/miniflux.ts";
 import {
   isValidTimezone,
   parseScheduleInput,
   type ScheduleSpec,
   validateScheduleSpec,
 } from "./schedules/cron.ts";
+import {
+  type SparkyFitnessConfig,
+  SparkyFitnessConfigSchema,
+  validateSparkyFitnessBaseUrl,
+} from "./sparkyfitness/integration.ts";
+
+export {
+  type GithubConfig,
+  GithubConfigSchema,
+  type HomeAssistantConfig,
+  HomeAssistantConfigSchema,
+  HomelabAdguardConfigSchema,
+  type HomelabConfig,
+  HomelabConfigSchema,
+  HomelabResticConfigSchema,
+  type LinkdingConfig,
+  LinkdingConfigSchema,
+  type MealieConfig,
+  MealieConfigSchema,
+  type MediaConfig,
+  MediaConfigSchema,
+  MediaSeerrConfigSchema,
+  type MinifluxConfig,
+  MinifluxConfigSchema,
+  type SparkyFitnessConfig,
+  SparkyFitnessConfigSchema,
+  validateGithubApiBaseUrl,
+  validateGithubOwner,
+  validateGithubRepoRef,
+  validateMealieBaseUrl,
+  validateSparkyFitnessBaseUrl,
+};
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -81,164 +143,6 @@ function validateHttpUrl(
   }
   return null;
 }
-
-export function validateMealieBaseUrl(rawUrl: string, allowInsecureLocal: boolean): string | null {
-  const err = validateHttpUrl(rawUrl, allowInsecureLocal, "Mealie base_url");
-  if (err) return err;
-  const parsed = new URL(rawUrl);
-  if (parsed.search || parsed.hash) {
-    return "Mealie base_url must not contain query parameters or fragments";
-  }
-  return null;
-}
-
-export function validateSparkyFitnessBaseUrl(
-  rawUrl: string,
-  allowInsecureLocal: boolean,
-): string | null {
-  const err = validateHttpUrl(rawUrl, allowInsecureLocal, "SparkyFitness base_url");
-  if (err) return err;
-  const parsed = new URL(rawUrl);
-  if (parsed.search || parsed.hash) {
-    return "SparkyFitness base_url must not contain query parameters or fragments";
-  }
-  return null;
-}
-
-const GITHUB_OWNER_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
-const GITHUB_REPO_NAME_RE = /^[a-zA-Z0-9._-]{1,100}$/;
-
-export function validateGithubOwner(rawOwner: string): string | null {
-  const trimmed = rawOwner.trim();
-  if (!trimmed || !GITHUB_OWNER_RE.test(trimmed)) {
-    return `Invalid GitHub owner "${rawOwner}"`;
-  }
-  return null;
-}
-
-export function validateGithubRepoRef(rawRepo: string): string | null {
-  const trimmed = rawRepo.trim();
-  const parts = trimmed.split("/");
-  if (parts.length !== 2) {
-    return `Invalid GitHub repo "${rawRepo}" (expected "owner/repo")`;
-  }
-  const [owner, name] = parts;
-  if (!owner || !GITHUB_OWNER_RE.test(owner)) {
-    return `Invalid GitHub repo owner in "${rawRepo}"`;
-  }
-  if (!name || !GITHUB_REPO_NAME_RE.test(name) || name === "." || name === "..") {
-    return `Invalid GitHub repo name in "${rawRepo}"`;
-  }
-  return null;
-}
-
-export function validateGithubApiBaseUrl(rawUrl: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return `GitHub api_base_url is not a valid URL: "${rawUrl}"`;
-  }
-  if (parsed.protocol !== "https:") {
-    return `GitHub api_base_url must use https:// (got ${parsed.protocol})`;
-  }
-  if (parsed.username || parsed.password) {
-    return "GitHub api_base_url must not contain embedded credentials";
-  }
-  if (parsed.search || parsed.hash) {
-    return "GitHub api_base_url must not contain query parameters or fragments";
-  }
-  return null;
-}
-
-export const GithubConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    api_base_url: z.string().max(2048).default("https://api.github.com"),
-    allowed_owners: z.array(z.string().min(1).max(100)).max(64).default([]),
-    allowed_repos: z.array(z.string().min(3).max(200)).max(256).default([]),
-    allow_mutations: z.boolean().default(false),
-    token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").default("GITHUB_TOKEN"),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(15_000),
-    max_output_chars: z.number().int().min(500).max(24_000).default(12_000),
-  })
-  .superRefine((val, ctx) => {
-    const trimmedUrl = val.api_base_url.trim();
-    const urlErr = validateGithubApiBaseUrl(trimmedUrl);
-    if (urlErr) {
-      ctx.addIssue({ code: "custom", path: ["api_base_url"], message: urlErr });
-    }
-    for (let i = 0; i < val.allowed_owners.length; i++) {
-      const err = validateGithubOwner(val.allowed_owners[i] ?? "");
-      if (err) {
-        ctx.addIssue({ code: "custom", path: ["allowed_owners", i], message: err });
-      }
-    }
-    for (let i = 0; i < val.allowed_repos.length; i++) {
-      const err = validateGithubRepoRef(val.allowed_repos[i] ?? "");
-      if (err) {
-        ctx.addIssue({ code: "custom", path: ["allowed_repos", i], message: err });
-      }
-    }
-    if (val.enabled && val.allowed_owners.length === 0 && val.allowed_repos.length === 0) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["allowed_owners"],
-        message:
-          "github.enabled requires at least one entry in github.allowed_owners or github.allowed_repos (fail-closed)",
-      });
-    }
-  });
-
-export type GithubConfig = z.infer<typeof GithubConfigSchema>;
-
-export const MealieConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    base_url: z.string().max(2048).default(""),
-    allow_insecure_local: z.boolean().default(false),
-    allow_mutations: z.boolean().default(false),
-    token_env: z
-      .string()
-      .regex(ENV_NAME_RE, "invalid env variable name")
-      .default("MEALIE_API_TOKEN"),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(15_000),
-    max_output_chars: z.number().int().min(500).max(24_000).default(12_000),
-  })
-  .superRefine((val, ctx) => {
-    const trimmed = val.base_url.trim();
-    if (!trimmed) return;
-    const err = validateMealieBaseUrl(trimmed, val.allow_insecure_local);
-    if (err) {
-      ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
-    }
-  });
-
-export type MealieConfig = z.infer<typeof MealieConfigSchema>;
-
-export const SparkyFitnessConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    base_url: z.string().max(2048).default(""),
-    allow_insecure_local: z.boolean().default(false),
-    allow_mutations: z.boolean().default(false),
-    api_key_env: z
-      .string()
-      .regex(ENV_NAME_RE, "invalid env variable name")
-      .default("SPARKYFITNESS_API_KEY"),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(15_000),
-    max_output_chars: z.number().int().min(500).max(24_000).default(12_000),
-  })
-  .superRefine((val, ctx) => {
-    const trimmed = val.base_url.trim();
-    if (!trimmed) return;
-    const err = validateSparkyFitnessBaseUrl(trimmed, val.allow_insecure_local);
-    if (err) {
-      ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
-    }
-  });
-
-export type SparkyFitnessConfig = z.infer<typeof SparkyFitnessConfigSchema>;
 
 export const McpAuthConfigSchema = z.discriminatedUnion("type", [
   z.object({
@@ -641,293 +545,6 @@ export const SkillsConfigSchema = z.object({
 
 export type SkillsConfig = z.infer<typeof SkillsConfigSchema>;
 
-export const HomeAssistantConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    base_url: z.string().max(2048).default(""),
-    allow_insecure_local: z.boolean().default(false),
-    token_env: z
-      .string()
-      .regex(ENV_NAME_RE, "invalid env variable name")
-      .default("HOME_ASSISTANT_TOKEN"),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
-    max_output_chars: z.number().int().min(500).max(32_000).default(8_000),
-    allowed_domains: z
-      .array(z.string().regex(HA_DOMAIN_RE, "invalid Home Assistant domain"))
-      .max(64)
-      .default([]),
-    allow_services: z
-      .array(z.string().regex(HA_SERVICE_REF_RE, "must be domain.service"))
-      .max(128)
-      .default([]),
-    allow_entities: z
-      .array(z.string().regex(HA_ENTITY_ID_RE, "must be domain.object_id"))
-      .max(256)
-      .default([]),
-  })
-  .superRefine((val, ctx) => {
-    const trimmedUrl = val.base_url.trim();
-    if (val.enabled && !trimmedUrl) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["base_url"],
-        message: "home_assistant.base_url is required when home_assistant.enabled is true",
-      });
-      return;
-    }
-    if (trimmedUrl) {
-      const err = validateHomelabEndpointUrl(
-        trimmedUrl,
-        val.allow_insecure_local,
-        "home_assistant.base_url",
-      );
-      if (err) {
-        ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
-      }
-    }
-  });
-
-export type HomeAssistantConfig = z.infer<typeof HomeAssistantConfigSchema>;
-
-const OptionalEnvNameSchema = z
-  .string()
-  .refine((v) => v === "" || ENV_NAME_RE.test(v), "invalid env variable name")
-  .default("");
-
-const HomelabHttpEndpointSchema = z.object({
-  enabled: z.boolean().default(false),
-  base_url: z.string().max(2048).default(""),
-  allow_insecure_local: z.boolean().default(false),
-  token_env: OptionalEnvNameSchema,
-});
-
-export const HomelabResticConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  base_url: z.string().max(2048).default(""),
-  allow_insecure_local: z.boolean().default(false),
-  token_env: OptionalEnvNameSchema,
-  status_file: z.string().max(512).default(""),
-  max_age_hours: z.number().positive().max(720).default(36),
-});
-
-export const HomelabAdguardConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  base_url: z.string().max(2048).default(""),
-  allow_insecure_local: z.boolean().default(false),
-  token_env: OptionalEnvNameSchema,
-  username_env: OptionalEnvNameSchema.default("ADGUARD_USERNAME"),
-  password_env: OptionalEnvNameSchema.default("ADGUARD_PASSWORD"),
-});
-
-export const HomelabConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(8_000),
-    max_output_chars: z.number().int().min(500).max(32_000).default(8_000),
-    docker: HomelabHttpEndpointSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "",
-    }),
-    scrutiny: HomelabHttpEndpointSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "",
-    }),
-    restic: HomelabResticConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "",
-      status_file: "",
-      max_age_hours: 36,
-    }),
-    adguard: HomelabAdguardConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "",
-      username_env: "ADGUARD_USERNAME",
-      password_env: "ADGUARD_PASSWORD",
-    }),
-  })
-  .superRefine((val, ctx) => {
-    for (const key of ["docker", "scrutiny", "adguard"] as const) {
-      const sub = val[key];
-      const trimmedUrl = sub.base_url.trim();
-      if (sub.enabled && !trimmedUrl) {
-        ctx.addIssue({
-          code: "custom",
-          path: [key, "base_url"],
-          message: `homelab.${key}.base_url is required when homelab.${key}.enabled is true`,
-        });
-      } else if (trimmedUrl) {
-        const err = validateHomelabEndpointUrl(
-          trimmedUrl,
-          sub.allow_insecure_local,
-          `homelab.${key}.base_url`,
-        );
-        if (err) {
-          ctx.addIssue({ code: "custom", path: [key, "base_url"], message: err });
-        }
-      }
-    }
-
-    const resticUrl = val.restic.base_url.trim();
-    const resticFile = val.restic.status_file.trim();
-    if (val.restic.enabled && !resticUrl && !resticFile) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["restic", "base_url"],
-        message: "homelab.restic requires either base_url or status_file when enabled",
-      });
-    }
-    if (resticUrl && resticFile) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["restic", "status_file"],
-        message: "homelab.restic cannot set both base_url and status_file",
-      });
-    }
-    if (resticUrl) {
-      const err = validateHomelabEndpointUrl(
-        resticUrl,
-        val.restic.allow_insecure_local,
-        "homelab.restic.base_url",
-      );
-      if (err) {
-        ctx.addIssue({ code: "custom", path: ["restic", "base_url"], message: err });
-      }
-    }
-    if (resticFile) {
-      const err = validateHomelabStatusFilePath(resticFile);
-      if (err) {
-        ctx.addIssue({ code: "custom", path: ["restic", "status_file"], message: err });
-      }
-    }
-  });
-
-export type HomelabConfig = z.infer<typeof HomelabConfigSchema>;
-
-function createReadingServiceConfigSchema(label: string, defaultTokenEnv: string) {
-  return z
-    .object({
-      enabled: z.boolean().default(false),
-      base_url: z.string().max(2048).default(""),
-      allow_insecure_local: z.boolean().default(false),
-      token_env: z
-        .string()
-        .regex(ENV_NAME_RE, "invalid env variable name")
-        .default(defaultTokenEnv),
-      timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
-      max_output_chars: z.number().int().min(500).max(32_000).default(10_000),
-    })
-    .superRefine((val, ctx) => {
-      const trimmedUrl = val.base_url.trim();
-      if (val.enabled && !trimmedUrl) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["base_url"],
-          message: `${label}.base_url is required when ${label}.enabled is true`,
-        });
-        return;
-      }
-      if (trimmedUrl) {
-        const err = validateHomelabEndpointUrl(
-          trimmedUrl,
-          val.allow_insecure_local,
-          `${label}.base_url`,
-        );
-        if (err) {
-          ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
-        }
-      }
-    });
-}
-
-export const MinifluxConfigSchema = createReadingServiceConfigSchema(
-  "miniflux",
-  "MINIFLUX_API_TOKEN",
-);
-export type MinifluxConfig = z.infer<typeof MinifluxConfigSchema>;
-
-export const LinkdingConfigSchema = createReadingServiceConfigSchema(
-  "linkding",
-  "LINKDING_API_TOKEN",
-);
-export type LinkdingConfig = z.infer<typeof LinkdingConfigSchema>;
-
-const MediaHttpEndpointSchema = z.object({
-  enabled: z.boolean().default(false),
-  base_url: z.string().max(2048).default(""),
-  allow_insecure_local: z.boolean().default(false),
-  token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name"),
-});
-
-export const MediaSeerrConfigSchema = MediaHttpEndpointSchema.extend({
-  token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").default("SEERR_API_KEY"),
-  allow_mutations: z.boolean().default(false),
-});
-
-export const MediaConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
-    max_output_chars: z.number().int().min(500).max(32_000).default(12_000),
-    plex: MediaHttpEndpointSchema.extend({
-      token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").default("PLEX_TOKEN"),
-    }).default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "PLEX_TOKEN",
-    }),
-    tautulli: MediaHttpEndpointSchema.extend({
-      token_env: z
-        .string()
-        .regex(ENV_NAME_RE, "invalid env variable name")
-        .default("TAUTULLI_API_KEY"),
-    }).default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "TAUTULLI_API_KEY",
-    }),
-    seerr: MediaSeerrConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "SEERR_API_KEY",
-      allow_mutations: false,
-    }),
-  })
-  .superRefine((val, ctx) => {
-    for (const key of ["plex", "tautulli", "seerr"] as const) {
-      const sub = val[key];
-      const trimmedUrl = sub.base_url.trim();
-      if (sub.enabled && !trimmedUrl) {
-        ctx.addIssue({
-          code: "custom",
-          path: [key, "base_url"],
-          message: `media.${key}.base_url is required when media.${key}.enabled is true`,
-        });
-      } else if (trimmedUrl) {
-        const err = validateHomelabEndpointUrl(
-          trimmedUrl,
-          sub.allow_insecure_local,
-          `media.${key}.base_url`,
-        );
-        if (err) {
-          ctx.addIssue({ code: "custom", path: [key, "base_url"], message: err });
-        }
-      }
-    }
-  });
-
-export type MediaConfig = z.infer<typeof MediaConfigSchema>;
-
 export const WatchPullSourceSchema = z.object({
   host: z
     .string()
@@ -1071,7 +688,7 @@ export const AgentConfigSchema = z
         deny: z.array(z.string().min(1)).default([]),
         approve: z
           .array(z.string().min(1))
-          .default([
+          .default(() => [
             "imessage_send",
             "calendar_create",
             "calendar_update",
@@ -1083,28 +700,15 @@ export const AgentConfigSchema = z
             "herdr_agent_prompt",
             "herdr_pane_close",
             "system_action",
-            "ha_call_service",
             "schedule_create",
             "schedule_update",
-            "mealie_mealplan_add",
-            "mealie_shopping_item_add",
-            "sparkyfitness_log_entry",
-            "sparkyfitness_log_workout",
-            "github_comment_create",
-            "github_issue_create",
-            "github_issue_edit",
-            "github_pr_create",
-            "github_pr_edit",
-            "github_labels_add",
-            "github_reaction_add",
-            "seerr_request_create",
-            "seerr_request_modify",
+            ...getIntegrationMutatingToolNames(),
           ]),
         allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
         allow_note_folders: z.array(z.string().min(1)).default([]),
         allow_calendars: z.array(z.string().min(1)).default([]),
       })
-      .default({
+      .default(() => ({
         deny: [],
         approve: [
           "imessage_send",
@@ -1118,27 +722,14 @@ export const AgentConfigSchema = z
           "herdr_agent_prompt",
           "herdr_pane_close",
           "system_action",
-          "ha_call_service",
           "schedule_create",
           "schedule_update",
-          "mealie_mealplan_add",
-          "mealie_shopping_item_add",
-          "sparkyfitness_log_entry",
-          "sparkyfitness_log_workout",
-          "github_comment_create",
-          "github_issue_create",
-          "github_issue_edit",
-          "github_pr_create",
-          "github_pr_edit",
-          "github_labels_add",
-          "github_reaction_add",
-          "seerr_request_create",
-          "seerr_request_modify",
+          ...getIntegrationMutatingToolNames(),
         ],
         allow_reminder_lists: ["Agent", "Watch"],
         allow_note_folders: [],
         allow_calendars: [],
-      }),
+      })),
     watch: z
       .object({
         local_path: z.string().default(""),
@@ -1385,34 +976,9 @@ export const AgentConfigSchema = z
       fetch_enabled: true,
       search_model: "openai/gpt-4o-mini",
     }),
-    mealie: MealieConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      allow_mutations: false,
-      token_env: "MEALIE_API_TOKEN",
-      timeout_ms: 15_000,
-      max_output_chars: 12_000,
-    }),
-    sparkyfitness: SparkyFitnessConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      allow_mutations: false,
-      api_key_env: "SPARKYFITNESS_API_KEY",
-      timeout_ms: 15_000,
-      max_output_chars: 12_000,
-    }),
-    github: GithubConfigSchema.default({
-      enabled: false,
-      api_base_url: "https://api.github.com",
-      allowed_owners: [],
-      allowed_repos: [],
-      allow_mutations: false,
-      token_env: "GITHUB_TOKEN",
-      timeout_ms: 15_000,
-      max_output_chars: 12_000,
-    }),
+    mealie: MealieConfigSchema.default(() => MealieConfigSchema.parse({})),
+    sparkyfitness: SparkyFitnessConfigSchema.default(() => SparkyFitnessConfigSchema.parse({})),
+    github: GithubConfigSchema.default(() => GithubConfigSchema.parse({})),
     mcp: z
       .object({
         servers: z
@@ -1467,90 +1033,11 @@ export const AgentConfigSchema = z
       allow: [],
       max_chars: 12_000,
     }),
-    home_assistant: HomeAssistantConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "HOME_ASSISTANT_TOKEN",
-      timeout_ms: 10_000,
-      max_output_chars: 8_000,
-      allowed_domains: [],
-      allow_services: [],
-      allow_entities: [],
-    }),
-    homelab: HomelabConfigSchema.default({
-      enabled: false,
-      timeout_ms: 8_000,
-      max_output_chars: 8_000,
-      docker: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "",
-      },
-      scrutiny: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "",
-      },
-      restic: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "",
-        status_file: "",
-        max_age_hours: 36,
-      },
-      adguard: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "",
-        username_env: "ADGUARD_USERNAME",
-        password_env: "ADGUARD_PASSWORD",
-      },
-    }),
-    miniflux: MinifluxConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "MINIFLUX_API_TOKEN",
-      timeout_ms: 10_000,
-      max_output_chars: 10_000,
-    }),
-    linkding: LinkdingConfigSchema.default({
-      enabled: false,
-      base_url: "",
-      allow_insecure_local: false,
-      token_env: "LINKDING_API_TOKEN",
-      timeout_ms: 10_000,
-      max_output_chars: 10_000,
-    }),
-    media: MediaConfigSchema.default({
-      enabled: false,
-      timeout_ms: 10_000,
-      max_output_chars: 12_000,
-      plex: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "PLEX_TOKEN",
-      },
-      tautulli: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "TAUTULLI_API_KEY",
-      },
-      seerr: {
-        enabled: false,
-        base_url: "",
-        allow_insecure_local: false,
-        token_env: "SEERR_API_KEY",
-        allow_mutations: false,
-      },
-    }),
+    home_assistant: HomeAssistantConfigSchema.default(() => HomeAssistantConfigSchema.parse({})),
+    homelab: HomelabConfigSchema.default(() => HomelabConfigSchema.parse({})),
+    miniflux: MinifluxConfigSchema.default(() => MinifluxConfigSchema.parse({})),
+    linkding: LinkdingConfigSchema.default(() => LinkdingConfigSchema.parse({})),
+    media: MediaConfigSchema.default(() => MediaConfigSchema.parse({})),
   })
   .superRefine((val, ctx) => {
     const profiles = collectHostTrustProfiles(val);
@@ -1818,22 +1305,7 @@ export function loadConfig(
   if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
     parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
   }
-  if (env.MEALIE_BASE_URL?.trim()) {
-    const mealieUrl = env.MEALIE_BASE_URL.trim();
-    const err = validateMealieBaseUrl(mealieUrl, parsed.mealie.allow_insecure_local);
-    if (err) {
-      throw new Error(`Invalid MEALIE_BASE_URL: ${err}`);
-    }
-    parsed.mealie.base_url = mealieUrl;
-  }
-  if (env.SPARKYFITNESS_BASE_URL?.trim()) {
-    const sparkyUrl = env.SPARKYFITNESS_BASE_URL.trim();
-    const err = validateSparkyFitnessBaseUrl(sparkyUrl, parsed.sparkyfitness.allow_insecure_local);
-    if (err) {
-      throw new Error(`Invalid SPARKYFITNESS_BASE_URL: ${err}`);
-    }
-    parsed.sparkyfitness.base_url = sparkyUrl;
-  }
+  applyIntegrationEnvOverrides(parsed, env);
 
   return parsed;
 }

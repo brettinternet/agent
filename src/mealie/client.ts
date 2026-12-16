@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { type MealieConfig, validateMealieBaseUrl } from "../config.ts";
+import { validateIntegrationHttpUrl } from "../integrations/helpers.ts";
 import { fetchBounded, readBoundedBody } from "../integrations/http.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
+import type { MealieConfig } from "./integration.ts";
 
 export type MealieFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -297,7 +298,11 @@ export class MealieClient {
         "Mealie base_url is not configured (set mealie.base_url in agent.local.yaml or MEALIE_BASE_URL)",
       );
     }
-    const err = validateMealieBaseUrl(raw, this.config.allow_insecure_local);
+    const err = validateIntegrationHttpUrl(
+      raw,
+      this.config.allow_insecure_local,
+      "Mealie base_url",
+    );
     if (err) {
       throw new Error(err);
     }

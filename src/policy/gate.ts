@@ -11,13 +11,12 @@ import type {
   McpServerConfigInput,
   TrustProfile,
 } from "../config.ts";
-import { validateGithubMutationScope } from "../github/client.ts";
-import { GITHUB_MUTATING_TOOL_SET } from "../github/tools.ts";
-import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
+import {
+  formatIntegrationApproval,
+  getIntegrationForMutatingTool,
+  getIntegrationMutatingToolNames,
+} from "../integrations/registry.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
-import { MEALIE_MUTATING_TOOL_SET } from "../mealie/tools.ts";
-import { SEERR_MUTATING_TOOL_SET } from "../media/tools.ts";
-import { SPARKYFITNESS_MUTATING_TOOL_SET } from "../sparkyfitness/tools.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -384,26 +383,6 @@ function summarizeCall(
           return `Run system_action(${action})`;
       }
     }
-    case "ha_call_service": {
-      const domain = typeof args.domain === "string" ? args.domain.trim() : "?";
-      const service = typeof args.service === "string" ? args.service.trim() : "?";
-      const targets: string[] = [];
-      if (typeof args.entity_id === "string" && args.entity_id.trim()) {
-        targets.push(args.entity_id.trim());
-      } else if (Array.isArray(args.entity_id)) {
-        for (const item of args.entity_id) {
-          if (typeof item === "string" && item.trim()) targets.push(item.trim());
-        }
-      }
-      if (typeof args.area_id === "string" && args.area_id.trim()) {
-        targets.push(`area:${args.area_id.trim()}`);
-      }
-      const targetStr =
-        targets.length > 0
-          ? ` on ${targets.slice(0, 4).join(", ")}${targets.length > 4 ? ` (+${targets.length - 4} more)` : ""}`
-          : "";
-      return `Call Home Assistant service ${domain}.${service}${targetStr}`;
-    }
     case "schedule_create": {
       const label = String(args.label ?? "?");
       const cadence =
@@ -427,108 +406,11 @@ function summarizeCall(
       if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
       return `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
     }
-    case "mealie_mealplan_add": {
-      const date = String(args.date ?? "?");
-      const entryType = String(args.entry_type ?? "?");
-      const target =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${trimBounded(args.title, 80)}"`
-          : args.recipe_id
-            ? `recipe ${trimBounded(String(args.recipe_id), 64)}`
-            : "?";
-      return `Add Mealie ${entryType} meal plan on ${date}: ${target}`;
-    }
-    case "mealie_shopping_item_add": {
-      const qty = typeof args.quantity === "number" ? `${args.quantity}x ` : "";
-      return `Add Mealie shopping item ${qty}"${trimBounded(String(args.note ?? "?"), 100)}" to list ${trimBounded(String(args.list_id ?? "?"), 64)}`;
-    }
-    case "sparkyfitness_log_entry": {
-      const type = trimBounded(String(args.type ?? "?"), 32);
-      const val = String(args.value ?? "?");
-      const date = typeof args.date === "string" && args.date.trim() ? ` on ${args.date}` : "";
-      return `Log SparkyFitness ${type} entry (${val})${date}`;
-    }
-    case "sparkyfitness_log_workout": {
-      const activity = trimBounded(String(args.activity_type ?? "?"), 80);
-      const mins = String(args.duration_minutes ?? "?");
-      const date = typeof args.date === "string" && args.date.trim() ? ` on ${args.date}` : "";
-      return `Log SparkyFitness workout "${activity}" (${mins}m)${date}`;
-    }
-    case "github_comment_create": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const num = String(args.issue_number ?? "?");
-      const body = trimBounded(String(args.body ?? ""), 140);
-      return `Comment on GitHub ${repo}#${num}: "${body}"`;
-    }
-    case "github_issue_create": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const title = trimBounded(String(args.title ?? "?"), 100);
-      return `Create GitHub issue in ${repo}: "${title}"`;
-    }
-    case "github_issue_edit": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const num = String(args.issue_number ?? "?");
-      const fields: string[] = [];
-      if (typeof args.title === "string") fields.push(`title="${trimBounded(args.title, 60)}"`);
-      if (typeof args.state === "string") fields.push(`state=${args.state}`);
-      if (Array.isArray(args.labels)) fields.push(`labels=${args.labels.length}`);
-      return `Edit GitHub issue ${repo}#${num}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
-    }
-    case "github_pr_create": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const title = trimBounded(String(args.title ?? "?"), 100);
-      const head = trimBounded(String(args.head ?? "?"), 48);
-      const base = trimBounded(String(args.base ?? "?"), 48);
-      return `Create GitHub PR in ${repo} (${head} -> ${base}): "${title}"`;
-    }
-    case "github_pr_edit": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const num = String(args.pull_number ?? "?");
-      const fields: string[] = [];
-      if (typeof args.title === "string") fields.push(`title="${trimBounded(args.title, 60)}"`);
-      if (typeof args.state === "string") fields.push(`state=${args.state}`);
-      if (typeof args.base === "string") fields.push(`base=${trimBounded(args.base, 48)}`);
-      return `Edit GitHub PR ${repo}#${num}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
-    }
-    case "github_labels_add": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const num = String(args.issue_number ?? "?");
-      const labels = Array.isArray(args.labels)
-        ? args.labels.map((l) => trimBounded(String(l), 32)).join(", ")
-        : "?";
-      return `Add GitHub labels [${labels}] to ${repo}#${num}`;
-    }
-    case "github_reaction_add": {
-      const repo = trimBounded(String(args.repo ?? "?"), 96);
-      const target =
-        args.comment_id !== undefined
-          ? `comment ${String(args.comment_id)}`
-          : `#${String(args.issue_number ?? "?")}`;
-      return `Add GitHub reaction ${String(args.content ?? "?")} on ${repo} ${target}`;
-    }
-    case "seerr_request_create": {
-      const mediaType = String(args.media_type ?? "media");
-      const mediaId = String(args.media_id ?? "?");
-      const title =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${trimBounded(args.title, 80)}" `
-          : "";
-      const quality = args.is_4k ? " [4K]" : "";
-      const seasons =
-        args.seasons === "all"
-          ? " (all seasons)"
-          : Array.isArray(args.seasons) && args.seasons.length > 0
-            ? ` (seasons ${args.seasons.slice(0, 8).join(",")})`
-            : "";
-      return `Request ${mediaType} in Seerr: ${title}(TMDB ${mediaId})${seasons}${quality}`;
-    }
-    case "seerr_request_modify": {
-      const action = String(args.action ?? "modify");
-      const requestId = String(args.request_id ?? "?");
-      return `${action.charAt(0).toUpperCase() + action.slice(1)} Seerr request #${requestId}`;
-    }
-    default:
+    default: {
+      const formatted = formatIntegrationApproval(toolName, args);
+      if (formatted) return formatted.summary;
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
+    }
   }
 }
 
@@ -635,12 +517,18 @@ function buildApprovalPresentation(
 ): ApprovalPresentation {
   const warnings: string[] = [];
   const crossHostSource = detectCrossHostSource(mcpMeta, evalContext);
+  const integration = getIntegrationForMutatingTool(toolName);
   if (crossHostSource && mcpMeta) {
     warnings.push(`CROSS-HOST WARNING (source: ${crossHostSource} -> target: ${mcpMeta.host})`);
-  } else if (GITHUB_MUTATING_TOOL_SET.has(toolName)) {
-    const githubCrossHost = detectCrossHostSourceForTarget("github", evalContext);
-    if (githubCrossHost) {
-      warnings.push(`CROSS-HOST WARNING (source: ${githubCrossHost} -> target: github)`);
+  } else if (integration?.crossHostTarget) {
+    const targetCrossHost = detectCrossHostSourceForTarget(
+      integration.crossHostTarget,
+      evalContext,
+    );
+    if (targetCrossHost) {
+      warnings.push(
+        `CROSS-HOST WARNING (source: ${targetCrossHost} -> target: ${integration.crossHostTarget})`,
+      );
     }
   }
   if (warnings.length === 0 && summary.startsWith("CROSS-HOST WARNING")) {
@@ -657,6 +545,19 @@ function buildApprovalPresentation(
       hostBadge: mcpMeta.host,
       warnings: dedupeWarnings(warnings),
       previewJson: buildBoundedPreview(args),
+    };
+  }
+
+  const integrationApproval = formatIntegrationApproval(toolName, args);
+  if (integrationApproval) {
+    if (integrationApproval.warnings) {
+      warnings.push(...integrationApproval.warnings);
+    }
+    return {
+      title: integrationApproval.title ?? integrationApproval.summary,
+      hostBadge: integrationApproval.hostBadge,
+      warnings: dedupeWarnings(warnings),
+      previewJson: buildBoundedPreview(integrationApproval.previewArgs ?? args),
     };
   }
 
@@ -803,19 +704,6 @@ function buildApprovalPresentation(
           muted: args.muted,
         }),
       };
-    case "ha_call_service":
-      return {
-        title: summarizeCall(toolName, args),
-        hostBadge: "home_assistant",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          domain: args.domain,
-          service: args.service,
-          entity_id: args.entity_id,
-          area_id: args.area_id,
-          service_data: args.service_data,
-        }),
-      };
     case "herdr_agent_start": {
       const machine =
         typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
@@ -902,180 +790,6 @@ function buildApprovalPresentation(
           goal: args.goal,
         }),
       };
-    case "mealie_mealplan_add":
-      return {
-        title: `Add Mealie ${trimBounded(String(args.entry_type ?? "meal"), 24)} on ${trimBounded(String(args.date ?? "?"), 16)}`,
-        hostBadge: "mealie",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          date: args.date,
-          entry_type: args.entry_type,
-          recipe_id: args.recipe_id,
-          title: args.title,
-          text: args.text,
-        }),
-      };
-    case "mealie_shopping_item_add":
-      return {
-        title: `Add Mealie shopping item "${trimBounded(String(args.note ?? "?"), 64)}"`,
-        hostBadge: "mealie",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          list_id: args.list_id,
-          note: args.note,
-          quantity: args.quantity,
-        }),
-      };
-    case "sparkyfitness_log_entry":
-      return {
-        title: `Log SparkyFitness ${trimBounded(String(args.type ?? "entry"), 24)} (${String(args.value ?? "?")})`,
-        hostBadge: "sparkyfitness",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          type: args.type,
-          value: args.value,
-          date: args.date,
-          timestamp: args.timestamp,
-        }),
-      };
-    case "sparkyfitness_log_workout":
-      return {
-        title: `Log SparkyFitness workout "${trimBounded(String(args.activity_type ?? "?"), 64)}"`,
-        hostBadge: "sparkyfitness",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          activity_type: args.activity_type,
-          duration_minutes: args.duration_minutes,
-          date: args.date,
-          calories_burned: args.calories_burned,
-          distance_km: args.distance_km,
-          source_id: args.source_id,
-        }),
-      };
-    case "github_comment_create":
-      return {
-        title: `Comment on ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          issue_number: args.issue_number,
-          body: args.body,
-        }),
-      };
-    case "github_issue_create":
-      return {
-        title: `Create issue in ${trimBounded(String(args.repo ?? "?"), 64)}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          title: args.title,
-          body: args.body,
-          labels: args.labels,
-          assignees: args.assignees,
-        }),
-      };
-    case "github_issue_edit":
-      return {
-        title: `Edit issue ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          issue_number: args.issue_number,
-          title: args.title,
-          state: args.state,
-          labels: args.labels,
-          assignees: args.assignees,
-          body: args.body,
-        }),
-      };
-    case "github_pr_create":
-      return {
-        title: `Create PR in ${trimBounded(String(args.repo ?? "?"), 64)}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          title: args.title,
-          head: args.head,
-          base: args.base,
-          draft: args.draft,
-          body: args.body,
-        }),
-      };
-    case "github_pr_edit":
-      return {
-        title: `Edit PR ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.pull_number ?? "?")}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          pull_number: args.pull_number,
-          title: args.title,
-          state: args.state,
-          base: args.base,
-          body: args.body,
-        }),
-      };
-    case "github_labels_add":
-      return {
-        title: `Add labels to ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          issue_number: args.issue_number,
-          labels: args.labels,
-        }),
-      };
-    case "github_reaction_add":
-      return {
-        title: `Add reaction ${String(args.content ?? "?")} on ${trimBounded(String(args.repo ?? "?"), 64)}`,
-        hostBadge: "github",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          repo: args.repo,
-          issue_number: args.issue_number,
-          comment_id: args.comment_id,
-          content: args.content,
-        }),
-      };
-    case "seerr_request_create":
-      return {
-        title:
-          typeof args.title === "string" && args.title.trim()
-            ? `Request ${trimBounded(String(args.media_type ?? "media"), 16)} "${trimBounded(args.title, 64)}" in Seerr`
-            : `Request ${trimBounded(String(args.media_type ?? "media"), 16)} (TMDB ${trimBounded(String(args.media_id ?? "?"), 16)}) in Seerr`,
-        hostBadge: "seerr",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          media_type: args.media_type,
-          media_id: args.media_id,
-          title: args.title,
-          seasons: args.seasons,
-          is_4k: args.is_4k,
-        }),
-      };
-    case "seerr_request_modify": {
-      const action = trimBounded(String(args.action ?? "modify"), 24);
-      if (action === "delete") {
-        warnings.push("Deletes an existing Seerr media request.");
-      }
-      return {
-        title: `${action.charAt(0).toUpperCase() + action.slice(1)} Seerr request #${trimBounded(String(args.request_id ?? "?"), 16)}`,
-        hostBadge: "seerr",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          request_id: args.request_id,
-          action: args.action,
-          media_type: args.media_type,
-          seasons: args.seasons,
-          is_4k: args.is_4k,
-        }),
-      };
-    }
     default:
       return {
         title: `Run ${toolName}`,
@@ -1143,8 +857,7 @@ export class PolicyGate {
   private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
   private readonly restrictedHosts: ReadonlySet<string>;
   private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
-  private readonly homeAssistant?: HomeAssistantConfig;
-  private readonly github?: GithubConfig;
+  private readonly integrationConfigs: Readonly<Record<string, unknown>>;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -1161,14 +874,18 @@ export class PolicyGate {
       mcpServers?: Record<string, McpServerConfig | McpServerConfigInput>;
       hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
       herdrRestrictedReadRoots?: Readonly<Record<string, readonly string[]>>;
+      integrations?: Readonly<Record<string, unknown>>;
       homeAssistant?: HomeAssistantConfig;
       github?: GithubConfig;
     } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
-    this.homeAssistant = options.homeAssistant;
-    this.github = options.github;
+    this.integrationConfigs = {
+      ...options.integrations,
+      ...(options.homeAssistant !== undefined ? { home_assistant: options.homeAssistant } : {}),
+      ...(options.github !== undefined ? { github: options.github } : {}),
+    };
     this.mcpToolPolicies = options.mcpServers
       ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
@@ -1199,10 +916,7 @@ export class PolicyGate {
     this.approveSet = new Set([
       ...policy.approve,
       ...mcpApprovals,
-      ...MEALIE_MUTATING_TOOL_SET,
-      ...SPARKYFITNESS_MUTATING_TOOL_SET,
-      ...GITHUB_MUTATING_TOOL_SET,
-      ...SEERR_MUTATING_TOOL_SET,
+      ...getIntegrationMutatingToolNames(),
     ]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
@@ -1315,36 +1029,34 @@ export class PolicyGate {
       }
     }
 
-    // Home Assistant mutating service calls: fail closed on allow_services / allow_entities
-    // and ALWAYS require Tier-2 approval (never auto-allowed).
-    if (toolName === "ha_call_service") {
-      if (!this.homeAssistant) {
+    // Optional service integration mutating tools: enforce module scope validation,
+    // cross-host mutation warnings, and mandatory Tier-2 approval.
+    const integration = getIntegrationForMutatingTool(toolName);
+    if (integration) {
+      const modConfig = this.integrationConfigs[integration.configKey];
+      if (integration.requireConfiguredForMutation && modConfig === undefined) {
+        const label = integration.id === "home_assistant" ? "Home Assistant" : integration.id;
         return {
           tier: "deny",
-          reason: "Home Assistant integration is not configured on this host.",
+          reason: `${label} integration is not configured on this host.`,
         };
       }
-      const validation = validateHomeAssistantServiceCall(this.homeAssistant, rawArgs);
-      if (!validation.ok) {
-        return { tier: "deny", reason: validation.reason };
-      }
-      return { tier: "approve", summary: summarizeCall(toolName, rawArgs) };
-    }
-
-    // Personal GitHub mutating actions: fail closed on allow_mutations and repo allowlist,
-    // ALWAYS require Tier-2 approval, and preserve cross-host mutation warnings.
-    if (GITHUB_MUTATING_TOOL_SET.has(toolName)) {
-      if (this.github) {
-        const validation = validateGithubMutationScope(this.github, rawArgs);
+      if (integration.validateMutation && modConfig !== undefined) {
+        const validation = integration.validateMutation(modConfig, rawArgs, toolName);
         if (!validation.ok) {
           return { tier: "deny", reason: validation.reason };
         }
       }
       const baseSummary = summarizeCall(toolName, rawArgs);
-      const mismatchSource = detectCrossHostSourceForTarget("github", evalContext);
-      if (mismatchSource) {
-        const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: github)`;
-        return { tier: "approve", summary: `${banner}\n${baseSummary}` };
+      if (integration.crossHostTarget) {
+        const mismatchSource = detectCrossHostSourceForTarget(
+          integration.crossHostTarget,
+          evalContext,
+        );
+        if (mismatchSource) {
+          const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${integration.crossHostTarget})`;
+          return { tier: "approve", summary: `${banner}\n${baseSummary}` };
+        }
       }
       return { tier: "approve", summary: baseSummary };
     }

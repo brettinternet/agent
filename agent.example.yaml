@@ -385,3 +385,26 @@ linkding:
   # base_url: https://linkding.example.ts.net
   # allow_insecure_local: false
   # token_env: LINKDING_API_TOKEN
+
+media:
+  # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+  # Requires PLEX_TOKEN / TAUTULLI_API_KEY / SEERR_API_KEY in .env.local for enabled subsystems.
+  enabled: false
+  # timeout_ms: 10000
+  # max_output_chars: 12000
+  # plex:
+  #   enabled: true
+  #   base_url: https://plex.example.ts.net
+  #   allow_insecure_local: false
+  #   token_env: PLEX_TOKEN
+  # tautulli:
+  #   enabled: true
+  #   base_url: https://tautulli.example.ts.net
+  #   allow_insecure_local: false
+  #   token_env: TAUTULLI_API_KEY
+  # seerr:
+  #   enabled: true
+  #   base_url: https://seerr.example.ts.net
+  #   allow_insecure_local: false
+  #   token_env: SEERR_API_KEY
+  #   allow_mutations: false # enables Tier-2 approval-gated seerr_request_create / seerr_request_modify
