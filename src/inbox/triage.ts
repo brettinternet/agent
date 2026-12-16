@@ -187,7 +187,7 @@ export function formatTriageNotifyAlert(event: InboxEventRecord, decision: Triag
     .trim()
     .slice(0, 400);
   const lines = [`**[${safeClient}]** (${event.kind}, ${urgency})`, safeSummary];
-  if (event.project) {
+  if (event.project && event.project.trim().toLowerCase() !== event.client.trim().toLowerCase()) {
     lines.push(`Project: \`${redactInboxText(event.project).slice(0, 120)}\``);
   }
   return lines.join("\n");

@@ -1,7 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import {
+  type CardAction,
+  type CardArtifact,
+  type CardBlock,
+  type CardFieldItem,
+  type CardTone,
+  parseSafeCardUrl,
+} from "@unharness/protocol";
 import { z } from "zod";
 import { redactLogText } from "../logs.ts";
+import { splitNtfyTags } from "./adapters.ts";
 
 export const InboxEventKindSchema = z.enum(["update", "completed", "blocked", "question", "alert"]);
 export type InboxEventKind = z.infer<typeof InboxEventKindSchema>;
@@ -415,18 +424,27 @@ export function formatInboxDigestPrompt(
   return sections.join("\n");
 }
 
+function hasDetailsProjectField(details: string | null | undefined): boolean {
+  if (!details) return false;
+  return /(?:^|\n)\s*Project:\s+\S/i.test(details);
+}
+
+function shouldShowProject(event: InboxEventRecord): boolean {
+  if (!event.project) return false;
+  if (event.project.trim().toLowerCase() === event.client.trim().toLowerCase()) return false;
+  if (hasDetailsProjectField(event.details)) return false;
+  return true;
+}
+
 /**
- * Formats a bounded, secret-redacted direct alert for high-urgency fail-open delivery
+ * Formats a bounded, secret-redacted direct alert for plain-text / Telegram delivery
  * when proactive LLM budgets are exhausted or triage fails.
  */
-export function formatFailOpenAlert(event: InboxEventRecord, reason: string): string {
+export function formatFailOpenAlert(event: InboxEventRecord, _reason: string): string {
   const safeClient = redactInboxText(event.client);
   const safeSummary = redactInboxText(event.summary).slice(0, 300);
-  const lines = [
-    `**[Direct Alert · ${safeClient}]** (${event.kind}, ${event.urgency})`,
-    safeSummary,
-  ];
-  if (event.project) {
+  const lines = [`**[Direct Alert · ${safeClient}]**`, safeSummary];
+  if (shouldShowProject(event) && event.project) {
     lines.push(`Project: \`${redactInboxText(event.project).slice(0, 120)}\``);
   }
   if (event.herdr) {
@@ -450,11 +468,189 @@ export function formatFailOpenAlert(event: InboxEventRecord, reason: string): st
       safeDetails.length > 800 ? `${safeDetails.slice(0, 799).trimEnd()}…` : safeDetails;
     lines.push("", bounded);
   }
-  lines.push(
-    "",
-    `_Delivered directly without LLM triage (${redactInboxText(reason).slice(0, 120)})._`,
-  );
   return lines.join("\n");
+}
+
+const KEY_VALUE_LINE_RE = /^([A-Z][A-Za-z0-9 _-]{0,28}):\s+(.+)$/;
+const RECOVERY_SUMMARY_RE = /\b(?:is up|recovered|resolved)\b|\[up\]/i;
+
+function resolveAlertCardTone(
+  event: InboxEventRecord,
+  summary: string,
+  urgency: InboxEventUrgency,
+): CardTone {
+  if (
+    RECOVERY_SUMMARY_RE.test(summary) ||
+    summary.startsWith("🟢") ||
+    summary.startsWith("✅") ||
+    event.kind === "completed"
+  ) {
+    return "ok";
+  }
+  if (urgency === "high" || event.kind === "alert") return "error";
+  if (event.kind === "blocked" || event.kind === "question") return "warn";
+  return "accent";
+}
+
+export interface BuildInboxAlertCardOptions {
+  readonly mode: "direct" | "triage";
+  readonly summaryOverride?: string;
+  readonly urgencyOverride?: InboxEventUrgency;
+}
+
+/**
+ * Builds a structured Unharness `CardArtifact` (`version: 1`) for direct/fail-open
+ * and Layer-1 `notify_now` inbox alerts. Parses structured `Key: Value` lines into
+ * native fields, promotes ntfy emoji shortcodes, extracts click/URL links into an
+ * Open action, and avoids exposing internal triage error codes.
+ */
+export function buildInboxAlertCard(
+  event: InboxEventRecord,
+  options: BuildInboxAlertCardOptions,
+): CardArtifact {
+  const safeClient = redactInboxText(event.client);
+  const urgency = options.urgencyOverride ?? event.urgency;
+  let title = redactInboxText(options.summaryOverride ?? event.summary)
+    .trim()
+    .slice(0, 300);
+  if (!title) title = `Alert from ${safeClient}`;
+
+  const fields: CardFieldItem[] = [];
+  const proseLines: string[] = [];
+  let actionUrl: string | null = null;
+  let hasProjectField = false;
+
+  if (event.details) {
+    const safeDetails = redactInboxText(event.details).replace(/\r\n?/g, "\n").trim();
+    for (const rawLine of safeDetails.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) {
+        if (proseLines.length > 0 && proseLines[proseLines.length - 1] !== "") {
+          proseLines.push("");
+        }
+        continue;
+      }
+
+      const kv = KEY_VALUE_LINE_RE.exec(line);
+      if (kv?.[1] && kv[2]) {
+        const key = kv[1].trim();
+        const val = kv[2].trim();
+        const lowerKey = key.toLowerCase();
+
+        if (lowerKey === "click" || lowerKey === "url") {
+          const safeUrl = parseSafeCardUrl(val);
+          if (safeUrl && !actionUrl) {
+            actionUrl = safeUrl.href;
+            continue;
+          }
+        }
+
+        if (lowerKey === "tags") {
+          const { emojis, labels } = splitNtfyTags(val.split(","));
+          const prefix = emojis.filter((e) => !title.startsWith(e)).join("");
+          if (prefix) {
+            title = `${prefix} ${title}`.slice(0, 300);
+          }
+          if (labels.length > 0) {
+            fields.push({ label: "Tags", value: labels.join(", ") });
+          }
+          continue;
+        }
+
+        if (lowerKey === "project") {
+          hasProjectField = true;
+        }
+
+        fields.push({
+          label: key,
+          value: val.slice(0, 300),
+          ...(lowerKey === "path" || lowerKey === "host" ? { mono: true } : {}),
+        });
+        continue;
+      }
+
+      proseLines.push(line);
+    }
+  }
+
+  if (event.herdr) {
+    const parts: string[] = [];
+    if (event.herdr.machine) parts.push(redactInboxText(event.herdr.machine).slice(0, 64));
+    if (event.herdr.agent) parts.push(redactInboxText(event.herdr.agent).slice(0, 64));
+    if (event.herdr.pane_id) parts.push(redactInboxText(event.herdr.pane_id).slice(0, 32));
+    if (parts.length > 0) {
+      fields.push({ label: "Herdr", value: parts.join(" · "), mono: true });
+    }
+  }
+
+  const tone = resolveAlertCardTone(event, title, urgency);
+  const showProjectInSubtitle =
+    event.project !== null &&
+    event.project.trim().length > 0 &&
+    event.project.trim().toLowerCase() !== event.client.trim().toLowerCase() &&
+    !hasProjectField;
+  const subtitle = showProjectInSubtitle
+    ? `${safeClient} · ${redactInboxText(event.project ?? "").slice(0, 120)}`
+    : safeClient;
+
+  let badge: string | undefined;
+  if (tone === "ok" && RECOVERY_SUMMARY_RE.test(title)) {
+    badge = "Resolved";
+  } else if (options.mode === "direct") {
+    badge = urgency === "high" ? "Direct · High" : "Direct";
+  } else if (urgency === "high") {
+    badge = "High";
+  }
+
+  const blocks: CardBlock[] = [
+    {
+      type: "header",
+      title,
+      subtitle,
+      ...(badge ? { badge } : {}),
+      tone,
+    },
+  ];
+
+  if (fields.length > 0) {
+    blocks.push({ type: "fields", items: fields.slice(0, 16) });
+  }
+
+  const prose = proseLines.join("\n").trim();
+  if (prose) {
+    const boundedProse = prose.length > 800 ? `${prose.slice(0, 799).trimEnd()}…` : prose;
+    if (boundedProse.length > 400) {
+      blocks.push({
+        type: "section",
+        title: "Details",
+        default_open: false,
+        blocks: [{ type: "callout", tone: "neutral", text: boundedProse }],
+      });
+    } else {
+      blocks.push({ type: "callout", tone: "neutral", text: boundedProse });
+    }
+  }
+
+  const actions: CardAction[] = [];
+  if (actionUrl) {
+    actions.push({ action: "open_url", label: "Open", url: actionUrl });
+  }
+  const shortTitle = title.length > 80 ? `${title.slice(0, 79).trimEnd()}…` : title;
+  actions.push({
+    action: "send_message",
+    label: "Mute similar",
+    text: `Suppress similar alerts from ${safeClient}: "${shortTitle}"`,
+  });
+  blocks.push({ type: "actions", items: actions });
+
+  return {
+    version: 1,
+    title,
+    subtitle,
+    ...(badge ? { badge } : {}),
+    tone,
+    blocks,
+  };
 }
 
 export function isNoReply(text: string | null | undefined): boolean {

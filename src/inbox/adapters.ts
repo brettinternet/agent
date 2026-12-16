@@ -10,6 +10,92 @@ export const TOPIC_SLUG_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9._:/-]{1,128}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
+/** Standard ntfy tag shortcodes mapped to real emoji (per ntfy's emoji tag convention). */
+const NTFY_TAG_EMOJI: Readonly<Record<string, string>> = {
+  red_circle: "🔴",
+  orange_circle: "🟠",
+  yellow_circle: "🟡",
+  green_circle: "🟢",
+  large_green_circle: "🟢",
+  blue_circle: "🔵",
+  white_circle: "⚪",
+  black_circle: "⚫",
+  white_check_mark: "✅",
+  heavy_check_mark: "✅",
+  check: "✅",
+  x: "❌",
+  cross_mark: "❌",
+  warning: "⚠️",
+  rotating_light: "🚨",
+  fire: "🔥",
+  skull: "💀",
+  boom: "💥",
+  exclamation: "❗",
+  bangbang: "‼️",
+  bell: "🔔",
+  no_bell: "🔕",
+  information_source: "ℹ️",
+  mega: "📢",
+  loudspeaker: "📢",
+  package: "📦",
+  floppy_disk: "💾",
+  lock: "🔒",
+  unlock: "🔓",
+  wrench: "🔧",
+  gear: "⚙️",
+  hourglass: "⏳",
+  stopwatch: "⏱️",
+  rocket: "🚀",
+  tada: "🎉",
+  thumbsup: "👍",
+  "+1": "👍",
+  thumbsdown: "👎",
+  "-1": "👎",
+  eyes: "👀",
+  chart_with_upwards_trend: "📈",
+  chart_with_downwards_trend: "📉",
+  computer: "💻",
+  desktop_computer: "🖥️",
+  globe_with_meridians: "🌐",
+  shield: "🛡️",
+  satellite: "📡",
+  zap: "⚡",
+  clock: "🕒",
+};
+
+/** Resolves a known ntfy tag shortcode (e.g. `red_circle`) to its emoji, or null. */
+export function resolveNtfyTagEmoji(tag: string): string | null {
+  const normalized = tag
+    .trim()
+    .toLowerCase()
+    .replace(/^:+|:+$/g, "");
+  return NTFY_TAG_EMOJI[normalized] ?? null;
+}
+
+/** Splits ntfy tags into deduplicated leading emojis (max 3) and remaining non-emoji label tags. */
+export function splitNtfyTags(tags: readonly string[]): {
+  readonly emojis: readonly string[];
+  readonly labels: readonly string[];
+} {
+  const emojis: string[] = [];
+  const seenEmoji = new Set<string>();
+  const labels: string[] = [];
+  for (const raw of tags) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const emoji = resolveNtfyTagEmoji(trimmed);
+    if (emoji) {
+      if (!seenEmoji.has(emoji) && emojis.length < 3) {
+        seenEmoji.add(emoji);
+        emojis.push(emoji);
+      }
+    } else {
+      labels.push(trimmed);
+    }
+  }
+  return { emojis, labels };
+}
+
 const MAX_SUMMARY_CHARS = 300;
 const MAX_DETAILS_CHARS = 4096;
 const MAX_PROJECT_CHARS = 120;
@@ -543,13 +629,19 @@ export function parseNtfyPayload(
   const click = validateOptionalHttpUrl(rawClick);
   if (!click.ok) return click;
 
-  const summary = truncateText(title || firstNonEmptyLine(message), MAX_SUMMARY_CHARS);
+  const { emojis, labels } = splitNtfyTags(tags);
+  const rawSummary = title || firstNonEmptyLine(message);
+  const emojiPrefix = emojis.filter((e) => !rawSummary.startsWith(e)).join("");
+  const summary = truncateText(
+    emojiPrefix ? `${emojiPrefix} ${rawSummary}` : rawSummary,
+    MAX_SUMMARY_CHARS,
+  );
   const detailParts: string[] = [];
-  if (message && (title.length > 0 || message !== summary)) {
+  if (message && (title.length > 0 || message !== rawSummary)) {
     detailParts.push(message);
   }
   const metaLines: string[] = [];
-  if (tags.length > 0) metaLines.push(`Tags: ${tags.join(", ")}`);
+  if (labels.length > 0) metaLines.push(`Tags: ${labels.join(", ")}`);
   if (click.value) metaLines.push(`Click: ${click.value}`);
   if (metaLines.length > 0) detailParts.push(metaLines.join("\n"));
 

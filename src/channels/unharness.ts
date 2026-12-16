@@ -654,13 +654,25 @@ export function stripMarkdownForPreview(input: string): string {
   return out.replace(/\s+/g, " ").trim();
 }
 
-function extractMessagePreviewText(parts: readonly MessagePart[]): string {
+function extractMessagePreviewText(
+  parts: readonly MessagePart[],
+  resolveArtifactPreview?: (artifactId: string) => string | null,
+): string {
   const chunks: string[] = [];
   for (const part of parts) {
     if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
       const cleaned = stripMarkdownForPreview(part.text);
       if (cleaned) {
         chunks.push(cleaned);
+      }
+    }
+  }
+  if (chunks.length > 0) return chunks.join(" ").trim();
+  if (resolveArtifactPreview) {
+    for (const part of parts) {
+      if (part.type === "artifact" && typeof part.artifact_id === "string") {
+        const preview = resolveArtifactPreview(part.artifact_id);
+        if (preview) chunks.push(preview);
       }
     }
   }
@@ -859,7 +871,26 @@ export class UnharnessChannel {
   ): void {
     if (!this.hydrated || !this.pushDispatcher) return;
     const badge = this.getAttentionBadgeCount();
-    const previewBody = extractMessagePreviewText(parts) || "New message";
+    const previewBody =
+      extractMessagePreviewText(parts, (artifactId) => {
+        const rec = this.service.artifacts.get(artifactId);
+        if (!rec) return null;
+        if (rec.kind === "card" && rec.inlinePreview) {
+          try {
+            const parsed = JSON.parse(rec.inlinePreview) as {
+              title?: unknown;
+              subtitle?: unknown;
+            };
+            const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+            const subtitle = typeof parsed.subtitle === "string" ? parsed.subtitle.trim() : "";
+            if (title && subtitle) return `${title} · ${subtitle}`;
+            if (title) return title;
+          } catch {
+            // Fall through to artifact record title.
+          }
+        }
+        return rec.title.trim() || null;
+      }) || "New message";
     const urgency = options?.urgency ?? (origin === "proactive" ? "high" : "normal");
     const rawTag = options?.tag?.trim();
     const tag =
