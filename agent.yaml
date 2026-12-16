@@ -82,6 +82,10 @@ policy:
     - github_reaction_add
     - seerr_request_create
     - seerr_request_modify
+    - linkding_bookmark_create
+    - linkding_bookmark_update
+    - linkding_bookmark_archive
+    - linkding_bookmarks_batch_update
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -382,12 +386,16 @@ miniflux:
   max_output_chars: 10000
 
 linkding:
-  # Opt-in strictly read-only Linkding bookmarks integration (`linkding_bookmarks`, `linkding_tags`).
+  # Opt-in Linkding bookmarks integration: read-only by default (`linkding_bookmarks`,
+  # `linkding_tags`, `linkding_bookmark_get`) with optional Tier-2 approval-gated writes.
   # Set LINKDING_API_TOKEN in gitignored .env.local (managed by Varlock).
   enabled: false
   base_url: ""
   # Require https:// unless loopback; set true only for private LAN/Docker/tailnet HTTP endpoints.
   allow_insecure_local: false
+  # Opt in to Tier-2 approval-gated bookmark writes (`linkding_bookmark_create`,
+  # `linkding_bookmark_update`, `linkding_bookmark_archive`, `linkding_bookmarks_batch_update`).
+  allow_mutations: false
   token_env: LINKDING_API_TOKEN
   timeout_ms: 10000
   max_output_chars: 10000
