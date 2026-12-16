@@ -1,4 +1,16 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  buildGotifyReceipt,
+  buildNtfyReceipt,
+  buildPushoverReceipt,
+  extractGotifyToken,
+  extractNtfyTokens,
+  isValidTopicSlug,
+  normalizePushoverPayload,
+  parseGotifyPayload,
+  parseNtfyPayload,
+  parsePushoverRawBody,
+} from "./adapters.ts";
 import { InboxEventInputSchema, type InboxEventRecord, type InboxStore } from "./store.ts";
 
 const MAX_BODY_BYTES = 16_384; // 16 KiB
@@ -113,14 +125,13 @@ export function parseInboxTokens(raw: string | undefined): InboxClientCredential
   return credentials;
 }
 
-function authenticateBearer(
-  header: string | null,
+function authenticateToken(
+  supplied: string | null | undefined,
   credentials: readonly InboxClientCredential[],
 ): string | null {
-  if (!header?.startsWith("Bearer ")) return null;
-  const supplied = header.slice("Bearer ".length).trim();
-  if (!supplied) return null;
-  const suppliedDigest = sha256(supplied);
+  const trimmed = supplied?.trim();
+  if (!trimmed) return null;
+  const suppliedDigest = sha256(trimmed);
 
   let matchedClient: string | null = null;
   for (const cred of credentials) {
@@ -129,6 +140,14 @@ function authenticateBearer(
     }
   }
   return matchedClient;
+}
+
+function authenticateBearer(
+  header: string | null,
+  credentials: readonly InboxClientCredential[],
+): string | null {
+  if (!header?.startsWith("Bearer ")) return null;
+  return authenticateToken(header.slice("Bearer ".length), credentials);
 }
 
 class ClientRateLimiter {
@@ -155,12 +174,20 @@ class ClientRateLimiter {
   }
 }
 
+export interface InboxServerAdapters {
+  readonly gotify?: boolean;
+  readonly ntfy?: boolean;
+  readonly pushover?: boolean;
+}
+
 export interface InboxServerOptions {
   bind: string;
   port: number;
   credentials: readonly InboxClientCredential[];
   store: InboxStore;
   rateLimitPerMinute?: number;
+  adapters?: InboxServerAdapters;
+  allowQueryToken?: boolean;
   now?: () => number;
   onEvent?: (event: InboxEventRecord) => void | Promise<void>;
 }
@@ -179,6 +206,7 @@ type IngestOutcome =
       deduplicated: boolean;
       event_id: string;
       client: string;
+      created_at: number;
     }
   | {
       ok: false;
@@ -215,9 +243,9 @@ function rpcError(
   return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } }, status);
 }
 
-async function readBoundedJson(
+async function readBoundedText(
   request: Request,
-): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
+): Promise<{ ok: true; text: string } | { ok: false; status: 413; error: string }> {
   const contentLength = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
     return { ok: false, status: 413, error: "payload_too_large" };
@@ -226,8 +254,16 @@ async function readBoundedJson(
   if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) {
     return { ok: false, status: 413, error: "payload_too_large" };
   }
+  return { ok: true, text: raw };
+}
+
+async function readBoundedJson(
+  request: Request,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  const body = await readBoundedText(request);
+  if (!body.ok) return body;
   try {
-    return { ok: true, value: JSON.parse(raw) };
+    return { ok: true, value: JSON.parse(body.text) };
   } catch {
     return { ok: false, status: 400, error: "invalid_json" };
   }
@@ -243,6 +279,12 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
   }
 
   const limiter = new ClientRateLimiter(options.rateLimitPerMinute ?? 10, options.now);
+  const adapters = {
+    gotify: options.adapters?.gotify === true,
+    ntfy: options.adapters?.ntfy === true,
+    pushover: options.adapters?.pushover === true,
+  };
+  const allowQueryToken = options.allowQueryToken === true;
 
   const ingestEvent = (client: string, payload: unknown): IngestOutcome => {
     const parsed = InboxEventInputSchema.safeParse(payload);
@@ -267,6 +309,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           deduplicated: true,
           event_id: existing.id,
           client,
+          created_at: existing.createdAt,
         };
       }
     }
@@ -291,6 +334,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
       deduplicated,
       event_id: event.id,
       client,
+      created_at: event.createdAt,
     };
   };
 
@@ -386,6 +430,134 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
 
       if (request.method === "GET" && url.pathname === "/healthz") {
         return jsonResponse({ ok: true }, 200);
+      }
+
+      // Opt-in Gotify adapter: POST /gotify/message
+      if (url.pathname === "/gotify/message") {
+        if (!adapters.gotify) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (request.method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+        }
+        const token = extractGotifyToken(request.headers, url, allowQueryToken);
+        const client = authenticateToken(token, options.credentials);
+        if (!client) {
+          return jsonResponse(
+            { error: "unauthorized", errorCode: 401, errorDescription: "invalid token" },
+            401,
+            { "WWW-Authenticate": "Bearer" },
+          );
+        }
+        const body = await readBoundedText(request);
+        if (!body.ok) {
+          return jsonResponse({ error: body.error }, body.status);
+        }
+        const parsed = parseGotifyPayload(
+          body.text,
+          request.headers.get("content-type"),
+          request.headers,
+        );
+        if (!parsed.ok) {
+          return jsonResponse({ error: "invalid_event", message: parsed.error }, 400);
+        }
+        const outcome = ingestEvent(client, parsed.value.input);
+        if (!outcome.ok) {
+          return jsonResponse({ error: outcome.code, message: outcome.message }, outcome.status);
+        }
+        return jsonResponse(
+          buildGotifyReceipt(outcome.event_id, outcome.created_at, parsed.value),
+          200,
+        );
+      }
+
+      // Opt-in ntfy adapter: POST /ntfy/:topic and PUT /ntfy/:topic
+      if (url.pathname === "/ntfy" || url.pathname.startsWith("/ntfy/")) {
+        if (!adapters.ntfy) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (request.method !== "POST" && request.method !== "PUT") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, PUT" });
+        }
+        const candidates = extractNtfyTokens(request.headers);
+        let client: string | null = null;
+        for (const candidate of candidates) {
+          const matched = authenticateToken(candidate, options.credentials);
+          if (matched) {
+            client = matched;
+            break;
+          }
+        }
+        if (!client) {
+          return jsonResponse({ error: "unauthorized" }, 401, {
+            "WWW-Authenticate": 'Bearer, Basic realm="inbox"',
+          });
+        }
+        const rawTopic = url.pathname.startsWith("/ntfy/")
+          ? url.pathname.slice("/ntfy/".length)
+          : "";
+        if (!rawTopic || rawTopic.includes("/") || !isValidTopicSlug(rawTopic)) {
+          return jsonResponse(
+            { error: "invalid_topic", message: "Topic must match ^[a-zA-Z0-9._-]{1,64}$" },
+            400,
+          );
+        }
+        const body = await readBoundedText(request);
+        if (!body.ok) {
+          return jsonResponse({ error: body.error }, body.status);
+        }
+        const parsed = parseNtfyPayload(
+          rawTopic,
+          body.text,
+          request.headers.get("content-type"),
+          request.headers,
+        );
+        if (!parsed.ok) {
+          return jsonResponse({ error: "invalid_event", message: parsed.error }, 400);
+        }
+        const outcome = ingestEvent(client, parsed.value.input);
+        if (!outcome.ok) {
+          return jsonResponse({ error: outcome.code, message: outcome.message }, outcome.status);
+        }
+        return jsonResponse(
+          buildNtfyReceipt(outcome.event_id, outcome.created_at, parsed.value.topic),
+          200,
+        );
+      }
+
+      // Opt-in Pushover adapter: POST /pushover/1/messages.json
+      if (url.pathname === "/pushover/1/messages.json") {
+        if (!adapters.pushover) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (request.method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+        }
+        const body = await readBoundedText(request);
+        if (!body.ok) {
+          return jsonResponse({ status: 0, errors: [body.error] }, body.status);
+        }
+        const rawParsed = parsePushoverRawBody(body.text, request.headers.get("content-type"));
+        if (!rawParsed.ok) {
+          return jsonResponse({ status: 0, errors: [rawParsed.error] }, 400);
+        }
+        const token = typeof rawParsed.value.token === "string" ? rawParsed.value.token : null;
+        const client = authenticateToken(token, options.credentials);
+        if (!client) {
+          return jsonResponse({ status: 0, errors: ["application token is invalid"] }, 401);
+        }
+        const normalized = normalizePushoverPayload(rawParsed.value, request.headers);
+        if (!normalized.ok) {
+          return jsonResponse({ status: 0, errors: [normalized.error] }, 400);
+        }
+        const outcome = ingestEvent(client, normalized.value.input);
+        if (!outcome.ok) {
+          return jsonResponse(
+            { status: 0, error: outcome.code, errors: [outcome.message] },
+            outcome.status,
+          );
+        }
+        return jsonResponse(buildPushoverReceipt(outcome.event_id), 200);
       }
 
       const client = authenticateBearer(request.headers.get("authorization"), options.credentials);

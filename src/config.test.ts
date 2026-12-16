@@ -504,6 +504,11 @@ describe("config loading and merging", () => {
           "    trust_profile: restricted",
           "inbox:",
           "  enabled: true",
+          "  adapters:",
+          "    gotify: true",
+          "    ntfy: true",
+          "    pushover: false",
+          "  allow_query_token: false",
           "  sources:",
           "    uptime-kuma:",
           "      mode: immediate",
@@ -534,6 +539,8 @@ describe("config loading and merging", () => {
       );
 
       const cfg = loadConfig(dir, {});
+      expect(cfg.inbox.adapters).toEqual({ gotify: true, ntfy: true, pushover: false });
+      expect(cfg.inbox.allow_query_token).toBe(false);
       expect(cfg.inbox.sources["uptime-kuma"]?.cooldown_seconds).toBe(300);
       expect(cfg.inbox.sources["uptime-kuma"]?.flap_debounce_seconds).toBe(90);
       expect(cfg.inbox.sources["uptime-kuma"]?.quiet_hours?.start).toBe("22:00");

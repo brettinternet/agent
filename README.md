@@ -155,6 +155,64 @@ deterministic host-side Layer-0 routing before any LLM call:
   `notifications.md` tunes Layer-1 triage immediately, and digests can suggest
   `inbox.sources.<client>` rules to push recurring noise to $0 Layer-0 handling.
 
+### Protocol-compatible notification adapters (Gotify, ntfy, Pushover)
+
+Self-hosted monitors and backup tools can push directly into the Agent Inbox
+using opt-in protocol-compatible routes (all disabled by default; requires
+`inbox.enabled: true` and `AGENT_INBOX_TOKENS`):
+
+```yaml
+inbox:
+  enabled: true
+  adapters:
+    gotify: true # POST /gotify/message
+    ntfy: true # POST and PUT /ntfy/:topic
+    pushover: true # POST /pushover/1/messages.json
+  # Reject Gotify ?token= query auth by default; set true only for legacy clients.
+  allow_query_token: false
+```
+
+All adapters enforce timing-safe SHA-256 `AGENT_INBOX_TOKENS` authentication,
+per-client rate limiting, 16 KiB body size limits (`413`), and zero logging of
+tokens, query strings, or raw payloads.
+
+Client setup examples (using synthetic placeholders):
+
+- **Uptime Kuma (Gotify):** Notification Type `Gotify`, Server URL
+  `https://homelab.example.ts.net:8766/gotify`, Application Token
+  `<uptime-kuma-token>` (sent via `X-Gotify-Key`), Priority `8` (`high`).
+- **Healthchecks.io (ntfy):** Integration `ntfy`, Server URL
+  `https://alerts.example.com/ntfy`, Topic `backups`, Token
+  `<healthchecks-token>` (or Basic auth with token in the password field).
+- **Apprise (`gotify://` and `ntfy://`):**
+  - `gotifys://homelab.example.ts.net:8766/gotify/<apprise-token>/?priority=high`
+  - `ntfys://:<apprise-token>@homelab.example.ts.net:8766/ntfy/backups`
+- **`curl`:**
+
+```sh
+# Gotify (X-Gotify-Key)
+curl -X POST https://homelab.example.ts.net:8766/gotify/message \
+  -H "X-Gotify-Key: <uptime-kuma-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"NAS Monitor","message":"ZFS pool degraded","priority":8}'
+
+# ntfy (Bearer or Basic auth, plain-text + headers)
+curl -X POST https://homelab.example.ts.net:8766/ntfy/backups \
+  -H "Authorization: Bearer <healthchecks-token>" \
+  -H "Title: Nightly Backup" \
+  -H "Priority: 4" \
+  -H "Tags: warning" \
+  -d "Backup job exited with status 1"
+
+# Pushover (form-urlencoded token matched against AGENT_INBOX_TOKENS)
+curl -X POST https://homelab.example.ts.net:8766/pushover/1/messages.json \
+  -d "token=<uptime-kuma-token>" \
+  -d "user=uSyntheticUserKey1234567890" \
+  -d "title=Reverse Proxy" \
+  -d "message=HTTP 502 on api.example.com" \
+  -d "priority=1"
+```
+
 ## Tell escalation routing
 
 `channels.tell.default_level` and `tell_notify` use Tell's four urgency levels:

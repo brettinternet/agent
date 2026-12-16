@@ -225,6 +225,8 @@ async function main() {
       credentials,
       store: inboxStore,
       rateLimitPerMinute: config.inbox.rate_limit_per_minute,
+      adapters: config.inbox.adapters,
+      allowQueryToken: config.inbox.allow_query_token,
       onEvent: async (event) => {
         await inboxRouter?.handleEvent(event);
       },
