@@ -24,6 +24,9 @@ CLAUDE.local.md
 GEMINI.local.md
 AGENTS.local.md
 
+# Shared with .mcp.json; overrides a global ignore
+!/.pi/mcp.json
+
 # Dependencies and OS artifacts
 __pycache__/
 node_modules/
