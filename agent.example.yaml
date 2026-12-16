@@ -361,3 +361,17 @@ homelab:
   #   base_url: https://adguard.example.ts.net
   #   username_env: ADGUARD_USERNAME
   #   password_env: ADGUARD_PASSWORD
+
+miniflux:
+  # Opt-in strictly read-only Miniflux RSS integration (requires MINIFLUX_API_TOKEN in .env.local).
+  enabled: false
+  # base_url: https://miniflux.example.ts.net
+  # allow_insecure_local: false
+  # token_env: MINIFLUX_API_TOKEN
+
+linkding:
+  # Opt-in strictly read-only Linkding bookmarks integration (requires LINKDING_API_TOKEN in .env.local).
+  enabled: false
+  # base_url: https://linkding.example.ts.net
+  # allow_insecure_local: false
+  # token_env: LINKDING_API_TOKEN

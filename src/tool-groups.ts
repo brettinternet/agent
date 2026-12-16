@@ -144,6 +144,12 @@ const STATIC_GROUPS: ReadonlyArray<{
     ],
   },
   {
+    id: "reading",
+    summary:
+      "Read-only self-hosted reading lists: Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`) and Linkding saved bookmarks/tags (`linkding_bookmarks`, `linkding_tags`)",
+    tools: ["miniflux_entries", "miniflux_feeds", "linkding_bookmarks", "linkding_tags"],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",

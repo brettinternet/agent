@@ -949,6 +949,36 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8f. Miniflux & Linkding reading-list integrations (strictly read-only)
+  for (const [key, label] of [
+    ["miniflux", "Miniflux"],
+    ["linkding", "Linkding"],
+  ] as const) {
+    const cfg = config[key];
+    if (!cfg.enabled) continue;
+    const baseUrl = cfg.base_url.trim();
+    const hasToken = Boolean(env[cfg.token_env]?.trim());
+    if (!baseUrl) {
+      checks.push({
+        name: key,
+        status: "fail",
+        detail: `enabled but ${key}.base_url is not configured`,
+      });
+    } else if (!hasToken) {
+      checks.push({
+        name: key,
+        status: "fail",
+        detail: `enabled but ${cfg.token_env} is not set in .env.local`,
+      });
+    } else {
+      checks.push({
+        name: key,
+        status: "pass",
+        detail: `${label} ready (read-only; token via ${cfg.token_env})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 
