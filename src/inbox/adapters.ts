@@ -169,9 +169,10 @@ export function extractHerdrContextFromHeaders(
   const machine = headers.get("x-herdr-machine")?.trim() ?? "";
   const agent = headers.get("x-herdr-agent")?.trim() ?? "";
   const paneId = headers.get("x-herdr-pane-id")?.trim() ?? "";
+  const tabId = headers.get("x-herdr-tab-id")?.trim() ?? "";
   const workspaceId = headers.get("x-herdr-workspace-id")?.trim() ?? "";
 
-  if (!machine && !agent && !paneId && !workspaceId) {
+  if (!machine && !agent && !paneId && !tabId && !workspaceId) {
     return { ok: true, value: undefined };
   }
 
@@ -179,6 +180,7 @@ export function extractHerdrContextFromHeaders(
   if (machine) candidate.machine = machine;
   if (agent) candidate.agent = agent;
   if (paneId) candidate.pane_id = paneId;
+  if (tabId) candidate.tab_id = tabId;
   if (workspaceId) candidate.workspace_id = workspaceId;
 
   const parsed = InboxHerdrContextSchema.safeParse(candidate);

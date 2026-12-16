@@ -84,6 +84,12 @@ const NOTIFY_ASSISTANT_TOOL = {
             maxLength: 32,
             description: "Herdr pane ID (for example `w1:p2` or `wZP:p2P`).",
           },
+          tab_id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 32,
+            description: "Herdr tab ID (for example `w1:t2` or `wZP:t6`).",
+          },
           workspace_id: {
             type: "string",
             minLength: 1,
@@ -111,6 +117,83 @@ const NOTIFY_ASSISTANT_TOOL = {
 export interface InboxClientCredential {
   readonly client: string;
   readonly tokenDigest: Buffer;
+}
+
+const HERDR_MACHINE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const HERDR_WORKSPACE_RE = /^w[a-zA-Z0-9]{1,16}$/;
+const HERDR_TAB_RE = /^w[a-zA-Z0-9]{1,16}:t[a-zA-Z0-9]{1,16}$/;
+const HERDR_PANE_RE = /^w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}$/;
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function renderHerdrFocusFallbackPage(url: URL): Response {
+  const machineRaw = url.searchParams.get("machine")?.trim() ?? "";
+  const workspaceRaw = url.searchParams.get("workspace")?.trim() ?? "";
+  const tabRaw = url.searchParams.get("tab")?.trim() ?? "";
+  const paneRaw = url.searchParams.get("pane")?.trim() ?? "";
+
+  const machine = machineRaw && HERDR_MACHINE_RE.test(machineRaw) ? machineRaw : "";
+  const workspace = workspaceRaw && HERDR_WORKSPACE_RE.test(workspaceRaw) ? workspaceRaw : "";
+  const tab = tabRaw && HERDR_TAB_RE.test(tabRaw) ? tabRaw : "";
+  const pane = paneRaw && HERDR_PANE_RE.test(paneRaw) ? paneRaw : "";
+
+  if (!workspace && !tab && !pane) {
+    return jsonResponse({ error: "invalid_focus_target" }, 400);
+  }
+
+  const params = new URLSearchParams();
+  if (machine && machine !== "local") params.set("machine", machine);
+  if (workspace) params.set("workspace", workspace);
+  if (tab) params.set("tab", tab);
+  if (pane) params.set("pane", pane);
+  const tellHref = `tell://herdr?${params.toString()}`;
+
+  const summaryParts = [
+    machine ? `machine=${machine}` : null,
+    workspace ? `workspace=${workspace}` : null,
+    tab ? `tab=${tab}` : null,
+    pane ? `pane=${pane}` : null,
+  ].filter((part): part is string => part !== null);
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Focus in Herdr</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#f3f4f6;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px}
+  main{max-width:420px;width:100%;background:#1a1a1d;border:1px solid #2e2e34;border-radius:14px;padding:24px}
+  h1{font-size:18px;margin:0 0 12px}
+  code{display:block;background:#111;border:1px solid #2e2e34;border-radius:8px;padding:10px 12px;font-size:13px;word-break:break-all;margin-bottom:16px}
+  a{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;padding:10px 16px;border-radius:10px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Focus in Herdr</h1>
+  <code>${escapeHtml(summaryParts.join(" · "))}</code>
+  <a href="${escapeHtml(tellHref)}">Open in Tell</a>
+</main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
 
 function sha256(value: string): Buffer {
@@ -463,6 +546,13 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
 
       if (request.method === "GET" && url.pathname === "/healthz") {
         return jsonResponse({ ok: true }, 200);
+      }
+
+      if (
+        request.method === "GET" &&
+        (url.pathname === "/focus/herdr" || url.pathname === "/focus/herdr/")
+      ) {
+        return renderHerdrFocusFallbackPage(url);
       }
 
       // Opt-in Gotify adapter: POST /gotify/message

@@ -471,6 +471,28 @@ export const InboxConfigSchema = z.object({
     pushover: false,
   }),
   allow_query_token: z.boolean().default(false),
+  herdr_focus_base_url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .refine((raw) => {
+      try {
+        const parsed = new URL(raw);
+        return (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          parsed.hostname.length > 0 &&
+          !parsed.username &&
+          !parsed.password &&
+          !parsed.search &&
+          !parsed.hash
+        );
+      } catch {
+        return false;
+      }
+    }, "herdr_focus_base_url must be an absolute http(s) URL without credentials, query, or fragment")
+    .transform((raw) => raw.replace(/\/+$/, ""))
+    .optional(),
   sources: z
     .record(z.string().regex(INBOX_CLIENT_RE, "invalid inbox client name"), InboxSourceConfigSchema)
     .default({}),

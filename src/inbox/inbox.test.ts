@@ -13,6 +13,7 @@ import {
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import {
+  buildHerdrFocusUrl,
   buildInboxAlertCard,
   formatEventXml,
   formatFailOpenAlert,
@@ -1904,5 +1905,90 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       type: "fields",
       items: [{ label: "Tags", value: "backup-prod" }],
     });
+  });
+
+  it("persists herdr.tab_id, attaches Focus in Herdr actions, and serves GET /focus/herdr fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "inbox-herdr-focus-"));
+    const db = new Database(join(dir, "inbox.sqlite"));
+    const store = new InboxStore(db);
+    let server: ReturnType<typeof startInboxServer> | undefined;
+    try {
+      server = startInboxServer({
+        bind: "127.0.0.1",
+        port: 0,
+        credentials: parseInboxTokens(`agent-a:${TOKEN_A}`),
+        store,
+        rateLimitPerMinute: 30,
+      });
+
+      const postRes = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+          "X-Herdr-Tab-Id": "w1A:t3",
+        },
+        body: JSON.stringify({
+          kind: "blocked",
+          urgency: "high",
+          summary: "Needs review",
+          herdr: {
+            machine: "work-a",
+            agent: "pi-1",
+            workspace_id: "w1A",
+            pane_id: "w1A:p7",
+          },
+        }),
+      });
+      expect(postRes.status).toBe(202);
+      const posted = (await postRes.json()) as { event_id: string };
+      const stored = store.listRecent(1)[0];
+      expect(stored?.id).toBe(posted.event_id);
+      expect(stored?.herdr?.tab_id).toBe("w1A:t3");
+
+      const focusUrl = buildHerdrFocusUrl(stored?.herdr, "https://inbox.example.com/");
+      expect(focusUrl).toBe(
+        "https://inbox.example.com/focus/herdr?machine=work-a&workspace=w1A&tab=w1A%3At3&pane=w1A%3Ap7",
+      );
+
+      if (!stored) throw new Error("expected stored event");
+      const card = buildInboxAlertCard(stored, {
+        mode: "triage",
+        herdrFocusBaseUrl: "https://inbox.example.com",
+      });
+      expect(parseCardArtifact(JSON.stringify(card)).ok).toBe(true);
+      const actionsBlock = card.blocks.find((b) => b.type === "actions");
+      expect(actionsBlock?.type).toBe("actions");
+      if (actionsBlock?.type === "actions") {
+        expect(actionsBlock.items[0]).toEqual({
+          action: "open_url",
+          label: "Focus in Herdr",
+          url: focusUrl ?? "",
+        });
+      }
+      expect(formatFailOpenAlert(stored, "budget", "https://inbox.example.com")).toContain(
+        `[Focus in Herdr](${focusUrl})`,
+      );
+      expect(formatInboxEventPrompt(stored, "https://inbox.example.com")).toContain(
+        `herdr_tab_id="w1A:t3"`,
+      );
+
+      const fallbackRes = await fetch(
+        `${server.url}/focus/herdr?machine=work-a&workspace=w1A&tab=w1A:t3&pane=w1A:p7`,
+      );
+      expect(fallbackRes.status).toBe(200);
+      expect(fallbackRes.headers.get("content-security-policy")).toContain("default-src 'none'");
+      const html = await fallbackRes.text();
+      expect(html).toContain(
+        "tell://herdr?machine=work-a&amp;workspace=w1A&amp;tab=w1A%3At3&amp;pane=w1A%3Ap7",
+      );
+
+      const badRes = await fetch(`${server.url}/focus/herdr?workspace=bad<script>`);
+      expect(badRes.status).toBe(400);
+    } finally {
+      if (server) await server.stop();
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

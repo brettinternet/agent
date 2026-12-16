@@ -52,6 +52,13 @@ export const InboxHerdrContextSchema = z
       .max(32)
       .regex(/^w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}$/, "herdr.pane_id must match w<id>:p<id>")
       .optional(),
+    tab_id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .regex(/^w[a-zA-Z0-9]{1,16}:t[a-zA-Z0-9]{1,16}$/, "herdr.tab_id must match w<id>:t<id>")
+      .optional(),
     workspace_id: z
       .string()
       .trim()
@@ -66,10 +73,11 @@ export const InboxHerdrContextSchema = z
       val.machine !== undefined ||
       val.agent !== undefined ||
       val.pane_id !== undefined ||
+      val.tab_id !== undefined ||
       val.workspace_id !== undefined,
     {
       message:
-        "herdr context must specify at least one of machine, agent, pane_id, or workspace_id",
+        "herdr context must specify at least one of machine, agent, pane_id, tab_id, or workspace_id",
     },
   );
 export type InboxHerdrContext = z.infer<typeof InboxHerdrContextSchema>;
@@ -140,6 +148,7 @@ interface RawInboxRow {
   herdr_machine: string | null;
   herdr_agent: string | null;
   herdr_pane_id: string | null;
+  herdr_tab_id: string | null;
   herdr_workspace_id: string | null;
   summary: string;
   details: string | null;
@@ -165,17 +174,52 @@ function hydrateHerdrContext(row: {
   herdr_machine: string | null;
   herdr_agent: string | null;
   herdr_pane_id: string | null;
+  herdr_tab_id?: string | null;
   herdr_workspace_id: string | null;
 }): InboxHerdrContext | null {
-  if (!row.herdr_machine && !row.herdr_agent && !row.herdr_pane_id && !row.herdr_workspace_id) {
+  if (
+    !row.herdr_machine &&
+    !row.herdr_agent &&
+    !row.herdr_pane_id &&
+    !row.herdr_tab_id &&
+    !row.herdr_workspace_id
+  ) {
     return null;
   }
   return {
     ...(row.herdr_machine ? { machine: row.herdr_machine } : {}),
     ...(row.herdr_agent ? { agent: row.herdr_agent } : {}),
     ...(row.herdr_pane_id ? { pane_id: row.herdr_pane_id } : {}),
+    ...(row.herdr_tab_id ? { tab_id: row.herdr_tab_id } : {}),
     ...(row.herdr_workspace_id ? { workspace_id: row.herdr_workspace_id } : {}),
   };
+}
+
+/**
+ * Builds an HTTPS Herdr focus URL (`<baseUrl>/focus/herdr?...`) when both a base URL
+ * and at least one Herdr navigation coordinate (`workspace_id`, `tab_id`, or `pane_id`)
+ * are present. Returns null otherwise.
+ */
+export function buildHerdrFocusUrl(
+  herdr: InboxHerdrContext | null | undefined,
+  baseUrl: string | null | undefined,
+): string | null {
+  if (!herdr || !baseUrl) return null;
+  const trimmedBase = baseUrl.trim().replace(/\/+$/, "");
+  if (!trimmedBase) return null;
+  if (!herdr.workspace_id && !herdr.tab_id && !herdr.pane_id) return null;
+
+  const params = new URLSearchParams();
+  if (herdr.machine && herdr.machine !== "local") {
+    params.set("machine", herdr.machine);
+  }
+  if (herdr.workspace_id) params.set("workspace", herdr.workspace_id);
+  if (herdr.tab_id) params.set("tab", herdr.tab_id);
+  if (herdr.pane_id) params.set("pane", herdr.pane_id);
+
+  const candidate = `${trimmedBase}/focus/herdr?${params.toString()}`;
+  const safe = parseSafeCardUrl(candidate);
+  return safe ? safe.href : null;
 }
 
 function mapRow(row: RawInboxRow): InboxEventRecord {
@@ -214,8 +258,13 @@ function escapeDemarcationBody(value: string): string {
 
 export function formatEventXml(
   event: InboxEventRecord,
-  options: { maxDetailsChars?: number; includeDecisionNote?: boolean } = {},
+  options: {
+    maxDetailsChars?: number;
+    includeDecisionNote?: boolean;
+    herdrFocusBaseUrl?: string;
+  } = {},
 ): string {
+  const herdrFocusUrl = buildHerdrFocusUrl(event.herdr, options.herdrFocusBaseUrl);
   const attrs = [
     `id="${escapeXmlAttr(event.id)}"`,
     `client="${escapeXmlAttr(event.client)}"`,
@@ -225,9 +274,11 @@ export function formatEventXml(
     ...(event.herdr?.machine ? [`herdr_machine="${escapeXmlAttr(event.herdr.machine)}"`] : []),
     ...(event.herdr?.agent ? [`herdr_agent="${escapeXmlAttr(event.herdr.agent)}"`] : []),
     ...(event.herdr?.pane_id ? [`herdr_pane_id="${escapeXmlAttr(event.herdr.pane_id)}"`] : []),
+    ...(event.herdr?.tab_id ? [`herdr_tab_id="${escapeXmlAttr(event.herdr.tab_id)}"`] : []),
     ...(event.herdr?.workspace_id
       ? [`herdr_workspace_id="${escapeXmlAttr(event.herdr.workspace_id)}"`]
       : []),
+    ...(herdrFocusUrl ? [`herdr_focus_url="${escapeXmlAttr(herdrFocusUrl)}"`] : []),
     ...(options.includeDecisionNote && event.decisionNote
       ? [`decision_note="${escapeXmlAttr(event.decisionNote)}"`]
       : []),
@@ -355,10 +406,19 @@ export function computeFlapGroupKey(
 /**
  * Formats an external agent event as strictly demarcated untrusted data for assistant triage.
  */
-export function formatInboxEventPrompt(event: InboxEventRecord): string {
+export function formatInboxEventPrompt(
+  event: InboxEventRecord,
+  herdrFocusBaseUrl?: string,
+): string {
+  const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
   const herdrGuidance = event.herdr
     ? [
         "- This event includes Herdr coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`). When useful to verify progress or diagnose a blocker, inspect the pane with `herdr_read` (omit `machine` for `local`, pass `machine` for remote hosts) before reporting. If follow-up steering is appropriate for an `idle`/`done` agent, propose it or invoke `herdr_agent_prompt` (Tier-2 approval gated).",
+        ...(focusUrl
+          ? [
+              `- When notifying the user, include the Herdr focus link \`[Focus in Herdr](${focusUrl})\` so they can jump straight to the pane.`,
+            ]
+          : []),
       ]
     : [];
 
@@ -372,7 +432,7 @@ export function formatInboxEventPrompt(event: InboxEventRecord): string {
     "- If it contains durable context worth remembering, record it with `memory_save` using provenance `external_observed`.",
     "- If it is routine noise that does not need to interrupt the user right now, reply with exactly `NO_REPLY`.",
     "",
-    formatEventXml(event),
+    formatEventXml(event, { herdrFocusBaseUrl }),
   ].join("\n");
 }
 
@@ -440,7 +500,11 @@ function shouldShowProject(event: InboxEventRecord): boolean {
  * Formats a bounded, secret-redacted direct alert for plain-text / Telegram delivery
  * when proactive LLM budgets are exhausted or triage fails.
  */
-export function formatFailOpenAlert(event: InboxEventRecord, _reason: string): string {
+export function formatFailOpenAlert(
+  event: InboxEventRecord,
+  _reason: string,
+  herdrFocusBaseUrl?: string,
+): string {
   const safeClient = redactInboxText(event.client);
   const safeSummary = redactInboxText(event.summary).slice(0, 300);
   const lines = [`**[Direct Alert · ${safeClient}]**`, safeSummary];
@@ -461,6 +525,10 @@ export function formatFailOpenAlert(event: InboxEventRecord, _reason: string): s
     if (parts.length > 0) {
       lines.push(`Herdr: ${parts.join(" · ")}`);
     }
+  }
+  const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
+  if (focusUrl) {
+    lines.push(`[Focus in Herdr](${focusUrl})`);
   }
   if (event.details) {
     const safeDetails = redactInboxText(event.details).trim();
@@ -505,6 +573,7 @@ export interface BuildInboxAlertCardOptions {
   readonly mode: "direct" | "triage";
   readonly summaryOverride?: string;
   readonly urgencyOverride?: InboxEventUrgency;
+  readonly herdrFocusBaseUrl?: string;
 }
 
 /**
@@ -640,6 +709,10 @@ export function buildInboxAlertCard(
   }
 
   const actions: CardAction[] = [];
+  const herdrFocusUrl = buildHerdrFocusUrl(event.herdr, options.herdrFocusBaseUrl);
+  if (herdrFocusUrl) {
+    actions.push({ action: "open_url", label: "Focus in Herdr", url: herdrFocusUrl });
+  }
   if (actionUrl) {
     actions.push({ action: "open_url", label: "Open", url: actionUrl });
   }
@@ -689,6 +762,7 @@ export class InboxStore {
         herdr_machine TEXT,
         herdr_agent TEXT,
         herdr_pane_id TEXT,
+        herdr_tab_id TEXT,
         herdr_workspace_id TEXT,
         summary TEXT NOT NULL,
         details TEXT,
@@ -729,6 +803,7 @@ export class InboxStore {
       ["herdr_machine", "TEXT"],
       ["herdr_agent", "TEXT"],
       ["herdr_pane_id", "TEXT"],
+      ["herdr_tab_id", "TEXT"],
       ["herdr_workspace_id", "TEXT"],
       ["summary_hash", "TEXT"],
       ["group_key", "TEXT"],
@@ -777,6 +852,7 @@ export class InboxStore {
     const herdrMachine = herdr?.machine ?? null;
     const herdrAgent = herdr?.agent ?? null;
     const herdrPaneId = herdr?.pane_id ?? null;
+    const herdrTabId = herdr?.tab_id ?? null;
     const herdrWorkspaceId = herdr?.workspace_id ?? null;
     const details = input.details && input.details.length > 0 ? input.details : null;
     const idempotencyKey = input.idempotency_key ?? null;
@@ -785,8 +861,8 @@ export class InboxStore {
     this.db
       .query(
         `INSERT INTO agent_inbox_events
-          (id, client, kind, urgency, project, herdr_machine, herdr_agent, herdr_pane_id, herdr_workspace_id, summary, details, idempotency_key, created_at, status, summary_hash, group_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+          (id, client, kind, urgency, project, herdr_machine, herdr_agent, herdr_pane_id, herdr_tab_id, herdr_workspace_id, summary, details, idempotency_key, created_at, status, summary_hash, group_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
       )
       .run(
         id,
@@ -797,6 +873,7 @@ export class InboxStore {
         herdrMachine,
         herdrAgent,
         herdrPaneId,
+        herdrTabId,
         herdrWorkspaceId,
         input.summary,
         details,

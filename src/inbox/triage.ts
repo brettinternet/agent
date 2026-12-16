@@ -3,6 +3,7 @@ import type { ModelRef } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { InboxTriageConfig } from "../config.ts";
 import {
+  buildHerdrFocusUrl,
   escapeXmlAttr,
   formatEventXml,
   type InboxEventRecord,
@@ -183,7 +184,11 @@ export function parseTriageDecision(
  * Formats a concise, secret-redacted proactive alert for `notify_now` decisions
  * emitted directly onto the session event bus (Unharness Web Push) and Telegram.
  */
-export function formatTriageNotifyAlert(event: InboxEventRecord, decision: TriageDecision): string {
+export function formatTriageNotifyAlert(
+  event: InboxEventRecord,
+  decision: TriageDecision,
+  herdrFocusBaseUrl?: string,
+): string {
   const safeClient = redactInboxText(event.client);
   const urgency = decision.urgency ?? event.urgency;
   const safeSummary = redactInboxText(decision.summary ?? event.summary)
@@ -192,6 +197,10 @@ export function formatTriageNotifyAlert(event: InboxEventRecord, decision: Triag
   const lines = [`**[${safeClient}]** (${event.kind}, ${urgency})`, safeSummary];
   if (event.project && event.project.trim().toLowerCase() !== event.client.trim().toLowerCase()) {
     lines.push(`Project: \`${redactInboxText(event.project).slice(0, 120)}\``);
+  }
+  const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
+  if (focusUrl) {
+    lines.push(`[Focus in Herdr](${focusUrl})`);
   }
   return lines.join("\n");
 }

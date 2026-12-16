@@ -150,7 +150,7 @@ export interface BatchFlushResult {
 
 export interface InboxRouterOptions {
   readonly store: InboxStore;
-  readonly config: Pick<InboxConfig, "sources" | "budget" | "digest">;
+  readonly config: Pick<InboxConfig, "sources" | "budget" | "digest" | "herdr_focus_base_url">;
   readonly submitAndWait: (
     requestId: string,
     prompt: string,
@@ -171,7 +171,10 @@ export interface InboxRouterOptions {
  */
 export class InboxRouter {
   private readonly store: InboxStore;
-  private readonly config: Pick<InboxConfig, "sources" | "budget" | "digest">;
+  private readonly config: Pick<
+    InboxConfig,
+    "sources" | "budget" | "digest" | "herdr_focus_base_url"
+  >;
   private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
   private readonly triageEvent?: InboxRouterOptions["triageEvent"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
@@ -417,12 +420,14 @@ export class InboxRouter {
       }
 
       if (decision.action === "notify_now") {
-        const alertText = formatTriageNotifyAlert(event, decision);
+        const focusBaseUrl = this.config.herdr_focus_base_url;
+        const alertText = formatTriageNotifyAlert(event, decision, focusBaseUrl);
         const urgency = decision.urgency ?? event.urgency;
         const card = buildInboxAlertCard(event, {
           mode: "triage",
           summaryOverride: decision.summary,
           urgencyOverride: urgency,
+          herdrFocusBaseUrl: focusBaseUrl,
         });
         const tag = `inbox:${safeClient}:${event.id}`;
         if (this.emitToEventBus) {
@@ -453,7 +458,7 @@ export class InboxRouter {
     try {
       const reply = await this.submitAndWait(
         requestId,
-        formatInboxEventPrompt(event),
+        formatInboxEventPrompt(event, this.config.herdr_focus_base_url),
         this.resolveEventSourceHost(event),
       );
       const text = reply?.text?.trim() ?? "";
@@ -490,8 +495,9 @@ export class InboxRouter {
   }
 
   private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<void> {
-    const alertText = formatFailOpenAlert(event, reason);
-    const card = buildInboxAlertCard(event, { mode: "direct" });
+    const focusBaseUrl = this.config.herdr_focus_base_url;
+    const alertText = formatFailOpenAlert(event, reason, focusBaseUrl);
+    const card = buildInboxAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
     const safeClient = sanitizeSegment(event.client);
     const tag = `inbox:${safeClient}:${event.id}`;
 
