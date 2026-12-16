@@ -3,9 +3,10 @@
 Durable personal assistant on Bun and
 [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi). Runs
 natively on macOS (`launchd`) or as a hardened Linux container with persistent
-memory, narrow approval-gated tools, Unharness (`usp/1`) & Telegram chat,
-[Tell](https://github.com/brettinternet/tell) escalation, optional multi-host
-[Watch](https://github.com/brettinternet/watch) consolidation, and
+memory, narrow approval-gated tools,
+[Unharness](https://github.com/brettinternet/unharness) (`usp/1`) & Telegram
+chat, [Tell](https://github.com/brettinternet/tell) escalation, optional
+multi-host [Watch](https://github.com/brettinternet/watch) consolidation, and
 [Herdr](https://herdr.dev) coding-agent supervision.
 
 ```text
@@ -20,8 +21,12 @@ CLI / Agent Inbox ──────┘      ├── Context       curated Mar
                                └── Watch/Herdr/Tell multi-host snapshots · agent supervision · proactive escalation
 ```
 
-Tracked files are public-safe. Personal overrides, secrets, and state stay in
-gitignored `agent.local.yaml`, `SOUL.local.md`, `.env.local`, and `.state/`.
+This repository is a personal reference implementation of a durable agent built
+for [Unharness](https://github.com/brettinternet/unharness) (`usp/1`), not a
+general-purpose framework. It currently expects a sibling `../unharness`
+checkout until `@unharness/protocol` is published. Tracked files are
+public-safe; personal overrides, secrets, and state stay in gitignored
+`agent.local.yaml`, `SOUL.local.md`, `.env.local`, and `.state/`.
 
 ## Quickstart
 
