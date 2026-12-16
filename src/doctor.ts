@@ -755,6 +755,31 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8c. Mealie integration (if enabled)
+  if (config.mealie.enabled) {
+    const baseUrl = config.mealie.base_url.trim();
+    const hasToken = Boolean(env[config.mealie.token_env]?.trim());
+    if (!baseUrl) {
+      checks.push({
+        name: "mealie",
+        status: "fail",
+        detail: "enabled but mealie.base_url (or MEALIE_BASE_URL) is not configured",
+      });
+    } else if (!hasToken) {
+      checks.push({
+        name: "mealie",
+        status: "fail",
+        detail: `enabled but ${config.mealie.token_env} is not set in .env.local`,
+      });
+    } else {
+      checks.push({
+        name: "mealie",
+        status: "pass",
+        detail: `ready (token via ${config.mealie.token_env}; mutations=${config.mealie.allow_mutations ? "approval-gated" : "disabled"})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 

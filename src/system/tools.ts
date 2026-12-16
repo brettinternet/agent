@@ -142,6 +142,7 @@ export interface ServiceConfigSummary {
       selfRepoPath: string | null;
     };
     web: { searchEnabled: boolean; fetchEnabled: boolean };
+    mealie?: { enabled: boolean; allowMutations: boolean; configured: boolean };
     inbox: { enabled: boolean; retentionDays: number };
     system: {
       enabled: boolean;
@@ -847,6 +848,11 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Herdr: ${summary.integrations.herdr.enabled ? `enabled (default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount}${summary.integrations.herdr.restrictedReadRootCount !== undefined ? `, restricted_read_roots=${summary.integrations.herdr.restrictedReadRootCount}` : ""})` : "disabled"}`,
     `Repos: ${summary.integrations.repos.enabled ? `enabled (allowed_roots=${summary.integrations.repos.allowedRootCount}${summary.integrations.repos.selfRepoPath ? `, self_repo=${summary.integrations.repos.selfRepoPath}` : ""})` : "disabled"}`,
     `Web: search=${summary.integrations.web.searchEnabled ? "on" : "off"}, fetch=${summary.integrations.web.fetchEnabled ? "on" : "off"}`,
+    ...(summary.integrations.mealie
+      ? [
+          `Mealie: ${summary.integrations.mealie.enabled ? `enabled (configured=${summary.integrations.mealie.configured}, allow_mutations=${summary.integrations.mealie.allowMutations})` : "disabled"}`,
+        ]
+      : []),
     `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,
     `System: enabled=${summary.integrations.system.enabled}, allow_actions=${summary.integrations.system.allowActions}, outdated_packages=${summary.integrations.system.outdatedPackages}, launchd_labels=${fmtList(summary.integrations.system.allowedLaunchdLabels)}`,
     ...(summary.integrations.homeAssistant

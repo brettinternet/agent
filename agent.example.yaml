@@ -122,6 +122,16 @@ web:
   fetch_enabled: true
   search_model: openai/gpt-4o-mini
 
+mealie:
+  # Narrow, fail-closed Mealie recipe/meal-plan/shopping-list integration (requires MEALIE_API_TOKEN in .env.local).
+  enabled: false
+  # base_url: https://mealie.example.com
+  # allow_insecure_local: false # set true only for trusted private LAN/Docker http:// URLs
+  # allow_mutations: false # enables Tier-2 approval-gated mealie_mealplan_add / mealie_shopping_item_add
+  # token_env: MEALIE_API_TOKEN
+  # timeout_ms: 15000
+  # max_output_chars: 12000
+
 mcp:
   servers: {}
   # Uncomment any stdio or authenticated Streamable HTTP MCP servers you want to expose

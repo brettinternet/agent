@@ -106,6 +106,19 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["ha_query", "ha_call_service"],
   },
   {
+    id: "mealie",
+    summary:
+      "Search Mealie recipes, read recipe ingredients, inspect upcoming meal plans and shopping lists, and optionally add meal-plan or shopping-list items",
+    tools: [
+      "mealie_recipes_search",
+      "mealie_recipe_get",
+      "mealie_mealplans_list",
+      "mealie_shopping_lists",
+      "mealie_mealplan_add",
+      "mealie_shopping_item_add",
+    ],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",
