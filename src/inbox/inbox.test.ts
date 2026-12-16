@@ -1977,11 +1977,14 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         `${server.url}/focus/herdr?machine=work-a&workspace=w1A&tab=w1A:t3&pane=w1A:p7`,
       );
       expect(fallbackRes.status).toBe(200);
-      expect(fallbackRes.headers.get("content-security-policy")).toContain("default-src 'none'");
+      const csp = fallbackRes.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("script-src 'nonce-");
       const html = await fallbackRes.text();
       expect(html).toContain(
         "tell://herdr?machine=work-a&amp;workspace=w1A&amp;tab=w1A%3At3&amp;pane=w1A%3Ap7",
       );
+      expect(html).toContain("window.location.replace(");
 
       const badRes = await fetch(`${server.url}/focus/herdr?workspace=bad<script>`);
       expect(badRes.status).toBe(400);

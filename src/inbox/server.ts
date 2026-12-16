@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   buildGotifyReceipt,
   buildNtfyReceipt,
@@ -162,6 +162,8 @@ function renderHerdrFocusFallbackPage(url: URL): Response {
     pane ? `pane=${pane}` : null,
   ].filter((part): part is string => part !== null);
 
+  const nonce = randomBytes(16).toString("base64");
+  const jsHref = JSON.stringify(tellHref).replaceAll("<", "\\u003c");
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -182,6 +184,12 @@ function renderHerdrFocusFallbackPage(url: URL): Response {
   <code>${escapeHtml(summaryParts.join(" · "))}</code>
   <a href="${escapeHtml(tellHref)}">Open in Tell</a>
 </main>
+<script nonce="${nonce}">
+  if (/Macintosh|Mac OS X/i.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) <= 1) {
+    window.location.replace(${jsHref});
+    setTimeout(function () { window.close(); }, 400);
+  }
+</script>
 </body>
 </html>`;
 
@@ -190,7 +198,7 @@ function renderHerdrFocusFallbackPage(url: URL): Response {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'`,
       "X-Content-Type-Options": "nosniff",
     },
   });
