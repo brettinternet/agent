@@ -1786,6 +1786,48 @@ describe("UnharnessChannel (USP v0)", () => {
       );
       await Bun.sleep(50);
       expect(dispatched).toHaveLength(0);
+
+      // 4. Inbox digest (urgency="low", tag="inbox:digest") and fail-open direct alert (urgency="high", per-alert tag)
+      // forward pushUrgency and notificationTag cleanly to PushDispatcher.sendDoorbell.
+      service.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_inbox_digest_1",
+          role: "assistant",
+          origin: "proactive",
+          source: "inbox:digest:abcd1234",
+          pushUrgency: "low",
+          notificationTag: "inbox:digest",
+          parts: [{ type: "text", text: "Evening digest: 3 backups green." }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      const digestPush = await waitFor(() =>
+        dispatched.find((d) => d.message.notification.data.target_id === "msg_inbox_digest_1"),
+      );
+      expect(digestPush.urgency).toBe("low");
+      expect(digestPush.message.notification.tag).toBe("inbox:digest");
+      expect(digestPush.message.notification.data.tag).toBe("inbox:digest");
+
+      service.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_inbox_failopen_1",
+          role: "assistant",
+          origin: "proactive",
+          source: "inbox:failopen:uptime-kuma",
+          pushUrgency: "high",
+          notificationTag: "inbox:uptime-kuma:evt_01",
+          parts: [{ type: "text", text: "**[Direct Alert · uptime-kuma]** DB unreachable" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      const failOpenPush = await waitFor(() =>
+        dispatched.find((d) => d.message.notification.data.target_id === "msg_inbox_failopen_1"),
+      );
+      expect(failOpenPush.urgency).toBe("high");
+      expect(failOpenPush.message.notification.tag).toBe("inbox:uptime-kuma:evt_01");
+      expect(failOpenPush.message.notification.data.tag).toBe("inbox:uptime-kuma:evt_01");
     } finally {
       await channel.stop();
       await service.close();

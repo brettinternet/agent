@@ -188,13 +188,27 @@ mcp:
   servers: {}
 
 inbox:
-  # Optional authenticated Streamable HTTP MCP + JSON event inbox for external coding sessions.
+  # Optional authenticated Streamable HTTP MCP + JSON event inbox for external coding sessions and monitors.
   # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local. Bind to 127.0.0.1 or a private Tailscale IP.
   enabled: false
   bind: 127.0.0.1
   port: 8766
   rate_limit_per_minute: 10
   retention_days: 30
+  # Optional per-client deterministic routing rules keyed by authenticated AGENT_INBOX_TOKENS client name.
+  sources: {}
+  # Persistent proactive LLM wake caps (stored in app.sqlite across restarts).
+  budget:
+    max_per_source_per_hour: 6
+    max_total_per_day: 30
+    # Deliver bounded, secret-redacted high-urgency alerts directly if budget is exhausted or triage fails.
+    fail_open_high_urgency: true
+  # Optional scheduled digest flush for queued events and brief self-resolved flaps (skips LLM when 0 queued).
+  digest:
+    enabled: false
+    schedule: "0 8,20 * * *"
+    max_events_per_digest: 50
+    include_self_resolved: true
 
 system:
   # Read-only redacted host diagnostics (`system_info`: pressure, battery, memory, thermal, disk, top processes, network, ports, service health).

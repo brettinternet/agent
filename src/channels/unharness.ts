@@ -855,16 +855,22 @@ export class UnharnessChannel {
     messageId: string,
     origin: "proactive" | "schedule",
     parts: readonly MessagePart[],
+    options?: { urgency?: "low" | "normal" | "high"; tag?: string },
   ): void {
     if (!this.hydrated || !this.pushDispatcher) return;
     const badge = this.getAttentionBadgeCount();
     const previewBody = extractMessagePreviewText(parts) || "New message";
+    const urgency = options?.urgency ?? (origin === "proactive" ? "high" : "normal");
+    const rawTag = options?.tag?.trim();
+    const tag =
+      rawTag && rawTag.length <= 128 && /^[A-Za-z0-9._:/-]+$/.test(rawTag) ? rawTag : undefined;
     void this.pushDispatcher
       .sendDoorbell({
         kind: "message",
         session_id: DEFAULT_SESSION_ID,
         target_id: messageId,
-        urgency: origin === "proactive" ? "high" : "normal",
+        urgency,
+        ...(tag ? { tag } : {}),
         badge,
         preview: {
           title: origin === "schedule" ? `Scheduled · ${this.displayName}` : this.displayName,
@@ -1051,7 +1057,10 @@ export class UnharnessChannel {
           (event.data.role === "assistant" || event.data.role === "system") &&
           (event.data.origin === "proactive" || event.data.origin === "schedule")
         ) {
-          this.dispatchMessagePush(event.data.messageId, event.data.origin, parts);
+          this.dispatchMessagePush(event.data.messageId, event.data.origin, parts, {
+            urgency: event.data.pushUrgency,
+            tag: event.data.notificationTag,
+          });
         }
         break;
       }

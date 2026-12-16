@@ -1,0 +1,679 @@
+import { randomBytes } from "node:crypto";
+import {
+  type InboxConfig,
+  type InboxQuietHoursConfig,
+  type InboxSourceConfig,
+  type InboxSourceUrgency,
+  parseInboxDigestSchedule,
+  type TrustProfile,
+} from "../config.ts";
+import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
+import {
+  classifyFlapTransition,
+  computeFlapGroupKey,
+  computeSummaryHash,
+  formatFailOpenAlert,
+  formatInboxBatchPrompt,
+  formatInboxDigestPrompt,
+  formatInboxEventPrompt,
+  type InboxEventRecord,
+  type InboxStore,
+  isNoReply,
+} from "./store.ts";
+
+const URGENCY_RANK: Record<InboxSourceUrgency, number> = {
+  low: 0,
+  normal: 1,
+  high: 2,
+};
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+const DEFAULT_SOURCE_CONFIG: InboxSourceConfig = {
+  mode: "immediate",
+  min_urgency: "low",
+  cooldown_seconds: 0,
+  flap_debounce_seconds: 0,
+  batch_window_seconds: 60,
+};
+
+const quietHoursFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getQuietHoursFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = quietHoursFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "numeric",
+      hourCycle: "h23",
+    });
+    if (quietHoursFormatterCache.size >= 32) {
+      const oldest = quietHoursFormatterCache.keys().next().value;
+      if (oldest !== undefined) quietHoursFormatterCache.delete(oldest);
+    }
+    quietHoursFormatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function parseHhMmToMinutes(value: string): number {
+  const [hStr, mStr] = value.split(":");
+  return Number(hStr) * 60 + Number(mStr);
+}
+
+/**
+ * Evaluates whether `nowMs` falls within `quiet_hours` (`[start, end)`),
+ * supporting both same-day and overnight windows in the configured IANA timezone.
+ */
+export function isInQuietHours(nowMs: number, quietHours: InboxQuietHoursConfig): boolean {
+  const startMin = parseHhMmToMinutes(quietHours.start);
+  const endMin = parseHhMmToMinutes(quietHours.end);
+  if (startMin === endMin) return false;
+
+  const tz = quietHours.timezone?.trim() || defaultHostTimezone();
+  const parts = getQuietHoursFormatter(tz).formatToParts(new Date(nowMs));
+  let hour = 0;
+  let minute = 0;
+  for (const part of parts) {
+    if (part.type === "hour") hour = Number(part.value) % 24;
+    else if (part.type === "minute") minute = Number(part.value);
+  }
+  const nowMin = hour * 60 + minute;
+
+  if (startMin < endMin) {
+    return nowMin >= startMin && nowMin < endMin;
+  }
+  // Overnight window (e.g. 22:00 -> 07:00)
+  return nowMin >= startMin || nowMin < endMin;
+}
+
+function sanitizeSegment(raw: string, maxLen = 48): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, maxLen);
+  return cleaned || "source";
+}
+
+export interface InboxSubmitReply {
+  readonly text?: string | null;
+  readonly answerId?: number;
+}
+
+export interface DirectEventBusAlert {
+  readonly messageId: string;
+  readonly source: string;
+  readonly text: string;
+  readonly pushUrgency: "low" | "normal" | "high";
+  readonly notificationTag: string;
+}
+
+export type RouteOutcome =
+  | { readonly action: "suppressed"; readonly reason: string }
+  | { readonly action: "debounced"; readonly groupKey: string }
+  | { readonly action: "self_resolved"; readonly resolvedEventId: string }
+  | { readonly action: "queued"; readonly reason: string }
+  | { readonly action: "batched"; readonly client: string }
+  | { readonly action: "triaged"; readonly delivered: boolean; readonly noReply: boolean }
+  | { readonly action: "bypassed"; readonly reason: string };
+
+export interface DigestFlushResult {
+  readonly flushed: number;
+  readonly selfResolvedCount: number;
+  readonly skippedLlm: boolean;
+  readonly delivered: boolean;
+  readonly error?: string;
+}
+
+export interface BatchFlushResult {
+  readonly client: string;
+  readonly count: number;
+  readonly skippedLlm: boolean;
+  readonly delivered: boolean;
+  readonly bypassedCount: number;
+  readonly error?: string;
+}
+
+export interface InboxRouterOptions {
+  readonly store: InboxStore;
+  readonly config: Pick<InboxConfig, "sources" | "budget" | "digest">;
+  readonly submitAndWait: (
+    requestId: string,
+    prompt: string,
+    sourceHost?: string,
+  ) => Promise<InboxSubmitReply | null>;
+  readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
+  readonly emitToEventBus?: (alert: DirectEventBusAlert) => void;
+  readonly resolveTrustProfile?: (client: string) => TrustProfile;
+  readonly now?: () => number;
+  readonly autoScheduleTimers?: boolean;
+}
+
+/**
+ * Deterministic Layer-0 host routing, deduplication, flap debounce, quiet-hours downgrade,
+ * persistent proactive wake budgeting, fail-open high-urgency delivery, and digest flushing
+ * for authenticated Agent Inbox events.
+ */
+export class InboxRouter {
+  private readonly store: InboxStore;
+  private readonly config: Pick<InboxConfig, "sources" | "budget" | "digest">;
+  private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
+  private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
+  private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
+  private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
+  private readonly now: () => number;
+  private readonly autoScheduleTimers: boolean;
+
+  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly batchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly promotingDebounced = new Set<string>();
+  private readonly flushingBatches = new Set<string>();
+  private digestTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly digestSpec: ScheduleSpec | null;
+  private readonly inflight = new Set<Promise<unknown>>();
+  private digestRunning = false;
+  private stopped = false;
+
+  constructor(options: InboxRouterOptions) {
+    this.store = options.store;
+    this.config = options.config;
+    this.submitAndWait = options.submitAndWait;
+    this.deliverToTelegram = options.deliverToTelegram;
+    this.emitToEventBus = options.emitToEventBus;
+    this.resolveTrustProfile = options.resolveTrustProfile;
+    this.now = options.now ?? (() => Date.now());
+    this.autoScheduleTimers = options.autoScheduleTimers ?? true;
+    this.digestSpec = options.config.digest.enabled
+      ? parseInboxDigestSchedule(options.config.digest.schedule, options.config.digest.timezone)
+      : null;
+  }
+
+  getSourceConfig(client: string): InboxSourceConfig {
+    return this.config.sources[client] ?? DEFAULT_SOURCE_CONFIG;
+  }
+
+  /** Starts background debounce recovery and optional scheduled digest flushing. */
+  start(): void {
+    this.stopped = false;
+    this.rearmPendingDebounced();
+    this.scheduleNextDigest();
+  }
+
+  /** Stops all pending timers and awaits in-flight triage/digest operations. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const timer of this.debounceTimers.values()) clearTimeout(timer);
+    this.debounceTimers.clear();
+    for (const timer of this.batchTimers.values()) clearTimeout(timer);
+    this.batchTimers.clear();
+    if (this.digestTimer) {
+      clearTimeout(this.digestTimer);
+      this.digestTimer = null;
+    }
+    if (this.inflight.size > 0) {
+      await Promise.allSettled([...this.inflight]);
+    }
+  }
+
+  private track<T>(promise: Promise<T>): Promise<T> {
+    this.inflight.add(promise);
+    return promise.finally(() => {
+      this.inflight.delete(promise);
+    });
+  }
+
+  /**
+   * Routes a newly recorded inbox event deterministically in host code before any LLM call.
+   */
+  async handleEvent(event: InboxEventRecord): Promise<RouteOutcome> {
+    const src = this.getSourceConfig(event.client);
+
+    // 1. Explicit drop mode -> suppress immediately ($0).
+    if (src.mode === "drop") {
+      this.store.updateDisposition(event.id, "suppressed", {
+        decisionNote: "mode_drop",
+        triaged: true,
+      });
+      return { action: "suppressed", reason: "mode_drop" };
+    }
+
+    // 2. Cooldown deduplication on (client, normalized_summary_hash) ($0).
+    if (src.cooldown_seconds > 0) {
+      const summaryHash =
+        event.summaryHash ?? computeSummaryHash(event.client, event.project, event.summary);
+      const sinceMs = event.createdAt - src.cooldown_seconds * 1000;
+      if (this.store.hasRecentMatchingSummary(event.client, summaryHash, sinceMs, event.id)) {
+        this.store.updateDisposition(event.id, "suppressed", {
+          decisionNote: "cooldown",
+          triaged: true,
+        });
+        return { action: "suppressed", reason: "cooldown" };
+      }
+    }
+
+    // 3. Down/up flap debounce and self-resolution ($0).
+    if (src.flap_debounce_seconds > 0) {
+      const transition = classifyFlapTransition(event.summary);
+      if (transition) {
+        const flapKey = computeFlapGroupKey(event.client, event.project, transition.subjectKey);
+        if (transition.state === "up") {
+          const sinceMs = event.createdAt - src.flap_debounce_seconds * 1000;
+          const pendingDown = this.store.findActiveDebouncedEvent(
+            event.client,
+            flapKey,
+            sinceMs,
+            event.id,
+          );
+          if (pendingDown) {
+            const pendingTimer = this.debounceTimers.get(pendingDown.id);
+            if (pendingTimer) {
+              clearTimeout(pendingTimer);
+              this.debounceTimers.delete(pendingDown.id);
+            }
+            this.store.updateDisposition(event.id, "self_resolved", { groupKey: flapKey });
+            this.store.resolveFlapPair(pendingDown.id, event.id, "flap_self_resolved");
+            return { action: "self_resolved", resolvedEventId: pendingDown.id };
+          }
+        } else {
+          this.store.updateDisposition(event.id, "debounced", {
+            groupKey: flapKey,
+            decisionNote: "flap_debounce",
+          });
+          this.armDebounceTimer(event.id, event.createdAt + src.flap_debounce_seconds * 1000);
+          return { action: "debounced", groupKey: flapKey };
+        }
+      }
+    }
+
+    return this.routeAfterFlapCheck(event, src);
+  }
+
+  private async routeAfterFlapCheck(
+    event: InboxEventRecord,
+    src: InboxSourceConfig,
+  ): Promise<RouteOutcome> {
+    // 4. Minimum urgency threshold -> queue for digest ($0).
+    if (URGENCY_RANK[event.urgency] < URGENCY_RANK[src.min_urgency]) {
+      this.store.updateDisposition(event.id, "queued", { decisionNote: "below_min_urgency" });
+      return { action: "queued", reason: "below_min_urgency" };
+    }
+
+    // 5. Digest mode -> queue for next scheduled digest ($0).
+    if (src.mode === "digest") {
+      this.store.updateDisposition(event.id, "queued", { decisionNote: "mode_digest" });
+      return { action: "queued", reason: "mode_digest" };
+    }
+
+    // 6. Quiet hours -> downgrade non-high events to digest ($0).
+    if (
+      src.quiet_hours &&
+      event.urgency !== "high" &&
+      isInQuietHours(this.now(), src.quiet_hours)
+    ) {
+      this.store.updateDisposition(event.id, "queued", { decisionNote: "quiet_hours" });
+      return { action: "queued", reason: "quiet_hours" };
+    }
+
+    // 7. Batch mode -> coalesce within per-source batch window.
+    if (src.mode === "batch") {
+      this.store.updateDisposition(event.id, "queued", { decisionNote: "mode_batch" });
+      this.armBatchTimer(event.client, src.batch_window_seconds * 1000);
+      return { action: "batched", client: event.client };
+    }
+
+    // 8. Immediate mode -> enforce persistent proactive LLM wake budget.
+    return this.dispatchImmediate(event);
+  }
+
+  private async dispatchImmediate(event: InboxEventRecord): Promise<RouteOutcome> {
+    const budget = this.store.tryConsumeWakeBudget(
+      event.client,
+      this.config.budget.max_per_source_per_hour,
+      this.config.budget.max_total_per_day,
+    );
+
+    if (!budget.allowed) {
+      const reason = budget.reason ?? "budget_exhausted";
+      if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+        await this.deliverFailOpen(event, reason);
+        return { action: "bypassed", reason };
+      }
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `budget_exhausted:${reason}`,
+      });
+      return { action: "queued", reason };
+    }
+
+    const safeClient = sanitizeSegment(event.client);
+    const requestId = `inbox:${safeClient}:${event.urgency}:${event.id}`;
+    try {
+      const reply = await this.submitAndWait(
+        requestId,
+        formatInboxEventPrompt(event),
+        event.client,
+      );
+      const text = reply?.text?.trim() ?? "";
+      if (isNoReply(text)) {
+        this.store.markTriaged(event.id, "triaged", "NO_REPLY");
+        return { action: "triaged", delivered: false, noReply: true };
+      }
+      if (this.deliverToTelegram) {
+        await this.deliverToTelegram(text, reply?.answerId);
+      }
+      this.store.markTriaged(event.id, "triaged", "replied");
+      return { action: "triaged", delivered: true, noReply: false };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+        await this.deliverFailOpen(event, "triage_failed");
+        return { action: "bypassed", reason: "triage_failed" };
+      }
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `triage_failed_queued:${message.slice(0, 120)}`,
+      });
+      return { action: "queued", reason: "triage_failed" };
+    }
+  }
+
+  private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<void> {
+    const alertText = formatFailOpenAlert(event, reason);
+    const safeClient = sanitizeSegment(event.client);
+    const tag = `inbox:${safeClient}:${event.id}`;
+
+    if (this.emitToEventBus) {
+      this.emitToEventBus({
+        messageId: `msg_inbox_${event.id}`,
+        source: `inbox:failopen:${safeClient}`,
+        text: alertText,
+        pushUrgency: "high",
+        notificationTag: tag,
+      });
+    }
+    if (this.deliverToTelegram) {
+      await this.deliverToTelegram(alertText).catch(() => false);
+    }
+    this.store.updateDisposition(event.id, "bypassed", {
+      decisionNote: `fail_open:${reason}`,
+      triaged: true,
+    });
+  }
+
+  /**
+   * Promotes any `debounced` events whose `flap_debounce_seconds` window has elapsed.
+   * Called automatically by debounce timers and on startup recovery across restarts.
+   */
+  async flushExpiredDebounced(): Promise<number> {
+    const debounced = this.store.listDebounced();
+    const nowMs = this.now();
+    let promoted = 0;
+
+    for (const event of debounced) {
+      const src = this.getSourceConfig(event.client);
+      const dueAt = event.createdAt + src.flap_debounce_seconds * 1000;
+      if (dueAt > nowMs) continue;
+
+      const latest = this.store.get(event.id);
+      if (latest?.status !== "debounced" || this.promotingDebounced.has(event.id)) continue;
+
+      const timer = this.debounceTimers.get(event.id);
+      if (timer) {
+        clearTimeout(timer);
+        this.debounceTimers.delete(event.id);
+      }
+
+      this.promotingDebounced.add(event.id);
+      try {
+        promoted += 1;
+        await this.routeAfterFlapCheck(latest, src);
+      } finally {
+        this.promotingDebounced.delete(event.id);
+      }
+    }
+
+    return promoted;
+  }
+
+  /**
+   * Flushes all queued `mode_batch` events for one client in a single LLM turn.
+   */
+  async flushBatch(client: string): Promise<BatchFlushResult> {
+    if (this.flushingBatches.has(client)) {
+      return { client, count: 0, skippedLlm: true, delivered: false, bypassedCount: 0 };
+    }
+    const timer = this.batchTimers.get(client);
+    if (timer) {
+      clearTimeout(timer);
+      this.batchTimers.delete(client);
+    }
+
+    const events = this.store.listQueuedForBatch(client);
+    if (events.length === 0) {
+      return { client, count: 0, skippedLlm: true, delivered: false, bypassedCount: 0 };
+    }
+
+    this.flushingBatches.add(client);
+    try {
+      const budget = this.store.tryConsumeWakeBudget(
+        client,
+        this.config.budget.max_per_source_per_hour,
+        this.config.budget.max_total_per_day,
+      );
+
+      if (!budget.allowed) {
+        const reason = budget.reason ?? "budget_exhausted";
+        let bypassedCount = 0;
+        for (const evt of events) {
+          if (evt.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+            await this.deliverFailOpen(evt, reason);
+            bypassedCount += 1;
+          } else {
+            this.store.updateDisposition(evt.id, "queued", {
+              decisionNote: `budget_exhausted:${reason}`,
+            });
+          }
+        }
+        return {
+          client,
+          count: events.length,
+          skippedLlm: true,
+          delivered: bypassedCount > 0,
+          bypassedCount,
+        };
+      }
+
+      const safeClient = sanitizeSegment(client);
+      const batchId = randomBytes(4).toString("hex");
+      const requestId = `inbox:batch:${safeClient}:${batchId}`;
+      try {
+        const reply = await this.submitAndWait(
+          requestId,
+          formatInboxBatchPrompt(client, events),
+          client,
+        );
+        const text = reply?.text?.trim() ?? "";
+        const silent = isNoReply(text);
+        if (!silent && this.deliverToTelegram) {
+          await this.deliverToTelegram(text, reply?.answerId);
+        }
+        for (const evt of events) {
+          this.store.markTriaged(evt.id, "triaged", silent ? "batch_NO_REPLY" : "batch_replied");
+        }
+        return {
+          client,
+          count: events.length,
+          skippedLlm: false,
+          delivered: !silent,
+          bypassedCount: 0,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        let bypassedCount = 0;
+        for (const evt of events) {
+          if (evt.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+            await this.deliverFailOpen(evt, "triage_failed");
+            bypassedCount += 1;
+          } else {
+            this.store.updateDisposition(evt.id, "queued", {
+              decisionNote: `triage_failed_queued:${message.slice(0, 120)}`,
+            });
+          }
+        }
+        return {
+          client,
+          count: events.length,
+          skippedLlm: false,
+          delivered: bypassedCount > 0,
+          bypassedCount,
+          error: message,
+        };
+      }
+    } finally {
+      this.flushingBatches.delete(client);
+    }
+  }
+
+  /**
+   * Summarizes all queued inbox events (and optional unsummarized self-resolved flaps)
+   * in a single LLM turn. Skips the LLM completely when 0 events are queued.
+   */
+  async flushDigest(): Promise<DigestFlushResult> {
+    if (this.digestRunning) {
+      return { flushed: 0, selfResolvedCount: 0, skippedLlm: true, delivered: false };
+    }
+    this.digestRunning = true;
+    try {
+      const maxEvents = this.config.digest.max_events_per_digest;
+      const queued = this.store.listQueuedForDigest(maxEvents);
+      const selfResolved = this.config.digest.include_self_resolved
+        ? this.store.listUndigestedSelfResolved(maxEvents)
+        : [];
+
+      if (queued.length === 0 && selfResolved.length === 0) {
+        return { flushed: 0, selfResolvedCount: 0, skippedLlm: true, delivered: false };
+      }
+
+      const digestId = randomBytes(4).toString("hex");
+      const requestId = `inbox:digest:${digestId}`;
+      const prompt = formatInboxDigestPrompt(queued, selfResolved);
+
+      // If all queued events come from a single source, propagate sourceHost for trust policy;
+      // for multi-source digests, pick any restricted source if present so PolicyGate stays strict.
+      const clients = new Set([
+        ...queued.map((e) => e.client),
+        ...selfResolved.map((e) => e.client),
+      ]);
+      const isRestricted = (client: string): boolean =>
+        this.resolveTrustProfile
+          ? this.resolveTrustProfile(client) === "restricted"
+          : this.getSourceConfig(client).trust_profile === "restricted";
+      const sourceHost =
+        clients.size === 1 ? [...clients][0] : [...clients].find((c) => isRestricted(c));
+
+      const reply = await this.submitAndWait(requestId, prompt, sourceHost);
+      const text = reply?.text?.trim() ?? "";
+      const silent = isNoReply(text);
+
+      if (!silent && this.deliverToTelegram) {
+        await this.deliverToTelegram(text, reply?.answerId);
+      }
+
+      this.store.markDigested(
+        queued.map((e) => e.id),
+        { markTriaged: true, decisionNote: silent ? "digest_NO_REPLY" : "digested" },
+      );
+      this.store.markDigested(
+        selfResolved.map((e) => e.id),
+        { markTriaged: false },
+      );
+
+      return {
+        flushed: queued.length,
+        selfResolvedCount: selfResolved.length,
+        skippedLlm: false,
+        delivered: !silent,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        flushed: 0,
+        selfResolvedCount: 0,
+        skippedLlm: false,
+        delivered: false,
+        error: message,
+      };
+    } finally {
+      this.digestRunning = false;
+    }
+  }
+
+  private armDebounceTimer(eventId: string, dueAtMs: number): void {
+    if (!this.autoScheduleTimers || this.stopped) return;
+    const existing = this.debounceTimers.get(eventId);
+    if (existing) clearTimeout(existing);
+
+    const delayMs = Math.max(0, Math.min(dueAtMs - this.now(), MAX_TIMEOUT_MS));
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(eventId);
+      if (this.stopped) return;
+      void this.track(this.flushExpiredDebounced()).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.debounceTimers.set(eventId, timer);
+  }
+
+  private armBatchTimer(client: string, delayMs: number): void {
+    if (!this.autoScheduleTimers || this.stopped) return;
+    if (this.batchTimers.has(client)) return;
+
+    const bounded = Math.max(0, Math.min(delayMs, MAX_TIMEOUT_MS));
+    const timer = setTimeout(() => {
+      this.batchTimers.delete(client);
+      if (this.stopped) return;
+      void this.track(this.flushBatch(client)).catch(() => {});
+    }, bounded);
+    timer.unref?.();
+    this.batchTimers.set(client, timer);
+  }
+
+  private rearmPendingDebounced(): void {
+    if (!this.autoScheduleTimers || this.stopped) return;
+    const nowMs = this.now();
+    const debounced = this.store.listDebounced();
+    let hasExpired = false;
+    for (const evt of debounced) {
+      const src = this.getSourceConfig(evt.client);
+      const dueAt = evt.createdAt + src.flap_debounce_seconds * 1000;
+      if (dueAt <= nowMs) {
+        hasExpired = true;
+      } else {
+        this.armDebounceTimer(evt.id, dueAt);
+      }
+    }
+    if (hasExpired) {
+      void this.track(this.flushExpiredDebounced()).catch(() => {});
+    }
+  }
+
+  private scheduleNextDigest(): void {
+    if (!this.autoScheduleTimers || this.stopped || !this.digestSpec) return;
+    if (this.digestTimer) {
+      clearTimeout(this.digestTimer);
+      this.digestTimer = null;
+    }
+    const nowMs = this.now();
+    const nextRunAt = computeNextRun(this.digestSpec, nowMs);
+    const delayMs = Math.max(1_000, Math.min(nextRunAt - nowMs, MAX_TIMEOUT_MS));
+    this.digestTimer = setTimeout(() => {
+      this.digestTimer = null;
+      if (this.stopped) return;
+      if (this.now() < nextRunAt) {
+        this.scheduleNextDigest();
+        return;
+      }
+      void this.track(this.flushDigest())
+        .catch(() => {})
+        .finally(() => {
+          if (!this.stopped) this.scheduleNextDigest();
+        });
+    }, delayMs);
+    this.digestTimer.unref?.();
+  }
+}

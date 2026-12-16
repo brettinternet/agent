@@ -89,7 +89,12 @@ structural boundaries enforce safety:
    Agent Inbox (`POST /mcp` Streamable HTTP MCP + `POST /v1/events`)
    authenticates per-client bearer tokens (`AGENT_INBOX_TOKENS`) via SHA-256
    constant-time matching, enforces a 16 KiB cap, idempotency deduplication, and
-   per-client rate limits, and injects events inside escaped
+   per-client rate limits, applies deterministic Layer-0 host routing
+   (`src/inbox/router.ts`: per-source modes, `min_urgency`, cooldown dedup,
+   down/up flap debounce/self-resolution, `quiet_hours` downgrade, restart-safe
+   SQLite proactive LLM wake budgets, secret-redacted high-urgency fail-open
+   direct delivery onto `SessionEventBus` and Telegram, and zero-LLM-on-empty
+   scheduled digest flushes), and injects triaged events inside escaped
    `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,

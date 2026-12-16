@@ -52,6 +52,8 @@ export type DurableEventPayload =
       idempotencyKey?: string;
       disposition?: "started" | "steered" | "queued" | "handled";
       source?: string;
+      pushUrgency?: "low" | "normal" | "high";
+      notificationTag?: string;
       parts: MessagePart[];
     }
   | {
