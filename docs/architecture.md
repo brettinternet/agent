@@ -322,6 +322,38 @@ mcp:
     wake budgets, Unharness/Telegram delivery, and main-session assistant
     supervision (`herdr_read`, Tier-2 `herdr_agent_prompt`).
 
+## Optional Service Integrations vs. External MCP Servers
+
+Optional homelab and personal-service adapters (`home_assistant`, `mealie`,
+`sparkyfitness`, `homelab`, `github`, `miniflux`, `linkding`, `media`) are
+registered declaratively through `src/integrations/registry.ts` using the
+`IntegrationModule` contract (`src/integrations/types.ts`). Each module owns its
+Zod config schema, optional env overrides, lazy `toolGroups`, `mutatingTools`
+plus approval summary/`hostBadge` formatting, optional host-side scope
+validation, `createTools`, `doctorCheck`, and `statusSummary`, while sharing
+SSRF/timeout/redaction primitives (`src/integrations/http.ts`) and bounded
+`<external_data>` output framing (`src/integrations/output.ts`). Core runtime
+domains (`memory`, `reminders`, `schedules`, `calendar`, `notes`, `comms`,
+`watch`, `macos`, `herdr`, `system`, `repos`, `skills`, `web`) stay explicit
+outside this registry.
+
+When deciding where a new capability belongs:
+
+- **Add an in-repo `src/integrations/` module** when the integration is a thin,
+  stateless REST/HTTP adapter built specifically for this personal agent, where
+  tight host-side SSRF validation, bounded `<external_data>` framing, custom
+  Tier-2 approval cards/badges, and `task doctor` checks are needed with zero
+  extra runtime processes. Register the module in `INTEGRATIONS`
+  (`src/integrations/registry.ts`), add its default block to `agent.yaml` and
+  `agent.example.yaml`, and add any `mutatingTools` to `policy.approve` in
+  `agent.yaml` (verified automatically by `src/integrations/registry.test.ts`).
+- **Consume an external MCP server via `mcp.servers`** when the integration
+  should be reused across multiple clients (for example Claude, Pi, or remote
+  hosts), requires a heavy/stateful/isolated runtime or non-Bun ecosystem, owns
+  an OAuth flow (`auth.type: oauth`), or wraps private/niche workflows that do
+  not belong in the public repository. External MCP tools remain fail-closed via
+  explicit `allow_tools`, `approve_tools`, and per-host trust profiles.
+
 ## Running Continuously on macOS (`launchd`)
 
 Use `task start` during development. For persistent login/boot execution across

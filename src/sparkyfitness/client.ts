@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { type SparkyFitnessConfig, validateSparkyFitnessBaseUrl } from "../config.ts";
+import { validateIntegrationHttpUrl } from "../integrations/helpers.ts";
 import { fetchBounded, readBoundedBody, redactSecretText } from "../integrations/http.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
+import type { SparkyFitnessConfig } from "./integration.ts";
 
 export type SparkyFitnessFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -394,7 +395,11 @@ export class SparkyFitnessClient {
         "SparkyFitness base_url is not configured (set sparkyfitness.base_url in agent.local.yaml or SPARKYFITNESS_BASE_URL)",
       );
     }
-    const err = validateSparkyFitnessBaseUrl(raw, this.config.allow_insecure_local);
+    const err = validateIntegrationHttpUrl(
+      raw,
+      this.config.allow_insecure_local,
+      "SparkyFitness base_url",
+    );
     if (err) {
       throw new Error(err);
     }

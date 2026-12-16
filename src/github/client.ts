@@ -1,12 +1,12 @@
 import { z } from "zod";
+import { fetchBounded, readBoundedBody, redactSecretText } from "../integrations/http.ts";
+import { formatUntrustedOutput } from "../integrations/output.ts";
 import {
   type GithubConfig,
   validateGithubApiBaseUrl,
   validateGithubOwner,
   validateGithubRepoRef,
-} from "../config.ts";
-import { fetchBounded, readBoundedBody, redactSecretText } from "../integrations/http.ts";
-import { formatUntrustedOutput } from "../integrations/output.ts";
+} from "./config.ts";
 
 export type GithubFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
