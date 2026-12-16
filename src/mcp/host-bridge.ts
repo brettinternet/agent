@@ -15,7 +15,11 @@ import {
 } from "../config.ts";
 import { HerdrClient } from "../herdr/client.ts";
 import { createHerdrTools } from "../herdr/tools.ts";
-import { HerdrWatcher, type WatchAlertEvent, type WatchAlertHandler } from "../herdr/watcher.ts";
+import {
+  HerdrWatcher,
+  mapHerdrWatchAlertToInboxEvent,
+  type WatchAlertHandler,
+} from "../herdr/watcher.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
@@ -271,55 +275,6 @@ function normalizeInboxEventsUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-function sanitizeIdempotencySegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._:/-]+/g, "_").slice(0, 48) || "unknown";
-}
-
-function mapWatchAlertToInboxPayload(
-  event: WatchAlertEvent,
-  nowMs: number,
-): Record<string, unknown> {
-  const kind =
-    event.status === "blocked"
-      ? "blocked"
-      : event.status === "done"
-        ? "completed"
-        : event.status === "absent"
-          ? "alert"
-          : "update";
-  const urgency = event.status === "blocked" ? "high" : "normal";
-  const machinePrefix = event.machine ? `[${event.machine}] ` : "";
-  const summary = `${machinePrefix}Herdr agent "${event.name}" is ${event.status}`.slice(0, 300);
-  const project = (event.machine ? `herdr:${event.machine}` : "herdr:local").slice(0, 120);
-
-  const metaLines = [`machine: ${event.machine || "local"}`, `status: ${event.status}`];
-  if (event.workspaceId) metaLines.push(`workspace_id: ${event.workspaceId}`);
-  if (event.paneId) metaLines.push(`pane_id: ${event.paneId}`);
-  const tail = event.tail?.trim();
-  const detailsRaw = tail ? `${metaLines.join("\n")}\n\n${tail}` : metaLines.join("\n");
-  const details = detailsRaw.slice(0, 4096);
-
-  const secondBucket = Math.floor(nowMs / 1000);
-  const idempotencyKey = [
-    "herdr",
-    sanitizeIdempotencySegment(event.machine || "local"),
-    sanitizeIdempotencySegment(event.name),
-    sanitizeIdempotencySegment(event.status),
-    String(secondBucket),
-  ]
-    .join(":")
-    .slice(0, 128);
-
-  return {
-    kind,
-    summary,
-    details,
-    urgency,
-    project,
-    idempotency_key: idempotencyKey,
-  };
-}
-
 /**
  * Creates a fail-closed alert handler that forwards HerdrWatcher state transitions
  * to an authenticated Agent Inbox endpoint (`POST /v1/events`).
@@ -337,7 +292,7 @@ export function createHerdrInboxForwarder(options: HerdrInboxForwarderOptions): 
     options.onError ?? ((msg: string) => process.stderr.write(`[host-mcp-bridge] ${msg}\n`));
 
   return async (event) => {
-    const payload = mapWatchAlertToInboxPayload(event, now());
+    const { input: payload } = mapHerdrWatchAlertToInboxEvent(event, now());
     try {
       const response = await fetchImpl(endpoint, {
         method: "POST",

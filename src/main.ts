@@ -12,7 +12,7 @@ import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
-import { createHerdrAlertHandler } from "./herdr/watcher.ts";
+import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
 import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
@@ -38,7 +38,7 @@ async function main() {
   const primary = resolveModelSelection(process.env, config.model);
   const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
   const triage =
-    config.inbox.enabled && config.inbox.triage.enabled
+    (config.inbox.enabled || config.herdr.enabled) && config.inbox.triage.enabled
       ? resolveTriageModelSelection(process.env, primary, config.model.triage)
       : null;
   const { model, thinkingLevel } = primary;
@@ -170,11 +170,11 @@ async function main() {
     watchPuller.start();
   }
 
+  let inboxStore: InboxStore | null = null;
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
-  if (config.inbox.enabled) {
-    const credentials = parseInboxTokens(process.env.AGENT_INBOX_TOKENS);
-    const inboxStore = new InboxStore(service.store.appDb, {
+  if (config.inbox.enabled || service.herdr) {
+    inboxStore = new InboxStore(service.store.appDb, {
       retentionDays: config.inbox.retention_days,
     });
     const triageRunner = triage
@@ -219,18 +219,21 @@ async function main() {
       },
     });
     inboxRouter.start();
-    inboxServer = startInboxServer({
-      bind: config.inbox.bind,
-      port: config.inbox.port,
-      credentials,
-      store: inboxStore,
-      rateLimitPerMinute: config.inbox.rate_limit_per_minute,
-      adapters: config.inbox.adapters,
-      allowQueryToken: config.inbox.allow_query_token,
-      onEvent: async (event) => {
-        await inboxRouter?.handleEvent(event);
-      },
-    });
+    if (config.inbox.enabled) {
+      const credentials = parseInboxTokens(process.env.AGENT_INBOX_TOKENS);
+      inboxServer = startInboxServer({
+        bind: config.inbox.bind,
+        port: config.inbox.port,
+        credentials,
+        store: inboxStore,
+        rateLimitPerMinute: config.inbox.rate_limit_per_minute,
+        adapters: config.inbox.adapters,
+        allowQueryToken: config.inbox.allow_query_token,
+        onEvent: async (event) => {
+          await inboxRouter?.handleEvent(event);
+        },
+      });
+    }
   }
 
   if (config.channels.telegram.enabled) {
@@ -335,21 +338,11 @@ async function main() {
     unharness.start();
   }
 
-  if (service.herdr) {
+  if (service.herdr && inboxStore && inboxRouter) {
     service.herdr.watcher.setAlertHandler(
-      createHerdrAlertHandler({
-        deliverToTelegram: async (text) => {
-          const lastChatId = telegram?.getLastChatId();
-          if (!telegram || !lastChatId) return false;
-          await telegram.sendText(lastChatId, text);
-          return true;
-        },
-        scheduleEscalation: config.channels.tell.escalation.enabled
-          ? async (alert) => {
-              await service.scheduleEscalation(alert);
-            }
-          : undefined,
-        notifyTell: (payload) => service.tell.notify(payload),
+      createHerdrInboxRouterHandler({
+        store: inboxStore,
+        router: inboxRouter,
       }),
     );
     await service.herdr.watcher.start();
@@ -372,6 +365,7 @@ async function main() {
       if (unharness) await unharness.stop();
       if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
+      service.herdr?.watcher.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();
 

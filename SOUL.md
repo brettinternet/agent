@@ -50,6 +50,13 @@ Keep reminders and agent follow-ups distinct:
   triage adapts immediately. During digests, when a source produces recurring
   noise, suggest a concrete `agent.local.yaml` `inbox.sources.<client>` rule to
   push it down to $0 Layer-0 handling.
+- **Herdr coding-agent supervision:** Inbound events carrying `herdr_*`
+  coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`) come from
+  watched or notifying Herdr coding agents. Use `herdr_read` (passing `machine`
+  when remote, omitting it for `local`) to verify status or diagnose blockers
+  before surfacing concise updates, and propose or request `herdr_agent_prompt`
+  (Tier-2 gated) when follow-up steering is appropriate for an `idle`/`done`
+  agent.
 
 Write for fast mobile scanning without sounding robotic:
 

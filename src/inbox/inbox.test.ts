@@ -11,7 +11,14 @@ import {
 } from "./adapters.ts";
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
-import { formatInboxEventPrompt, type InboxEventRecord, InboxStore, isNoReply } from "./store.ts";
+import {
+  formatEventXml,
+  formatFailOpenAlert,
+  formatInboxEventPrompt,
+  type InboxEventRecord,
+  InboxStore,
+  isNoReply,
+} from "./store.ts";
 
 const TOKEN_A = "synthetic-client-a-token-0123456789abcdef";
 const TOKEN_B = "synthetic-client-b-token-fedcba9876543210";
@@ -1580,6 +1587,215 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       });
     } finally {
       await server.stop();
+    }
+  });
+
+  it("persists structured Herdr coordinates across /v1/events, MCP, adapters, SQLite migration, and restricted-host routing", async () => {
+    // 1. Backward-compatible migration from a legacy agent_inbox_events table lacking herdr_* columns.
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE agent_inbox_events (
+        id TEXT PRIMARY KEY,
+        client TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        project TEXT,
+        summary TEXT NOT NULL,
+        details TEXT,
+        idempotency_key TEXT,
+        created_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        triaged_at INTEGER,
+        decision_note TEXT
+      );
+    `);
+
+    const store = new InboxStore(db);
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`tell-client:${TOKEN_A}`),
+      store,
+      rateLimitPerMinute: 20,
+      adapters: { gotify: true, ntfy: true, pushover: true },
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    try {
+      // 2. POST /v1/events merges X-Herdr-* headers with JSON herdr body (body wins on conflict).
+      const eventRes = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+          "X-Herdr-Machine": "header-box",
+          "X-Herdr-Pane-Id": "wZP:p2P",
+          "X-Herdr-Workspace-Id": "wZP",
+        },
+        body: JSON.stringify({
+          kind: "blocked",
+          urgency: "high",
+          summary: "Need approval for migration",
+          herdr: { machine: "work-a", agent: "worker-1" },
+        }),
+      });
+      expect(eventRes.status).toBe(202);
+      expect(received[0]?.herdr).toEqual({
+        machine: "work-a",
+        agent: "worker-1",
+        pane_id: "wZP:p2P",
+        workspace_id: "wZP",
+      });
+
+      // Reload from SQLite to confirm persistence of migrated columns.
+      const reloaded = store.get(received[0]?.id ?? "");
+      expect(reloaded?.herdr).toEqual(received[0]?.herdr);
+
+      // Invalid Herdr header/body fails closed with 400.
+      expect(
+        (
+          await fetch(`${server.url}/v1/events`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${TOKEN_A}`,
+              "Content-Type": "application/json",
+              "X-Herdr-Pane-Id": "bad-pane",
+            },
+            body: JSON.stringify({ summary: "Bad pane header" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // 3. MCP notify_assistant accepts structured herdr coordinates.
+      const mcpRes = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "notify_assistant",
+            arguments: {
+              kind: "completed",
+              summary: "PR checks green",
+              herdr: { machine: "local", agent: "dev-1", pane_id: "w1:p2" },
+            },
+          },
+        }),
+      });
+      expect(mcpRes.status).toBe(200);
+      expect(received[1]?.herdr).toEqual({
+        machine: "local",
+        agent: "dev-1",
+        pane_id: "w1:p2",
+      });
+
+      // 4. Pushover / Gotify / ntfy adapters accept X-Herdr-* headers (and Gotify extras.herdr).
+      const poRes = await fetch(`${server.url}/pushover/1/messages.json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Herdr-Machine": "dev-b",
+          "X-Herdr-Agent": "build-agent",
+          "X-Herdr-Pane-Id": "w3:p4",
+        },
+        body: new URLSearchParams({
+          token: TOKEN_A,
+          user: "uSyntheticUserKey1234567890",
+          title: "Build finished",
+          message: "All tests green",
+          priority: "0",
+        }).toString(),
+      });
+      expect(poRes.status).toBe(200);
+      expect(received[2]?.herdr).toEqual({
+        machine: "dev-b",
+        agent: "build-agent",
+        pane_id: "w3:p4",
+      });
+
+      const gotifyRes = await fetch(`${server.url}/gotify/message`, {
+        method: "POST",
+        headers: {
+          "X-Gotify-Key": TOKEN_A,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: "Gotify worker",
+          message: "Waiting for review",
+          extras: { herdr: { machine: "dev-c", pane_id: "w9:p1" } },
+        }),
+      });
+      expect(gotifyRes.status).toBe(200);
+      expect(received[3]?.herdr).toEqual({
+        machine: "dev-c",
+        pane_id: "w9:p1",
+      });
+
+      const ntfyRes = await fetch(`${server.url}/ntfy/builds`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "X-Herdr-Machine": "local",
+          "X-Herdr-Workspace-Id": "wZP",
+        },
+        body: "Deploy finished",
+      });
+      expect(ntfyRes.status).toBe(200);
+      expect(received[4]?.herdr).toEqual({
+        machine: "local",
+        workspace_id: "wZP",
+      });
+
+      // 5. XML formatting, prompts, and fail-open alerts expose Herdr coordinates.
+      const firstEvent = received[0];
+      if (!firstEvent) throw new Error("Expected first event");
+      const xml = formatEventXml(firstEvent);
+      expect(xml).toContain('herdr_machine="work-a"');
+      expect(xml).toContain('herdr_agent="worker-1"');
+      expect(xml).toContain('herdr_pane_id="wZP:p2P"');
+      expect(xml).toContain('herdr_workspace_id="wZP"');
+      expect(formatInboxEventPrompt(firstEvent)).toContain("herdr_read");
+      expect(formatFailOpenAlert(firstEvent, "budget")).toContain("machine=`work-a`");
+
+      // 6. InboxRouter propagates restricted herdr.machine as sourceHost even when client is standard.
+      const submittedHosts: Array<string | undefined> = [];
+      const router = new InboxRouter({
+        store,
+        config: {
+          sources: {},
+          budget: {
+            max_per_source_per_hour: 10,
+            max_total_per_day: 50,
+            fail_open_high_urgency: true,
+          },
+          digest: {
+            enabled: false,
+            schedule: "0 8 * * *",
+            max_events_per_digest: 50,
+            include_self_resolved: true,
+          },
+        },
+        autoScheduleTimers: false,
+        resolveTrustProfile: (host) => (host === "work-a" ? "restricted" : "standard"),
+        submitAndWait: async (_reqId, _prompt, sourceHost) => {
+          submittedHosts.push(sourceHost);
+          return { text: "Escalated cleanly" };
+        },
+      });
+      await router.handleEvent(firstEvent);
+      expect(submittedHosts).toEqual(["work-a"]);
+      await router.stop();
+    } finally {
+      await server.stop();
+      db.close();
     }
   });
 });

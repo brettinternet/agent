@@ -1,4 +1,10 @@
-import type { InboxEventInput, InboxEventKind, InboxEventUrgency } from "./store.ts";
+import {
+  type InboxEventInput,
+  type InboxEventKind,
+  type InboxEventUrgency,
+  type InboxHerdrContext,
+  InboxHerdrContextSchema,
+} from "./store.ts";
 
 export const TOPIC_SLUG_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9._:/-]{1,128}$/;
@@ -65,6 +71,65 @@ function extractIdempotencyKey(headers: Headers): AdapterParseResult<string | un
     return { ok: false, error: "idempotency_key header contains unsupported characters" };
   }
   return { ok: true, value: trimmed };
+}
+
+/**
+ * Extracts optional structured Herdr coordinates from `X-Herdr-Machine`, `X-Herdr-Agent`,
+ * `X-Herdr-Pane-Id`, and `X-Herdr-Workspace-Id` headers, failing closed on invalid values.
+ */
+export function extractHerdrContextFromHeaders(
+  headers: Headers,
+): AdapterParseResult<InboxHerdrContext | undefined> {
+  const machine = headers.get("x-herdr-machine")?.trim() ?? "";
+  const agent = headers.get("x-herdr-agent")?.trim() ?? "";
+  const paneId = headers.get("x-herdr-pane-id")?.trim() ?? "";
+  const workspaceId = headers.get("x-herdr-workspace-id")?.trim() ?? "";
+
+  if (!machine && !agent && !paneId && !workspaceId) {
+    return { ok: true, value: undefined };
+  }
+
+  const candidate: Record<string, string> = {};
+  if (machine) candidate.machine = machine;
+  if (agent) candidate.agent = agent;
+  if (paneId) candidate.pane_id = paneId;
+  if (workspaceId) candidate.workspace_id = workspaceId;
+
+  const parsed = InboxHerdrContextSchema.safeParse(candidate);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return { ok: false, error: issue?.message ?? "Invalid X-Herdr-* headers" };
+  }
+  return { ok: true, value: parsed.data };
+}
+
+/**
+ * Merges an optional body `herdr` object with optional `X-Herdr-*` HTTP headers
+ * (body fields take precedence) and validates strictly against `InboxHerdrContextSchema`.
+ */
+export function mergeHerdrContext(
+  bodyHerdr: unknown,
+  headers: Headers,
+): AdapterParseResult<InboxHerdrContext | undefined> {
+  const fromHeaders = extractHerdrContextFromHeaders(headers);
+  if (!fromHeaders.ok) return fromHeaders;
+  if (bodyHerdr === undefined || bodyHerdr === null) {
+    return fromHeaders;
+  }
+  if (!isPlainObject(bodyHerdr)) {
+    return { ok: false, error: "herdr must be an object" };
+  }
+  const merged: Record<string, unknown> = {
+    ...(fromHeaders.value ?? {}),
+    ...bodyHerdr,
+  };
+  const parsed = InboxHerdrContextSchema.safeParse(merged);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const field = issue?.path?.length ? `herdr.${issue.path.join(".")}: ` : "";
+    return { ok: false, error: `${field}${issue?.message ?? "Invalid herdr context"}` };
+  }
+  return { ok: true, value: parsed.data };
 }
 
 function validateOptionalHttpUrl(raw: unknown): AdapterParseResult<string | undefined> {
@@ -303,12 +368,17 @@ export function parseGotifyPayload(
   }
 
   let extrasSummary: string | undefined;
+  let extrasHerdr: unknown;
   if (record.extras !== undefined && record.extras !== null) {
     if (!isPlainObject(record.extras)) {
       return { ok: false, error: "extras must be an object" };
     }
+    extrasHerdr = record.extras.herdr;
     extrasSummary = formatBoundedExtras(record.extras);
   }
+
+  const herdr = mergeHerdrContext(extrasHerdr, headers);
+  if (!herdr.ok) return herdr;
 
   const mapped = mapGotifyPriority(priority);
   const summary = truncateText(title || firstNonEmptyLine(message), MAX_SUMMARY_CHARS);
@@ -331,6 +401,7 @@ export function parseGotifyPayload(
         kind: mapped.kind,
         urgency: mapped.urgency,
         summary,
+        ...(herdr.value ? { herdr: herdr.value } : {}),
         ...(details ? { details } : {}),
         ...(idem.value ? { idempotency_key: idem.value } : {}),
       },
@@ -355,6 +426,9 @@ export function parseNtfyPayload(
 
   const idem = extractIdempotencyKey(headers);
   if (!idem.ok) return idem;
+
+  const herdr = extractHerdrContextFromHeaders(headers);
+  if (!herdr.ok) return herdr;
 
   const mediaType = getMediaType(contentType);
   const isJsonBody =
@@ -490,6 +564,7 @@ export function parseNtfyPayload(
         urgency: mapped.urgency,
         project: resolvedTopic,
         summary,
+        ...(herdr.value ? { herdr: herdr.value } : {}),
         ...(details ? { details } : {}),
         ...(idem.value ? { idempotency_key: idem.value } : {}),
       },
@@ -538,6 +613,9 @@ export function normalizePushoverPayload(
 ): AdapterParseResult<PushoverNormalizedPayload> {
   const idem = extractIdempotencyKey(headers);
   if (!idem.ok) return idem;
+
+  const herdr = extractHerdrContextFromHeaders(headers);
+  if (!herdr.ok) return herdr;
 
   if (typeof record.message !== "string" || record.message.trim().length === 0) {
     return { ok: false, error: "message cannot be blank" };
@@ -604,6 +682,7 @@ export function normalizePushoverPayload(
         kind: mapped.kind,
         urgency: mapped.urgency,
         ...(device ? { project: device } : {}),
+        ...(herdr.value ? { herdr: herdr.value } : {}),
         summary,
         ...(details ? { details } : {}),
         ...(idem.value ? { idempotency_key: idem.value } : {}),

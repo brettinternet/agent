@@ -10,6 +10,9 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { AgentConfigSchema } from "../config.ts";
+import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
+import { InboxRouter } from "../inbox/router.ts";
+import { InboxStore } from "../inbox/store.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { SessionEventBus } from "./bus.ts";
@@ -555,10 +558,43 @@ describe("AgentService live event bus integration", () => {
         ),
       ).toBe(false);
 
-      // 6. Unsolicited Herdr socket alert.
+      // 6. Unsolicited Herdr socket alert routed through unified InboxStore + InboxRouter.
       expect(service.herdr).not.toBeNull();
       const herdr = service.herdr;
       if (!herdr) throw new Error("Expected herdr integration");
+      const inboxStore = new InboxStore(service.store.appDb);
+      const inboxRouter = new InboxRouter({
+        store: inboxStore,
+        config: AgentConfigSchema.parse({}).inbox,
+        autoScheduleTimers: false,
+        triageEvent: async (event) => ({
+          ok: true,
+          decision: {
+            action: "notify_now",
+            urgency: event.urgency,
+            summary: event.summary,
+            reason: "blocked herdr agent",
+          },
+        }),
+        submitAndWait: async () => null,
+        emitToEventBus: (alert) => {
+          service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId: alert.messageId,
+              role: "assistant",
+              origin: "proactive",
+              source: alert.source,
+              pushUrgency: alert.pushUrgency,
+              notificationTag: alert.notificationTag,
+              parts: [{ type: "text", text: alert.text }],
+            },
+            DEFAULT_SESSION_ID,
+          );
+        },
+      });
+      const routeHerdr = createHerdrInboxRouterHandler({ store: inboxStore, router: inboxRouter });
+      herdr.watcher.addAlertListener(routeHerdr);
       herdr.watcher.watch(["worker-1"], ["blocked"]);
       await herdr.watcher.start();
       await waitFor(() =>
@@ -566,12 +602,13 @@ describe("AgentService live event bus integration", () => {
           (ev) =>
             ev.kind === "durable" &&
             ev.type === "message.created" &&
-            ev.data.role === "system" &&
+            ev.data.role === "assistant" &&
             ev.data.origin === "proactive" &&
-            ev.data.source === "herdr:local",
+            ev.data.source === "inbox:triage:herdr_local",
         ),
       );
       expect(herdrAlerts).toContain("worker-1");
+      await inboxRouter.stop();
 
       // 7. Context reset marker + verify strictly monotonic seq across all durable events.
       await service.resetContext("fresh start");

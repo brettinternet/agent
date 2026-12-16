@@ -4,14 +4,23 @@ import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgentConfigSchema } from "../config.ts";
+import { InboxRouter } from "../inbox/router.ts";
+import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import {
   assertAllowedCwd,
   assertSafePositional,
   assertValidAgentName,
+  assertValidHerdrId,
   HerdrClient,
 } from "./client.ts";
-import { createHerdrAlertHandler, HerdrWatcher, type WatchAlertEvent } from "./watcher.ts";
+import {
+  createHerdrInboxRouterHandler,
+  HerdrWatcher,
+  mapHerdrWatchAlertToInboxEvent,
+  type WatchAlertEvent,
+} from "./watcher.ts";
 
 function baseHerdrConfig(allowedRoots: string[]) {
   return {
@@ -574,74 +583,131 @@ describe("HerdrWatcher socket supervision", () => {
     }
   });
 
-  it("routes Herdr alerts to Telegram first and uses Phase 1 escalation instead of duplicate Tell alerts", async () => {
-    const telegramMessages: string[] = [];
-    const escalations: Array<{ priority: string; title: string; body: string; source: string }> =
-      [];
-    const tellNotifications: Array<{ title: string; body: string; level: string }> = [];
+  it("supports alphanumeric Herdr IDs without colliding with live agent names", async () => {
+    expect(assertValidHerdrId("wZP")).toBe("wZP");
+    expect(assertValidHerdrId("wZP:t6")).toBe("wZP:t6");
+    expect(assertValidHerdrId("wZP:p2P")).toBe("wZP:p2P");
+    expect(() => assertValidHerdrId("bad:id")).toThrow(/Invalid Herdr ID/);
 
-    const handler = createHerdrAlertHandler({
+    const calls: Array<readonly string[]> = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        calls.push(argv);
+        const joined = argv.join(" ");
+        if (joined.includes("pane read wZP:p2P")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: { read: { pane_id: "wZP:p2P", text: "pane tail", truncated: false } },
+            }),
+            stderr: "",
+          };
+        }
+        if (joined.includes("agent read worker1")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: { read: { pane_id: "wZP:p2P", text: "agent tail", truncated: false } },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+
+    const client = new HerdrClient(baseHerdrConfig([]), runner);
+    const paneRead = await client.readTarget("wZP:p2P");
+    expect(paneRead.text).toBe("pane tail");
+    const agentRead = await client.readTarget("worker1");
+    expect(agentRead.text).toBe("agent tail");
+    expect(calls[0]).toContain("pane");
+    expect(calls[1]).toContain("agent");
+  });
+
+  it("routes Herdr watch alerts through the unified InboxStore + InboxRouter pipeline with Herdr coordinates", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db, { now: () => 1_700_000_000_000 });
+    const submitted: Array<{ requestId: string; prompt: string; sourceHost?: string }> = [];
+    const telegramMessages: string[] = [];
+
+    const router = new InboxRouter({
+      store,
+      config: AgentConfigSchema.parse({}).inbox,
+      autoScheduleTimers: false,
+      now: () => 1_700_000_000_000,
+      resolveTrustProfile: (host) => (host === "work-a" ? "restricted" : "standard"),
+      submitAndWait: async (requestId, prompt, sourceHost) => {
+        submitted.push({ requestId, prompt, sourceHost });
+        return { text: "Checked pane and summarized blocker.", answerId: 42 };
+      },
       deliverToTelegram: async (text) => {
         telegramMessages.push(text);
         return true;
       },
-      scheduleEscalation: async (alert) => {
-        escalations.push(alert);
-      },
-      notifyTell: async (payload) => {
-        tellNotifications.push(payload);
-      },
     });
 
-    // Routine remote `done` transition -> Telegram with [home-server] header ONLY (no Tell, no escalation).
-    await handler({
-      machine: "home-server",
-      name: "worker-a",
-      status: "done",
-      tail: "All checks green",
-    });
-    expect(telegramMessages).toHaveLength(1);
-    expect(telegramMessages[0]).toContain('[home-server] Herdr agent "worker-a" is done');
-    expect(escalations).toHaveLength(0);
-    expect(tellNotifications).toHaveLength(0);
+    try {
+      const mapped = mapHerdrWatchAlertToInboxEvent(
+        {
+          machine: "work-a",
+          name: "worker-a",
+          status: "blocked",
+          paneId: "wZP:p2P",
+          workspaceId: "wZP",
+          tail: "Needs operator choice",
+        },
+        1_700_000_000_000,
+      );
+      expect(mapped.client).toBe("herdr:work-a");
+      expect(mapped.input).toMatchObject({
+        kind: "blocked",
+        urgency: "high",
+        project: "herdr:work-a",
+        herdr: {
+          machine: "work-a",
+          agent: "worker-a",
+          pane_id: "wZP:p2P",
+          workspace_id: "wZP",
+        },
+      });
 
-    // Remote `blocked` transition -> Telegram + Phase 1 escalation (no immediate duplicate Tell).
-    await handler({
-      machine: "home-server",
-      name: "worker-a",
-      status: "blocked",
-      tail: "Needs operator choice",
-    });
-    expect(telegramMessages).toHaveLength(2);
-    expect(escalations).toEqual([
-      {
-        priority: "high",
-        title: '[home-server] Herdr agent "worker-a" is blocked',
-        body: "Needs operator choice",
-        source: "herdr:home-server",
-      },
-    ]);
-    expect(tellNotifications).toHaveLength(0);
+      const handler = createHerdrInboxRouterHandler({
+        store,
+        router,
+        now: () => 1_700_000_000_000,
+      });
 
-    // When Telegram is unavailable, falls back to Tell cleanly.
-    const fallbackHandler = createHerdrAlertHandler({
-      deliverToTelegram: async () => false,
-      notifyTell: async (payload) => {
-        tellNotifications.push(payload);
-      },
-    });
-    await fallbackHandler({
-      machine: "",
-      name: "local-worker",
-      status: "done",
-      tail: "Finished",
-    });
-    expect(tellNotifications).toEqual([
-      {
-        title: 'Herdr agent "local-worker" is done',
-        body: "Finished",
-        level: "normal",
-      },
-    ]);
+      await handler({
+        machine: "work-a",
+        name: "worker-a",
+        status: "blocked",
+        paneId: "wZP:p2P",
+        workspaceId: "wZP",
+        tail: "Needs operator choice",
+      });
+
+      // Duplicate within the same second bucket deduplicates before waking InboxRouter again.
+      await handler({
+        machine: "work-a",
+        name: "worker-a",
+        status: "blocked",
+        paneId: "wZP:p2P",
+        workspaceId: "wZP",
+        tail: "Needs operator choice",
+      });
+
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]?.sourceHost).toBe("work-a");
+      expect(submitted[0]?.prompt).toContain('herdr_machine="work-a"');
+      expect(submitted[0]?.prompt).toContain('herdr_agent="worker-a"');
+      expect(submitted[0]?.prompt).toContain('herdr_pane_id="wZP:p2P"');
+      expect(submitted[0]?.prompt).toContain('herdr_workspace_id="wZP"');
+      expect(submitted[0]?.prompt).toContain("herdr_read");
+      expect(telegramMessages).toEqual(["Checked pane and summarized blocker."]);
+    } finally {
+      await router.stop();
+      db.close();
+    }
   });
 });

@@ -657,6 +657,7 @@ describe("Host MCP Bridge", () => {
       kind: string;
       urgency: string;
       project: string | null;
+      herdr: unknown;
       summary: string;
     }> = [];
 
@@ -671,6 +672,7 @@ describe("Host MCP Bridge", () => {
           kind: event.kind,
           urgency: event.urgency,
           project: event.project,
+          herdr: event.herdr,
           summary: event.summary,
         });
       },
@@ -750,6 +752,12 @@ describe("Host MCP Bridge", () => {
         kind: "blocked",
         urgency: "high",
         project: "herdr:local",
+        herdr: {
+          machine: "local",
+          agent: "local-worker",
+          pane_id: "w1:p1",
+          workspace_id: "w1",
+        },
       });
       expect(received[0]?.summary).toContain('Herdr agent "local-worker" is blocked');
 
@@ -758,6 +766,12 @@ describe("Host MCP Bridge", () => {
         kind: "completed",
         urgency: "normal",
         project: "herdr:work-a",
+        herdr: {
+          machine: "work-a",
+          agent: "remote-worker",
+          pane_id: "w2:p2",
+          workspace_id: "w2",
+        },
       });
       expect(received[1]?.summary).toContain('[work-a] Herdr agent "remote-worker" is done');
     } finally {

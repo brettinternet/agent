@@ -200,6 +200,21 @@ export class InboxRouter {
       : null;
   }
 
+  private isRestrictedHost(host: string | undefined): boolean {
+    if (!host) return false;
+    return this.resolveTrustProfile
+      ? this.resolveTrustProfile(host) === "restricted"
+      : this.getSourceConfig(host).trust_profile === "restricted";
+  }
+
+  private resolveEventSourceHost(event: InboxEventRecord): string {
+    if (this.isRestrictedHost(event.client)) return event.client;
+    if (event.herdr?.machine && this.isRestrictedHost(event.herdr.machine)) {
+      return event.herdr.machine;
+    }
+    return event.client;
+  }
+
   getSourceConfig(client: string): InboxSourceConfig {
     return this.config.sources[client] ?? DEFAULT_SOURCE_CONFIG;
   }
@@ -425,7 +440,7 @@ export class InboxRouter {
       const reply = await this.submitAndWait(
         requestId,
         formatInboxEventPrompt(event),
-        event.client,
+        this.resolveEventSourceHost(event),
       );
       const text = reply?.text?.trim() ?? "";
       if (isNoReply(text)) {
@@ -569,11 +584,15 @@ export class InboxRouter {
       const safeClient = sanitizeSegment(client);
       const batchId = randomBytes(4).toString("hex");
       const requestId = `inbox:batch:${safeClient}:${batchId}`;
+      const batchSourceHost =
+        events
+          .map((evt) => this.resolveEventSourceHost(evt))
+          .find((host) => this.isRestrictedHost(host)) ?? client;
       try {
         const reply = await this.submitAndWait(
           requestId,
           formatInboxBatchPrompt(client, events),
-          client,
+          batchSourceHost,
         );
         const text = reply?.text?.trim() ?? "";
         const silent = isNoReply(text);
@@ -642,17 +661,14 @@ export class InboxRouter {
       const prompt = formatInboxDigestPrompt(queued, selfResolved);
 
       // If all queued events come from a single source, propagate sourceHost for trust policy;
-      // for multi-source digests, pick any restricted source if present so PolicyGate stays strict.
-      const clients = new Set([
-        ...queued.map((e) => e.client),
-        ...selfResolved.map((e) => e.client),
-      ]);
-      const isRestricted = (client: string): boolean =>
-        this.resolveTrustProfile
-          ? this.resolveTrustProfile(client) === "restricted"
-          : this.getSourceConfig(client).trust_profile === "restricted";
-      const sourceHost =
-        clients.size === 1 ? [...clients][0] : [...clients].find((c) => isRestricted(c));
+      // for multi-source digests (or events referencing a restricted Herdr machine), pick any
+      // restricted source if present so PolicyGate stays strict.
+      const allEvents = [...queued, ...selfResolved];
+      const clients = new Set(allEvents.map((e) => e.client));
+      const restrictedHost = allEvents
+        .flatMap((e) => (e.herdr?.machine ? [e.client, e.herdr.machine] : [e.client]))
+        .find((host) => this.isRestrictedHost(host));
+      const sourceHost = restrictedHost ?? (clients.size === 1 ? [...clients][0] : undefined);
 
       const reply = await this.submitAndWait(requestId, prompt, sourceHost);
       const text = reply?.text?.trim() ?? "";

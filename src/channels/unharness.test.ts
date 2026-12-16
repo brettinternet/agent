@@ -31,6 +31,9 @@ import {
 } from "@unharness/protocol/server";
 import { AgentConfigSchema } from "../config.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
+import { InboxRouter } from "../inbox/router.ts";
+import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
@@ -1747,10 +1750,44 @@ describe("UnharnessChannel (USP v0)", () => {
       const openedDeep = await openPreview(previewKey, deepPush.message.notification.data);
       expect(openedDeep?.body).toContain("Long report");
 
-      // 2. Proactive Herdr watcher alert (role=system, origin=proactive) dispatches Web Push.
+      // 2. Proactive Herdr watcher alert routed through unified InboxStore + InboxRouter dispatches Web Push.
       dispatched.length = 0;
       const herdr = service.herdr;
       if (!herdr) throw new Error("Expected herdr integration");
+      const herdrInboxStore = new InboxStore(service.store.appDb);
+      const herdrInboxRouter = new InboxRouter({
+        store: herdrInboxStore,
+        config: AgentConfigSchema.parse({}).inbox,
+        autoScheduleTimers: false,
+        triageEvent: async (event) => ({
+          ok: true,
+          decision: {
+            action: "notify_now",
+            urgency: event.urgency,
+            summary: event.summary,
+            reason: "blocked herdr agent",
+          },
+        }),
+        submitAndWait: async () => null,
+        emitToEventBus: (alert) => {
+          service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId: alert.messageId,
+              role: "assistant",
+              origin: "proactive",
+              source: alert.source,
+              pushUrgency: alert.pushUrgency,
+              notificationTag: alert.notificationTag,
+              parts: [{ type: "text", text: alert.text }],
+            },
+            DEFAULT_SESSION_ID,
+          );
+        },
+      });
+      herdr.watcher.setAlertHandler(
+        createHerdrInboxRouterHandler({ store: herdrInboxStore, router: herdrInboxRouter }),
+      );
       herdr.watcher.watch(["worker-1"], ["blocked"]);
       await herdr.watcher.start();
 
@@ -1761,9 +1798,9 @@ describe("UnharnessChannel (USP v0)", () => {
             (ev) =>
               ev.type === "message.created" &&
               ev.data.type === "message.created" &&
-              ev.data.role === "system" &&
+              ev.data.role === "assistant" &&
               ev.data.origin === "proactive" &&
-              ev.data.source === "herdr:local",
+              ev.data.source === "inbox:triage:herdr_local",
           ),
       );
       if (herdrMsg.data.type !== "message.created") {
@@ -1777,6 +1814,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(herdrPush.urgency).toBe("high");
       const openedHerdr = await openPreview(previewKey, herdrPush.message.notification.data);
       expect(openedHerdr?.body).toContain('Herdr agent "worker-1" is blocked');
+      await herdrInboxRouter.stop();
 
       // 3. System messages with origin="user" (e.g. slash command replies) must NOT dispatch Web Push.
       dispatched.length = 0;

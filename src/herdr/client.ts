@@ -73,7 +73,8 @@ export interface HerdrServerStatus {
 }
 
 const LIVE_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
-const HERDR_ID_RE = /^w\d+(?::(?:t|p)\d+)?$/;
+export const HERDR_ID_RE = /^w[a-zA-Z0-9]{1,16}(?::(?:t|p)[a-zA-Z0-9]{1,16})?$/;
+export const HERDR_SCOPED_ID_RE = /^w[a-zA-Z0-9]{1,16}:(?:t|p)[a-zA-Z0-9]{1,16}$/;
 const BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 const RESERVED_GLOBAL_FLAGS = new Set([
   "--session",
@@ -342,7 +343,7 @@ export class HerdrClient {
   }
 
   async getAgent(target: string, machine?: string): Promise<HerdrAgentInfo> {
-    const safeTarget = HERDR_ID_RE.test(target.trim())
+    const safeTarget = HERDR_SCOPED_ID_RE.test(target.trim())
       ? assertValidHerdrId(target)
       : assertValidAgentName(target);
     const res = await this.callJson<{ agent?: HerdrAgentInfo }>(["agent", "get", safeTarget], {
@@ -361,7 +362,7 @@ export class HerdrClient {
     } = {},
   ): Promise<{ pane_id: string; text: string; truncated: boolean }> {
     const trimmed = target.trim();
-    const isPaneId = HERDR_ID_RE.test(trimmed);
+    const isPaneId = HERDR_SCOPED_ID_RE.test(trimmed);
     const safeTarget = isPaneId ? assertValidHerdrId(trimmed) : assertValidAgentName(trimmed);
     const allowedMachine = this.assertAllowedMachine(options.machine);
 
@@ -663,7 +664,7 @@ export class HerdrClient {
     const snap = await this.snapshot(options.machine);
 
     let pane: HerdrPaneInfo | undefined;
-    if (HERDR_ID_RE.test(trimmed)) {
+    if (HERDR_SCOPED_ID_RE.test(trimmed)) {
       pane = snap.panes.find((p) => p.pane_id === trimmed);
     } else {
       const safeName = assertValidAgentName(trimmed);

@@ -10,7 +10,12 @@ import type { DeepJobCompletion } from "../deep-worker.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { readConversationHistory, recallConversationHistory } from "../memory/tools.ts";
 import { type ReminderFiredEvent, RemindersDoc } from "../reminders.ts";
-import { extractSourceHostFromTurn, openService, RUNTIME_SAFETY_INSTRUCTIONS } from "../service.ts";
+import {
+  extractSourceHostFromTurn,
+  extractSourceHostsFromTurn,
+  openService,
+  RUNTIME_SAFETY_INSTRUCTIONS,
+} from "../service.ts";
 import { fake, testDirectory } from "./test-support.ts";
 
 const answer = () => fauxAssistantMessage("Synthetic answer");
@@ -1098,6 +1103,12 @@ describe("AgentService core durability, security, and approval gates", () => {
         '<external_agent_event id="evt_1" client="work-b" kind="alert"></external_agent_event>',
       ),
     ).toBe("work-b");
+    expect(
+      extractSourceHostsFromTurn(
+        "inbox:evt_2",
+        '<external_agent_event id="evt_2" client="tell-client" herdr_machine="work-a" kind="blocked"></external_agent_event>',
+      ),
+    ).toEqual(["tell-client", "work-a"]);
 
     const directory = await testDirectory();
     const approvalSummaries: string[] = [];

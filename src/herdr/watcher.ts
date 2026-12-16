@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
 import net from "node:net";
+import type { InboxRouter } from "../inbox/router.ts";
+import {
+  type InboxEventInput,
+  type InboxHerdrContext,
+  InboxHerdrContextSchema,
+  type InboxStore,
+} from "../inbox/store.ts";
 import {
   assertValidAgentName,
   type HerdrAgentInfo,
@@ -34,69 +41,124 @@ export interface WatchAlertEvent {
 
 export type WatchAlertHandler = (event: WatchAlertEvent) => Promise<void> | void;
 
-export interface HerdrAlertHandlerOptions {
-  deliverToTelegram?: (text: string) => Promise<boolean>;
-  scheduleEscalation?: (alert: {
-    priority: "high" | "emergency";
-    title: string;
-    body: string;
-    source: string;
-  }) => Promise<void>;
-  notifyTell?: (payload: {
-    title: string;
-    body: string;
-    level: "low" | "normal" | "high" | "critical";
-  }) => Promise<unknown>;
+export interface MappedHerdrInboxEvent {
+  readonly client: string;
+  readonly input: InboxEventInput;
+}
+
+export interface HerdrInboxRouterHandlerOptions {
+  readonly store: InboxStore;
+  readonly router: Pick<InboxRouter, "handleEvent">;
+  readonly now?: () => number;
+  readonly onError?: (message: string) => void;
+}
+
+function sanitizeIdempotencySegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._:/-]+/g, "_").slice(0, 48) || "unknown";
+}
+
+function buildHerdrContext(event: WatchAlertEvent): InboxHerdrContext | undefined {
+  const machine = event.machine.trim() || "local";
+  const agent = event.name.trim();
+  const paneId = event.paneId?.trim();
+  const workspaceId = event.workspaceId?.trim();
+
+  const fullCandidate: Record<string, string> = {};
+  if (machine) fullCandidate.machine = machine;
+  if (agent) fullCandidate.agent = agent;
+  if (paneId) fullCandidate.pane_id = paneId;
+  if (workspaceId) fullCandidate.workspace_id = workspaceId;
+
+  const full = InboxHerdrContextSchema.safeParse(fullCandidate);
+  if (full.success) return full.data;
+
+  // Fall back to validated core fields if a non-standard pane/workspace ID was reported.
+  const minimalCandidate: Record<string, string> = {};
+  if (machine) minimalCandidate.machine = machine;
+  if (agent) minimalCandidate.agent = agent;
+  const minimal = InboxHerdrContextSchema.safeParse(minimalCandidate);
+  return minimal.success ? minimal.data : undefined;
 }
 
 /**
- * Routes Herdr watch alerts through Telegram first (with `[machine]` identity when remote)
- * and uses Phase 1 durable escalation for `blocked` alerts instead of unconditional duplicate
- * Telegram + Tell notifications on routine transitions.
+ * Canonical mapping from a `HerdrWatcher` transition to an authenticated Agent Inbox event.
+ * Shared by in-process `HerdrWatcher` supervision and `host-mcp-bridge` forwarding.
  */
-export function createHerdrAlertHandler(options: HerdrAlertHandlerOptions): WatchAlertHandler {
+export function mapHerdrWatchAlertToInboxEvent(
+  event: WatchAlertEvent,
+  nowMs: number = Date.now(),
+): MappedHerdrInboxEvent {
+  const machineLabel = event.machine.trim();
+  const client = (machineLabel ? `herdr:${machineLabel}` : "herdr:local").slice(0, 64);
+  const kind =
+    event.status === "blocked"
+      ? "blocked"
+      : event.status === "done"
+        ? "completed"
+        : event.status === "absent"
+          ? "alert"
+          : "update";
+  const urgency = event.status === "blocked" ? "high" : "normal";
+  const machinePrefix = machineLabel ? `[${machineLabel}] ` : "";
+  const summary = `${machinePrefix}Herdr agent "${event.name}" is ${event.status}`.slice(0, 300);
+  const project = client.slice(0, 120);
+
+  const metaLines = [`machine: ${machineLabel || "local"}`, `status: ${event.status}`];
+  if (event.workspaceId) metaLines.push(`workspace_id: ${event.workspaceId}`);
+  if (event.paneId) metaLines.push(`pane_id: ${event.paneId}`);
+  const tail = event.tail?.trim();
+  const detailsRaw = tail ? `${metaLines.join("\n")}\n\n${tail}` : metaLines.join("\n");
+  const details = detailsRaw.slice(0, 4096);
+
+  const secondBucket = Math.floor(nowMs / 1000);
+  const idempotencyKey = [
+    "herdr",
+    sanitizeIdempotencySegment(machineLabel || "local"),
+    sanitizeIdempotencySegment(event.name),
+    sanitizeIdempotencySegment(event.status),
+    String(secondBucket),
+  ]
+    .join(":")
+    .slice(0, 128);
+
+  const herdr = buildHerdrContext(event);
+
+  return {
+    client,
+    input: {
+      kind,
+      summary,
+      details,
+      urgency,
+      project,
+      ...(herdr ? { herdr } : {}),
+      idempotency_key: idempotencyKey,
+    },
+  };
+}
+
+/**
+ * Routes `HerdrWatcher` transitions through the unified `InboxStore` + `InboxRouter` pipeline
+ * so watched agents receive Layer-0 routing, Layer-1 triage, wake budgets, Unharness/Telegram
+ * delivery, and main-session assistant supervision.
+ */
+export function createHerdrInboxRouterHandler(
+  options: HerdrInboxRouterHandlerOptions,
+): WatchAlertHandler {
+  const now = options.now ?? Date.now;
+  const onError =
+    options.onError ?? ((msg: string) => process.stderr.write(`[herdr-watcher] ${msg}\n`));
+
   return async (event) => {
-    const machinePrefix = event.machine ? `[${event.machine}] ` : "";
-    const headline = `${machinePrefix}Herdr agent "${event.name}" is ${event.status}`;
-    const telegramBody = event.tail ? `${headline}\n\n${event.tail.slice(-800)}` : headline;
-    const tellBody = event.tail ? event.tail.slice(-400) : headline;
-    const source = event.machine ? `herdr:${event.machine}` : "herdr:local";
-
-    let telegramDelivered = false;
-    if (options.deliverToTelegram) {
-      try {
-        telegramDelivered = await options.deliverToTelegram(telegramBody);
-      } catch {
-        telegramDelivered = false;
-      }
-    }
-
-    if (telegramDelivered) {
-      if (event.status === "blocked") {
-        if (options.scheduleEscalation) {
-          await options.scheduleEscalation({
-            priority: "high",
-            title: headline,
-            body: tellBody,
-            source,
-          });
-        } else if (options.notifyTell) {
-          await options.notifyTell({
-            title: headline,
-            body: tellBody,
-            level: "high",
-          });
-        }
-      }
-      return;
-    }
-
-    if (options.notifyTell) {
-      await options.notifyTell({
-        title: headline,
-        body: tellBody,
-        level: event.status === "blocked" ? "high" : "normal",
-      });
+    try {
+      const { client, input } = mapHerdrWatchAlertToInboxEvent(event, now());
+      const { event: stored, deduplicated } = options.store.record(client, input);
+      if (deduplicated) return;
+      await options.router.handleEvent(stored);
+    } catch (error) {
+      onError(
+        `Failed to route Herdr alert through InboxRouter: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   };
 }

@@ -60,7 +60,7 @@ export const TRIAGE_SYSTEM_PROMPT = [
   '- "ignore": routine noise, duplicate, or explicitly muted in notification preferences.',
   '- "batch": low-priority informational update better grouped into the next scheduled digest.',
   '- "notify_now": self-contained actionable alert that should reach the user immediately via concise summary without running tools or waking the main assistant.',
-  '- "escalate_to_main": complex incident, ambiguous blocker, or alert requiring read-only investigation (Watch, MCP, host health) or full conversation context.',
+  '- "escalate_to_main": complex incident, ambiguous blocker, coding-agent blocker or completion with Herdr coordinates needing pane inspection or supervision, or alert requiring read-only investigation (Watch, Herdr, MCP, host health) or full conversation context.',
   "",
   'When a source repeatedly produces noise that could be filtered deterministically, optionally include "suggested_rule" with a concise agent.local.yaml inbox.sources.<client> recommendation.',
 ].join("\n");

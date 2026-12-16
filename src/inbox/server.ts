@@ -6,6 +6,7 @@ import {
   extractGotifyToken,
   extractNtfyTokens,
   isValidTopicSlug,
+  mergeHerdrContext,
   normalizePushoverPayload,
   parseGotifyPayload,
   parseNtfyPayload,
@@ -58,6 +59,38 @@ const NOTIFY_ASSISTANT_TOOL = {
         minLength: 1,
         maxLength: 120,
         description: "Optional repository, workspace, or project name.",
+      },
+      herdr: {
+        type: "object",
+        additionalProperties: false,
+        description:
+          "Optional Herdr coordinates so the personal assistant can inspect the pane (`herdr_read`) or follow up (`herdr_agent_prompt`).",
+        properties: {
+          machine: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            description: "Herdr machine label (`local` or allowlisted saved SSH machine name).",
+          },
+          agent: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            description: "Live Herdr agent name.",
+          },
+          pane_id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 32,
+            description: "Herdr pane ID (for example `w1:p2` or `wZP:p2P`).",
+          },
+          workspace_id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 32,
+            description: "Herdr workspace ID (for example `w1` or `wZP`).",
+          },
+        },
       },
       idempotency_key: {
         type: "string",
@@ -587,7 +620,18 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         if (!body.ok) {
           return jsonResponse({ error: body.error }, body.status);
         }
-        const outcome = ingestEvent(client, body.value);
+        let payload = body.value;
+        if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+          const record = payload as Record<string, unknown>;
+          const mergedHerdr = mergeHerdrContext(record.herdr, request.headers);
+          if (!mergedHerdr.ok) {
+            return jsonResponse({ error: "invalid_event", message: mergedHerdr.error }, 400);
+          }
+          if (mergedHerdr.value) {
+            payload = { ...record, herdr: mergedHerdr.value };
+          }
+        }
+        const outcome = ingestEvent(client, payload);
         if (!outcome.ok) {
           return jsonResponse({ error: outcome.code, message: outcome.message }, outcome.status);
         }

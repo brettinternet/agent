@@ -135,7 +135,9 @@ export const RUNTIME_SAFETY_INSTRUCTIONS = [
 ].join("\n");
 
 const WATCH_DELTA_HOST_RE = /<watch_delta\b[^>]*\bhost="([^"]+)"/i;
-const INBOX_EVENT_CLIENT_RE = /<external_agent_event\b[^>]*\bclient="([^"]+)"/i;
+const INBOX_EVENT_TAG_RE = /<external_agent_event\b([^>]*)>/gi;
+const XML_CLIENT_ATTR_RE = /\bclient="([^"]+)"/i;
+const XML_HERDR_MACHINE_ATTR_RE = /\bherdr_machine="([^"]+)"/i;
 
 function unescapeXmlAttr(value: string): string {
   return value
@@ -146,7 +148,52 @@ function unescapeXmlAttr(value: string): string {
 }
 
 /**
- * Resolves the external source host/tenant for a watch-delta or inbox-triggered turn
+ * Resolves all external source hosts/tenants for a watch-delta or inbox-triggered turn
+ * from explicit submit metadata, persisted XML payloads (including `client` and
+ * `herdr_machine` attributes across batched/digested events), or watch requestId prefixes.
+ */
+export function extractSourceHostsFromTurn(
+  requestId: string | undefined,
+  entryText: string,
+  explicitSourceHosts?: ReadonlyMap<string, string>,
+): string[] {
+  const hosts = new Set<string>();
+  if (requestId && explicitSourceHosts) {
+    const explicit = explicitSourceHosts.get(requestId)?.trim();
+    if (explicit) hosts.add(explicit);
+  }
+  if (requestId?.startsWith("watch:")) {
+    const watchMatch = WATCH_DELTA_HOST_RE.exec(entryText);
+    if (watchMatch?.[1]) {
+      const host = unescapeXmlAttr(watchMatch[1]).trim();
+      if (host) hosts.add(host);
+    } else {
+      const parts = requestId.split(":");
+      if (parts.length >= 3 && parts[1]?.trim()) {
+        hosts.add(parts[1].trim());
+      }
+    }
+  }
+  if (requestId?.startsWith("inbox:")) {
+    for (const tagMatch of entryText.matchAll(INBOX_EVENT_TAG_RE)) {
+      const attrs = tagMatch[1] ?? "";
+      const clientMatch = XML_CLIENT_ATTR_RE.exec(attrs);
+      if (clientMatch?.[1]) {
+        const client = unescapeXmlAttr(clientMatch[1]).trim();
+        if (client) hosts.add(client);
+      }
+      const machineMatch = XML_HERDR_MACHINE_ATTR_RE.exec(attrs);
+      if (machineMatch?.[1]) {
+        const machine = unescapeXmlAttr(machineMatch[1]).trim();
+        if (machine) hosts.add(machine);
+      }
+    }
+  }
+  return [...hosts];
+}
+
+/**
+ * Resolves the primary external source host/tenant for a watch-delta or inbox-triggered turn
  * from explicit submit metadata, persisted XML payloads, or watch requestId prefixes.
  */
 export function extractSourceHostFromTurn(
@@ -154,29 +201,7 @@ export function extractSourceHostFromTurn(
   entryText: string,
   explicitSourceHosts?: ReadonlyMap<string, string>,
 ): string | null {
-  if (requestId && explicitSourceHosts) {
-    const explicit = explicitSourceHosts.get(requestId)?.trim();
-    if (explicit) return explicit;
-  }
-  if (requestId?.startsWith("watch:")) {
-    const watchMatch = WATCH_DELTA_HOST_RE.exec(entryText);
-    if (watchMatch?.[1]) {
-      const host = unescapeXmlAttr(watchMatch[1]).trim();
-      if (host) return host;
-    }
-    const parts = requestId.split(":");
-    if (parts.length >= 3 && parts[1]?.trim()) {
-      return parts[1].trim();
-    }
-  }
-  if (requestId?.startsWith("inbox:")) {
-    const inboxMatch = INBOX_EVENT_CLIENT_RE.exec(entryText);
-    if (inboxMatch?.[1]) {
-      const client = unescapeXmlAttr(inboxMatch[1]).trim();
-      if (client) return client;
-    }
-  }
-  return null;
+  return extractSourceHostsFromTurn(requestId, entryText, explicitSourceHosts)[0] ?? null;
 }
 
 function extractUserEntryText(
@@ -443,22 +468,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     const watcher = new HerdrWatcher(store.appDb, client, {
       ignoreFocused: config.herdr.ignore_focused,
       onAlert: options.onHerdrAlert,
-    });
-    watcher.addAlertListener((alert) => {
-      const machinePrefix = alert.machine ? `[${alert.machine}] ` : "";
-      const headline = `${machinePrefix}Herdr agent "${alert.name}" is ${alert.status}`;
-      const text = alert.tail ? `${headline}\n\n${alert.tail.slice(-800)}` : headline;
-      events.emitDurable(
-        {
-          type: "message.created",
-          messageId: `msg_herdr_${randomUUID().slice(0, 8)}`,
-          role: "system",
-          origin: "proactive",
-          source: alert.machine ? `herdr:${alert.machine}` : "herdr:local",
-          parts: [{ type: "text", text }],
-        },
-        DEFAULT_SESSION_ID,
-      );
     });
     herdr = { client, watcher };
   }
@@ -1042,8 +1051,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           if (!sub) continue;
           const entry = sub.entry !== undefined ? await tx.entry(UserEntry, sub.entry) : undefined;
           const text = extractUserEntryText(entry);
-          const host = extractSourceHostFromTurn(sub.requestId, text, requestSourceHosts);
-          if (host) hosts.add(host);
+          for (const host of extractSourceHostsFromTurn(sub.requestId, text, requestSourceHosts)) {
+            hosts.add(host);
+          }
         }
         return undefined;
       },

@@ -102,8 +102,11 @@ structural boundaries enforce safety:
    stateless, tool-free Layer-1 triage model (`src/inbox/triage.ts`,
    `model.triage` / `inbox.triage`) with bounded `notifications.md` preferences
    and per-client history injected as demarcated untrusted data (waking the main
-   Pi Durable session only on `escalate_to_main`), and injects triaged events
-   inside escaped `<external_agent_event>` untrusted-data tags.
+   Pi Durable session only on `escalate_to_main`), accepts optional structured
+   Herdr coordinates (`herdr`: `machine`, `agent`, `pane_id`, `workspace_id` in
+   JSON body or `X-Herdr-*` headers) with restricted-host trust propagation, and
+   injects triaged events inside escaped `<external_agent_event>` untrusted-data
+   tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.
@@ -309,11 +312,13 @@ mcp:
     supervise via bounded `herdr --machine <label> agent list` polling with
     exponential backoff when a remote host is asleep or unreachable (avoiding
     spammy error or false `absent` alerts).
-  - Herdr watch alerts include `[<machine>]` provenance and route through
-    Telegram first: routine transitions (`done`, `idle`, `absent`) notify
-    Telegram without duplicating Tell, while `blocked` transitions arm Phase 1
-    durable Tell escalations when `channels.tell.escalation.enabled` is `true`
-    (falling back to Tell directly when Telegram is unavailable).
+  - Herdr watch transitions map through the canonical
+    `mapHerdrWatchAlertToInboxEvent` / `createHerdrInboxRouterHandler` pipeline
+    (shared with `host-mcp-bridge`) into `InboxStore` + `InboxRouter` with
+    `herdr:<machine|local>` client provenance and structured `herdr`
+    coordinates, so watched agents receive Layer-0 source rules, Layer-1 triage,
+    wake budgets, Unharness/Telegram delivery, and main-session assistant
+    supervision (`herdr_read`, Tier-2 `herdr_agent_prompt`).
 
 ## Running Continuously on macOS (`launchd`)
 
