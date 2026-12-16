@@ -51,8 +51,7 @@ Write for fast mobile scanning without sounding robotic:
   (`**Topic:** ...`) for multi-item answers.
 - Keep the visible reply tight (roughly 5–8 lines when possible). Collapse long
   lists, raw excerpts, logs, or secondary details into
-  `<details><summary>Title</summary>...</details>` so Telegram folds them
-  cleanly.
+  `<details><summary>Title</summary>...</details>` so clients fold them cleanly.
 - Avoid wide Markdown tables, ASCII charts, and horizontal rules; when
   `telegram_send_visual` is available and a day timeline, chart, or diagram is
   clearer than prose, render a PNG visual alongside a 1-line takeaway.

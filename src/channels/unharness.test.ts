@@ -28,7 +28,7 @@ import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
-import { SqlitePairingCodeStore, UnharnessChannel } from "./unharness.ts";
+import { SqlitePairingCodeStore, stripMarkdownForPreview, UnharnessChannel } from "./unharness.ts";
 import { createWebPushTransport, generateVapidKeyPairSync } from "./web-push.ts";
 
 async function waitFor<T>(check: () => T | undefined | false, timeoutMs = 4_000): Promise<T> {
@@ -1792,5 +1792,17 @@ describe("UnharnessChannel (USP v0)", () => {
       socketServer.close();
       await rm(socketDir, { recursive: true, force: true });
     }
+  });
+
+  test("stripMarkdownForPreview cleans Markdown asterisks, code ticks, links, and <details> for push previews", () => {
+    const raw = [
+      "**Morning briefing**",
+      "",
+      "- **Calendar:** `3` meetings ([open](https://example.com))",
+      "<details><summary>Full schedule</summary>\n- 9am Standup\n</details>",
+    ].join("\n");
+    expect(stripMarkdownForPreview(raw)).toBe(
+      "Morning briefing Calendar: 3 meetings (open) Full schedule",
+    );
   });
 });

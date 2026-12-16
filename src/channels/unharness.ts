@@ -627,11 +627,41 @@ function normalizeExactOrigin(raw: string): string | null {
   }
 }
 
+export function stripMarkdownForPreview(input: string): string {
+  let out = input.replace(/\r\n?/g, "\n");
+  // Collapse <details><summary>Title</summary>...</details> to just its summary label.
+  out = out.replace(
+    /<details(?:\s[^>]*)?>\s*(?:<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>)?[\s\S]*?<\/details\s*>/gi,
+    (_m, summary: string | undefined) => (summary?.trim() ? ` ${summary.trim()} ` : " "),
+  );
+  // Unwrap <copy ...>...</copy> tags while preserving inner text.
+  out = out.replace(/<\/?copy(?:\s[^>]*)?>/gi, " ");
+  // Strip fenced code markers while keeping any brief body text.
+  out = out.replace(/```[a-zA-Z0-9_+-]*\n?/g, " ");
+  // Replace Markdown links `[label](url)` with `label`.
+  out = out.replace(/!?\[([^\]\n]+)\]\([^)\s]+\)/g, "$1");
+  // Strip ATX heading markers, blockquote markers, and bullet markers.
+  out = out.replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+)/gm, "");
+  // Strip inline code backticks, bold/italic asterisks/underscores, and strikethrough.
+  out = out
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\*\*\*([^*\n]+)\*\*\*/g, "$1")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=$|[\s).,!?:;])/g, "$1$2")
+    .replace(/___([^_\n]+)___/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/~~([^~\n]+)~~/g, "$1");
+  return out.replace(/\s+/g, " ").trim();
+}
+
 function extractMessagePreviewText(parts: readonly MessagePart[]): string {
   const chunks: string[] = [];
   for (const part of parts) {
     if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-      chunks.push(part.text.trim());
+      const cleaned = stripMarkdownForPreview(part.text);
+      if (cleaned) {
+        chunks.push(cleaned);
+      }
     }
   }
   return chunks.join(" ").trim();
