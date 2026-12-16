@@ -50,8 +50,9 @@ Hardening baked into `Dockerfile`:
   keys, `config`, and `known_hosts`.
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
-  `agent watch-pull`, `agent migrate-state`, `agent help`), using `exec bun` so
-  the daemon stays PID 1 with zero wrapper overhead.
+  `agent watch-pull`, `agent migrate-state`, `agent reset-history`,
+  `agent help`), using `exec bun` so the daemon stays PID 1 with zero wrapper
+  overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
@@ -788,6 +789,12 @@ docker compose -f docker-compose.example.yaml exec agent-member-a \
 # Selectively import curated memory & MCP OAuth credentials (dry-run first)
 docker compose -f docker-compose.example.yaml exec -T agent-member-a \
   agent migrate-state import --input - --dry-run < /tmp/agent-state-bundle.json
+
+# Permanently clear conversation history (stop daemon first; preserves paired devices & memory)
+docker compose -f docker-compose.example.yaml stop agent-member-a
+docker compose -f docker-compose.example.yaml run --rm agent-member-a \
+  agent reset-history --confirm
+docker compose -f docker-compose.example.yaml start agent-member-a
 
 # Gracefully drain in-flight turns and restart
 docker compose -f docker-compose.example.yaml restart agent-member-a
