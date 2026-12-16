@@ -26,7 +26,7 @@ tools:
 
 context:
   # Trigger background compaction after a turn when active context exceeds this token cap (0 disables).
-  max_tokens: 60000
+  max_tokens: 100000
   # Recent tokens kept verbatim during compaction.
   keep_recent_tokens: 12000
   # Cleanly reset active context after this many hours of silence when no approvals are pending (0 disables).

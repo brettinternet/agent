@@ -7,6 +7,45 @@ import { type ContextView, UserEntry } from "@earendil-works/pi-durable";
 
 export const DEFAULT_TIME_GAP_MS = 15 * 60 * 1000;
 
+export const SYNTHETIC_PROMPT_PREFIXES = [
+  "A scheduled durable follow-up is now due.",
+  "An external coding session or automation sent an inbound event.",
+  "A batch of external inbound events arrived",
+  "An inbox digest flush is running for queued external events.",
+  "New triaged Watch items arrived from a monitored host.",
+  "<watch_delta",
+  "<inbox_event",
+  "<scheduled_task",
+] as const;
+
+export function isSyntheticHarnessPromptText(text: string): boolean {
+  const trimmed = text.trimStart();
+  for (const prefix of SYNTHETIC_PROMPT_PREFIXES) {
+    if (trimmed.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isSyntheticUserMessage(message: Message | undefined): boolean {
+  if (message?.role !== "user") return false;
+  if (typeof message.content === "string") {
+    return isSyntheticHarnessPromptText(message.content);
+  }
+  if (!Array.isArray(message.content)) return false;
+  for (const block of message.content) {
+    if (
+      typeof block === "object" &&
+      block !== null &&
+      block.type === "text" &&
+      typeof block.text === "string" &&
+      isSyntheticHarnessPromptText(block.text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const IDLE_ROLLOVER_HANDOFF =
   "Previous conversation turns were archived after an idle gap. Curated memory is loaded above; use memory_search or history_recall/history_read if the user refers to earlier conversations.";
 
@@ -130,7 +169,9 @@ export function estimateContextStats(
   for (const entry of view.entries) {
     if (!UserEntry.is(entry)) continue;
     turns += 1;
-    const ts = entry.model?.[0]?.timestamp;
+    const msg = entry.model?.[0];
+    if (isSyntheticUserMessage(msg)) continue;
+    const ts = msg?.timestamp;
     if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
       lastUserTimestamp = ts;
     }

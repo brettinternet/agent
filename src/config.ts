@@ -1028,12 +1028,12 @@ export const AgentConfigSchema = z
       .default({ lazy_loading: false }),
     context: z
       .object({
-        max_tokens: z.number().int().min(0).max(500_000).default(60_000),
+        max_tokens: z.number().int().min(0).max(500_000).default(100_000),
         keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
         idle_reset_hours: z.number().min(0).max(168).default(8),
       })
       .default({
-        max_tokens: 60_000,
+        max_tokens: 100_000,
         keep_recent_tokens: 12_000,
         idle_reset_hours: 8,
       }),

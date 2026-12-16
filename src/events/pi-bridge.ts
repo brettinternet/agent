@@ -15,6 +15,7 @@ import {
   extractCopyDrafts,
   MAX_INLINE_PREVIEW_BYTES,
 } from "../artifacts/store.ts";
+import { isSyntheticHarnessPromptText } from "../context.ts";
 import { isNoReply } from "../inbox/store.ts";
 import type { SessionEventBus } from "./bus.ts";
 import {
@@ -30,6 +31,8 @@ const PASSIVE_ENTRY_KINDS = new Set([
   "agent.schedule_result",
   "agent.deep_result",
   "agent.approval_result",
+  "pi.compaction",
+  "pi.reset",
 ]);
 
 const MAX_ARGS_PREVIEW_CHARS = 240;
@@ -223,23 +226,10 @@ export interface AttachPiEventBridgeOptions {
   readonly now?: () => number;
 }
 
-const SYNTHETIC_PROMPT_PREFIXES = [
-  "A scheduled durable follow-up is now due.",
-  "An external coding session or automation sent an inbound event.",
-  "A batch of external inbound events arrived",
-  "An inbox digest flush is running for queued external events.",
-  "<watch_delta",
-  "<inbox_event",
-  "<scheduled_task",
-] as const;
-
 function isSyntheticHarnessPrompt(parts: readonly MessagePart[]): boolean {
   for (const part of parts) {
     if (part.type !== "text") continue;
-    const trimmed = part.text.trimStart();
-    for (const prefix of SYNTHETIC_PROMPT_PREFIXES) {
-      if (trimmed.startsWith(prefix)) return true;
-    }
+    if (isSyntheticHarnessPromptText(part.text)) return true;
   }
   return false;
 }
@@ -545,7 +535,7 @@ export async function attachPiEventBridge(
           break;
         }
 
-        if (message.role === "user") {
+        if (message.role === "user" && event.entry.kind === "pi.user") {
           const parts = extractUserParts(message);
           if (parts.length === 0) break;
           // Synthetic reminder/watch/inbox/schedule prompts can arrive before `submission`/`run_start`;

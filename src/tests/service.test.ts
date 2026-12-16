@@ -741,6 +741,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       fauxAssistantMessage("Need approval."),
       answer(),
       answer(),
+      answer(),
     ]);
     const service = await openService({
       directory,
@@ -789,9 +790,15 @@ describe("AgentService core durability, security, and approval gates", () => {
       await service.ask("t5", "Still waiting on approval", "followUp", { conversational: true });
       expect((await service.root.context(context)).entries.some(ResetEntry.is)).toBe(false);
 
-      // Deny approval, advance another 9h: idle rollover fires cleanly with handoff + gap header.
+      // Deny approval, advance 5h, run an overnight synthetic Watch prompt, then advance 4h more (9h since last human turn).
+      // Synthetic proactive entries must NOT reset lastUserTimestamp or defeat overnight idle_reset_hours.
       await service.resolveApproval(pendingId, "denied");
-      clock += 9 * 3_600_000;
+      clock += 5 * 3_600_000;
+      await service.ask(
+        "watch:work-a:overnight",
+        'New triaged Watch items arrived from a monitored host.\n\n<watch_delta_event host="work-a">overnight ping</watch_delta_event>',
+      );
+      clock += 4 * 3_600_000;
       await service.ask("t6", "Fresh morning message", "followUp", { conversational: true });
 
       const activeAfter = await service.root.context(context);
@@ -802,6 +809,16 @@ describe("AgentService core durability, security, and approval gates", () => {
         .map((e) => String(e.model?.[0]?.content ?? ""));
       expect(userAfter.length).toBe(1);
       expect(userAfter[0]).toMatch(/^\[.+ — 9h since last message\]\nFresh morning message$/);
+
+      // Idle rollover handoff (`pi.reset`) must never leak as a user chat bubble on SessionEventBus.
+      const busEvents = service.events.history().events;
+      const leakedResetUser = busEvents.filter(
+        (ev) =>
+          ev.type === "message.created" &&
+          ev.data.role === "user" &&
+          JSON.stringify(ev.data.parts).includes(IDLE_ROLLOVER_HANDOFF),
+      );
+      expect(leakedResetUser).toHaveLength(0);
     } finally {
       await service.close();
     }
@@ -840,6 +857,27 @@ describe("AgentService core durability, security, and approval gates", () => {
 
       const entries = (await service.root.entries({}, 100, undefined, context)).items;
       expect(entries.some(CompactionEntry.is)).toBe(true);
+
+      // Compaction summaries (`pi.compaction`) and reset handoffs (`pi.reset`) must emit
+      // `marker.created` dividers only — never `message.created` user bubbles.
+      const busEvents = service.events.history().events;
+      expect(
+        busEvents.some((ev) => ev.type === "marker.created" && ev.data.kind === "context_reset"),
+      ).toBe(true);
+      expect(
+        busEvents.some(
+          (ev) => ev.type === "marker.created" && ev.data.kind === "context_compacted",
+        ),
+      ).toBe(true);
+      const leakedInternalUser = busEvents.filter(
+        (ev) =>
+          ev.type === "message.created" &&
+          ev.data.role === "user" &&
+          (JSON.stringify(ev.data.parts).includes("<summary>") ||
+            JSON.stringify(ev.data.parts).includes("compacted into the following summary") ||
+            JSON.stringify(ev.data.parts).includes("Focus on trip")),
+      );
+      expect(leakedInternalUser).toHaveLength(0);
     } finally {
       await service.close();
     }
