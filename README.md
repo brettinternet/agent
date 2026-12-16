@@ -92,8 +92,8 @@ items support optional `tenant` provenance tags to isolate multi-host context.
 
 For sensitive (PHI-bearing) remote hosts, configure `trust_profile: restricted`
 under `hosts.<name>` (or directly on `watch.pull_sources[]`,
-`mcp.servers.<name>`, or `herdr.machine_trust_profiles`, resolved
-strictest-wins):
+`mcp.servers.<name>`, `herdr.machine_trust_profiles`, or
+`inbox.sources.<client>`, resolved strictest-wins):
 
 - **Watch pulls (`scripts/watch-pull.ts`)**: fail closed by reading only
   `.state/relay-inbox.json` and `.state/relay-followups.json` (never falling
@@ -112,6 +112,34 @@ strictest-wins):
 
 Telegram commands: `/status`, `/schedules`, `/usage`, `/approvals`,
 `/approve <id|all>`, `/deny <id|all>`, `/ack [id|all]`, `/stop`.
+
+## Agent Inbox routing, flap suppression & proactive budgets
+
+The optional Agent Inbox (`inbox.enabled: true`, `POST /mcp` +
+`POST /v1/events`, authenticated via `AGENT_INBOX_TOKENS`) supports
+deterministic host-side Layer-0 routing before any LLM call:
+
+- **Per-source rules (`inbox.sources.<client>`):** keyed strictly by the
+  authenticated client name, supporting `mode`
+  (`immediate | batch | digest | drop`), `min_urgency` (`low | normal | high`),
+  `cooldown_seconds` deduplication on `(client, normalized_summary_hash)`,
+  `flap_debounce_seconds` down/up self-resolution (brief flaps mark both events
+  `self_resolved` with zero LLM calls and summarize in the next digest),
+  `quiet_hours` (`start`, `end`, optional `timezone`) downgrading non-high
+  events to digest during sleep hours, and `trust_profile`
+  (`standard | restricted`, strictest-wins with `hosts`).
+- **Persistent proactive budgets (`inbox.budget`):** SQLite-backed
+  `max_per_source_per_hour` (default `6`) and `max_total_per_day` (default `30`)
+  LLM wake caps survive restarts. On budget exhaustion or triage failure,
+  `low`/`normal` events queue for digest while `high` urgency events
+  (`fail_open_high_urgency: true`) deliver a bounded, secret-redacted direct
+  alert to Unharness (via the session event bus / Web Push) and Telegram without
+  invoking the LLM.
+- **Scheduled digest flush (`inbox.digest`):** flushes queued events and
+  unsummarized self-resolved flaps in one batched turn on a cron/interval
+  schedule, skipping the LLM completely when 0 events are queued. Proactive
+  inbox alerts and digests deliver to both Unharness Web Push (with per-alert
+  stacking tags and `low` urgency for digests) and Telegram.
 
 ## Tell escalation routing
 

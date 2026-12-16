@@ -11,9 +11,11 @@ import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
+import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import { createHerdrAlertHandler } from "./herdr/watcher.ts";
+import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
-import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
+import { InboxStore } from "./inbox/store.ts";
 import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
 import { openService } from "./service.ts";
 import {
@@ -156,11 +158,43 @@ async function main() {
   }
 
   let inboxServer: InboxServer | null = null;
+  let inboxRouter: InboxRouter | null = null;
   if (config.inbox.enabled) {
     const credentials = parseInboxTokens(process.env.AGENT_INBOX_TOKENS);
     const inboxStore = new InboxStore(service.store.appDb, {
       retentionDays: config.inbox.retention_days,
     });
+    inboxRouter = new InboxRouter({
+      store: inboxStore,
+      config: config.inbox,
+      resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
+      submitAndWait: async (requestId, prompt, sourceHost) => {
+        const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
+        return service.waitForReply(submission);
+      },
+      deliverToTelegram: async (text, entryId) => {
+        const lastChatId = telegram?.getLastChatId();
+        if (!telegram || !lastChatId) return false;
+        await telegram.sendText(lastChatId, text, { entryId });
+        return true;
+      },
+      emitToEventBus: (alert) => {
+        service.events.emitDurable(
+          {
+            type: "message.created",
+            messageId: alert.messageId,
+            role: "assistant",
+            origin: "proactive",
+            source: alert.source,
+            pushUrgency: alert.pushUrgency,
+            notificationTag: alert.notificationTag,
+            parts: [{ type: "text", text: alert.text }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+      },
+    });
+    inboxRouter.start();
     inboxServer = startInboxServer({
       bind: config.inbox.bind,
       port: config.inbox.port,
@@ -168,28 +202,7 @@ async function main() {
       store: inboxStore,
       rateLimitPerMinute: config.inbox.rate_limit_per_minute,
       onEvent: async (event) => {
-        try {
-          const submission = await service.submit(
-            `inbox:${event.id}`,
-            formatInboxEventPrompt(event),
-            "followUp",
-            { sourceHost: event.client },
-          );
-          const reply = await service.waitForReply(submission);
-          const text = reply?.text?.trim() ?? "";
-          if (isNoReply(text)) {
-            inboxStore.markTriaged(event.id, "triaged", "NO_REPLY");
-            return;
-          }
-          const lastChatId = telegram?.getLastChatId();
-          if (telegram && lastChatId) {
-            await telegram.sendText(lastChatId, text, { entryId: reply?.answerId });
-          }
-          inboxStore.markTriaged(event.id, "triaged", "replied");
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          inboxStore.markTriaged(event.id, "failed", message);
-        }
+        await inboxRouter?.handleEvent(event);
       },
     });
   }
@@ -334,6 +347,7 @@ async function main() {
       if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
       if (inboxServer) await inboxServer.stop();
+      if (inboxRouter) await inboxRouter.stop();
 
       // Phase 2: Drain active turns and outbound replies within the grace window.
       if (shutdownDrainMs > 0) {

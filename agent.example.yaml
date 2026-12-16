@@ -219,13 +219,37 @@ mcp:
   #     allow_tools: [search, get_item]
 
 inbox:
-  # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents.
+  # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents and monitors.
   # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local.
   enabled: false
   # bind: 127.0.0.1
   # port: 8766
   # rate_limit_per_minute: 10
   # retention_days: 30
+  # Per-source deterministic routing keyed by authenticated AGENT_INBOX_TOKENS client name:
+  # sources:
+  #   uptime-kuma:
+  #     mode: immediate # immediate | batch | digest | drop
+  #     min_urgency: normal # low | normal | high
+  #     cooldown_seconds: 300
+  #     flap_debounce_seconds: 90
+  #     quiet_hours:
+  #       start: "22:00"
+  #       end: "07:00"
+  #       timezone: America/New_York
+  #   backups:
+  #     mode: digest
+  #     trust_profile: standard # standard | restricted (inherits strictest-wins from hosts)
+  # budget:
+  #   max_per_source_per_hour: 6
+  #   max_total_per_day: 30
+  #   fail_open_high_urgency: true
+  # digest:
+  #   enabled: true
+  #   schedule: "0 8,20 * * *" # cron expression or interval (e.g. "every 6h")
+  #   timezone: America/New_York
+  #   max_events_per_digest: 50
+  #   include_self_resolved: true
 
 system:
   enabled: true

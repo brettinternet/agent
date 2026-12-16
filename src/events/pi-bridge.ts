@@ -55,6 +55,8 @@ function classifyRequestIds(requestIds: readonly string[]): {
   origin: MessageOrigin;
   channel?: string;
   source?: string;
+  pushUrgency?: "low" | "normal" | "high";
+  notificationTag?: string;
 } {
   for (const id of requestIds) {
     if (id.startsWith("watch:")) {
@@ -65,8 +67,44 @@ function classifyRequestIds(requestIds: readonly string[]): {
         source: host ? `watch:${host}` : "watch",
       };
     }
+    if (id.startsWith("inbox:digest:")) {
+      return {
+        trigger: "schedule",
+        origin: "proactive",
+        source: id,
+        pushUrgency: "low",
+        notificationTag: "inbox:digest",
+      };
+    }
+    if (id.startsWith("inbox:batch:")) {
+      const parts = id.split(":");
+      const client = parts[2];
+      const batchId = parts[3];
+      return {
+        trigger: "event",
+        origin: "proactive",
+        source: id,
+        pushUrgency: "normal",
+        notificationTag: client && batchId ? `inbox:${client}:${batchId}` : id,
+      };
+    }
     if (id.startsWith("inbox:")) {
-      return { trigger: "event", origin: "proactive", source: id };
+      // Format: inbox:<client>:<urgency>:<eventId> (or legacy inbox:<eventId>)
+      const parts = id.split(":");
+      const rawUrgency = parts.length >= 4 ? parts[2] : undefined;
+      const pushUrgency: "low" | "normal" | "high" =
+        rawUrgency === "low" || rawUrgency === "normal" || rawUrgency === "high"
+          ? rawUrgency
+          : "normal";
+      const notificationTag =
+        parts.length >= 4 && parts[1] && parts[3] ? `inbox:${parts[1]}:${parts[3]}` : id;
+      return {
+        trigger: "event",
+        origin: "proactive",
+        source: id,
+        pushUrgency,
+        notificationTag,
+      };
     }
     if (id.startsWith("reminder:")) {
       return { trigger: "event", origin: "proactive", source: id };
@@ -187,6 +225,9 @@ export interface AttachPiEventBridgeOptions {
 
 const SYNTHETIC_PROMPT_PREFIXES = [
   "A scheduled durable follow-up is now due.",
+  "An external coding session or automation sent an inbound event.",
+  "A batch of external inbound events arrived",
+  "An inbox digest flush is running for queued external events.",
   "<watch_delta",
   "<inbox_event",
   "<scheduled_task",
@@ -209,6 +250,8 @@ interface TrackedRun {
   origin: MessageOrigin;
   channel?: string;
   source?: string;
+  pushUrgency?: "low" | "normal" | "high";
+  notificationTag?: string;
   model: string;
   startedAt: number;
   requestIds: string[];
@@ -321,7 +364,8 @@ export async function attachPiEventBridge(
         const requestIds = event.inputs
           .map((id) => requestIdBySubmission.get(id))
           .filter((id): id is string => Boolean(id));
-        const { trigger, origin, channel, source } = classifyRequestIds(requestIds);
+        const { trigger, origin, channel, source, pushUrgency, notificationTag } =
+          classifyRequestIds(requestIds);
         const ref = options.getModelRef();
         const model = `${ref.provider}/${ref.modelId}`;
         const runId = `run_${event.inputs[0] ?? ++runCounter}_${randomUUID().slice(0, 6)}`;
@@ -331,6 +375,8 @@ export async function attachPiEventBridge(
           origin,
           channel,
           source,
+          pushUrgency,
+          notificationTag,
           model,
           startedAt: now(),
           requestIds,
@@ -465,6 +511,10 @@ export async function attachPiEventBridge(
                 ...(activeRun ? { runId: activeRun.runId } : {}),
                 entryId: event.entry.id,
                 ...(activeRun?.source ? { source: activeRun.source } : {}),
+                ...(activeRun?.pushUrgency ? { pushUrgency: activeRun.pushUrgency } : {}),
+                ...(activeRun?.notificationTag
+                  ? { notificationTag: activeRun.notificationTag }
+                  : {}),
                 parts,
               },
               sessionId,

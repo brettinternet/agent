@@ -1,5 +1,9 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import { formatInboxEventPrompt, type InboxEventRecord, InboxStore, isNoReply } from "./store.ts";
 
@@ -256,5 +260,612 @@ describe("Inbox prompt demarcation", () => {
     expect(isNoReply("NO_REPLY")).toBe(true);
     expect(isNoReply("  no_reply \n")).toBe(true);
     expect(isNoReply("Build finished on macbook.")).toBe(false);
+  });
+});
+
+describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent budgets", () => {
+  const defaultBudget = {
+    max_per_source_per_hour: 6,
+    max_total_per_day: 30,
+    fail_open_high_urgency: true,
+  };
+  const defaultDigest = {
+    enabled: true,
+    schedule: "0 8,20 * * *",
+    max_events_per_digest: 50,
+    include_self_resolved: true,
+  };
+
+  it("enforces per-source modes (drop, digest, batch, immediate) and min_urgency before any LLM call", async () => {
+    const db = new Database(":memory:");
+    const now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    const llmCalls: Array<{ requestId: string; prompt: string; sourceHost?: string }> = [];
+    const telegramReplies: string[] = [];
+
+    const router = new InboxRouter({
+      store,
+      now: () => now,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          noisy: {
+            mode: "drop",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          backups: {
+            mode: "digest",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          ci: {
+            mode: "batch",
+            min_urgency: "normal",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          alerts: {
+            mode: "immediate",
+            min_urgency: "normal",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: defaultBudget,
+        digest: defaultDigest,
+      },
+      submitAndWait: async (requestId, prompt, sourceHost) => {
+        llmCalls.push({ requestId, prompt, sourceHost });
+        return { text: `Summary for ${requestId}` };
+      },
+      deliverToTelegram: async (text) => {
+        telegramReplies.push(text);
+        return true;
+      },
+    });
+
+    // drop mode -> suppressed ($0)
+    const dropped = store.record("noisy", {
+      kind: "update",
+      summary: "heartbeat",
+      urgency: "high",
+    });
+    expect(await router.handleEvent(dropped.event)).toEqual({
+      action: "suppressed",
+      reason: "mode_drop",
+    });
+    expect(store.get(dropped.event.id)?.status).toBe("suppressed");
+
+    // digest mode -> queued ($0)
+    const digested = store.record("backups", {
+      kind: "completed",
+      summary: "Nightly backup green",
+      urgency: "normal",
+    });
+    expect(await router.handleEvent(digested.event)).toEqual({
+      action: "queued",
+      reason: "mode_digest",
+    });
+    expect(store.get(digested.event.id)?.status).toBe("queued");
+
+    // immediate mode below min_urgency -> queued for digest ($0)
+    const lowAlert = store.record("alerts", {
+      kind: "update",
+      summary: "Minor info notice",
+      urgency: "low",
+    });
+    expect(await router.handleEvent(lowAlert.event)).toEqual({
+      action: "queued",
+      reason: "below_min_urgency",
+    });
+
+    // Zero LLM calls so far!
+    expect(llmCalls).toHaveLength(0);
+
+    // batch mode -> coalesces multiple events into one LLM turn on flushBatch
+    const b1 = store.record("ci", {
+      kind: "completed",
+      summary: "Job A passed",
+      urgency: "normal",
+    });
+    const b2 = store.record("ci", {
+      kind: "completed",
+      summary: "Job B passed",
+      urgency: "normal",
+    });
+    expect(await router.handleEvent(b1.event)).toEqual({ action: "batched", client: "ci" });
+    expect(await router.handleEvent(b2.event)).toEqual({ action: "batched", client: "ci" });
+    expect(llmCalls).toHaveLength(0);
+
+    const batchRes = await router.flushBatch("ci");
+    expect(batchRes.count).toBe(2);
+    expect(batchRes.skippedLlm).toBe(false);
+    expect(llmCalls).toHaveLength(1);
+    expect(llmCalls[0]?.requestId).toMatch(/^inbox:batch:ci:/);
+    expect(llmCalls[0]?.prompt).toContain("Job A passed");
+    expect(llmCalls[0]?.prompt).toContain("Job B passed");
+    expect(store.get(b1.event.id)?.status).toBe("triaged");
+    expect(store.get(b2.event.id)?.status).toBe("triaged");
+
+    // immediate mode meeting min_urgency -> invokes LLM immediately
+    const imm = store.record("alerts", {
+      kind: "alert",
+      summary: "Disk 90% full on nas",
+      urgency: "normal",
+    });
+    const immRes = await router.handleEvent(imm.event);
+    expect(immRes).toEqual({ action: "triaged", delivered: true, noReply: false });
+    expect(llmCalls).toHaveLength(2);
+    expect(llmCalls[1]?.requestId).toBe(`inbox:alerts:normal:${imm.event.id}`);
+    expect(telegramReplies).toHaveLength(2);
+  });
+
+  it("suppresses repeated identical alerts within cooldown_seconds and allows after expiry", async () => {
+    const db = new Database(":memory:");
+    let now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    let llmCount = 0;
+
+    const router = new InboxRouter({
+      store,
+      now: () => now,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          kuma: {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 300,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: defaultBudget,
+        digest: defaultDigest,
+      },
+      submitAndWait: async () => {
+        llmCount += 1;
+        return { text: "Alert delivered" };
+      },
+    });
+
+    const first = store.record("kuma", {
+      kind: "alert",
+      summary: "HTTP 502 on api.example.com",
+      urgency: "normal",
+    });
+    expect((await router.handleEvent(first.event)).action).toBe("triaged");
+    expect(llmCount).toBe(1);
+
+    // Same normalized summary (different case/spacing) within 300s -> suppressed ($0)
+    now += 60_000;
+    const dup = store.record("kuma", {
+      kind: "alert",
+      summary: "  http   502 on API.example.com ",
+      urgency: "normal",
+    });
+    expect(await router.handleEvent(dup.event)).toEqual({
+      action: "suppressed",
+      reason: "cooldown",
+    });
+    expect(store.get(dup.event.id)?.status).toBe("suppressed");
+    expect(llmCount).toBe(1);
+
+    // After cooldown expires -> allowed again
+    now += 241_000;
+    const after = store.record("kuma", {
+      kind: "alert",
+      summary: "HTTP 502 on api.example.com",
+      urgency: "normal",
+    });
+    expect((await router.handleEvent(after.event)).action).toBe("triaged");
+    expect(llmCount).toBe(2);
+  });
+
+  it("self-resolves down/up flaps within flap_debounce_seconds with 0 LLM calls and promotes persistent outages", async () => {
+    const db = new Database(":memory:");
+    let now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    const llmPrompts: string[] = [];
+
+    const router = new InboxRouter({
+      store,
+      now: () => now,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          kuma: {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 90,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: defaultBudget,
+        digest: defaultDigest,
+      },
+      submitAndWait: async (_reqId, prompt) => {
+        llmPrompts.push(prompt);
+        return { text: "Digest / alert summary" };
+      },
+    });
+
+    // Down event is held in debounced state ($0)
+    const down = store.record("kuma", {
+      kind: "alert",
+      summary: "Monitor media-server is DOWN",
+      urgency: "high",
+    });
+    const downOutcome = await router.handleEvent(down.event);
+    expect(downOutcome.action).toBe("debounced");
+    expect(store.get(down.event.id)?.status).toBe("debounced");
+    expect(llmPrompts).toHaveLength(0);
+
+    // Matching recovery arrives 40s later -> both marked self_resolved ($0)
+    now += 40_000;
+    const up = store.record("kuma", {
+      kind: "update",
+      summary: "Monitor media-server is UP",
+      urgency: "normal",
+    });
+    const upOutcome = await router.handleEvent(up.event);
+    expect(upOutcome).toEqual({ action: "self_resolved", resolvedEventId: down.event.id });
+    expect(store.get(down.event.id)?.status).toBe("self_resolved");
+    expect(store.get(down.event.id)?.resolvedByEventId).toBe(up.event.id);
+    expect(store.get(up.event.id)?.status).toBe("self_resolved");
+    expect(store.get(up.event.id)?.resolvedByEventId).toBe(down.event.id);
+    expect(llmPrompts).toHaveLength(0);
+
+    // Next digest summarizes the brief self-resolved flap once, then skips LLM on subsequent empty digest
+    const digest1 = await router.flushDigest();
+    expect(digest1.skippedLlm).toBe(false);
+    expect(digest1.selfResolvedCount).toBe(2);
+    expect(llmPrompts).toHaveLength(1);
+    expect(llmPrompts[0]).toContain("Self-resolved flaps");
+
+    const digest2 = await router.flushDigest();
+    expect(digest2.skippedLlm).toBe(true);
+    expect(llmPrompts).toHaveLength(1);
+
+    // Persistent down event (no recovery within 90s) promotes to LLM triage after window expires
+    now += 10_000;
+    const realOutage = store.record("kuma", {
+      kind: "alert",
+      summary: "Monitor db-primary is DOWN",
+      urgency: "high",
+    });
+    expect((await router.handleEvent(realOutage.event)).action).toBe("debounced");
+    expect(await router.flushExpiredDebounced()).toBe(0);
+    expect(llmPrompts).toHaveLength(1);
+
+    now += 91_000;
+    expect(await router.flushExpiredDebounced()).toBe(1);
+    expect(llmPrompts).toHaveLength(2);
+    expect(store.get(realOutage.event.id)?.status).toBe("triaged");
+  });
+
+  it("downgrades non-high immediate events to digest during quiet_hours while passing high urgency through", async () => {
+    const db = new Database(":memory:");
+    // 2026-01-15T04:30:00Z = 23:30 America/New_York (inside 22:00-07:00 quiet hours)
+    let now = Date.UTC(2026, 0, 15, 4, 30, 0);
+    const quiet = { start: "22:00", end: "07:00", timezone: "America/New_York" };
+    expect(isInQuietHours(now, quiet)).toBe(true);
+    // 2026-01-15T15:00:00Z = 10:00 America/New_York (outside quiet hours)
+    expect(isInQuietHours(Date.UTC(2026, 0, 15, 15, 0, 0), quiet)).toBe(false);
+
+    const store = new InboxStore(db, { now: () => now });
+    let llmCalls = 0;
+
+    const router = new InboxRouter({
+      store,
+      now: () => now,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          proxmox: {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+            quiet_hours: quiet,
+          },
+        },
+        budget: defaultBudget,
+        digest: defaultDigest,
+      },
+      submitAndWait: async () => {
+        llmCalls += 1;
+        return { text: "Handled" };
+      },
+    });
+
+    const normalEvt = store.record("proxmox", {
+      kind: "update",
+      summary: "Snapshot finished",
+      urgency: "normal",
+    });
+    expect(await router.handleEvent(normalEvt.event)).toEqual({
+      action: "queued",
+      reason: "quiet_hours",
+    });
+    expect(llmCalls).toBe(0);
+
+    const highEvt = store.record("proxmox", {
+      kind: "alert",
+      summary: "ZFS pool degraded",
+      urgency: "high",
+    });
+    expect((await router.handleEvent(highEvt.event)).action).toBe("triaged");
+    expect(llmCalls).toBe(1);
+
+    // Outside quiet hours, normal events triage immediately
+    now = Date.UTC(2026, 0, 15, 15, 0, 0);
+    const daytimeEvt = store.record("proxmox", {
+      kind: "update",
+      summary: "Daytime notice",
+      urgency: "normal",
+    });
+    expect((await router.handleEvent(daytimeEvt.event)).action).toBe("triaged");
+    expect(llmCalls).toBe(2);
+  });
+
+  it("persists per-source/hour and global/day budgets across SQLite restarts and fails open for high urgency with secret redaction", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-inbox-budget-"));
+    const dbPath = join(dir, "app.sqlite");
+    let now = 1_700_000_000_000;
+
+    try {
+      const db1 = new Database(dbPath);
+      const store1 = new InboxStore(db1, { now: () => now });
+      let llmCalls = 0;
+      const busAlerts: DirectEventBusAlert[] = [];
+      const tgMessages: string[] = [];
+
+      const makeRouter = (store: InboxStore, shouldFailTriage = false): InboxRouter =>
+        new InboxRouter({
+          store,
+          now: () => now,
+          autoScheduleTimers: false,
+          config: {
+            sources: {},
+            budget: {
+              max_per_source_per_hour: 2,
+              max_total_per_day: 3,
+              fail_open_high_urgency: true,
+            },
+            digest: defaultDigest,
+          },
+          submitAndWait: async () => {
+            llmCalls += 1;
+            if (shouldFailTriage) throw new Error("provider 503");
+            return { text: "LLM reply" };
+          },
+          emitToEventBus: (alert) => {
+            busAlerts.push(alert);
+          },
+          deliverToTelegram: async (text) => {
+            tgMessages.push(text);
+            return true;
+          },
+        });
+
+      const router1 = makeRouter(store1);
+      // Consume 2 wakes for source-a (hits per-source hourly cap of 2)
+      for (let i = 1; i <= 2; i++) {
+        const rec = store1.record("source-a", {
+          kind: "alert",
+          summary: `Source A alert ${i}`,
+          urgency: "normal",
+        });
+        expect((await router1.handleEvent(rec.event)).action).toBe("triaged");
+      }
+      expect(llmCalls).toBe(2);
+      db1.close();
+
+      // Simulate daemon restart by reopening the same SQLite database!
+      const db2 = new Database(dbPath);
+      const store2 = new InboxStore(db2, { now: () => now });
+      const router2 = makeRouter(store2);
+
+      // 3rd normal event for source-a is blocked by persisted hourly cap -> queued for digest ($0)
+      const a3Normal = store2.record("source-a", {
+        kind: "update",
+        summary: "Source A alert 3 normal",
+        urgency: "normal",
+      });
+      expect(await router2.handleEvent(a3Normal.event)).toEqual({
+        action: "queued",
+        reason: "source_hourly_limit",
+      });
+      expect(llmCalls).toBe(2);
+
+      // High-urgency event for source-a fails open directly to Unharness event bus + Telegram with secret redaction!
+      const a4High = store2.record("source-a", {
+        kind: "alert",
+        summary: "Database down Bearer supersecret12345678",
+        details: "Auth failed with api_key=sk-ant-abcdef0123456789012345",
+        urgency: "high",
+      });
+      expect(await router2.handleEvent(a4High.event)).toEqual({
+        action: "bypassed",
+        reason: "source_hourly_limit",
+      });
+      expect(llmCalls).toBe(2); // Zero LLM call!
+      expect(store2.get(a4High.event.id)?.status).toBe("bypassed");
+      expect(busAlerts).toHaveLength(1);
+      expect(busAlerts[0]?.pushUrgency).toBe("high");
+      expect(busAlerts[0]?.notificationTag).toBe(`inbox:source-a:${a4High.event.id}`);
+      expect(busAlerts[0]?.text).not.toContain("supersecret12345678");
+      expect(busAlerts[0]?.text).not.toContain("sk-ant-abcdef0123456789012345");
+      expect(busAlerts[0]?.text).toContain("[REDACTED]");
+      expect(tgMessages[tgMessages.length - 1]).toContain("[Direct Alert · source-a]");
+
+      // source-b takes the 3rd and final global daily wake (max_total_per_day = 3)
+      const b1 = store2.record("source-b", {
+        kind: "alert",
+        summary: "Source B alert 1",
+        urgency: "normal",
+      });
+      expect((await router2.handleEvent(b1.event)).action).toBe("triaged");
+      expect(llmCalls).toBe(3);
+
+      // source-c is now blocked by global daily cap
+      const c1 = store2.record("source-c", {
+        kind: "update",
+        summary: "Source C normal",
+        urgency: "normal",
+      });
+      expect(await router2.handleEvent(c1.event)).toEqual({
+        action: "queued",
+        reason: "global_daily_limit",
+      });
+      expect(llmCalls).toBe(3);
+
+      // Advance clock 25h -> budget resets; test triage failure behavior
+      now += 25 * 60 * 60 * 1000;
+      const failingRouter = makeRouter(store2, true);
+
+      const failNormal = store2.record("source-c", {
+        kind: "update",
+        summary: "Transient failure normal",
+        urgency: "normal",
+      });
+      expect(await failingRouter.handleEvent(failNormal.event)).toEqual({
+        action: "queued",
+        reason: "triage_failed",
+      });
+      expect(store2.get(failNormal.event.id)?.status).toBe("queued");
+
+      const failHigh = store2.record("source-c", {
+        kind: "alert",
+        summary: "Transient failure high",
+        urgency: "high",
+      });
+      expect(await failingRouter.handleEvent(failHigh.event)).toEqual({
+        action: "bypassed",
+        reason: "triage_failed",
+      });
+      expect(store2.get(failHigh.event.id)?.status).toBe("bypassed");
+      expect(busAlerts).toHaveLength(2);
+
+      db2.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips LLM completely on empty digest flush and batches queued events in one turn when non-empty", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db);
+    const llmCalls: Array<{ requestId: string; prompt: string }> = [];
+
+    const router = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          backups: {
+            mode: "digest",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: defaultBudget,
+        digest: defaultDigest,
+      },
+      submitAndWait: async (requestId, prompt) => {
+        llmCalls.push({ requestId, prompt });
+        return { text: "Digest: 2 backups completed." };
+      },
+    });
+
+    // Empty queue -> 0 LLM calls
+    const emptyRes = await router.flushDigest();
+    expect(emptyRes).toEqual({
+      flushed: 0,
+      selfResolvedCount: 0,
+      skippedLlm: true,
+      delivered: false,
+    });
+    expect(llmCalls).toHaveLength(0);
+
+    // Queue 2 digest events -> single LLM turn summarizes both
+    const e1 = store.record("backups", {
+      kind: "completed",
+      summary: "NAS backup ok",
+      urgency: "low",
+    });
+    const e2 = store.record("backups", {
+      kind: "completed",
+      summary: "DB backup ok",
+      urgency: "low",
+    });
+    await router.handleEvent(e1.event);
+    await router.handleEvent(e2.event);
+    expect(llmCalls).toHaveLength(0);
+
+    const flushRes = await router.flushDigest();
+    expect(flushRes).toEqual({
+      flushed: 2,
+      selfResolvedCount: 0,
+      skippedLlm: false,
+      delivered: true,
+    });
+    expect(llmCalls).toHaveLength(1);
+    expect(llmCalls[0]?.requestId).toMatch(/^inbox:digest:/);
+    expect(llmCalls[0]?.prompt).toContain("NAS backup ok");
+    expect(llmCalls[0]?.prompt).toContain("DB backup ok");
+    expect(store.get(e1.event.id)?.status).toBe("triaged");
+    expect(store.get(e2.event.id)?.status).toBe("triaged");
+
+    // Subsequent digest with nothing new -> skips LLM again
+    expect((await router.flushDigest()).skippedLlm).toBe(true);
+    expect(llmCalls).toHaveLength(1);
+  });
+
+  it("migrates legacy agent_inbox_events tables without losing existing rows", () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE agent_inbox_events (
+        id TEXT PRIMARY KEY,
+        client TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        project TEXT,
+        summary TEXT NOT NULL,
+        details TEXT,
+        idempotency_key TEXT,
+        created_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        triaged_at INTEGER,
+        decision_note TEXT
+      );
+      INSERT INTO agent_inbox_events (id, client, kind, urgency, summary, created_at, status)
+      VALUES ('evt_legacy_1', 'legacy-client', 'update', 'normal', 'Old event', 1700000000000, 'queued');
+    `);
+
+    const store = new InboxStore(db, { now: () => 1_700_000_010_000 });
+    const legacy = store.get("evt_legacy_1");
+    expect(legacy?.summary).toBe("Old event");
+    expect(legacy?.groupKey).toBeNull();
+    expect(legacy?.resolvedByEventId).toBeNull();
+
+    const fresh = store.record("legacy-client", {
+      kind: "alert",
+      summary: "New event after migration",
+      urgency: "high",
+    });
+    expect(fresh.event.summaryHash).toBeTruthy();
   });
 });

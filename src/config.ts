@@ -2,6 +2,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
+import {
+  isValidTimezone,
+  parseScheduleInput,
+  type ScheduleSpec,
+  validateScheduleSpec,
+} from "./schedules/cron.ts";
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -275,12 +281,118 @@ export const McpServerConfigSchema = z
 export type McpServerConfig = z.output<typeof McpServerConfigSchema>;
 export type McpServerConfigInput = z.input<typeof McpServerConfigSchema>;
 
+const HH_MM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const INBOX_CLIENT_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export const InboxQuietHoursSchema = z
+  .object({
+    start: z.string().regex(HH_MM_RE, 'quiet_hours.start must be "HH:MM" (00:00-23:59)'),
+    end: z.string().regex(HH_MM_RE, 'quiet_hours.end must be "HH:MM" (00:00-23:59)'),
+    timezone: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((tz) => isValidTimezone(tz), "invalid IANA timezone")
+      .optional(),
+  })
+  .strict();
+
+export type InboxQuietHoursConfig = z.infer<typeof InboxQuietHoursSchema>;
+
+export const InboxSourceModeSchema = z.enum(["immediate", "batch", "digest", "drop"]);
+export type InboxSourceMode = z.infer<typeof InboxSourceModeSchema>;
+
+export const InboxSourceUrgencySchema = z.enum(["low", "normal", "high"]);
+export type InboxSourceUrgency = z.infer<typeof InboxSourceUrgencySchema>;
+
+export const InboxSourceConfigSchema = z
+  .object({
+    mode: InboxSourceModeSchema.default("immediate"),
+    min_urgency: InboxSourceUrgencySchema.default("low"),
+    cooldown_seconds: z.number().int().min(0).max(86_400).default(0),
+    flap_debounce_seconds: z.number().int().min(0).max(3_600).default(0),
+    batch_window_seconds: z.number().int().min(1).max(3_600).default(60),
+    quiet_hours: InboxQuietHoursSchema.optional(),
+    trust_profile: TrustProfileSchema.optional(),
+  })
+  .strict();
+
+export type InboxSourceConfig = z.infer<typeof InboxSourceConfigSchema>;
+
+export const InboxBudgetConfigSchema = z
+  .object({
+    max_per_source_per_hour: z.number().int().min(0).max(1_000).default(6),
+    max_total_per_day: z.number().int().min(0).max(10_000).default(30),
+    fail_open_high_urgency: z.boolean().default(true),
+  })
+  .strict();
+
+export type InboxBudgetConfig = z.infer<typeof InboxBudgetConfigSchema>;
+
+export function parseInboxDigestSchedule(schedule: string, timezone?: string): ScheduleSpec {
+  const trimmed = schedule.trim();
+  const everyMatch = /^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(
+    trimmed,
+  );
+  if (everyMatch) {
+    const amount = Number(everyMatch[1]);
+    const unit = everyMatch[2]?.toLowerCase() ?? "m";
+    const everyMinutes = unit.startsWith("h") ? amount * 60 : amount;
+    return parseScheduleInput({ every_minutes: everyMinutes });
+  }
+  return parseScheduleInput({ cron: trimmed, timezone });
+}
+
+export const InboxDigestConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    schedule: z.string().min(1).max(128).default("0 8,20 * * *"),
+    timezone: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((tz) => isValidTimezone(tz), "invalid IANA timezone")
+      .optional(),
+    max_events_per_digest: z.number().int().min(1).max(200).default(50),
+    include_self_resolved: z.boolean().default(true),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (!val.enabled) return;
+    try {
+      const spec = parseInboxDigestSchedule(val.schedule, val.timezone);
+      validateScheduleSpec(spec);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["schedule"],
+        message: err instanceof Error ? err.message : "invalid digest schedule",
+      });
+    }
+  });
+
+export type InboxDigestConfig = z.infer<typeof InboxDigestConfigSchema>;
+
 export const InboxConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
   port: z.number().int().min(1).max(65535).default(8766),
   rate_limit_per_minute: z.number().int().min(1).max(120).default(10),
   retention_days: z.number().int().min(1).max(365).default(30),
+  sources: z
+    .record(z.string().regex(INBOX_CLIENT_RE, "invalid inbox client name"), InboxSourceConfigSchema)
+    .default({}),
+  budget: InboxBudgetConfigSchema.default({
+    max_per_source_per_hour: 6,
+    max_total_per_day: 30,
+    fail_open_high_urgency: true,
+  }),
+  digest: InboxDigestConfigSchema.default({
+    enabled: false,
+    schedule: "0 8,20 * * *",
+    max_events_per_digest: 50,
+    include_self_resolved: true,
+  }),
 });
 
 export type InboxConfig = z.infer<typeof InboxConfigSchema>;
@@ -751,6 +863,18 @@ export const AgentConfigSchema = z
       port: 8766,
       rate_limit_per_minute: 10,
       retention_days: 30,
+      sources: {},
+      budget: {
+        max_per_source_per_hour: 6,
+        max_total_per_day: 30,
+        fail_open_high_urgency: true,
+      },
+      digest: {
+        enabled: false,
+        schedule: "0 8,20 * * *",
+        max_events_per_digest: 50,
+        include_self_resolved: true,
+      },
     }),
     system: SystemConfigSchema.default({
       enabled: true,
@@ -791,12 +915,14 @@ export interface ResolvedHostTrustProfile {
   sources: string[];
 }
 
-type HostTrustConfigSlice = Pick<AgentConfig, "hosts" | "watch" | "mcp" | "herdr">;
+type HostTrustConfigSlice = Pick<AgentConfig, "hosts" | "watch" | "mcp" | "herdr"> & {
+  inbox?: Pick<InboxConfig, "sources">;
+};
 
 /**
  * Resolves effective per-host trust profiles across `hosts`, `watch.pull_sources`,
- * `mcp.servers`, and `herdr` machines using strictest-wins (fail-closed) semantics:
- * any `"restricted"` declaration for a host label wins over `"standard"`.
+ * `mcp.servers`, `herdr` machines, and `inbox.sources` using strictest-wins (fail-closed)
+ * semantics: any `"restricted"` declaration for a host label wins over `"standard"`.
  */
 export function listHostTrustProfiles(config: HostTrustConfigSlice): ResolvedHostTrustProfile[] {
   const entries = new Map<
@@ -839,6 +965,13 @@ export function listHostTrustProfiles(config: HostTrustConfigSlice): ResolvedHos
   }
   for (const [machine, profile] of Object.entries(config.herdr.machine_trust_profiles)) {
     record(machine, profile, "herdr");
+  }
+  if (config.inbox?.sources) {
+    for (const [client, src] of Object.entries(config.inbox.sources)) {
+      if (src.trust_profile !== undefined) {
+        record(client, src.trust_profile, `inbox:${client}`);
+      }
+    }
   }
 
   return [...entries.values()]

@@ -491,4 +491,81 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates inbox.sources, inbox.budget, inbox.digest, and strictest-wins trust_profile inheritance", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-inbox-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "hosts:",
+          "  work-phi:",
+          "    trust_profile: restricted",
+          "inbox:",
+          "  enabled: true",
+          "  sources:",
+          "    uptime-kuma:",
+          "      mode: immediate",
+          "      min_urgency: normal",
+          "      cooldown_seconds: 300",
+          "      flap_debounce_seconds: 90",
+          "      quiet_hours:",
+          '        start: "22:00"',
+          '        end: "07:00"',
+          "        timezone: America/New_York",
+          "    work-phi:",
+          "      mode: digest",
+          "      trust_profile: standard",
+          "    backups:",
+          "      mode: batch",
+          "      batch_window_seconds: 120",
+          "      trust_profile: restricted",
+          "  budget:",
+          "    max_per_source_per_hour: 4",
+          "    max_total_per_day: 20",
+          "    fail_open_high_urgency: true",
+          "  digest:",
+          "    enabled: true",
+          '    schedule: "every 6h"',
+          "    max_events_per_digest: 40",
+          "    include_self_resolved: true",
+        ].join("\n"),
+      );
+
+      const cfg = loadConfig(dir, {});
+      expect(cfg.inbox.sources["uptime-kuma"]?.cooldown_seconds).toBe(300);
+      expect(cfg.inbox.sources["uptime-kuma"]?.flap_debounce_seconds).toBe(90);
+      expect(cfg.inbox.sources["uptime-kuma"]?.quiet_hours?.start).toBe("22:00");
+      expect(cfg.inbox.budget.max_per_source_per_hour).toBe(4);
+      expect(cfg.inbox.budget.max_total_per_day).toBe(20);
+      expect(cfg.inbox.digest.enabled).toBe(true);
+      // Strictest-wins: work-phi inherits restricted from top-level hosts even though source says standard.
+      expect(resolveHostTrustProfile(cfg, "work-phi")).toBe("restricted");
+      expect(resolveHostTrustProfile(cfg, "backups")).toBe("restricted");
+      expect(resolveHostTrustProfile(cfg, "uptime-kuma")).toBe("standard");
+
+      // Invalid quiet_hours time rejected.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "inbox:",
+          "  sources:",
+          "    bad-quiet:",
+          "      quiet_hours:",
+          '        start: "25:99"',
+          '        end: "07:00"',
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/quiet_hours/);
+
+      // Invalid digest schedule rejected when enabled.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["inbox:", "  digest:", "    enabled: true", '    schedule: "not a cron"'].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
