@@ -150,6 +150,20 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["miniflux_entries", "miniflux_feeds", "linkding_bookmarks", "linkding_tags"],
   },
   {
+    id: "media",
+    summary:
+      "Read-only Plex library search and recently added media, Tautulli playback activity/history, Seerr request status/search, and Tier-2 approval-gated Seerr media requests",
+    tools: [
+      "plex_library_search",
+      "plex_recently_added",
+      "tautulli_activity",
+      "seerr_requests_list",
+      "seerr_search",
+      "seerr_request_create",
+      "seerr_request_modify",
+    ],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",
