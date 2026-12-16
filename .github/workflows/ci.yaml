@@ -32,6 +32,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/unharness
           path: unharness
+          ssh-key: ${{ secrets.UNHARNESS_DEPLOY_KEY }}
           token: ${{ secrets.UNHARNESS_REPO_TOKEN || github.token }}
           persist-credentials: false
 
