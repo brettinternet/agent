@@ -41,11 +41,17 @@ Hardening baked into `Dockerfile`:
 
 - **Pinned base image:** `oven/bun:1.4.5-slim` (matches `package.json`).
 - **Non-root user:** runs as `bun` (UID 1000) with root-owned read-only app
-  files under `/app` and an owner-only `0700` `/app/.state` directory.
+  files under `/app`, an owner-only `0700` `/app/.state` directory, and a
+  pre-created `0700` `/home/bun/.ssh` mountpoint.
+- **Minimal OpenSSH client (no server):** installs `openssh-client` with
+  `--no-install-recommends` for outward post-quantum SSH
+  (`mlkem768x25519-sha256`) while remaining compatible with `read_only: true`,
+  `cap_drop: ALL`, and `no-new-privileges: true` using read-only mounted SSH
+  keys, `config`, and `known_hosts`.
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
-  `agent help`), using `exec bun` so the daemon stays PID 1 with zero wrapper
-  overhead.
+  `agent watch-pull`, `agent help`), using `exec bun` so the daemon stays PID 1
+  with zero wrapper overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
@@ -264,9 +270,11 @@ mcp:
         - -o
         - BatchMode=yes
         - -o
+        - StrictHostKeyChecking=yes
+        - -o
         - KexAlgorithms=mlkem768x25519-sha256
         - -i
-        - /app/.state/ssh/id_ed25519
+        - /home/bun/.ssh/id_ed25519
         - mac-host.example.ts.net
       allow_tools:
         - host_time
@@ -286,16 +294,220 @@ remains available:
 bun scripts/host-mcp-bridge.ts --groups macos,herdr,watch,tell,repos --root /Users/example/dev/agent
 ```
 
+## Outbound Post-Quantum SSH & Built-in Periodic Watch Pull
+
+Containers can initiate outward SSH connections for both the Mac Host MCP Bridge
+and periodic Watch snapshot pulls without running an SSH server or external host
+scheduler (`noon` / `cron`).
+
+### Read-only container SSH mounts
+
+Keep per-member SSH material in a dedicated host directory with private keys
+mode `0600` owned by UID `1000` (`bun`), and mount each file read-only into
+`/home/bun/.ssh/` (see the commented volume entries in
+[docker-compose.example.yaml](../docker-compose.example.yaml)):
+
+```text
+deploy/member-a/ssh/
+  config        # 0644, host aliases + PQ SSH defaults
+  known_hosts   # 0644, pre-populated offline via ssh-keyscan
+  id_ed25519    # 0600, owned by UID 1000 (dedicated container key)
+```
+
+Pre-populate `known_hosts` offline so `StrictHostKeyChecking=yes` never attempts
+to write to the read-only root filesystem:
+
+```sh
+ssh-keyscan -t ed25519 mac-host.example.ts.net work-a.example.ts.net work-phi.example.ts.net \
+  > deploy/member-a/ssh/known_hosts
+chmod 0600 deploy/member-a/ssh/id_ed25519
+```
+
+Example `deploy/member-a/ssh/config`:
+
+```sshconfig
+Host *
+  BatchMode yes
+  StrictHostKeyChecking yes
+  IdentitiesOnly yes
+  ConnectTimeout 8
+  KexAlgorithms mlkem768x25519-sha256
+  IdentityFile /home/bun/.ssh/id_ed25519
+  UserKnownHostsFile /home/bun/.ssh/known_hosts
+
+Host mac-host
+  HostName mac-host.example.ts.net
+  User example
+
+Host work-a
+  HostName work-a.example.ts.net
+  User example
+
+Host work-phi
+  HostName work-phi.example.ts.net
+  User example
+```
+
+`scripts/watch-pull.ts` and the daemon's periodic puller enforce
+`BatchMode=yes`, `StrictHostKeyChecking=yes`, `ConnectTimeout=8`, and
+`KexAlgorithms=mlkem768x25519-sha256` on every SSH invocation. If a remote host
+runs OpenSSH 9.0–9.8 (prior to ML-KEM-768 support), override `kex_algorithms`
+per pull source in `agent.local.yaml` with the hybrid post-quantum fallback
+`mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com` rather than weakening
+global defaults.
+
+### Built-in periodic Watch pull
+
+Enable overlap-safe periodic pulls and remote consumer-lease renewals directly
+inside the daemon with `watch.pull_interval_seconds` (default `0` / disabled).
+The daemon ingests directly into `WatchStore` and triggers proactive triage
+deltas without requiring `watch.ingest_enabled: true` or `WATCH_INGEST_TOKEN`:
+
+```yaml
+hosts:
+  work-phi:
+    trust_profile: restricted
+
+watch:
+  pull_interval_seconds: 300
+  proactive_triage: true
+  proactive_min_priority: normal
+  pull_sources:
+    - host: work-a
+      ssh: work-a
+      path: ~/dev/watch
+      lease_ttl_seconds: 900
+      passthrough_priority: emergency
+    - host: work-phi
+      ssh: work-phi
+      path: ~/dev/watch
+      trust_profile: restricted
+      lease_ttl_seconds: 900
+      passthrough_priority: emergency
+      # Optional hybrid PQ fallback for OpenSSH 9.0-9.8 remote servers:
+      # kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com
+```
+
+Run an on-demand pull or connectivity dry-run from the container CLI:
+
+```sh
+docker compose -f docker-compose.example.yaml exec agent-member-a \
+  agent watch-pull --dry-run
+```
+
+(`agent watch-pull` without `--dry-run` posts to the local authenticated ingest
+endpoint and requires `watch.ingest_enabled: true` and `WATCH_INGEST_TOKEN`.)
+
+### Per-host `authorized_keys` forced-command templates
+
+Pin each container key in `~/.ssh/authorized_keys` on the remote host with
+`restrict` (disables port/agent/X11 forwarding and PTY allocation) and a narrow
+`command="..."` so the key can never open an interactive shell. Use a separate
+keypair per remote host (especially for `restricted` hosts).
+
+**1. Mac Host MCP Bridge (`mac-host`, Aqua LaunchAgent Unix-socket proxy):**
+
+```text
+restrict,command="/Users/example/.local/share/mise/shims/bun /Users/example/dev/agent/scripts/host-mcp-bridge.ts --connect-socket /Users/example/dev/agent/.state/host-mcp-bridge.sock" ssh-ed25519 AAAA... agent-mac-bridge@example
+```
+
+**2. Standard Watch pull + lease renewal (`work-a`):**
+
+Install a small executable dispatcher at `~/bin/watch-pull-dispatch` on
+`work-a`:
+
+```sh
+#!/bin/sh
+set -eu
+WATCH_DIR="$HOME/dev/watch"
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  *relay-inbox.json*inbox.json*)
+    if [ -f "$WATCH_DIR/.state/relay-inbox.json" ]; then
+      cat "$WATCH_DIR/.state/relay-inbox.json"
+    elif [ -f "$WATCH_DIR/.state/inbox.json" ]; then
+      cat "$WATCH_DIR/.state/inbox.json"
+    fi
+    ;;
+  *relay-followups.json*followups.json*)
+    if [ -f "$WATCH_DIR/.state/relay-followups.json" ]; then
+      cat "$WATCH_DIR/.state/relay-followups.json"
+    elif [ -f "$WATCH_DIR/.state/followups.json" ]; then
+      cat "$WATCH_DIR/.state/followups.json"
+    fi
+    ;;
+  *"src/lease.ts renew --ttl "*s" --passthrough "*" --consumer agent")
+    cd "$WATCH_DIR"
+    exec /opt/homebrew/bin/bun src/lease.ts renew --ttl 900s --passthrough emergency --consumer agent
+    ;;
+  *)
+    echo "forbidden command" >&2
+    exit 126
+    ;;
+esac
+```
+
+Pin it in `work-a:~/.ssh/authorized_keys`:
+
+```text
+restrict,command="/Users/example/bin/watch-pull-dispatch" ssh-ed25519 AAAA... agent-watch-work-a@example
+```
+
+**3. Restricted host (`work-phi`, fail-closed scrubbed relay artifacts only):**
+
+Install `~/bin/watch-pull-restricted` on `work-phi` — it serves ONLY scrubbed
+`.state/relay-inbox.json` (exiting 66 if absent) and
+`.state/relay-followups.json`, never raw `.state/inbox.json` or
+`.state/followups.json`:
+
+```sh
+#!/bin/sh
+set -eu
+WATCH_DIR="$HOME/dev/watch"
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  *relay-inbox.json*)
+    if [ -f "$WATCH_DIR/.state/relay-inbox.json" ]; then
+      cat "$WATCH_DIR/.state/relay-inbox.json"
+    else
+      echo "restricted host missing required .state/relay-inbox.json" >&2
+      exit 66
+    fi
+    ;;
+  *relay-followups.json*)
+    if [ -f "$WATCH_DIR/.state/relay-followups.json" ]; then
+      cat "$WATCH_DIR/.state/relay-followups.json"
+    fi
+    ;;
+  *"src/lease.ts renew --ttl "*s" --passthrough "*" --consumer agent")
+    cd "$WATCH_DIR"
+    exec /opt/homebrew/bin/bun src/lease.ts renew --ttl 900s --passthrough emergency --consumer agent
+    ;;
+  *)
+    echo "forbidden command" >&2
+    exit 126
+    ;;
+esac
+```
+
+Pin it in `work-phi:~/.ssh/authorized_keys` with a dedicated key:
+
+```text
+restrict,command="/Users/example/bin/watch-pull-restricted" ssh-ed25519 AAAA... agent-watch-work-phi@example
+```
+
 ## Day-2 operations
 
 ```sh
 # Mint a single-use 90s Unharness pairing link for Member A
 docker compose -f docker-compose.example.yaml exec agent-member-a \
-  bun scripts/pair.ts
+  agent pair
 
 # Run offline configuration and permission checks inside the container
 docker compose -f docker-compose.example.yaml exec agent-member-a \
-  bun src/doctor.ts --offline
+  agent doctor --offline
+
+# Trigger an on-demand Watch pull dry-run over PQ SSH
+docker compose -f docker-compose.example.yaml exec agent-member-a \
+  agent watch-pull --dry-run
 
 # Gracefully drain in-flight turns and restart
 docker compose -f docker-compose.example.yaml restart agent-member-a

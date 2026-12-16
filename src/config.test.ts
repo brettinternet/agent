@@ -79,6 +79,36 @@ describe("config loading and merging", () => {
         "watch:\n  pull_sources:\n    - host: a\n      ssh: box\n      path: ~/dev/../etc\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "watch:\n  pull_sources:\n    - host: a\n      ssh: box\n      path: ~/dev/watch\n      kex_algorithms: mlkem768x25519-sha256;id\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "watch:\n  pull_interval_seconds: -5\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(join(dir, "agent.yaml"), "watch:\n  pull_interval_seconds: 90000\n");
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "watch:",
+          "  pull_interval_seconds: 300",
+          "  pull_sources:",
+          "    - host: work-a",
+          "      ssh: work-a",
+          "      path: ~/dev/watch",
+          "      kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
+        ].join("\n"),
+      );
+      const valid = loadConfig(dir, {});
+      expect(valid.watch.pull_interval_seconds).toBe(300);
+      expect(valid.watch.pull_sources[0]?.kex_algorithms).toBe(
+        "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

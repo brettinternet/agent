@@ -16,6 +16,7 @@ Commands:
   pair           Mint a single-use Unharness pairing URL
   doctor         Run configuration and readiness diagnostics
   healthcheck    Probe daemon health (container HEALTHCHECK)
+  watch-pull     Pull Watch snapshots over SSH on demand
   version        Show build version / Git SHA
   help           Show this help message
 
@@ -53,6 +54,9 @@ case "$cmd" in
     ;;
   healthcheck)
     exec bun scripts/healthcheck.ts "$@"
+    ;;
+  watch-pull)
+    exec bun scripts/watch-pull.ts "$@"
     ;;
   version|-v|--version)
     print_version

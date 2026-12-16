@@ -79,6 +79,8 @@ watch:
   proactive_triage: false
   # Minimum priority (none | low | normal | high | emergency) that triggers proactive triage.
   proactive_min_priority: normal
+  # Opt-in built-in periodic SSH Watch pull interval in seconds inside the daemon (0 = disabled).
+  pull_interval_seconds: 0
   # Optional remote Watch clones pulled over SSH (configure in gitignored agent.local.yaml).
   pull_sources: []
 

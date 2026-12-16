@@ -150,10 +150,15 @@ multiple LAN `watch` machines into this host:
   `WATCH_INGEST_TOKEN` remains supported for local `scripts/watch-pull.ts`).
 - **SSH pull + consumer lease:** Configure `watch.pull_sources` in
   `agent.local.yaml` with `lease_ttl_seconds` (e.g. `900`) and
-  `passthrough_priority` (default `emergency`). `scripts/watch-pull.ts` prefers
-  `.state/relay-inbox.json` and `.state/relay-followups.json` (falling back to
-  `inbox.json`/`followups.json`) and renews the remote host's consumer lease
-  over SSH after each successful ingest.
+  `passthrough_priority` (default `emergency`). `scripts/watch-pull.ts` (also
+  exposed as `agent watch-pull`) enforces `BatchMode=yes`,
+  `StrictHostKeyChecking=yes`, and post-quantum
+  `KexAlgorithms=mlkem768x25519-sha256` (overridable per source via
+  `kex_algorithms`), prefers `.state/relay-inbox.json` and
+  `.state/relay-followups.json` (failing closed on `restricted` hosts), and
+  renews the remote host's consumer lease over SSH after each successful ingest.
+  Set `watch.pull_interval_seconds` (default `0` / disabled) to run overlap-safe
+  periodic pulls directly inside the daemon without an external scheduler.
 - **Proactive triage & durable escalation timers:** Opt in per host with
   `watch.proactive_triage: true` (and `watch.proactive_min_priority: normal`) to
   wake the assistant on new/escalated Watch deltas (`NO_REPLY` stays silent;
