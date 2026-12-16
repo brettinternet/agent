@@ -4,7 +4,7 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openMcpAuthStore } from "./auth.ts";
-import { openMcpBridge } from "./bridge.ts";
+import { classifyMcpTool, collectMcpToolPolicies, openMcpBridge } from "./bridge.ts";
 
 const FAKE_MCP_SERVER = `
 const decoder = new TextDecoder();
@@ -509,6 +509,139 @@ describe("Streamable HTTP MCP client bridge", () => {
     } finally {
       await bridge.close();
       await authStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MCP host bridge tool classification and policy", () => {
+  it("classifies read-only host bridge tools as read and keeps mutating or write-verb tools non-read", () => {
+    const readOnlyTools = [
+      "herdr_snapshot",
+      "host_time",
+      "watch_sources",
+      "watch_inbox",
+      "watch_followups",
+      "herdr_read",
+      "calendar_events",
+      "git_inspect",
+    ];
+    for (const tool of readOnlyTools) {
+      expect(classifyMcpTool(tool)).toBe("read");
+    }
+
+    const writeVerbTools = [
+      "herdr_agent_start",
+      "herdr_pane_close",
+      "tell_cancel_alert",
+      "calendar_create",
+      "calendar_update",
+      "calendar_delete",
+      "reminders_add",
+      "reminders_complete",
+      "notes_append",
+      "imessage_send",
+      "create_snapshot",
+      "set_time",
+      "clear_inbox",
+      "update_sources",
+      "dismiss_followups",
+    ];
+    for (const tool of writeVerbTools) {
+      expect(classifyMcpTool(tool)).toBe("write");
+    }
+
+    const nonReadUnknownTools = ["herdr_open", "herdr_agent_prompt", "herdr_watch", "tell_notify"];
+    for (const tool of nonReadUnknownTools) {
+      expect(classifyMcpTool(tool)).not.toBe("read");
+    }
+  });
+
+  it("separates Tier-1 read tools from fail-closed Tier-2 host bridge tools and honors auto_allow_tools overrides", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-host-policy-"));
+    try {
+      const macBridgeConfig = {
+        enabled: true,
+        host: "mac-host",
+        macos_bridge: true,
+        lazy: true,
+        command: ["echo"],
+        allow_tools: [
+          "herdr_snapshot",
+          "host_time",
+          "watch_sources",
+          "watch_inbox",
+          "watch_followups",
+          "herdr_open",
+          "herdr_agent_start",
+          "herdr_agent_prompt",
+          "herdr_pane_close",
+          "herdr_watch",
+          "tell_notify",
+          "tell_cancel_alert",
+        ],
+        auto_allow_tools: ["herdr_watch"],
+      };
+
+      const policies = collectMcpToolPolicies({ mac_host: macBridgeConfig });
+      for (const tool of [
+        "herdr_snapshot",
+        "host_time",
+        "watch_sources",
+        "watch_inbox",
+        "watch_followups",
+      ]) {
+        const policy = policies.get(`mcp_mac_host_${tool}`);
+        expect(policy?.classification).toBe("read");
+        expect(policy?.isMutating).toBe(false);
+        expect(policy?.tier).toBe("allow");
+      }
+
+      // herdr_watch stays non-read (isMutating: true) but is explicitly opted into Tier-1 via auto_allow_tools.
+      const watchPolicy = policies.get("mcp_mac_host_herdr_watch");
+      expect(watchPolicy?.classification).toBe("unknown");
+      expect(watchPolicy?.isMutating).toBe(true);
+      expect(watchPolicy?.tier).toBe("allow");
+
+      // Mutating / non-read host tools fail closed to Tier-2 approval without needing approve_tools.
+      for (const tool of [
+        "herdr_open",
+        "herdr_agent_start",
+        "herdr_agent_prompt",
+        "herdr_pane_close",
+        "tell_notify",
+        "tell_cancel_alert",
+      ]) {
+        const policy = policies.get(`mcp_mac_host_${tool}`);
+        expect(policy?.isMutating).toBe(true);
+        expect(policy?.tier).toBe("approve");
+      }
+
+      // Without auto_allow_tools, herdr_watch fails closed to Tier-2 approval.
+      const defaultPolicies = collectMcpToolPolicies({
+        mac_host: { ...macBridgeConfig, auto_allow_tools: [] },
+      });
+      expect(defaultPolicies.get("mcp_mac_host_herdr_watch")?.tier).toBe("approve");
+
+      // openMcpBridge registers approvalTools and replay safety consistent with the resolved policy.
+      const bridge = await openMcpBridge({ mac_host: macBridgeConfig }, dir);
+      try {
+        expect(bridge.approvalTools.sort()).toEqual([
+          "mcp_mac_host_herdr_agent_prompt",
+          "mcp_mac_host_herdr_agent_start",
+          "mcp_mac_host_herdr_open",
+          "mcp_mac_host_herdr_pane_close",
+          "mcp_mac_host_tell_cancel_alert",
+          "mcp_mac_host_tell_notify",
+        ]);
+        const snapshotTool = bridge.tools.find((t) => t.name === "mcp_mac_host_herdr_snapshot");
+        const watchTool = bridge.tools.find((t) => t.name === "mcp_mac_host_herdr_watch");
+        expect(snapshotTool?.replay).toBe("safe");
+        expect(watchTool?.replay).toBe("unsafe");
+      } finally {
+        await bridge.close();
+      }
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

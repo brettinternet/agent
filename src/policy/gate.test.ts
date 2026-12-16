@@ -1363,4 +1363,97 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("auto-allows read-only bridged host tools, gates mutating tools fail-closed, and honors auto_allow_tools for herdr_watch", () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, basePolicy, {
+        mcpServers: {
+          mac_host: {
+            enabled: true,
+            host: "mac-host",
+            macos_bridge: true,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: [
+              "herdr_snapshot",
+              "host_time",
+              "watch_sources",
+              "watch_inbox",
+              "watch_followups",
+              "herdr_read",
+              "herdr_open",
+              "herdr_agent_start",
+              "herdr_agent_prompt",
+              "herdr_pane_close",
+              "herdr_watch",
+              "tell_notify",
+              "tell_cancel_alert",
+            ],
+            auto_allow_tools: ["herdr_watch"],
+          },
+          mac_strict: {
+            enabled: true,
+            host: "mac-strict",
+            macos_bridge: true,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["herdr_snapshot", "herdr_watch"],
+            approve_tools: ["herdr_snapshot"],
+          },
+        },
+      });
+
+      // Read-only bridged host tools stay Tier-1 auto-allow without spurious approval prompts.
+      for (const tool of [
+        "mcp_mac_host_herdr_snapshot",
+        "mcp_mac_host_host_time",
+        "mcp_mac_host_watch_sources",
+        "mcp_mac_host_watch_inbox",
+        "mcp_mac_host_watch_followups",
+        "mcp_mac_host_herdr_read",
+      ]) {
+        expect(gate.evaluate(tool, {})).toEqual({ tier: "allow" });
+      }
+
+      // Mutating / non-read bridged host tools fail closed to Tier-2 approval even when omitted from approve_tools.
+      for (const tool of [
+        "mcp_mac_host_herdr_open",
+        "mcp_mac_host_herdr_agent_start",
+        "mcp_mac_host_herdr_agent_prompt",
+        "mcp_mac_host_herdr_pane_close",
+        "mcp_mac_host_tell_notify",
+        "mcp_mac_host_tell_cancel_alert",
+      ]) {
+        expect(gate.evaluate(tool, {}).tier).toBe("approve");
+      }
+
+      // Low-risk non-read tool herdr_watch auto-allows when explicitly listed in auto_allow_tools
+      // on same-host / local turns, fails closed without auto_allow_tools, and still triggers
+      // CROSS-HOST WARNING when invoked from another host's turn.
+      expect(gate.evaluate("mcp_mac_host_herdr_watch", { action: "list" })).toEqual({
+        tier: "allow",
+      });
+      expect(
+        gate.evaluate("mcp_mac_host_herdr_watch", { action: "list" }, { sourceHost: "mac-host" }),
+      ).toEqual({ tier: "allow" });
+      const crossHostWatch = gate.evaluate(
+        "mcp_mac_host_herdr_watch",
+        { action: "watch", name: "worker-1" },
+        { sourceHost: "work-a" },
+      );
+      expect(crossHostWatch.tier).toBe("approve");
+      if (crossHostWatch.tier === "approve") {
+        expect(crossHostWatch.summary).toContain(
+          "CROSS-HOST WARNING (source: work-a -> target: mac-host)",
+        );
+      }
+      expect(gate.evaluate("mcp_mac_strict_herdr_watch", { action: "list" }).tier).toBe("approve");
+
+      // Explicit approve_tools can still force a read-only bridged tool into Tier-2 approval.
+      expect(gate.evaluate("mcp_mac_strict_herdr_snapshot", {}).tier).toBe("approve");
+    } finally {
+      db.close();
+    }
+  });
 });

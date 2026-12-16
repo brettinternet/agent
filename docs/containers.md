@@ -279,21 +279,59 @@ mcp:
         - /home/bun/.ssh/id_ed25519
         - mac-host.example.ts.net
       allow_tools:
+        # Read-only host tools (classified as read -> Tier-1 auto-allow)
         - host_time
         - calendar_events
+        - herdr_snapshot
+        - herdr_read
+        - watch_sources
+        - watch_inbox
+        - watch_followups
+        - git_inspect
+        # Personal macOS writes (Tier-1 for policy allowlists, Tier-2 otherwise)
         - calendar_create
         - calendar_update
         - calendar_delete
         - reminders_add
         - reminders_complete
         - notes_append
-        - herdr_snapshot
-        - watch_inbox
+        # Low-risk stateful host tool (non-read by default; opted into Tier-1 below)
+        - herdr_watch
+        # Mutating host tools (fail closed to Tier-2 approval)
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
         - tell_notify
-        - git_inspect
+        - tell_cancel_alert
       approve_tools:
+        - calendar_delete
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
         - tell_notify
+        - tell_cancel_alert
+      auto_allow_tools:
+        - herdr_watch
 ```
+
+Recommended policy settings for a `macos_bridge: true` server:
+
+- **`allow_tools`:** list only the host bridge tools the container actually
+  needs. Read-only tools (`host_time`, `calendar_events`, `herdr_snapshot`,
+  `herdr_read`, `watch_sources`, `watch_inbox`, `watch_followups`,
+  `git_inspect`) classify as `read` and run at Tier-1 without approval prompts.
+- **`approve_tools`:** mutating and unclassified tools (`herdr_open`,
+  `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`, `tell_notify`,
+  `tell_cancel_alert`, `calendar_delete`, `imessage_send`) already fail closed
+  to Tier-2 approval by default; listing them in `approve_tools` makes the
+  Tier-2 boundary explicit and prevents accidental `auto_allow_tools` overlap.
+- **`auto_allow_tools`:** opt in only low-risk non-read tools such as
+  `herdr_watch` when you want them at Tier-1 on a `standard` host. Every entry
+  must also appear in `allow_tools`, cannot overlap `approve_tools`, is rejected
+  on `restricted` hosts or `observe` delegation, and still escalates to Tier-2
+  with a cross-host warning if triggered by another host's turn.
 
 Setting `macos_bridge: true` on an enabled, non-restricted MCP server enables
 two Linux-container ergonomics that match native macOS mode without weakening
