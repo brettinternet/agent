@@ -41,9 +41,13 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   `artifacts` (channel-neutral Artifact Store metadata with SHA-256 ETags, 4 KiB
   UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
-  (rendered PNG visuals, `<copy>` drafts, and oversized `>4 KiB` tool outputs)
-  read and written with canonical path containment and `O_NOFOLLOW`, served
-  lazily over `GET /usp/v1/artifacts/:id` with `ETag` / `304 Not Modified` and
+  (rendered PNG visuals, `<copy>` drafts, declarative `card` artifacts
+  `application/vnd.unharness.card+json` for structured direct-executed tools
+  such as `herdr_snapshot`, untruncated `json` artifacts for generic
+  direct-executed JSON tool outputs including `[host=... server=...]`
+  MCP-prefixed payloads, and oversized `>4 KiB` tool outputs) read and written
+  with canonical path containment and `O_NOFOLLOW`, served lazily over
+  `GET /usp/v1/artifacts/:id` with `ETag` / `304 Not Modified` and
   `X-Content-Type-Options: nosniff`.
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) acts as a
   complete primary delivery and Web Push channel even when

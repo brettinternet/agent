@@ -22,6 +22,7 @@ import {
   UserEntry,
   type UserInput,
 } from "@earendil-works/pi-durable";
+import { CARD_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
 import {
   type ArtifactRecord,
   ArtifactStore,
@@ -67,6 +68,7 @@ import {
   enqueueDeepJob,
   listDeepJobs,
 } from "./deep-worker.ts";
+import { formatDirectApprovalOutput } from "./direct-tool-format.ts";
 import { SessionEventBus, type SessionEventRetentionOptions } from "./events/bus.ts";
 import { attachPiEventBridge, type PiEventBridge } from "./events/pi-bridge.ts";
 import {
@@ -272,118 +274,6 @@ function extractToolResultText(result: {
     .map((part) => part.text.trim())
     .filter(Boolean)
     .join("\n");
-}
-
-function formatDirectApprovalReply(toolName: string, summary: string, rawOutput: string): string {
-  const trimmed = rawOutput.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      if (toolName === "calendar_create") {
-        if (typeof parsed.created_count === "number") {
-          const created = Array.isArray(parsed.created)
-            ? (parsed.created as Array<{ title?: string; calendar?: string }>)
-            : [];
-          const skippedCount = typeof parsed.skipped_count === "number" ? parsed.skipped_count : 0;
-          const cal = created[0]?.calendar ? ` in **${created[0].calendar}**` : "";
-          const header = `Created ${parsed.created_count} event${parsed.created_count === 1 ? "" : "s"}${cal}${skippedCount > 0 ? ` (${skippedCount} duplicate${skippedCount === 1 ? "" : "s"} skipped)` : ""}.`;
-          if (created.length === 0) return header;
-          const preview = created
-            .slice(0, 10)
-            .map((e) => `- ${e.title ?? "(untitled)"}`)
-            .join("\n");
-          const more = created.length > 10 ? `\n- … (+${created.length - 10} more)` : "";
-          return `${header}\n${preview}${more}`;
-        }
-        if (parsed.skipped_duplicate === true) {
-          return `Skipped duplicate event **${String(parsed.title ?? "?")}** in **${String(parsed.calendar ?? "default")}**.`;
-        }
-        if (parsed.created === true) {
-          return `Added **${String(parsed.title ?? "?")}** to **${String(parsed.calendar ?? "default")}** (${String(parsed.start ?? "?")} → ${String(parsed.end ?? "?")}).`;
-        }
-      }
-      if (toolName === "calendar_update" && parsed.updated === true) {
-        const spanSuffix = parsed.span === "future" ? " (this & future)" : "";
-        return `Updated **${String(parsed.title ?? "?")}** in **${String(parsed.calendar ?? "default")}** (${String(parsed.start ?? "?")} → ${String(parsed.end ?? "?")})${spanSuffix}.`;
-      }
-      if (toolName === "calendar_delete" && parsed.deleted === true) {
-        const spanSuffix = parsed.span === "future" ? " (this & future)" : "";
-        return `Deleted **${String(parsed.title ?? "?")}** from **${String(parsed.calendar ?? "default")}**${spanSuffix}.`;
-      }
-      if (toolName === "imessage_send" && parsed.sent === true) {
-        return `Sent iMessage to ${String(parsed.to ?? "?")}.`;
-      }
-      if (toolName === "reminders_add" && parsed.title) {
-        return `Added reminder **${String(parsed.title)}** to **${String(parsed.list ?? "default")}**.`;
-      }
-      if (toolName === "reminders_complete" && parsed.completed === true) {
-        return `Completed reminder ${String(parsed.id ?? "?")} in **${String(parsed.list ?? "default")}**.`;
-      }
-      if (toolName === "notes_append" && parsed.title) {
-        return `Updated Apple Note **${String(parsed.title)}** in **${String(parsed.folder ?? "Notes")}**.`;
-      }
-      if (toolName === "schedule_create" && parsed.created === true) {
-        const nextIso =
-          typeof parsed.next_run_iso === "string" ? ` · next run \`${parsed.next_run_iso}\`` : "";
-        return `Created recurring schedule **${String(parsed.label ?? "?")}** (\`${String(parsed.id ?? "?")}\`, ${String(parsed.schedule_display ?? "?")})${nextIso}.`;
-      }
-      if (toolName === "schedule_update" && parsed.updated === true) {
-        const nextIso =
-          typeof parsed.next_run_iso === "string" ? ` · next run \`${parsed.next_run_iso}\`` : "";
-        return `Updated recurring schedule **${String(parsed.label ?? "?")}** (\`${String(parsed.id ?? "?")}\`, ${String(parsed.schedule_display ?? "?")})${nextIso}.`;
-      }
-      if (toolName === "mealie_mealplan_add" && parsed.created === true) {
-        const label = parsed.title
-          ? ` **${String(parsed.title)}**`
-          : parsed.recipe_id
-            ? ` recipe \`${String(parsed.recipe_id)}\``
-            : "";
-        return `Added Mealie ${String(parsed.entry_type ?? "meal")} plan on ${String(parsed.date ?? "?")}${label}.`;
-      }
-      if (toolName === "mealie_shopping_item_add" && parsed.created === true) {
-        return `Added Mealie shopping item **${String(parsed.note ?? "?")}** to list \`${String(parsed.list_id ?? "?")}\`.`;
-      }
-      if (toolName === "sparkyfitness_log_entry" && parsed.logged === true) {
-        return `Logged SparkyFitness **${String(parsed.type ?? "entry")}** (${String(parsed.value ?? "?")}) on ${String(parsed.date ?? "?")}.`;
-      }
-      if (toolName === "sparkyfitness_log_workout" && parsed.logged === true) {
-        return `Logged SparkyFitness workout **${String(parsed.activity_type ?? "?")}** (${String(parsed.duration_minutes ?? "?")}m) on ${String(parsed.date ?? "?")}.`;
-      }
-      if (toolName === "github_comment_create" && parsed.created === true) {
-        return `Commented on GitHub \`${String(parsed.repo ?? "?")}#${String(parsed.issue_number ?? "?")}\`${parsed.html_url ? ` (${String(parsed.html_url)})` : ""}.`;
-      }
-      if (toolName === "github_issue_create" && parsed.created === true) {
-        return `Created GitHub issue \`${String(parsed.repo ?? "?")}#${String(parsed.number ?? "?")}\`: **${String(parsed.title ?? "?")}**.`;
-      }
-      if (toolName === "github_issue_edit" && parsed.updated === true) {
-        return `Updated GitHub issue \`${String(parsed.repo ?? "?")}#${String(parsed.number ?? "?")}\` (${String(parsed.state ?? "?")}).`;
-      }
-      if (toolName === "github_pr_create" && parsed.created === true) {
-        return `Created GitHub PR \`${String(parsed.repo ?? "?")}#${String(parsed.number ?? "?")}\`: **${String(parsed.title ?? "?")}**.`;
-      }
-      if (toolName === "github_pr_edit" && parsed.updated === true) {
-        return `Updated GitHub PR \`${String(parsed.repo ?? "?")}#${String(parsed.number ?? "?")}\` (${String(parsed.state ?? "?")}).`;
-      }
-      if (toolName === "github_labels_add" && parsed.updated === true) {
-        return `Added labels to GitHub \`${String(parsed.repo ?? "?")}#${String(parsed.issue_number ?? "?")}\`.`;
-      }
-      if (toolName === "github_reaction_add" && parsed.created === true) {
-        return `Added reaction \`${String(parsed.content ?? "?")}\` on GitHub \`${String(parsed.repo ?? "?")}\`.`;
-      }
-      if (toolName === "seerr_request_create" && parsed.created === true) {
-        const req = (parsed.request ?? {}) as Record<string, unknown>;
-        const label = parsed.title ? ` **${String(parsed.title)}**` : "";
-        return `Submitted Seerr ${String(req.media_type ?? "media")} request #${String(req.id ?? "?")}${label} (status: ${String(req.status ?? "pending")}).`;
-      }
-      if (toolName === "seerr_request_modify" && parsed.modified === true) {
-        return `Completed Seerr request #${String(parsed.request_id ?? "?")} action **${String(parsed.action ?? "modify")}**.`;
-      }
-    } catch {
-      // Fall through to plain output preview.
-    }
-  }
-  if (!trimmed) return `Done: ${summary}`;
-  return trimmed.length > 500 ? `${trimmed.slice(0, 499)}…` : trimmed;
 }
 
 export interface AgentService {
@@ -1516,32 +1406,133 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         try {
           const result = await tool.execute(validatedArgs as never, undefined as never, context);
           const rawOutput = extractToolResultText(result);
-          const reply = formatDirectApprovalReply(resolved.toolName, resolved.summary, rawOutput);
+          const formatted = formatDirectApprovalOutput(
+            resolved.toolName,
+            resolved.summary,
+            rawOutput,
+          );
+          const reply = formatted.reply;
+          const messageId = `msg_appr_${resolved.id}`;
+          const messageParts: MessagePart[] = [{ type: "text", text: reply }];
           let artifactId: string | undefined;
-          if (Buffer.byteLength(rawOutput, "utf8") > MAX_INLINE_PREVIEW_BYTES) {
+
+          if (formatted.mode === "card") {
             try {
-              const trimmedOut = rawOutput.trim();
-              let kind: "json" | "text" = "text";
-              let mimeType = "text/plain; charset=utf-8";
-              if (
-                (trimmedOut.startsWith("{") && trimmedOut.endsWith("}")) ||
-                (trimmedOut.startsWith("[") && trimmedOut.endsWith("]"))
-              ) {
-                try {
-                  JSON.parse(trimmedOut);
-                  kind = "json";
-                  mimeType = "application/json; charset=utf-8";
-                } catch {
-                  // Plain text fallback.
-                }
+              const cardInlinePreview =
+                Buffer.byteLength(formatted.cardJson, "utf8") <= MAX_INLINE_PREVIEW_BYTES
+                  ? formatted.cardJson
+                  : null;
+              const cardRecord = await artifacts.put({
+                sessionId: DEFAULT_SESSION_ID,
+                kind: "card",
+                title: formatted.cardTitle,
+                mimeType: CARD_ARTIFACT_MIME_TYPE,
+                data: formatted.cardJson,
+                inlinePreview: cardInlinePreview,
+              });
+              artifactId = cardRecord.id;
+              events.emitDurable(
+                {
+                  type: "artifact.created",
+                  artifactId: cardRecord.id,
+                  messageId,
+                  toolCallId: resolved.id,
+                  kind: cardRecord.kind,
+                  title: cardRecord.title,
+                  mimeType: cardRecord.mimeType,
+                  byteSize: cardRecord.sizeBytes,
+                  etag: cardRecord.etag,
+                  ...(cardRecord.inlinePreview !== null
+                    ? { inlinePreview: cardRecord.inlinePreview }
+                    : {}),
+                },
+                DEFAULT_SESSION_ID,
+              );
+              messageParts.push({ type: "artifact", artifactId: cardRecord.id });
+            } catch {
+              // Do not block approved tool completion if artifact persistence fails.
+            }
+
+            if (Buffer.byteLength(formatted.rawJsonText, "utf8") > MAX_INLINE_PREVIEW_BYTES) {
+              try {
+                const rawTitle = formatted.provenance?.host
+                  ? `${resolved.toolName} raw output (${formatted.provenance.host})`
+                  : `${resolved.toolName} raw output`;
+                const rawRecord = await artifacts.put({
+                  sessionId: DEFAULT_SESSION_ID,
+                  kind: "json",
+                  title: rawTitle,
+                  mimeType: "application/json; charset=utf-8",
+                  data: formatted.rawJsonText,
+                  inlinePreview: formatted.rawJsonText,
+                });
+                artifactId = rawRecord.id;
+                events.emitDurable(
+                  {
+                    type: "artifact.created",
+                    artifactId: rawRecord.id,
+                    toolCallId: resolved.id,
+                    kind: rawRecord.kind,
+                    title: rawRecord.title,
+                    mimeType: rawRecord.mimeType,
+                    byteSize: rawRecord.sizeBytes,
+                    etag: rawRecord.etag,
+                    ...(rawRecord.inlinePreview !== null
+                      ? { inlinePreview: rawRecord.inlinePreview }
+                      : {}),
+                  },
+                  DEFAULT_SESSION_ID,
+                );
+              } catch {
+                // Do not block approved tool completion if artifact persistence fails.
               }
+            }
+          } else if (formatted.mode === "json_artifact") {
+            try {
+              const jsonRecord = await artifacts.put({
+                sessionId: DEFAULT_SESSION_ID,
+                kind: "json",
+                title: formatted.artifactTitle,
+                mimeType: "application/json; charset=utf-8",
+                data: formatted.rawJsonText,
+                inlinePreview: formatted.rawJsonText,
+              });
+              artifactId = jsonRecord.id;
+              events.emitDurable(
+                {
+                  type: "artifact.created",
+                  artifactId: jsonRecord.id,
+                  messageId,
+                  toolCallId: resolved.id,
+                  kind: jsonRecord.kind,
+                  title: jsonRecord.title,
+                  mimeType: jsonRecord.mimeType,
+                  byteSize: jsonRecord.sizeBytes,
+                  etag: jsonRecord.etag,
+                  ...(jsonRecord.inlinePreview !== null
+                    ? { inlinePreview: jsonRecord.inlinePreview }
+                    : {}),
+                },
+                DEFAULT_SESSION_ID,
+              );
+              messageParts.push({ type: "artifact", artifactId: jsonRecord.id });
+            } catch {
+              // Do not block approved tool completion if artifact persistence fails.
+            }
+          } else if (Buffer.byteLength(rawOutput, "utf8") > MAX_INLINE_PREVIEW_BYTES) {
+            try {
+              const isJson =
+                formatted.mode === "formatted_text" && formatted.rawJsonText !== undefined;
+              const data = isJson ? formatted.rawJsonText : rawOutput;
               const record = await artifacts.put({
                 sessionId: DEFAULT_SESSION_ID,
-                kind,
-                title: `${resolved.toolName} output`,
-                mimeType,
-                data: rawOutput,
-                inlinePreview: rawOutput,
+                kind: isJson ? "json" : "text",
+                title: formatted.provenance?.host
+                  ? `${resolved.toolName} output (${formatted.provenance.host})`
+                  : `${resolved.toolName} output`,
+                mimeType: isJson ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
+                data,
+                inlinePreview: data,
               });
               artifactId = record.id;
               events.emitDurable(
@@ -1577,10 +1568,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           events.emitDurable(
             {
               type: "message.created",
-              messageId: `msg_appr_${resolved.id}`,
+              messageId,
               role: "assistant",
               origin: "user",
-              parts: [{ type: "text", text: reply }],
+              parts: messageParts,
             },
             DEFAULT_SESSION_ID,
           );
