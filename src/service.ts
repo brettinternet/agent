@@ -749,6 +749,60 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   );
   catalogRef = catalog;
 
+  const emitAssistantMessageWithDrafts = async (input: {
+    messageId: string;
+    origin: "proactive" | "schedule";
+    source: string;
+    text: string;
+  }) => {
+    const parts: MessagePart[] = [{ type: "text", text: input.text }];
+    const draftRecords: ArtifactRecord[] = [];
+    for (const [idx, draftText] of extractCopyDrafts(input.text).entries()) {
+      try {
+        const record = await artifacts.put({
+          sessionId: DEFAULT_SESSION_ID,
+          kind: "draft",
+          title: idx === 0 ? "Copy draft" : `Copy draft ${idx + 1}`,
+          mimeType: "text/plain; charset=utf-8",
+          data: draftText,
+          inlinePreview: draftText,
+        });
+        draftRecords.push(record);
+        parts.push({ type: "artifact", artifactId: record.id });
+      } catch {
+        // Do not block message emission if artifact persistence fails.
+      }
+    }
+    events.emitDurable(
+      {
+        type: "message.created",
+        messageId: input.messageId,
+        role: "assistant",
+        origin: input.origin,
+        source: input.source,
+        parts,
+      },
+      DEFAULT_SESSION_ID,
+    );
+    for (const record of draftRecords) {
+      events.emitDurable(
+        {
+          type: "artifact.created",
+          artifactId: record.id,
+          messageId: input.messageId,
+          kind: record.kind,
+          title: record.title,
+          mimeType: record.mimeType,
+          byteSize: record.sizeBytes,
+          etag: record.etag,
+          ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+          draft: { channel: "other" },
+        },
+        DEFAULT_SESSION_ID,
+      );
+    }
+  };
+
   const scheduleTask = createScheduleTask({
     getPrimaryModel: () => ({ model: options.model, thinkingLevel: currentThinkingLevel }),
     deepModel,
@@ -766,53 +820,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             : event.autoPaused
               ? `**${event.label}** (\`${event.id}\`) was auto-paused after consecutive failures.\nLast error: ${event.error ?? "unknown error"}`
               : `**${event.label}** (\`${event.id}\`) failed: ${event.error ?? "unknown error"}`;
-        const messageId = `msg_sched_${randomUUID().slice(0, 8)}`;
-        const parts: MessagePart[] = [{ type: "text", text: eventBody }];
-        const draftRecords: ArtifactRecord[] = [];
-        for (const [idx, draftText] of extractCopyDrafts(eventBody).entries()) {
-          try {
-            const record = await artifacts.put({
-              sessionId: DEFAULT_SESSION_ID,
-              kind: "draft",
-              title: idx === 0 ? "Copy draft" : `Copy draft ${idx + 1}`,
-              mimeType: "text/plain; charset=utf-8",
-              data: draftText,
-              inlinePreview: draftText,
-            });
-            draftRecords.push(record);
-            parts.push({ type: "artifact", artifactId: record.id });
-          } catch {
-            // Do not block schedule message emission if artifact persistence fails.
-          }
-        }
-        events.emitDurable(
-          {
-            type: "message.created",
-            messageId,
-            role: "assistant",
-            origin: "schedule",
-            source: `schedule:${event.id}`,
-            parts,
-          },
-          DEFAULT_SESSION_ID,
-        );
-        for (const record of draftRecords) {
-          events.emitDurable(
-            {
-              type: "artifact.created",
-              artifactId: record.id,
-              messageId,
-              kind: record.kind,
-              title: record.title,
-              mimeType: record.mimeType,
-              byteSize: record.sizeBytes,
-              etag: record.etag,
-              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-              draft: { channel: "other" },
-            },
-            DEFAULT_SESSION_ID,
-          );
-        }
+        await emitAssistantMessageWithDrafts({
+          messageId: `msg_sched_${randomUUID().slice(0, 8)}`,
+          origin: "schedule",
+          source: `schedule:${event.id}`,
+          text: eventBody,
+        });
       }
       if (options.onScheduleRun) {
         const delivered = await options.onScheduleRun(event);
@@ -928,6 +941,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         },
         DEFAULT_SESSION_ID,
       );
+      const messageBody =
+        completion.status === "completed"
+          ? `**${completion.label}**\n\n${completion.text ?? "(No output returned.)"}`
+          : `**${completion.label}** failed: ${completion.error ?? "unknown error"}`;
+      await emitAssistantMessageWithDrafts({
+        messageId: `msg_deep_${randomUUID().slice(0, 8)}`,
+        origin: "proactive",
+        source: `deep:${completion.id}`,
+        text: messageBody,
+      });
       if (options.onDeepJobComplete) {
         await options.onDeepJobComplete(completion);
       }

@@ -157,10 +157,12 @@ multiple LAN `watch` machines into this host:
 - **Proactive triage & durable escalation timers:** Opt in per host with
   `watch.proactive_triage: true` (and `watch.proactive_min_priority: normal`) to
   wake the assistant on new/escalated Watch deltas (`NO_REPLY` stays silent;
-  non-silent replies go to Telegram). Opt in to `channels.tell.escalation` to
-  escalate unacknowledged `high`/`emergency` Telegram alerts via Tell after
-  configured delays and auto-cancel repeating Pushover emergency tags on user
-  reply, approval resolution, or `/ack [id|all]`.
+  non-silent replies go to Telegram and/or Unharness). Opt in to
+  `channels.tell.escalation` to escalate unacknowledged `high`/`emergency`
+  proactive Watch alerts via Tell after configured delays (even when Telegram is
+  disabled and Unharness is the sole delivery channel) and auto-cancel repeating
+  Pushover emergency tags on user reply, approval resolution, or
+  `/ack [id|all]`.
 
 ```sh
 WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \

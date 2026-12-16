@@ -460,6 +460,94 @@ describe("Watch multi-host ingest and consolidation", () => {
     ]);
   });
 
+  it("arms onEscalatableAlert for Unharness-only Watch replies when Telegram is disabled", async () => {
+    const makeDelta = (
+      priority: "low" | "normal" | "high" | "emergency",
+      reason: string,
+    ): WatchIngestDelta => ({
+      host: "work.a",
+      newItems: [
+        {
+          key: "k-1",
+          at: new Date().toISOString(),
+          priority,
+          category: "alert",
+          reason,
+          notified: false,
+          actions: [],
+          signals: [],
+        },
+      ],
+      escalatedItems: [],
+      newFollowups: [],
+    });
+
+    const escalations: Array<{ host: string; priority: string; title: string; body: string }> = [];
+    let nextReply = "High-priority build failure on work.a.";
+
+    const unharnessOnlyHandler = createProactiveWatchDeltaHandler({
+      minPriority: "normal",
+      submitAndWait: async () => ({ text: nextReply, answerId: 7 }),
+      deliverToTelegram: async () => false,
+      isUnharnessEnabled: true,
+      onEscalatableAlert: async (alert) => {
+        escalations.push(alert);
+      },
+    });
+
+    const highRes = await unharnessOnlyHandler(makeDelta("high", "Build failure"));
+    expect(highRes.delivered).toBe(true);
+    expect(highRes.escalated).toBe(true);
+    expect(escalations).toEqual([
+      {
+        host: "work.a",
+        priority: "high",
+        title: "High-priority Watch alert (work.a)",
+        body: "High-priority build failure on work.a.",
+      },
+    ]);
+
+    // Emergency alerts also arm without deliverToTelegram provided at all.
+    nextReply = "Emergency disk full on work.a.";
+    const noTelegramCallbackHandler = createProactiveWatchDeltaHandler({
+      minPriority: "normal",
+      submitAndWait: async () => ({ text: nextReply, answerId: 8 }),
+      isUnharnessEnabled: () => true,
+      onEscalatableAlert: async (alert) => {
+        escalations.push(alert);
+      },
+    });
+    const emergRes = await noTelegramCallbackHandler(makeDelta("emergency", "Disk full"));
+    expect(emergRes.delivered).toBe(true);
+    expect(emergRes.escalated).toBe(true);
+    expect(escalations).toHaveLength(2);
+    expect(escalations[1]?.priority).toBe("emergency");
+
+    // NO_REPLY still suppresses delivery and escalation when Unharness is enabled.
+    nextReply = "NO_REPLY";
+    const silentRes = await unharnessOnlyHandler(makeDelta("emergency", "False alarm"));
+    expect(silentRes.suppressed).toBe(true);
+    expect(silentRes.delivered).toBe(false);
+    expect(silentRes.escalated).toBe(false);
+    expect(escalations).toHaveLength(2);
+
+    // When both Telegram and Unharness are disabled, escalation does not arm.
+    nextReply = "Unreachable alert";
+    const noChannelsHandler = createProactiveWatchDeltaHandler({
+      minPriority: "normal",
+      submitAndWait: async () => ({ text: nextReply, answerId: 9 }),
+      deliverToTelegram: async () => false,
+      isUnharnessEnabled: false,
+      onEscalatableAlert: async (alert) => {
+        escalations.push(alert);
+      },
+    });
+    const noneRes = await noChannelsHandler(makeDelta("emergency", "Unreachable"));
+    expect(noneRes.delivered).toBe(false);
+    expect(noneRes.escalated).toBe(false);
+    expect(escalations).toHaveLength(2);
+  });
+
   it("builds SSH watch-pull args preferring relay exports and renewing remote consumer leases", () => {
     const inboxArgs = buildRemoteReadArgs("work-a", "~/dev/watch", "inbox");
     expect(inboxArgs.slice(0, 6)).toEqual([

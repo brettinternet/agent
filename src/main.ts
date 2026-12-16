@@ -98,6 +98,7 @@ async function main() {
             await telegram.sendText(lastChatId, text, { entryId: answerId });
             return true;
           },
+          isUnharnessEnabled: config.channels.unharness.enabled,
           onEscalatableAlert: config.channels.tell.escalation.enabled
             ? async (alert) => {
                 await service.scheduleEscalation({

@@ -1018,7 +1018,7 @@ export class UnharnessChannel {
           durableOpts,
         );
         if (
-          event.data.role === "assistant" &&
+          (event.data.role === "assistant" || event.data.role === "system") &&
           (event.data.origin === "proactive" || event.data.origin === "schedule")
         ) {
           this.dispatchMessagePush(event.data.messageId, event.data.origin, parts);
