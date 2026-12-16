@@ -302,4 +302,150 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates inbox notification-proxy config, warnings, and fail-closed token requirements", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-inbox-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      const envPath = join(dir, ".env.local");
+      await writeFile(envPath, "");
+      await chmod(envPath, 0o600);
+
+      // Risky notification-proxy configuration:
+      // - inbox adapters enabled without AGENT_INBOX_TOKENS (fail-closed)
+      // - allow_query_token=true with non-loopback bind
+      // - fail_open_high_urgency=true with no outbound channel enabled
+      // - unrestricted external webhook source trust profile
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "channels:",
+          "  telegram:",
+          "    enabled: false",
+          "  tell:",
+          "    enabled: false",
+          "  unharness:",
+          "    enabled: false",
+          "inbox:",
+          "  enabled: true",
+          "  bind: 0.0.0.0",
+          "  port: 8766",
+          "  adapters:",
+          "    gotify: true",
+          "    ntfy: true",
+          "  allow_query_token: true",
+          "  budget:",
+          "    fail_open_high_urgency: true",
+          "  sources:",
+          "    healthchecks:",
+          "      mode: immediate",
+          "      trust_profile: standard",
+        ].join("\n"),
+      );
+
+      const riskyChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {},
+      });
+      const riskyByName = new Map(riskyChecks.map((c) => [c.name, c]));
+      expect(riskyByName.get("inbox")?.status).toBe("fail");
+      expect(riskyByName.get("inbox")?.detail).toContain("AGENT_INBOX_TOKENS");
+      expect(riskyByName.get("inbox:query_token")?.status).toBe("warn");
+      expect(riskyByName.get("inbox:fail_open")?.status).toBe("warn");
+      expect(riskyByName.get("inbox:trust")?.status).toBe("warn");
+      expect(riskyByName.get("inbox:trust")?.detail).toContain("healthchecks");
+
+      // Hardened notification-proxy configuration:
+      // - valid AGENT_INBOX_TOKENS (never leaked in output)
+      // - allow_query_token=false (or loopback bind)
+      // - outbound channel enabled (unharness)
+      // - webhook clients marked trust_profile=restricted (via inbox.sources or hosts)
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "hosts:",
+          "  uptime-kuma:",
+          "    trust_profile: restricted",
+          "channels:",
+          "  telegram:",
+          "    enabled: false",
+          "  tell:",
+          "    enabled: false",
+          "  unharness:",
+          "    enabled: true",
+          "inbox:",
+          "  enabled: true",
+          "  bind: 0.0.0.0",
+          "  port: 8766",
+          "  adapters:",
+          "    gotify: true",
+          "    ntfy: true",
+          "  allow_query_token: false",
+          "  budget:",
+          "    fail_open_high_urgency: true",
+          "  sources:",
+          "    healthchecks:",
+          "      mode: immediate",
+          "      trust_profile: restricted",
+        ].join("\n"),
+      );
+
+      const secretTokenA = "synthetic-inbox-secret-token-a-0123456789";
+      const secretTokenB = "synthetic-inbox-secret-token-b-9876543210";
+      const safeChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {
+          AGENT_INBOX_TOKENS: `healthchecks:${secretTokenA},uptime-kuma:${secretTokenB}`,
+        },
+      });
+      const safeByName = new Map(safeChecks.map((c) => [c.name, c]));
+      expect(safeByName.get("inbox")?.status).toBe("pass");
+      expect(safeByName.get("inbox")?.detail).toContain("2 client(s)");
+      expect(safeByName.get("inbox")?.detail).toContain("adapters=gotify,ntfy");
+      expect(safeByName.has("inbox:query_token")).toBe(false);
+      expect(safeByName.has("inbox:fail_open")).toBe(false);
+      expect(safeByName.get("inbox:trust")?.status).toBe("pass");
+
+      const serialized = JSON.stringify(safeChecks);
+      expect(serialized).not.toContain(secretTokenA);
+      expect(serialized).not.toContain(secretTokenB);
+
+      // Loopback bind with allow_query_token=true should not warn on query_token.
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "inbox:",
+          "  enabled: true",
+          "  bind: 127.0.0.1",
+          "  adapters:",
+          "    gotify: true",
+          "  allow_query_token: true",
+          "  sources:",
+          "    legacy-client:",
+          "      trust_profile: restricted",
+        ].join("\n"),
+      );
+
+      const loopbackChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {
+          AGENT_INBOX_TOKENS: `legacy-client:${secretTokenA}`,
+        },
+      });
+      const loopbackByName = new Map(loopbackChecks.map((c) => [c.name, c]));
+      expect(loopbackByName.get("inbox")?.status).toBe("pass");
+      expect(loopbackByName.has("inbox:query_token")).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

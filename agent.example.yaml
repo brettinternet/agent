@@ -262,6 +262,11 @@ inbox:
   #   backups:
   #     mode: digest
   #     trust_profile: standard # standard | restricted (inherits strictest-wins from hosts)
+  #   # External SaaS webhooks (e.g. Healthchecks.io) should enforce trust_profile: restricted:
+  #   healthchecks:
+  #     mode: immediate
+  #     min_urgency: normal
+  #     trust_profile: restricted
   # budget:
   #   max_per_source_per_hour: 6
   #   max_total_per_day: 30
