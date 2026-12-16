@@ -11,6 +11,7 @@ import {
   collectRestrictedHosts,
   loadConfig,
   resolveLocalPath,
+  resolveNotesVaultDir,
 } from "../config.ts";
 import { HerdrClient } from "../herdr/client.ts";
 import { createHerdrTools } from "../herdr/tools.ts";
@@ -446,7 +447,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const candidateTools: AnyHostTool[] = [];
 
   if (selectedGroups.has("macos")) {
-    const notesVaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
+    const notesVaultDir = resolveNotesVaultDir(rootDir, config);
     candidateTools.push(
       ...createMacosTools({
         config: config.macos,

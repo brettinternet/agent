@@ -568,8 +568,20 @@ describe("macOS host tools safety and boundaries", () => {
 
   it("registers zero Apple-native tools and never invokes osascript on non-Darwin platforms", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-non-darwin-vault-"));
+    const vaultDir = join(dir, "vault");
     try {
-      await writeFile(join(dir, "note.md"), "# Hello Linux\n");
+      await mkdir(join(vaultDir, "projects"), { recursive: true });
+      await mkdir(join(vaultDir, "secrets"), { recursive: true });
+      await writeFile(join(vaultDir, "note.md"), "# Hello Linux\nContainer vault note.\n");
+      await writeFile(join(vaultDir, "projects", "plan.md"), "# Linux Plan\nQuarterly roadmap.\n");
+      await writeFile(join(vaultDir, "SOUL.local.md"), "# Linux Secret Persona\nPRIVATE_SOUL\n");
+      await writeFile(join(vaultDir, ".env"), "API_KEY=TOP_SECRET\n");
+      await writeFile(join(vaultDir, "agent.local.yaml"), "secret: true\n");
+      await writeFile(join(vaultDir, "secrets", "key.pem"), "PRIVATE KEY\n");
+      await writeFile(join(dir, "outside.md"), "# Outside Linux Secret\nOUTSIDE_SECRET\n");
+      await symlink(join(dir, "outside.md"), join(vaultDir, "escape.md"));
+      await symlink(join(vaultDir, "note.md"), join(vaultDir, "internal-link.md"));
+
       const calls: string[][] = [];
       const runner: CommandRunner = {
         async exec(argv) {
@@ -588,33 +600,65 @@ describe("macOS host tools safety and boundaries", () => {
           mail: true,
           imessage_read: true,
           imessage_send: true,
-          notes_vault_dir: dir,
+          notes_vault_dir: "",
         },
         platform: "linux",
-        notesVaultDir: dir,
+        notesVaultDir: vaultDir,
         runner,
       });
 
       const names = tools.map((t) => t.name).sort();
       expect(names).toEqual(["host_time", "notes_read_vault", "notes_search"]);
 
-      // Searching notes on Linux queries only the Markdown vault and never calls osascript.
+      // Searching notes on Linux queries only the Markdown vault, skips symlinks and sensitive files, and never calls osascript.
       const searchTool = tools.find((t) => t.name === "notes_search");
+      const readTool = tools.find((t) => t.name === "notes_read_vault");
       expect(searchTool).toBeDefined();
-      if (!searchTool) throw new Error("notes_search missing");
-      const res = await searchTool.execute(
+      expect(readTool).toBeDefined();
+      if (!searchTool || !readTool) throw new Error("vault tools missing");
+
+      const searchRes = await searchTool.execute(
         { query: "Linux", source: "all" } as never,
         {} as never,
         {} as never,
       );
-      const first = res.content?.[0];
+      const first = searchRes.content?.[0];
       expect(first?.type).toBe("text");
       const parsed = JSON.parse(first && first.type === "text" ? first.text : "{}") as {
         apple?: unknown[];
         vault?: Array<{ path: string }>;
       };
       expect(parsed.apple).toBeUndefined();
-      expect(parsed.vault?.map((v) => v.path)).toEqual(["note.md"]);
+      expect(parsed.vault?.map((v) => v.path).sort()).toEqual(["note.md", "projects/plan.md"]);
+
+      // Reading valid vault notes succeeds on Linux.
+      const readRes = await readTool.execute(
+        { path: "projects/plan.md" } as never,
+        {} as never,
+        {} as never,
+      );
+      const readText = readRes.content?.[0];
+      expect(readText?.type).toBe("text");
+      expect(readText && readText.type === "text" ? readText.text : "").toContain(
+        "Quarterly roadmap.",
+      );
+
+      // Traversal, absolute paths, escaping & in-vault symlinks, and sensitive paths are rejected.
+      for (const badPath of [
+        "../outside.md",
+        "/etc/passwd",
+        "escape.md",
+        "internal-link.md",
+        ".env",
+        "agent.local.yaml",
+        "SOUL.local.md",
+        "secrets/key.pem",
+      ]) {
+        await expect(
+          readTool.execute({ path: badPath } as never, {} as never, {} as never),
+        ).rejects.toThrow();
+      }
+
       expect(calls).toHaveLength(0);
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -134,6 +134,11 @@ channels:
     when_busy: steer
     max_attachment_mb: 10
 
+notes:
+  # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
+  # Takes precedence over legacy `macos.notes_vault_dir`.
+  vault_dir: ""
+
 macos:
   # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.
   app_name: Personal Agent
@@ -147,7 +152,7 @@ macos:
   imessage_read: false
   # Sending iMessages always passes through Tier-2 approval unless explicitly overridden.
   imessage_send: false
-  # Optional read-only Markdown notes vault directory (e.g. ../notes).
+  # Legacy alias for `notes.vault_dir` (kept for backwards compatibility; prefer top-level `notes.vault_dir`).
   notes_vault_dir: ""
 
 herdr:

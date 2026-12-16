@@ -49,6 +49,7 @@ import {
   listHostTrustProfiles,
   loadSoulPrompt,
   resolveLocalPath,
+  resolveNotesVaultDir,
 } from "./config.ts";
 import {
   type ContextStats,
@@ -489,7 +490,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
   });
 
-  const notesVaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
+  const notesVaultDir = resolveNotesVaultDir(rootDir, config);
   let herdr: { client: HerdrClient; watcher: HerdrWatcher } | null = null;
   if (config.herdr.enabled) {
     const client = new HerdrClient(config.herdr, options.runner, { hostTrustProfiles });

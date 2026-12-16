@@ -10,6 +10,7 @@ import {
   loadConfig,
   resolveHostTrustProfile,
   resolveLocalPath,
+  resolveNotesVaultDir,
 } from "./config.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
@@ -502,14 +503,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     });
   }
 
-  const vaultDir = resolveLocalPath(rootDir, config.macos.notes_vault_dir);
+  const configuredVaultDir = config.notes.vault_dir.trim() || config.macos.notes_vault_dir.trim();
+  const vaultDir = resolveNotesVaultDir(rootDir, config);
   if (vaultDir) {
     checks.push({
-      name: "macos:vault",
+      name: "notes:vault",
       status: existsSync(vaultDir) ? "pass" : "warn",
-      detail: existsSync(vaultDir)
-        ? `${config.macos.notes_vault_dir} exists`
-        : `${vaultDir} not found`,
+      detail: existsSync(vaultDir) ? `${configuredVaultDir} exists` : `${vaultDir} not found`,
     });
   }
 

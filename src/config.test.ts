@@ -2,7 +2,13 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deepMerge, listHostTrustProfiles, loadConfig, resolveHostTrustProfile } from "./config.ts";
+import {
+  deepMerge,
+  listHostTrustProfiles,
+  loadConfig,
+  resolveHostTrustProfile,
+  resolveNotesVaultDir,
+} from "./config.ts";
 
 describe("config loading and merging", () => {
   it("deep-merges objects and replaces arrays from agent.local.yaml", async () => {
@@ -404,7 +410,7 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping notes_vault_dir", async () => {
+  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping notes.vault_dir and legacy macos.notes_vault_dir", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-linux-"));
     try {
       await writeFile(
@@ -418,18 +424,26 @@ describe("config loading and merging", () => {
           "  mail: true",
           "  imessage_read: true",
           "  imessage_send: true",
-          "  notes_vault_dir: ../vault",
+          "  notes_vault_dir: ../legacy-vault",
         ].join("\n"),
       );
-      const linuxCfg = loadConfig(dir, {}, { platform: "linux" });
-      expect(linuxCfg.macos.calendar).toBe(false);
-      expect(linuxCfg.macos.reminders).toBe(false);
-      expect(linuxCfg.macos.contacts).toBe(false);
-      expect(linuxCfg.macos.notes).toBe(false);
-      expect(linuxCfg.macos.mail).toBe(false);
-      expect(linuxCfg.macos.imessage_read).toBe(false);
-      expect(linuxCfg.macos.imessage_send).toBe(false);
-      expect(linuxCfg.macos.notes_vault_dir).toBe("../vault");
+      const legacyCfg = loadConfig(dir, {}, { platform: "linux" });
+      expect(legacyCfg.macos.calendar).toBe(false);
+      expect(legacyCfg.macos.reminders).toBe(false);
+      expect(legacyCfg.macos.contacts).toBe(false);
+      expect(legacyCfg.macos.notes).toBe(false);
+      expect(legacyCfg.macos.mail).toBe(false);
+      expect(legacyCfg.macos.imessage_read).toBe(false);
+      expect(legacyCfg.macos.imessage_send).toBe(false);
+      expect(legacyCfg.notes.vault_dir).toBe("");
+      expect(legacyCfg.macos.notes_vault_dir).toBe("../legacy-vault");
+      expect(resolveNotesVaultDir(dir, legacyCfg)).toBe(join(dir, "..", "legacy-vault"));
+
+      // Platform-neutral `notes.vault_dir` takes precedence over legacy `macos.notes_vault_dir`.
+      await writeFile(join(dir, "agent.local.yaml"), "notes:\n  vault_dir: /app/notes\n");
+      const overrideCfg = loadConfig(dir, {}, { platform: "linux" });
+      expect(overrideCfg.notes.vault_dir).toBe("/app/notes");
+      expect(resolveNotesVaultDir(dir, overrideCfg)).toBe("/app/notes");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

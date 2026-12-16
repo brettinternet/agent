@@ -94,9 +94,11 @@ structural boundaries enforce safety:
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.
-5. **Vault path confinement:** `notes_read_vault` resolves canonical realpaths
-   with `O_NOFOLLOW` and rejects symlinks or relative paths escaping
-   `notes_vault_dir`.
+5. **Vault path confinement:** `notes_search` and `notes_read_vault` enforce
+   `O_NOFOLLOW` confinement, reject symlinks or relative paths escaping
+   `notes.vault_dir` (or legacy `macos.notes_vault_dir`), and block sensitive
+   paths (`.env*`, `.ssh`, `.state`, `agent.local.yaml`, `SOUL.local.md`,
+   keys/certs).
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git
