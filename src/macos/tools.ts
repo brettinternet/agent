@@ -2,10 +2,11 @@ import { Database } from "bun:sqlite";
 import { constants, existsSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { AgentConfig } from "../config.ts";
+import { isSensitivePathInRoot, isSensitiveRelativePath } from "../repos/sensitive-paths.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
 
 const MAX_VAULT_FILE_BYTES = 64 * 1024;
@@ -1067,7 +1068,7 @@ function run(argv) {
 }
 `;
 
-/** Safely reads a Markdown file confined strictly within `vaultDir` (rejects symlinks & traversal). */
+/** Safely reads a Markdown file confined strictly within `vaultDir` (rejects symlinks, traversal, & sensitive paths). */
 export async function readVaultNote(vaultDir: string, relativePath: string): Promise<string> {
   if (!relativePath || relativePath.startsWith("/") || relativePath.includes("\0")) {
     throw new Error("Invalid relative vault path");
@@ -1075,15 +1076,25 @@ export async function readVaultNote(vaultDir: string, relativePath: string): Pro
   const canonicalRoot = await realpath(vaultDir);
   const target = resolve(canonicalRoot, relativePath);
   const rel = relative(canonicalRoot, target);
-  if (rel.startsWith("..") || rel.includes("..")) {
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
     throw new Error("Path escapes notes vault root");
+  }
+  if (isSensitiveRelativePath(rel) || isSensitivePathInRoot(target, canonicalRoot)) {
+    throw new Error("Access to sensitive paths in notes vault is blocked");
   }
   const canonicalTarget = await realpath(target);
   const canonicalRel = relative(canonicalRoot, canonicalTarget);
-  if (canonicalRel.startsWith("..") || canonicalRel.startsWith("/")) {
+  if (!canonicalRel || canonicalRel.startsWith("..") || isAbsolute(canonicalRel)) {
     throw new Error("Symlink escapes notes vault root");
   }
-  const handle = await open(canonicalTarget, constants.O_RDONLY | constants.O_NOFOLLOW);
+  if (isSensitiveRelativePath(canonicalRel)) {
+    throw new Error("Access to sensitive paths in notes vault is blocked");
+  }
+  const targetStat = await lstat(target);
+  if (targetStat.isSymbolicLink()) {
+    throw new Error("Symlinks are not allowed in notes vault");
+  }
+  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error("Target is not a regular file");
@@ -1110,13 +1121,22 @@ export async function searchVaultNotes(
     for (const entry of await readdir(dir)) {
       if (entry.startsWith(".") || entry === "node_modules") continue;
       const full = join(dir, entry);
+      const rel = relative(canonicalRoot, full);
+      if (isSensitiveRelativePath(rel) || isSensitivePathInRoot(full, canonicalRoot)) continue;
       const stat = await lstat(full);
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         await walk(full, depth + 1);
       } else if (stat.isFile() && entry.endsWith(".md") && stat.size <= MAX_VAULT_FILE_BYTES) {
-        const text = await Bun.file(full).text();
-        const rel = relative(canonicalRoot, full);
+        const handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW);
+        let text: string;
+        try {
+          const fileStat = await handle.stat();
+          if (!fileStat.isFile() || fileStat.size > MAX_VAULT_FILE_BYTES) continue;
+          text = await handle.readFile("utf8");
+        } finally {
+          await handle.close();
+        }
         if (!needle) {
           matches.push({ path: rel, snippet: text.slice(0, 240).replace(/\s+/g, " ").trim() });
         } else {

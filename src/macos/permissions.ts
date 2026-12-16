@@ -126,7 +126,12 @@ function run() {
 
 export function buildMacosPermissionTargets(
   config: AgentConfig["macos"],
-  options: { rootDir?: string; includeAll?: boolean; chatDbPath?: string } = {},
+  options: {
+    rootDir?: string;
+    includeAll?: boolean;
+    chatDbPath?: string;
+    notesVaultDir?: string;
+  } = {},
 ): PermissionTarget[] {
   const rootDir = options.rootDir ?? process.cwd();
   const includeAll = options.includeAll ?? false;
@@ -164,7 +169,10 @@ export function buildMacosPermissionTargets(
     });
   }
 
-  const vaultDir = resolveLocalPath(rootDir, config.notes_vault_dir);
+  const vaultDir = resolveLocalPath(
+    rootDir,
+    options.notesVaultDir?.trim() || config.notes_vault_dir,
+  );
   if (vaultDir) {
     targets.push({
       id: "notes_vault",
@@ -621,6 +629,7 @@ async function main() {
   const targets = buildMacosPermissionTargets(config.macos, {
     rootDir: repoRoot,
     includeAll: opts.includeAll,
+    notesVaultDir: config.notes.vault_dir,
   });
 
   if (targets.length === 0) {

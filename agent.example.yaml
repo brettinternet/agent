@@ -79,6 +79,10 @@ channels:
     # public_origin: https://agent.example.ts.net
     # static_dir: ../unharness/apps/web/dist
 
+notes:
+  # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).
+  # vault_dir: ../notes
+
 macos:
   # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.
   # app_name: Personal Agent
@@ -89,6 +93,7 @@ macos:
   mail: true
   imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
   imessage_send: false # always requires explicit approval before sending
+  # Legacy fallback for `notes.vault_dir`:
   # notes_vault_dir: ../notes
 
 herdr:

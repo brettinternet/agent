@@ -112,10 +112,39 @@ Notes:
   `macos.notes`, `macos.mail`, `macos.imessage_read`, and `macos.imessage_send`
   are automatically forced to `false` at config load and tool registration time
   (`osascript`, Swift, and EventKit are never invoked).
+- Top-level `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain active
+  on Linux so a read-only Markdown notes vault can be bind-mounted directly into
+  the container.
 - Docker named volumes (`agent_member_a_state:/app/.state`) inherit `bun:bun`
   and `0700` from the image. If you bind-mount a host directory instead, ensure
   it is owned by UID `1000` and `chmod 0700` — `openStore` fails closed
   otherwise.
+
+## Read-only Markdown notes vault
+
+Mount a read-only Markdown knowledge base directly into `/app/notes` so
+`notes_search` and `notes_read_vault` work natively inside Linux containers even
+when a macOS workstation or Mac Host MCP Bridge is offline:
+
+1. Bind-mount the vault read-only in `docker-compose.example.yaml`:
+
+```yaml
+volumes:
+  - "${MEMBER_A_NOTES_DIR:-./deploy/member-a/notes}:/app/notes:ro"
+```
+
+2. Point `notes.vault_dir` at the mount in `deploy/member-a/agent.local.yaml`
+   (`notes.vault_dir` takes precedence over legacy `macos.notes_vault_dir`):
+
+```yaml
+notes:
+  vault_dir: /app/notes
+```
+
+Both `notes_search` and `notes_read_vault` enforce `O_NOFOLLOW` confinement,
+reject symlinks and `..` / absolute path traversal, and block sensitive paths
+(`.env*`, `.ssh`, `.state`, `agent.local.yaml`, `SOUL.local.md`, keys/certs).
+Ensure the mounted directory is readable by UID `1000` (`bun`).
 
 ## Option 1: Traefik + Cloudflare Tunnel
 

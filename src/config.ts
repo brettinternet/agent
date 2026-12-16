@@ -643,6 +643,13 @@ export const AgentConfigSchema = z
           max_attachment_mb: 10,
         },
       }),
+    notes: z
+      .object({
+        vault_dir: z.string().default(""),
+      })
+      .default({
+        vault_dir: "",
+      }),
     macos: z
       .object({
         app_name: z
@@ -934,7 +941,7 @@ export function loadConfig(
   const parsed = structuredClone(AgentConfigSchema.parse(merged));
 
   // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
-  // `notes_vault_dir` remains usable cross-platform as a plain read-only Markdown directory.
+  // `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain usable cross-platform as a plain read-only Markdown directory.
   const platform = options.platform ?? process.platform;
   if (platform !== "darwin") {
     parsed.macos.calendar = false;
@@ -1032,6 +1039,18 @@ export function resolveLocalPath(rootDir: string, configured: string): string | 
     return resolve(home, trimmed.slice(2));
   }
   return resolve(rootDir, trimmed);
+}
+
+/**
+ * Resolves the configured read-only Markdown notes vault directory.
+ * Prefers platform-neutral `notes.vault_dir` and falls back to legacy `macos.notes_vault_dir`.
+ */
+export function resolveNotesVaultDir(
+  rootDir: string,
+  config: Pick<AgentConfig, "notes" | "macos">,
+): string | null {
+  const configured = config.notes.vault_dir.trim() || config.macos.notes_vault_dir.trim();
+  return resolveLocalPath(rootDir, configured);
 }
 
 export function loadSoulPrompt(rootDir: string = process.cwd()): string {

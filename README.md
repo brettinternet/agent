@@ -57,13 +57,14 @@ herdr:
   allowed_roots: [~/dev]
   default_kind: pi
   default_worktree: true
+notes:
+  vault_dir: ../notes
 macos:
   calendar: true
   reminders: true
   contacts: true
   notes: true
   mail: true
-  notes_vault_dir: ../notes
   imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
   imessage_send: false # always Tier-2 approval-gated
 ```
