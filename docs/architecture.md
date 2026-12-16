@@ -33,13 +33,15 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   conformance suite, plus subprocess `SIGKILL` recovery tests
   (`src/tests/recovery.test.ts`).
 - `.state/app.sqlite` holds non-transcript structured tables: `memory_items` +
-  `memory_fts`, `approvals`, `watch_hosts` / `watch_items` / `watch_followups`,
-  `channel_state` (Telegram durable update offset and last active chat ID),
-  `session_event_meta` / `session_events` (channel-neutral Live Event Bus
-  durable replay log with monotonic per-session `seq`, indexed `seq > lastSeq`
-  replay, bounded retention, and truncated-cursor snapshot fallback), and
-  `artifacts` (channel-neutral Artifact Store metadata with SHA-256 ETags, 4 KiB
-  UTF-8 inline previews, and TTL/count retention).
+  `memory_fts`, `transcript_entries` + `transcript_fts` +
+  `transcript_sync_cursor` (lazily synced, conversation-scoped FTS5 search index
+  for `history_recall`), `approvals`, `watch_hosts` / `watch_items` /
+  `watch_followups`, `channel_state` (Telegram durable update offset and last
+  active chat ID), `session_event_meta` / `session_events` (channel-neutral Live
+  Event Bus durable replay log with monotonic per-session `seq`, indexed
+  `seq > lastSeq` replay, bounded retention, and truncated-cursor snapshot
+  fallback), and `artifacts` (channel-neutral Artifact Store metadata with
+  SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
   (rendered PNG visuals, `<copy>` drafts, declarative `card` artifacts
   `application/vnd.unharness.card+json` for structured direct-executed tools

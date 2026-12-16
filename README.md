@@ -154,6 +154,18 @@ deterministic host-side Layer-0 routing before any LLM call:
   JSON (high urgency fails open; low/normal queues for digest). Updating
   `notifications.md` tunes Layer-1 triage immediately, and digests can suggest
   `inbox.sources.<client>` rules to push recurring noise to $0 Layer-0 handling.
+- **Dedicated compaction model, entry anchors, and FTS5 transcript recall
+  (`model.compaction` + `history_recall`):** optional `model.compaction`
+  (`provider`, `id`, `thinking` defaulting to `off`; overridable via
+  `AGENT_COMPACTION_PROVIDER`, `AGENT_COMPACTION_MODEL`,
+  `AGENT_COMPACTION_THINKING`) summarizes compacted context via a Pi Durable
+  `beforeCompact` hook (`src/compaction.ts`) with `api.memo` crash durability,
+  `[#entryId]` prompt anchors, a deterministic merged `## Transcript Anchors`
+  footer for direct `history_read(entry_id)` jumps, and safe fallback to
+  built-in compaction on failure. `history_recall` searches a lazily synced,
+  conversation-scoped SQLite FTS5 index (`transcript_fts`, `porter unicode61`)
+  in `.state/app.sqlite` with BM25 relevance ranking and automatic
+  AND→OR→substring fallback across the full transcript.
 
 ### Protocol-compatible notification adapters (Gotify, ntfy, Pushover)
 
