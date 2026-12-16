@@ -38,13 +38,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out agent
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c7ec0a1273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: agent
           persist-credentials: false
 
       - name: Check out unharness sibling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c7ec0a1273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository_owner }}/unharness
           path: unharness
