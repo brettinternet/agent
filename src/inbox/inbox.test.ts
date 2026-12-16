@@ -922,9 +922,9 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     expect(prompt).toContain("notifications.md");
     expect(prompt).toContain("client=noisy-bot");
     expect(prompt).not.toContain("secret_1234567890abcdef");
-    expect(prompt).not.toContain("evt_stale");
-    expect(prompt).not.toContain("evt_up");
-    expect(prompt).not.toContain("evt_6");
+    expect(prompt).not.toContain("msg_inbox_triage_evt_stale");
+    expect(prompt).not.toContain("msg_inbox_triage_evt_up");
+    expect(prompt).not.toContain("msg_inbox_triage_evt_6");
     expect(prompt).toContain("<\\/recent_negative_feedback>");
     expect(prompt.match(/<\/recent_negative_feedback>/g)?.length).toBe(1);
 
