@@ -5,6 +5,7 @@ import { chmod, lstat, stat, symlink, unlink, writeFile } from "node:fs/promises
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { CARD_ARTIFACT_MIME_TYPE, parseCardArtifact } from "@unharness/protocol";
 import { splitTelegramMessages } from "../channels/telegram-format.ts";
 import { AgentConfigSchema } from "../config.ts";
 import type { DurableSessionEvent, SessionEvent } from "../events/types.ts";
@@ -526,5 +527,38 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
     expect(extractCopyDrafts("<copy>Single unnamed draft.</copy>")).toEqual([
       { title: "Draft", text: "Single unnamed draft." },
     ]);
+  });
+
+  test("persists and reads kind: card artifacts with CARD_ARTIFACT_MIME_TYPE", async () => {
+    const dir = await testDirectory();
+    const db = openTestDb();
+    const store = new ArtifactStore(db, join(dir, "artifacts"));
+    try {
+      const cardJson = JSON.stringify({
+        version: 1,
+        title: "Herdr Snapshot",
+        blocks: [{ type: "header", title: "Herdr Snapshot", badge: "w1:p1", tone: "ok" }],
+      });
+      const rec = await store.put({
+        kind: "card",
+        title: "Herdr Snapshot",
+        mimeType: CARD_ARTIFACT_MIME_TYPE,
+        data: cardJson,
+        inlinePreview: cardJson,
+      });
+
+      expect(rec.kind).toBe("card");
+      expect(rec.mimeType).toBe("application/vnd.unharness.card+json");
+      expect(rec.inlinePreview).toBe(cardJson);
+
+      const loaded = await store.read(rec.id);
+      expect(loaded && !loaded.notModified).toBe(true);
+      if (!loaded || loaded.notModified) throw new Error("expected card bytes");
+      expect(loaded.record.kind).toBe("card");
+      const parsed = parseCardArtifact(Buffer.from(loaded.data).toString("utf8"));
+      expect(parsed.ok).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

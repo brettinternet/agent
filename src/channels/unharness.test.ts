@@ -10,7 +10,13 @@ import {
   fauxThinking,
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
-import { parseSseStream, type RawSseFrame } from "@unharness/protocol";
+import {
+  CARD_ARTIFACT_MIME_TYPE,
+  type HistoryResponse,
+  parseCardArtifact,
+  parseSseStream,
+  type RawSseFrame,
+} from "@unharness/protocol";
 import { generateUuidV7, runConformanceSuite } from "@unharness/protocol/conformance";
 import {
   base64UrlToBytes,
@@ -1846,5 +1852,236 @@ describe("UnharnessChannel (USP v0)", () => {
     expect(stripMarkdownForPreview(raw)).toBe(
       "Morning briefing Calendar: 3 meetings (open) Full schedule",
     );
+  });
+
+  test("direct-executed tools emit kind: card for herdr_snapshot and kind: json for unrecognized JSON over Unharness", async () => {
+    const dir = await testDirectory();
+    const model = fake([]);
+    const hugeLines = Array.from({ length: 120 }, (_, i) => `line-${i}: ${"x".repeat(45)}`).join(
+      "\n",
+    );
+    const runner: CommandRunner = {
+      exec: async (args) => {
+        if (args.includes("snapshot")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              snapshot: {
+                focused_workspace_id: "w1",
+                focused_pane_id: "w1:p2",
+                workspaces: [
+                  {
+                    workspace_id: "w1",
+                    label: "agent",
+                    focused: true,
+                    tab_count: 1,
+                    pane_count: 2,
+                    agent_status: "working",
+                  },
+                ],
+                tabs: [
+                  {
+                    tab_id: "w1:t1",
+                    workspace_id: "w1",
+                    label: "main",
+                    focused: true,
+                    pane_count: 2,
+                  },
+                ],
+                panes: [
+                  {
+                    pane_id: "w1:p1",
+                    tab_id: "w1:t1",
+                    workspace_id: "w1",
+                    title: "shell",
+                    cwd: "/Users/example/dev/agent",
+                    focused: false,
+                  },
+                  {
+                    pane_id: "w1:p2",
+                    tab_id: "w1:t1",
+                    workspace_id: "w1",
+                    title: "pi",
+                    cwd: "/Users/example/dev/agent",
+                    focused: true,
+                    agent: "pi",
+                    agent_status: "working",
+                  },
+                ],
+                agents: [
+                  {
+                    name: "worker-1",
+                    agent: "pi",
+                    agent_status: "working",
+                    pane_id: "w1:p2",
+                    tab_id: "w1:t1",
+                    workspace_id: "w1",
+                    cwd: "/Users/example/dev/agent",
+                    focused: true,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (args.includes("read")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              read: {
+                pane_id: "w1:p2",
+                text: hugeLines,
+                truncated: false,
+              },
+            }),
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: `unexpected args: ${args.join(" ")}` };
+      },
+    };
+
+    const config = AgentConfigSchema.parse({
+      tools: { lazy_loading: false },
+      herdr: { enabled: true },
+      policy: { approve: ["herdr_snapshot", "herdr_read"] },
+      macos: {
+        calendar: false,
+        reminders: false,
+        contacts: false,
+        notes: false,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+      },
+      web: { search_enabled: false, fetch_enabled: false },
+      system: { enabled: false },
+      repos: { enabled: false },
+      channels: { telegram: { enabled: false }, tell: { enabled: false } },
+    });
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+      runner,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+    });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "CardTest", credential: "bearer" }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+
+      // 1. Direct-executed herdr_snapshot emits a declarative card artifact + concise summary.
+      const snapReq = service.policy.requestApproval("herdr_snapshot", {}, "Inspect Herdr");
+      const snapRes = await service.resolveApproval(snapReq.id, "approved");
+      expect(snapRes.ok).toBe(true);
+      expect(snapRes.reply).toContain("Herdr snapshot: 1 workspace · 2 panes · 1 agent");
+      expect(snapRes.reply).not.toContain("{");
+
+      const histRes1 = await fetch(
+        `${channel.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=50`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(histRes1.status).toBe(200);
+      const hist1 = (await histRes1.json()) as HistoryResponse;
+
+      const cardEvent = hist1.events.find(
+        (ev) => ev.event === "artifact.created" && ev.data.kind === "card",
+      );
+      expect(cardEvent).toBeDefined();
+      if (cardEvent?.event !== "artifact.created")
+        throw new Error("expected card artifact.created");
+      expect(cardEvent.data.mime_type).toBe(CARD_ARTIFACT_MIME_TYPE);
+      expect(typeof cardEvent.data.inline_preview).toBe("string");
+      const cardArtifactId = cardEvent.data.artifact_id;
+
+      const snapMsg = hist1.events.find(
+        (ev) => ev.event === "message.created" && ev.data.message_id === `msg_appr_${snapReq.id}`,
+      );
+      expect(snapMsg?.event === "message.created" ? snapMsg.data.parts : null).toEqual([
+        { type: "text", text: snapRes.reply ?? "" },
+        { type: "artifact", artifact_id: cardArtifactId },
+      ]);
+
+      const cardHttp = await fetch(`${channel.url}/usp/v1/artifacts/${cardArtifactId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(cardHttp.status).toBe(200);
+      expect(cardHttp.headers.get("content-type")).toBe(CARD_ARTIFACT_MIME_TYPE);
+      const parsedCard = parseCardArtifact(await cardHttp.text());
+      expect(parsedCard.ok).toBe(true);
+      if (!parsedCard.ok) throw new Error(parsedCard.error);
+      expect(parsedCard.card.blocks[0]?.type).toBe("header");
+      expect(parsedCard.card.blocks[1]?.type).toBe("table");
+
+      // 2. Direct-executed unrecognized JSON (>4 KiB) attaches untruncated kind: json artifact.
+      const readReq = service.policy.requestApproval(
+        "herdr_read",
+        { target: "w1:p2" },
+        "Read Herdr pane w1:p2",
+      );
+      const readRes = await service.resolveApproval(readReq.id, "approved");
+      expect(readRes.ok).toBe(true);
+      expect(readRes.reply).toContain("Completed herdr_read: 3 fields");
+      expect(readRes.reply).not.toContain("line-0:");
+      expect(readRes.reply).not.toContain("{");
+
+      const histRes2 = await fetch(
+        `${channel.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=100`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      const hist2 = (await histRes2.json()) as HistoryResponse;
+
+      const jsonEvent = hist2.events.find(
+        (ev) =>
+          ev.event === "artifact.created" &&
+          ev.data.kind === "json" &&
+          ev.data.message_id === `msg_appr_${readReq.id}`,
+      );
+      expect(jsonEvent).toBeDefined();
+      if (jsonEvent?.event !== "artifact.created")
+        throw new Error("expected json artifact.created");
+      expect(jsonEvent.data.mime_type).toBe("application/json; charset=utf-8");
+      expect(typeof jsonEvent.data.inline_preview).toBe("string");
+      expect(
+        Buffer.byteLength(
+          typeof jsonEvent.data.inline_preview === "string" ? jsonEvent.data.inline_preview : "",
+          "utf8",
+        ),
+      ).toBeLessThanOrEqual(4096);
+      const jsonArtifactId = jsonEvent.data.artifact_id;
+
+      const readMsg = hist2.events.find(
+        (ev) => ev.event === "message.created" && ev.data.message_id === `msg_appr_${readReq.id}`,
+      );
+      expect(readMsg?.event === "message.created" ? readMsg.data.parts : null).toEqual([
+        { type: "text", text: readRes.reply ?? "" },
+        { type: "artifact", artifact_id: jsonArtifactId },
+      ]);
+
+      const jsonHttp = await fetch(`${channel.url}/usp/v1/artifacts/${jsonArtifactId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(jsonHttp.status).toBe(200);
+      const fullJson = (await jsonHttp.json()) as { pane_id: string; text: string };
+      expect(fullJson.pane_id).toBe("w1:p2");
+      expect(fullJson.text).toBe(hugeLines);
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
   });
 });
