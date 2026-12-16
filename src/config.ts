@@ -1,15 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import {
-  HA_DOMAIN_RE,
-  HA_ENTITY_ID_RE,
-  HA_SERVICE_REF_RE,
-  validateHomeAssistantBaseUrl,
-} from "./home-assistant/tools.ts";
-import { validateHomelabEndpointUrl, validateHomelabStatusFilePath } from "./homelab/tools.ts";
+import { HA_DOMAIN_RE, HA_ENTITY_ID_RE, HA_SERVICE_REF_RE } from "./home-assistant/tools.ts";
+import { validateHomelabStatusFilePath } from "./homelab/tools.ts";
+import { validateHomelabEndpointUrl } from "./integrations/http.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
-import { validateReadingBaseUrl } from "./reading/tools.ts";
 import {
   isValidTimezone,
   parseScheduleInput,
@@ -681,7 +676,11 @@ export const HomeAssistantConfigSchema = z
       return;
     }
     if (trimmedUrl) {
-      const err = validateHomeAssistantBaseUrl(trimmedUrl, val.allow_insecure_local);
+      const err = validateHomelabEndpointUrl(
+        trimmedUrl,
+        val.allow_insecure_local,
+        "home_assistant.base_url",
+      );
       if (err) {
         ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
       }
@@ -836,7 +835,7 @@ function createReadingServiceConfigSchema(label: string, defaultTokenEnv: string
         return;
       }
       if (trimmedUrl) {
-        const err = validateReadingBaseUrl(
+        const err = validateHomelabEndpointUrl(
           trimmedUrl,
           val.allow_insecure_local,
           `${label}.base_url`,
