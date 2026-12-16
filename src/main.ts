@@ -16,7 +16,13 @@ import { createHerdrAlertHandler } from "./herdr/watcher.ts";
 import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
-import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
+import { InboxTriageRunner } from "./inbox/triage.ts";
+import {
+  buildAgentModels,
+  resolveDeepModelSelection,
+  resolveModelSelection,
+  resolveTriageModelSelection,
+} from "./models.ts";
 import { openService } from "./service.ts";
 import {
   createProactiveWatchDeltaHandler,
@@ -31,6 +37,10 @@ async function main() {
   const config = loadConfig(process.cwd(), process.env);
   const primary = resolveModelSelection(process.env, config.model);
   const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
+  const triage =
+    config.inbox.enabled && config.inbox.triage.enabled
+      ? resolveTriageModelSelection(process.env, primary, config.model.triage)
+      : null;
   const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
@@ -38,7 +48,10 @@ async function main() {
   const service = await openService({
     directory: stateDir,
     buildModels: (credentials) =>
-      buildAgentModels(credentials, model.provider, process.env, model.modelId, [deep.model]),
+      buildAgentModels(credentials, model.provider, process.env, model.modelId, [
+        deep.model,
+        ...(triage ? [triage.model] : []),
+      ]),
     model,
     thinkingLevel,
     deepModel: deep.model,
@@ -164,10 +177,21 @@ async function main() {
     const inboxStore = new InboxStore(service.store.appDb, {
       retentionDays: config.inbox.retention_days,
     });
+    const triageRunner = triage
+      ? new InboxTriageRunner({
+          models: service.models,
+          modelRef: triage.model,
+          thinkingLevel: triage.thinkingLevel,
+          store: inboxStore,
+          config: config.inbox.triage,
+          loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
+        })
+      : null;
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
       resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
+      triageEvent: triageRunner ? (event) => triageRunner.evaluate(event) : undefined,
       submitAndWait: async (requestId, prompt, sourceHost) => {
         const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
         return service.waitForReply(submission);

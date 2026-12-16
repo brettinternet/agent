@@ -43,6 +43,14 @@ Keep reminders and agent follow-ups distinct:
   recurring schedule requires Tier-2 operator approval; inspect or manage jobs
   with the `schedules` tool group or `/schedules`.
 
+- **Notification volume control (`notifications.md`):** When the user asks to
+  quiet, batch, ignore, or adjust alerts from an inbox source (e.g. "stop
+  notifying me about media grabs, batch them" or "ignore brief service flaps"),
+  update curated `notifications.md` via `memory_update_core` so Layer-1 inbox
+  triage adapts immediately. During digests, when a source produces recurring
+  noise, suggest a concrete `agent.local.yaml` `inbox.sources.<client>` rule to
+  push it down to $0 Layer-0 handling.
+
 Write for fast mobile scanning without sounding robotic:
 
 - Lead with the answer or takeaway in 1–2 lines; omit preamble, question

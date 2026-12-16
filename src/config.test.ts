@@ -9,6 +9,7 @@ import {
   resolveHostTrustProfile,
   resolveNotesVaultDir,
 } from "./config.ts";
+import { resolveModelSelection, resolveTriageModelSelection } from "./models.ts";
 
 describe("config loading and merging", () => {
   it("deep-merges objects and replaces arrays from agent.local.yaml", async () => {
@@ -564,6 +565,85 @@ describe("config loading and merging", () => {
         ["inbox:", "  digest:", "    enabled: true", '    schedule: "not a cron"'].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves optional model.triage, AGENT_TRIAGE_* overrides, and inbox.triage defaults cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-triage-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: anthropic\n");
+      const defaults = loadConfig(dir, {});
+      expect(defaults.inbox.triage).toEqual({
+        enabled: false,
+        timeout_ms: 15_000,
+        max_recent_events: 5,
+        max_prefs_chars: 4_000,
+      });
+      expect(defaults.memory.core_files).toContain("notifications.md");
+      expect(defaults.model.triage).toBeUndefined();
+
+      const primary = resolveModelSelection({}, defaults.model);
+      // Inherits primary provider/model and defaults thinking to "off".
+      const inherited = resolveTriageModelSelection({}, primary, defaults.model.triage);
+      expect(inherited).toEqual({
+        model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+        thinkingLevel: "off",
+      });
+
+      // Explicit model.triage config and inbox.triage tuning.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "model:",
+          "  provider: anthropic",
+          "  triage:",
+          "    provider: openrouter",
+          "    id: google/gemini-2.5-flash",
+          "inbox:",
+          "  triage:",
+          "    enabled: true",
+          "    timeout_ms: 8000",
+          "    max_recent_events: 3",
+          "    max_prefs_chars: 2000",
+        ].join("\n"),
+      );
+      const configured = loadConfig(dir, {});
+      expect(configured.inbox.triage).toEqual({
+        enabled: true,
+        timeout_ms: 8_000,
+        max_recent_events: 3,
+        max_prefs_chars: 2_000,
+      });
+      expect(resolveTriageModelSelection({}, primary, configured.model.triage)).toEqual({
+        model: { provider: "openrouter", modelId: "google/gemini-2.5-flash" },
+        thinkingLevel: "off",
+      });
+
+      // AGENT_TRIAGE_* env overrides take precedence over config.
+      expect(
+        resolveTriageModelSelection(
+          {
+            AGENT_TRIAGE_PROVIDER: "openai",
+            AGENT_TRIAGE_MODEL: "gpt-4o-mini",
+            AGENT_TRIAGE_THINKING: "minimal",
+          },
+          primary,
+          configured.model.triage,
+        ),
+      ).toEqual({
+        model: { provider: "openai", modelId: "gpt-4o-mini" },
+        thinkingLevel: "minimal",
+      });
+
+      // Invalid provider / thinking fail closed.
+      expect(() =>
+        resolveTriageModelSelection({ AGENT_TRIAGE_PROVIDER: "invalid" }, primary),
+      ).toThrow(/Unsupported triage provider/);
+      expect(() =>
+        resolveTriageModelSelection({ AGENT_TRIAGE_THINKING: "turbo" }, primary),
+      ).toThrow(/Invalid triage thinking level/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

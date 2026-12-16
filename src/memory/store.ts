@@ -400,6 +400,19 @@ export class MemoryStore {
     return filePath;
   }
 
+  /**
+   * Reads bounded curated notification preferences (`notifications.md`) when allowlisted.
+   * Returns an empty string if `notifications.md` is not allowlisted or does not exist.
+   */
+  async readNotificationPreferences(maxChars = this.maxCoreChars): Promise<string> {
+    if (!this.coreFiles.has("notifications.md")) return "";
+    const content = (await this.readCoreFile("notifications.md")).trim();
+    if (!content) return "";
+    const limit = Math.max(0, maxChars);
+    if (content.length <= limit) return content;
+    return content.slice(0, limit);
+  }
+
   /** Renders curated core Markdown files as clearly demarcated data context for the prompt. */
   renderCoreContext(): string {
     const sections: string[] = [];

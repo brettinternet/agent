@@ -20,6 +20,12 @@ import {
   type InboxStore,
   isNoReply,
 } from "./store.ts";
+import {
+  formatTriageDecisionNote,
+  formatTriageNotifyAlert,
+  type TriageAction,
+  type TriageOutcome,
+} from "./triage.ts";
 
 const URGENCY_RANK: Record<InboxSourceUrgency, number> = {
   low: 0,
@@ -112,7 +118,12 @@ export type RouteOutcome =
   | { readonly action: "self_resolved"; readonly resolvedEventId: string }
   | { readonly action: "queued"; readonly reason: string }
   | { readonly action: "batched"; readonly client: string }
-  | { readonly action: "triaged"; readonly delivered: boolean; readonly noReply: boolean }
+  | {
+      readonly action: "triaged";
+      readonly delivered: boolean;
+      readonly noReply: boolean;
+      readonly triageAction?: TriageAction;
+    }
   | { readonly action: "bypassed"; readonly reason: string };
 
 export interface DigestFlushResult {
@@ -140,6 +151,7 @@ export interface InboxRouterOptions {
     prompt: string,
     sourceHost?: string,
   ) => Promise<InboxSubmitReply | null>;
+  readonly triageEvent?: (event: InboxEventRecord) => Promise<TriageOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
   readonly emitToEventBus?: (alert: DirectEventBusAlert) => void;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
@@ -156,6 +168,7 @@ export class InboxRouter {
   private readonly store: InboxStore;
   private readonly config: Pick<InboxConfig, "sources" | "budget" | "digest">;
   private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
+  private readonly triageEvent?: InboxRouterOptions["triageEvent"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
@@ -176,6 +189,7 @@ export class InboxRouter {
     this.store = options.store;
     this.config = options.config;
     this.submitAndWait = options.submitAndWait;
+    this.triageEvent = options.triageEvent;
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
     this.resolveTrustProfile = options.resolveTrustProfile;
@@ -343,6 +357,69 @@ export class InboxRouter {
     }
 
     const safeClient = sanitizeSegment(event.client);
+    let escalated = false;
+
+    if (this.triageEvent) {
+      let triageOutcome: TriageOutcome;
+      try {
+        triageOutcome = await this.triageEvent(event);
+      } catch (err) {
+        triageOutcome = {
+          ok: false,
+          kind: "provider_error",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (!triageOutcome.ok) {
+        const failReason = `triage_${triageOutcome.kind}`;
+        if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+          await this.deliverFailOpen(event, failReason);
+          return { action: "bypassed", reason: failReason };
+        }
+        this.store.updateDisposition(event.id, "queued", {
+          decisionNote: `triage_failed_queued:${triageOutcome.kind}:${triageOutcome.error.slice(0, 120)}`,
+        });
+        return { action: "queued", reason: failReason };
+      }
+
+      const { decision } = triageOutcome;
+      const decisionNote = formatTriageDecisionNote(decision);
+
+      if (decision.action === "ignore") {
+        this.store.markTriaged(event.id, "triaged", decisionNote);
+        return { action: "triaged", delivered: false, noReply: true, triageAction: "ignore" };
+      }
+
+      if (decision.action === "batch") {
+        this.store.updateDisposition(event.id, "queued", { decisionNote });
+        return { action: "queued", reason: "triage_batch" };
+      }
+
+      if (decision.action === "notify_now") {
+        const alertText = formatTriageNotifyAlert(event, decision);
+        const urgency = decision.urgency ?? event.urgency;
+        const tag = `inbox:${safeClient}:${event.id}`;
+        if (this.emitToEventBus) {
+          this.emitToEventBus({
+            messageId: `msg_inbox_triage_${event.id}`,
+            source: `inbox:triage:${safeClient}`,
+            text: alertText,
+            pushUrgency: urgency,
+            notificationTag: tag,
+          });
+        }
+        if (this.deliverToTelegram) {
+          await this.deliverToTelegram(alertText).catch(() => false);
+        }
+        this.store.markTriaged(event.id, "triaged", decisionNote);
+        return { action: "triaged", delivered: true, noReply: false, triageAction: "notify_now" };
+      }
+
+      // action === "escalate_to_main": fall through to main Pi Durable session
+      escalated = true;
+    }
+
     const requestId = `inbox:${safeClient}:${event.urgency}:${event.id}`;
     try {
       const reply = await this.submitAndWait(
@@ -352,14 +429,24 @@ export class InboxRouter {
       );
       const text = reply?.text?.trim() ?? "";
       if (isNoReply(text)) {
-        this.store.markTriaged(event.id, "triaged", "NO_REPLY");
-        return { action: "triaged", delivered: false, noReply: true };
+        this.store.markTriaged(event.id, "triaged", escalated ? "escalated:NO_REPLY" : "NO_REPLY");
+        return {
+          action: "triaged",
+          delivered: false,
+          noReply: true,
+          ...(escalated ? { triageAction: "escalate_to_main" as const } : {}),
+        };
       }
       if (this.deliverToTelegram) {
         await this.deliverToTelegram(text, reply?.answerId);
       }
-      this.store.markTriaged(event.id, "triaged", "replied");
-      return { action: "triaged", delivered: true, noReply: false };
+      this.store.markTriaged(event.id, "triaged", escalated ? "escalated:replied" : "replied");
+      return {
+        action: "triaged",
+        delivered: true,
+        noReply: false,
+        ...(escalated ? { triageAction: "escalate_to_main" as const } : {}),
+      };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
