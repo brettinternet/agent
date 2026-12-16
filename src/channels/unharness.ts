@@ -8,6 +8,8 @@ import {
   type ApprovalResolutionResult,
   type BusyMode,
   type CommandInfo,
+  DevicePresenceRequestSchema,
+  type DevicePresenceResponse,
   HistoryQuerySchema,
   type InfoResponse,
   type MessagePart,
@@ -30,6 +32,7 @@ import {
   buildSessionCookieHeader,
   constantTimeEqual,
   createStaticBundleHandler,
+  DevicePresenceRegistry,
   type DeviceRecord,
   DeviceRegistry,
   type DeviceStore,
@@ -705,6 +708,7 @@ export class UnharnessChannel {
   readonly devices: DeviceRegistry;
   private readonly pushStore: SqlitePushSubscriptionStore;
   readonly pushRegistry: PushSubscriptionRegistry;
+  readonly presenceRegistry: DevicePresenceRegistry;
   private readonly pushDispatcher: PushDispatcher | null;
   private readonly vapidPublicKey: string | null;
   private readonly pairRateLimiter: SlidingWindowPairRateLimiter;
@@ -758,6 +762,7 @@ export class UnharnessChannel {
     this.pairingStore = new SqlitePairingCodeStore(db);
     this.pushStore = new SqlitePushSubscriptionStore(db);
     this.pushRegistry = new PushSubscriptionRegistry({ store: this.pushStore, now: this.now });
+    this.presenceRegistry = new DevicePresenceRegistry({ now: this.now });
     this.pairRateLimiter = new SlidingWindowPairRateLimiter(options.pairRateLimit);
 
     const secureCookie = this.publicOrigin ? this.publicOrigin.startsWith("https://") : false;
@@ -781,6 +786,7 @@ export class UnharnessChannel {
         (resolvedVapidSubject.startsWith("https://") ? resolvedVapidSubject : this.url);
       this.pushDispatcher = new PushDispatcher({
         registry: this.pushRegistry,
+        presence: this.presenceRegistry,
         transport,
         backendId: this.backendId,
         displayName: this.displayName,
@@ -917,6 +923,7 @@ export class UnharnessChannel {
   revokeDevice(deviceId: string): boolean {
     const revoked = this.devices.revokeDevice(deviceId);
     this.pushRegistry.deleteForDevice(deviceId);
+    this.presenceRegistry.delete(deviceId);
     return revoked;
   }
 
@@ -1596,6 +1603,15 @@ export class UnharnessChannel {
       return this.handleTranscribe(request);
     }
 
+    if (method === "POST" && subPath === "/presence") {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "read",
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handlePresence(request, auth.device.device_id);
+    }
+
     if (method === "POST" && subPath === "/push/subscriptions") {
       const auth = await this.devices.authenticateRequest(request, {
         requiredScope: "read",
@@ -1771,6 +1787,27 @@ export class UnharnessChannel {
       });
     }
     return new Response(null, { status: 204 });
+  }
+
+  private async handlePresence(request: Request, deviceId: string): Promise<Response> {
+    const bodyResult = await this.readJsonBody(request, 4 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = DevicePresenceRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        title: "Invalid Device Presence",
+        detail: parsed.error.message,
+      });
+    }
+
+    const record = this.presenceRegistry.update(deviceId, parsed.data);
+    const body: DevicePresenceResponse = {
+      state: record.state,
+      session_id: record.session_id,
+      expires_at: new Date(record.expires_at).toISOString(),
+    };
+    return jsonResponse(body, 200);
   }
 
   private handleHistory(url: URL): Response {
