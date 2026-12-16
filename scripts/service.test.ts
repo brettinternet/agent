@@ -1,12 +1,17 @@
 import { describe, expect, it } from "bun:test";
 import {
+  DEFAULT_LINUX_BRIDGE_GROUPS,
   detectInstalledMode,
   gracefulRestart,
   LAUNCHD_EXIT_TIMEOUT_SECONDS,
   type LaunchctlResult,
   parseServiceInstallArgs,
+  parseSystemctlShowStatus,
   renderLaunchAgentPlist,
+  renderSystemdBridgeUnit,
   SERVICE_LABEL,
+  SYSTEMD_BRIDGE_UNIT,
+  systemdUnitPath,
 } from "./service.ts";
 
 describe("launchd service plist generator", () => {
@@ -204,5 +209,133 @@ describe("gracefulRestart", () => {
     expect(result).toEqual({ ok: true, oldPid: 101, newPid: 303, forced: true });
     expect(calls).toContainEqual(["kill", "SIGTERM", "gui/501/com.local.agent"]);
     expect(calls).toContainEqual(["kickstart", "-k", "gui/501/com.local.agent"]);
+  });
+});
+
+describe("Linux systemd user unit for Host MCP Bridge", () => {
+  it("renders a hardened systemd user unit with UMask=0077, varlock, herdr,repos, and Agent Inbox forwarding", () => {
+    expect(DEFAULT_LINUX_BRIDGE_GROUPS).toEqual(["herdr", "repos"]);
+    expect(systemdUnitPath("/home/example")).toBe(
+      `/home/example/.config/systemd/user/${SYSTEMD_BRIDGE_UNIT}`,
+    );
+    expect(systemdUnitPath("/home/example", "/srv/xdg-config")).toBe(
+      `/srv/xdg-config/systemd/user/${SYSTEMD_BRIDGE_UNIT}`,
+    );
+
+    const unit = renderSystemdBridgeUnit({
+      repoRoot: "/home/example/dev/agent",
+      miseBin: "/home/example/.local/bin/mise",
+      pathEnv: "/home/example/.local/bin:/usr/local/bin:/usr/bin:/bin",
+      homeDir: "/home/example",
+      bridge: {
+        socketPath: "/home/example/dev/agent/.state/host-mcp-bridge.sock",
+        groups: ["herdr", "repos"],
+        stateDbPath: "/home/example/dev/agent/.state/host-mcp-bridge.sqlite",
+        inboxUrl: "http://127.0.0.1:8766",
+        watchHerdr: true,
+      },
+    });
+
+    expect(unit).toContain("[Unit]\nDescription=Agent Host MCP Bridge");
+    expect(unit).toContain("UMask=0077");
+    expect(unit).toContain("KillSignal=SIGTERM");
+    expect(unit).toContain(`TimeoutStopSec=${LAUNCHD_EXIT_TIMEOUT_SECONDS}`);
+    expect(unit).toContain("NoNewPrivileges=true");
+    expect(unit).toContain("PrivateTmp=true");
+    expect(unit).toContain("Restart=on-failure");
+    expect(unit).toContain(
+      "ExecStart=/home/example/.local/bin/mise exec varlock -- varlock run -p /home/example/dev/agent/.env.schema -p /home/example/dev/agent/.env.local -- /home/example/.local/bin/mise exec -- bun scripts/host-mcp-bridge.ts --listen-socket /home/example/dev/agent/.state/host-mcp-bridge.sock --groups herdr,repos --root /home/example/dev/agent --state-db /home/example/dev/agent/.state/host-mcp-bridge.sqlite --inbox-url http://127.0.0.1:8766 --watch-herdr",
+    );
+    expect(unit).toContain("WantedBy=default.target");
+
+    // Escapes whitespace and `%` specifiers cleanly and rejects control characters.
+    const spaced = renderSystemdBridgeUnit({
+      repoRoot: "/home/example/my%agent dir",
+      miseBin: "/usr/local/bin/mise",
+      pathEnv: "/usr/bin:/bin",
+      homeDir: "/home/example",
+      bridge: {
+        socketPath: "/run/user/1000/agent bridge.sock",
+        groups: ["herdr"],
+      },
+    });
+    expect(spaced).toContain("WorkingDirectory=/home/example/my%%agent dir");
+    expect(spaced).toContain('"/run/user/1000/agent bridge.sock"');
+
+    // Fails closed on empty groups, empty socket path, or newline injection.
+    expect(() =>
+      renderSystemdBridgeUnit({
+        repoRoot: "/home/example/dev/agent",
+        miseBin: "/usr/local/bin/mise",
+        pathEnv: "/usr/bin:/bin",
+        bridge: { socketPath: "/tmp/b.sock", groups: [] },
+      }),
+    ).toThrow(/at least one allowlisted tool group/);
+    expect(() =>
+      renderSystemdBridgeUnit({
+        repoRoot: "/home/example/dev/agent",
+        miseBin: "/usr/local/bin/mise",
+        pathEnv: "/usr/bin:/bin",
+        bridge: { socketPath: "  ", groups: ["herdr"] },
+      }),
+    ).toThrow(/socketPath/);
+    expect(() =>
+      renderSystemdBridgeUnit({
+        repoRoot: "/home/example/dev/agent\nExecStartPost=/bin/evil",
+        miseBin: "/usr/local/bin/mise",
+        pathEnv: "/usr/bin:/bin",
+        bridge: { socketPath: "/tmp/b.sock", groups: ["herdr"] },
+      }),
+    ).toThrow(/control characters/);
+  });
+
+  it("parses systemctl --user show output for running and inactive states", () => {
+    expect(
+      parseSystemctlShowStatus({
+        code: 0,
+        stdout: [
+          "LoadState=loaded",
+          "ActiveState=active",
+          "SubState=running",
+          "MainPID=4242",
+          "Result=success",
+        ].join("\n"),
+        stderr: "",
+      }),
+    ).toEqual({
+      loaded: true,
+      active: true,
+      running: true,
+      pid: 4242,
+      result: "success",
+    });
+
+    expect(
+      parseSystemctlShowStatus({
+        code: 0,
+        stdout: [
+          "LoadState=not-found",
+          "ActiveState=inactive",
+          "SubState=dead",
+          "MainPID=0",
+          "Result=success",
+        ].join("\n"),
+        stderr: "",
+      }),
+    ).toEqual({
+      loaded: false,
+      active: false,
+      running: false,
+      pid: null,
+      result: "success",
+    });
+
+    expect(parseSystemctlShowStatus({ code: 1, stdout: "", stderr: "Failed to connect" })).toEqual({
+      loaded: false,
+      active: false,
+      running: false,
+      pid: null,
+      result: null,
+    });
   });
 });

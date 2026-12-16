@@ -7,7 +7,7 @@ import { AgentConfigSchema } from "../config.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import type { CommandExecOptions, CommandResult, CommandRunner } from "../macos/runner.ts";
-import { openMcpBridge } from "./bridge.ts";
+import { classifyMcpTool, openMcpBridge } from "./bridge.ts";
 import {
   createHerdrInboxForwarder,
   createHostMcpBridge,
@@ -963,6 +963,419 @@ describe("Host MCP Bridge", () => {
       expect(daemonExit).toBe(0);
       await expect(lstat(socketPath)).rejects.toThrow();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports direct Linux-host Herdr + Repos supervision over Unix socket without a macOS bridge, preserving restricted_read_roots, ignore_focused, and Agent Inbox forwarding", async () => {
+    // herdr_snapshot is classified read-only (Tier-1) across MCP bridges; mutating Herdr tools stay non-read (Tier-2).
+    expect(classifyMcpTool("herdr_snapshot")).toBe("read");
+    expect(classifyMcpTool("herdr_read")).toBe("read");
+    expect(classifyMcpTool("git_inspect")).toBe("read");
+    expect(classifyMcpTool("herdr_agent_start")).toBe("write");
+    expect(classifyMcpTool("herdr_agent_prompt")).not.toBe("read");
+    expect(classifyMcpTool("herdr_pane_close")).toBe("write");
+
+    const base = await realpath(tmpdir());
+    const dir = await mkdtemp(join(base, "ahb-linux-herdr-"));
+    const sockDir = join(dir, "s");
+    const allowedRoot = join(dir, "repos");
+    await mkdir(sockDir, { mode: 0o700 });
+    await chmod(sockDir, 0o700);
+    await mkdir(allowedRoot, { recursive: true });
+
+    const inboxDb = new Database(":memory:");
+    const inboxStore = new InboxStore(inboxDb);
+    const token = "linux-herdr-bridge-token-0123456789";
+    const received: Array<{
+      client: string;
+      kind: string;
+      urgency: string;
+      project: string | null;
+      summary: string;
+      details: string | null;
+    }> = [];
+
+    const inboxServer = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`linux-herdr:${token}`),
+      store: inboxStore,
+      onEvent(event) {
+        received.push({
+          client: event.client,
+          kind: event.kind,
+          urgency: event.urgency,
+          project: event.project,
+          summary: event.summary,
+          details: event.details,
+        });
+      },
+    });
+
+    const runner = new StubRunner((argv) => {
+      if (argv.includes("status") && argv.includes("server")) {
+        // Linux container host has no local Herdr GUI server; it supervises remote machines over SSH.
+        return { exitCode: 1, stdout: "", stderr: "no local server" };
+      }
+      const machineIdx = argv.indexOf("--machine");
+      const machine = machineIdx !== -1 ? argv[machineIdx + 1] : "";
+
+      if (argv.includes("api") && argv.includes("snapshot")) {
+        if (machine === "work-a") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                snapshot: {
+                  workspaces: [
+                    {
+                      workspace_id: "w1",
+                      label: "work-a",
+                      focused: false,
+                      tab_count: 1,
+                      pane_count: 1,
+                    },
+                  ],
+                  tabs: [
+                    {
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      label: "main",
+                      focused: false,
+                      pane_count: 1,
+                    },
+                  ],
+                  panes: [
+                    {
+                      pane_id: "w1:p1",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      cwd: "/srv/work-a/app",
+                      focused: true,
+                      agent: "pi",
+                      agent_status: "idle",
+                    },
+                  ],
+                  agents: [
+                    {
+                      name: "focused-remote",
+                      agent: "pi",
+                      agent_status: "idle",
+                      pane_id: "w1:p1",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      cwd: "/srv/work-a/app",
+                      focused: true,
+                    },
+                  ],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (machine === "work-phi") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                snapshot: {
+                  workspaces: [],
+                  tabs: [],
+                  panes: [
+                    {
+                      pane_id: "w2:p1",
+                      tab_id: "w2:t1",
+                      workspace_id: "w2",
+                      cwd: "/srv/private/phi",
+                      focused: false,
+                    },
+                    {
+                      pane_id: "w2:p2",
+                      tab_id: "w2:t1",
+                      workspace_id: "w2",
+                      cwd: "/srv/public/docs",
+                      focused: false,
+                    },
+                  ],
+                  agents: [],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+      }
+
+      if (argv.includes("agent") && argv.includes("get")) {
+        const target = argv[argv.length - 1];
+        if (machine === "work-a" && target === "focused-remote") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  name: "focused-remote",
+                  agent: "pi",
+                  agent_status: "idle",
+                  pane_id: "w1:p1",
+                  tab_id: "w1:t1",
+                  workspace_id: "w1",
+                  cwd: "/srv/work-a/app",
+                  focused: true,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (machine === "work-phi" && target === "phi-secret") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  name: "phi-secret",
+                  agent: "pi",
+                  agent_status: "blocked",
+                  pane_id: "w2:p1",
+                  tab_id: "w2:t1",
+                  workspace_id: "w2",
+                  cwd: "/srv/private/phi",
+                  focused: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (machine === "work-phi" && target === "phi-public") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  name: "phi-public",
+                  agent: "pi",
+                  agent_status: "idle",
+                  pane_id: "w2:p2",
+                  tab_id: "w2:t1",
+                  workspace_id: "w2",
+                  cwd: "/srv/public/docs",
+                  focused: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+      }
+
+      if (argv.includes("agent") && argv.includes("list") && machine === "work-phi") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                {
+                  name: "phi-secret",
+                  agent: "pi",
+                  agent_status: "blocked",
+                  pane_id: "w2:p1",
+                  tab_id: "w2:t1",
+                  workspace_id: "w2",
+                  cwd: "/srv/private/phi",
+                  focused: false,
+                  state_change_seq: 1,
+                },
+                {
+                  name: "phi-focused",
+                  agent: "pi",
+                  agent_status: "blocked",
+                  pane_id: "w2:p3",
+                  tab_id: "w2:t1",
+                  workspace_id: "w2",
+                  cwd: "/srv/public/docs",
+                  focused: true,
+                  state_change_seq: 2,
+                },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+
+      if (argv.includes("read")) {
+        const target = argv[argv.indexOf("read") + 1];
+        if (target === "phi-public" || target === "w2:p2") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                read: { pane_id: "w2:p2", text: "public docs build ok", truncated: false },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: { read: { pane_id: "w2:p1", text: "PHI_SHOULD_NEVER_LEAK", truncated: false } },
+          }),
+          stderr: "",
+        };
+      }
+
+      return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+    });
+
+    const config = AgentConfigSchema.parse({
+      hosts: { "work-phi": { trust_profile: "restricted" } },
+      herdr: {
+        enabled: true,
+        session: "default",
+        allowed_roots: [allowedRoot],
+        allowed_machines: ["work-a", "work-phi"],
+        restricted_read_roots: { "work-phi": ["/srv/public"] },
+        ignore_focused: true,
+      },
+      repos: {
+        enabled: true,
+        allowed_roots: [allowedRoot],
+      },
+    });
+
+    const bridge = createHostMcpBridge({
+      groups: ["herdr", "repos"],
+      config,
+      rootDir: dir,
+      platform: "linux",
+      runner,
+      herdrInbox: { url: inboxServer.url, token },
+      herdrRemotePollIntervalMs: 60_000,
+    });
+
+    const socketPath = join(sockDir, "linux-herdr.sock");
+    const server = await startHostMcpBridgeSocket(bridge, { socketPath });
+    const scriptPath = join(process.cwd(), "scripts/host-mcp-bridge.ts");
+
+    try {
+      // Linux-host bridge exposes ONLY herdr + repos tools (zero macOS tools).
+      expect(bridge.toolNames).toContain("herdr_snapshot");
+      expect(bridge.toolNames).toContain("herdr_read");
+      expect(bridge.toolNames).toContain("herdr_watch");
+      expect(bridge.toolNames).toContain("git_inspect");
+      expect(bridge.toolNames).not.toContain("host_time");
+      expect(bridge.toolNames).not.toContain("calendar_events");
+
+      // Containerized agent connects via --connect-socket (or forced-command PQ SSH) with NO macOS bridge.
+      const clientBridge = await openMcpBridge(
+        {
+          linux_herdr: {
+            enabled: true,
+            host: "linux-host",
+            command: [process.execPath, scriptPath, "--connect-socket", socketPath],
+            allow_tools: [
+              "herdr_snapshot",
+              "herdr_read",
+              "herdr_watch",
+              "herdr_agent_prompt",
+              "git_inspect",
+            ],
+            approve_tools: ["herdr_agent_prompt"],
+            timeout_ms: 5000,
+          },
+        },
+        dir,
+      );
+
+      try {
+        const tool = (name: string) => {
+          const found = clientBridge.tools.find((t) => t.name === `mcp_linux_herdr_${name}`);
+          if (!found) throw new Error(`Missing tool ${name}`);
+          return found;
+        };
+
+        // 1. Supervises allowlisted remote machine work-a directly.
+        const snapOut = await tool("herdr_snapshot").execute(
+          { machine: "work-a" },
+          {} as never,
+          {} as never,
+        );
+        const snapText = snapOut?.content?.[0]?.type === "text" ? snapOut.content[0].text : "";
+        expect(snapText).toContain("[host=linux-host server=linux_herdr]");
+        const snapJson = JSON.parse(snapText.replace(/^\[[^\]]+\]\n/, "")) as {
+          agents: Array<{ name: string }>;
+        };
+        expect(snapJson.agents[0]?.name).toBe("focused-remote");
+
+        // 2. Rejects non-allowlisted machine.
+        await expect(
+          tool("herdr_snapshot").execute({ machine: "unlisted-box" }, {} as never, {} as never),
+        ).rejects.toThrow(/not allowlisted/);
+
+        // 3. Enforces restricted_read_roots on restricted machine work-phi.
+        await expect(
+          tool("herdr_read").execute(
+            { target: "phi-secret", machine: "work-phi" },
+            {} as never,
+            {} as never,
+          ),
+        ).rejects.toThrow(/outside herdr\.restricted_read_roots/);
+
+        const okRead = await tool("herdr_read").execute(
+          { target: "phi-public", machine: "work-phi" },
+          {} as never,
+          {} as never,
+        );
+        const okReadText = okRead?.content?.[0]?.type === "text" ? okRead.content[0].text : "";
+        expect(okReadText).toContain("public docs build ok");
+
+        // 4. Enforces ignore_focused on remote focused pane.
+        await expect(
+          tool("herdr_agent_prompt").execute(
+            { target: "focused-remote", prompt: "status?", machine: "work-a" },
+            {} as never,
+            {} as never,
+          ),
+        ).rejects.toThrow(/focused/);
+
+        // 5. Starts remote HerdrWatcher via MCP tool and forwards blocked transition to Agent Inbox
+        // without leaking restricted pane tail and while skipping focused panes.
+        await tool("herdr_watch").execute(
+          {
+            action: "start",
+            names: ["phi-secret", "phi-focused"],
+            until: ["blocked"],
+            machine: "work-phi",
+          },
+          {} as never,
+          {} as never,
+        );
+
+        const deadline = Date.now() + 3000;
+        while (received.length === 0 && Date.now() < deadline) {
+          await Bun.sleep(20);
+        }
+        expect(received).toHaveLength(1);
+        expect(received[0]).toMatchObject({
+          client: "linux-herdr",
+          kind: "blocked",
+          urgency: "high",
+          project: "herdr:work-phi",
+        });
+        expect(received[0]?.summary).toContain('[work-phi] Herdr agent "phi-secret" is blocked');
+        expect(received[0]?.details).not.toContain("PHI_SHOULD_NEVER_LEAK");
+      } finally {
+        await clientBridge.close();
+      }
+    } finally {
+      await server.close();
+      await inboxServer.stop();
+      inboxDb.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

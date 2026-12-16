@@ -179,5 +179,6 @@ injection defenses, macOS TCC/FDA notes, and `launchd` setup, and
 [docs/containers.md](docs/containers.md) +
 [docker-compose.example.yaml](docker-compose.example.yaml) for hardened Linux
 container and isolated household deployments behind Traefik + Cloudflare Tunnel
-or Tailscale Serve HTTPS, selective state migration (`task state:export` /
-`task state:import` / `agent migrate-state`), and macOS-to-container cutover.
+or Tailscale Serve HTTPS, Mac and Linux Host MCP Bridges (LaunchAgent / systemd
+user unit), selective state migration (`task state:export` / `task state:import`
+/ `agent migrate-state`), and macOS-to-container cutover.
