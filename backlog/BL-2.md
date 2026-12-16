@@ -5,8 +5,9 @@ status: done
 type: bug
 priority: high
 labels: [tell, notifications, phase-1]
+rank: "1"
 created: 2026-12-13T18:41:38Z
-updated: 2026-12-13T19:06:44Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 ### Problem

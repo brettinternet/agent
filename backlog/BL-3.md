@@ -6,8 +6,9 @@ type: feature
 priority: high
 labels: [watch, notifications, escalation, phase-1]
 blocked_by: [BL-2]
+rank: "2"
 created: 2026-12-13T18:42:36Z
-updated: 2026-12-13T19:18:33Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 ### Problem

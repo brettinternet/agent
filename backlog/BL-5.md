@@ -6,8 +6,9 @@ type: feature
 priority: medium
 labels: [policy, actions, security, phase-3]
 blocked_by: [BL-4]
+rank: hh
 created: 2026-12-13T18:42:51Z
-updated: 2026-12-13T19:43:35Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 ### Problem

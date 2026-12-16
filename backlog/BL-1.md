@@ -4,8 +4,9 @@ title: Improve calendar creation and Telegram approval performance and ergonomic
 status: done
 type: feature
 priority: high
+rank: 0h
 created: 2026-12-13T17:51:13Z
-updated: 2026-12-13T18:04:06Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 Speed up and streamline Telegram tool approvals and Apple Calendar writes, especially when syncing multiple events from remote Watch calendars into a personal macOS calendar.

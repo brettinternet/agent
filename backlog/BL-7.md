@@ -5,8 +5,9 @@ status: done
 priority: high
 labels: [runtime, streaming]
 milestone: unharness-prep
+rank: "4"
 created: 2026-12-14T21:50:52Z
-updated: 2026-12-15T02:11:00Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 Decouple `AgentService` from Telegram's turn-final text model by adding an in-process live event bus and durable `session_events` table in `.state/app.sqlite` with strictly increasing per-session `seq` IDs. Emit real-time structured events for runs (`run.started`/`finished`), streaming model text and thinking deltas, tool call lifecycles (`tool.started`/`completed`), background deep-worker subagents (`subagent.started`/`completed`), approvals, and unsolicited proactive/schedule turns, with bounded retention and snapshot fallback for truncated cursors.

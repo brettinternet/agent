@@ -6,8 +6,9 @@ type: feature
 priority: high
 labels: [mcp, herdr, multi-host, phase-2]
 blocked_by: [BL-3]
+rank: "3"
 created: 2026-12-13T18:42:43Z
-updated: 2026-12-13T19:29:33Z
+updated: 2026-12-16T20:34:14Z
 ---
 
 ### Problem
