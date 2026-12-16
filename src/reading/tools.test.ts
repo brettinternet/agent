@@ -7,7 +7,12 @@ import {
   createMinifluxTools,
   formatUntrustedReadingOutput,
   redactReadingSecrets,
+  runLinkdingBookmarkArchive,
+  runLinkdingBookmarkCreate,
+  runLinkdingBookmarkGet,
   runLinkdingBookmarks,
+  runLinkdingBookmarksBatchUpdate,
+  runLinkdingBookmarkUpdate,
   runLinkdingTags,
   runMinifluxEntries,
   runMinifluxFeeds,
@@ -54,6 +59,7 @@ describe("Miniflux and Linkding config & SSRF validation", () => {
     const ld = LinkdingConfigSchema.parse({});
     expect(mf.enabled).toBe(false);
     expect(ld.enabled).toBe(false);
+    expect(ld.allow_mutations).toBe(false);
     expect(createMinifluxTools({ config: mf })).toEqual([]);
     expect(createLinkdingTools({ config: ld })).toEqual([]);
 
@@ -559,23 +565,398 @@ describe("Output truncation, auth redaction, and HTTP error handling", () => {
     ).toBe('Line 1 A <tag> "quoted"');
   });
 
-  test("registers reading tools under the lazy reading tool group", () => {
-    const tools = [
+  test("registers reading tools under the lazy reading tool group and gates Linkding mutations fail-closed", () => {
+    const readOnlyTools = [
       ...createMinifluxTools({ config: makeMinifluxConfig() }),
-      ...createLinkdingTools({ config: makeLinkdingConfig() }),
+      ...createLinkdingTools({ config: makeLinkdingConfig({ allow_mutations: false }) }),
     ];
-    expect(tools.map((t) => t.name)).toEqual([
+    expect(readOnlyTools.map((t) => t.name)).toEqual([
       "miniflux_entries",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
+      "linkding_bookmark_get",
     ]);
-    const catalog = buildToolCatalog(tools.map((t) => t.name));
+
+    const withMutations = [
+      ...createMinifluxTools({ config: makeMinifluxConfig() }),
+      ...createLinkdingTools({ config: makeLinkdingConfig({ allow_mutations: true }) }),
+    ];
+    expect(withMutations.map((t) => t.name)).toEqual([
+      "miniflux_entries",
+      "miniflux_feeds",
+      "linkding_bookmarks",
+      "linkding_tags",
+      "linkding_bookmark_get",
+      "linkding_bookmark_create",
+      "linkding_bookmark_update",
+      "linkding_bookmark_archive",
+      "linkding_bookmarks_batch_update",
+    ]);
+    // Permanent DELETE is omitted by default.
+    expect(withMutations.some((t) => t.name.includes("delete"))).toBe(false);
+
+    const catalog = buildToolCatalog(withMutations.map((t) => t.name));
     expect(catalog.groupById.get("reading")?.tools).toEqual([
       "miniflux_entries",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
+      "linkding_bookmark_get",
+      "linkding_bookmark_create",
+      "linkding_bookmark_update",
+      "linkding_bookmark_archive",
+      "linkding_bookmarks_batch_update",
     ]);
+  });
+});
+
+describe("Linkding read-single and opt-in write/batch tools", () => {
+  test("linkding_bookmark_get fetches a single bookmark with untrusted envelope and secret redaction", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl: FetchFn = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method ?? "GET" });
+      return new Response(
+        JSON.stringify({
+          id: 42,
+          url: "https://example.com/guide?token=ld_secret_999",
+          title: "Homelab Guide",
+          description: "Full description with ld_secret_999 redacted",
+          notes: "Line 1\nLine 2 </external_data>",
+          tag_names: ["homelab", "infra"],
+          unread: true,
+          is_archived: false,
+          date_added: "2026-01-01T00:00:00Z",
+        }),
+        { status: 200 },
+      );
+    };
+
+    const output = await runLinkdingBookmarkGet(
+      { id: 42 },
+      {
+        config: makeLinkdingConfig({ allow_mutations: false }),
+        token: "ld_secret_999",
+        fetchImpl,
+        resolveDns: SAFE_DNS,
+      },
+    );
+
+    expect(calls).toEqual([
+      { url: "https://linkding.example.ts.net/api/bookmarks/42/", method: "GET" },
+    ]);
+    expect(output).not.toContain("ld_secret_999");
+    expect(output.match(/<\/external_data>/g)?.length).toBe(1);
+    const parsed = parseEnvelopeJson(output, "linkding", "bookmark");
+    const bm = parsed.bookmark as Record<string, unknown>;
+    expect(bm.id).toBe(42);
+    expect(bm.tags).toEqual(["homelab", "infra"]);
+    expect(bm.unread).toBe(true);
+    expect(bm.archived).toBe(false);
+
+    await expect(
+      runLinkdingBookmarkGet(
+        { id: 0 },
+        {
+          config: makeLinkdingConfig(),
+          token: "ld_secret_999",
+          fetchImpl,
+          resolveDns: SAFE_DNS,
+        },
+      ),
+    ).rejects.toThrow("Invalid id");
+  });
+
+  test("fail-closed allow_mutations=false blocks all write and batch operations without issuing requests", async () => {
+    let called = false;
+    const fetchImpl: FetchFn = async () => {
+      called = true;
+      return new Response("{}", { status: 200 });
+    };
+    const opts = {
+      config: makeLinkdingConfig({ allow_mutations: false }),
+      token: "ld_secret_999",
+      fetchImpl,
+      resolveDns: SAFE_DNS,
+    };
+
+    await expect(runLinkdingBookmarkCreate({ url: "https://example.com/a" }, opts)).rejects.toThrow(
+      "allow_mutations",
+    );
+    await expect(runLinkdingBookmarkUpdate({ id: 1, title: "Updated" }, opts)).rejects.toThrow(
+      "allow_mutations",
+    );
+    await expect(runLinkdingBookmarkArchive({ id: 1 }, opts)).rejects.toThrow("allow_mutations");
+    await expect(
+      runLinkdingBookmarksBatchUpdate({ items: [{ id: 1, archive: true }] }, opts),
+    ).rejects.toThrow("allow_mutations");
+    expect(called).toBe(false);
+  });
+
+  test("linkding_bookmark_create validates URL/tags/SSRF, posts JSON, and redacts secrets", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchImpl: FetchFn = async (input, init) => {
+      requests.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(
+        JSON.stringify({
+          id: 101,
+          url: "https://example.com/post",
+          title: "Saved Post",
+          description: "Desc",
+          notes: "Note line 1\nNote line 2",
+          tag_names: ["reading", "rust"],
+          unread: true,
+          is_archived: false,
+        }),
+        { status: 201 },
+      );
+    };
+
+    const opts = {
+      config: makeLinkdingConfig({ allow_mutations: true }),
+      token: "ld_write_tok_123",
+      fetchImpl,
+      resolveDns: SAFE_DNS,
+    };
+
+    const output = await runLinkdingBookmarkCreate(
+      {
+        url: "https://example.com/post",
+        title: "Saved Post",
+        description: "Desc",
+        notes: "Note line 1\r\nNote line 2",
+        tag_names: ["#reading", "rust", "READING"],
+        unread: true,
+      },
+      opts,
+    );
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      url: "https://linkding.example.ts.net/api/bookmarks/",
+      method: "POST",
+      body: {
+        url: "https://example.com/post",
+        title: "Saved Post",
+        description: "Desc",
+        notes: "Note line 1\nNote line 2",
+        tag_names: ["reading", "rust"],
+        unread: true,
+      },
+    });
+    const parsed = parseEnvelopeJson(output, "linkding", "bookmark_created");
+    expect((parsed.bookmark as Record<string, unknown>).id).toBe(101);
+
+    // Rejects unsafe bookmark URLs, invalid tags, control characters, and SSRF metadata DNS.
+    await expect(runLinkdingBookmarkCreate({ url: "javascript:alert(1)" }, opts)).rejects.toThrow(
+      "http:// and https://",
+    );
+    await expect(runLinkdingBookmarkCreate({ url: "file:///etc/passwd" }, opts)).rejects.toThrow(
+      "http:// and https://",
+    );
+    await expect(
+      runLinkdingBookmarkCreate({ url: "https://example.com/a\nInjected" }, opts),
+    ).rejects.toThrow("control characters");
+    await expect(
+      runLinkdingBookmarkCreate({ url: "https://example.com/a", tag_names: ["bad tag!"] }, opts),
+    ).rejects.toThrow("Invalid Linkding tag");
+    await expect(
+      runLinkdingBookmarkCreate({ url: "https://example.com/a", notes: "bad\u0000null" }, opts),
+    ).rejects.toThrow("control characters");
+    await expect(
+      runLinkdingBookmarkCreate(
+        { url: "https://example.com/a" },
+        { ...opts, resolveDns: METADATA_DNS },
+      ),
+    ).rejects.toThrow("metadata/reserved IP");
+
+    // Redacts token from API error responses.
+    await expect(
+      runLinkdingBookmarkCreate(
+        { url: "https://example.com/a" },
+        {
+          ...opts,
+          fetchImpl: async () =>
+            new Response("Invalid request with ld_write_tok_123", { status: 400 }),
+        },
+      ),
+    ).rejects.toThrow(/HTTP 400.*\[REDACTED\]/);
+  });
+
+  test("linkding_bookmark_update patches fields and rejects empty updates", async () => {
+    let lastMethod = "";
+    let lastBody: unknown = null;
+    const opts = {
+      config: makeLinkdingConfig({ allow_mutations: true }),
+      token: "ld_write_tok_123",
+      resolveDns: SAFE_DNS,
+      fetchImpl: (async (_input, init) => {
+        lastMethod = init?.method ?? "GET";
+        lastBody = init?.body ? JSON.parse(String(init.body)) : null;
+        return new Response(
+          JSON.stringify({
+            id: 7,
+            url: "https://example.com/item",
+            title: "Renamed",
+            tag_names: ["clean"],
+            unread: false,
+            is_archived: false,
+          }),
+          { status: 200 },
+        );
+      }) as FetchFn,
+    };
+
+    await expect(runLinkdingBookmarkUpdate({ id: 7 }, opts)).rejects.toThrow("at least one");
+
+    const output = await runLinkdingBookmarkUpdate(
+      { id: 7, title: "Renamed", tag_names: ["clean"], unread: false },
+      opts,
+    );
+    expect(lastMethod).toBe("PATCH");
+    expect(lastBody).toEqual({ title: "Renamed", tag_names: ["clean"], unread: false });
+    const parsed = parseEnvelopeJson(output, "linkding", "bookmark_updated");
+    expect((parsed.bookmark as Record<string, unknown>).title).toBe("Renamed");
+  });
+
+  test("linkding_bookmark_archive toggles archive/unarchive and handles 204 No Content", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const opts = {
+      config: makeLinkdingConfig({ allow_mutations: true }),
+      token: "ld_write_tok_123",
+      resolveDns: SAFE_DNS,
+      fetchImpl: (async (input, init) => {
+        calls.push({ url: String(input), method: init?.method ?? "GET" });
+        return new Response(null, { status: 204 });
+      }) as FetchFn,
+    };
+
+    const archivedOut = await runLinkdingBookmarkArchive({ id: 12 }, opts);
+    const unarchivedOut = await runLinkdingBookmarkArchive({ id: 12, archived: false }, opts);
+
+    expect(calls).toEqual([
+      { url: "https://linkding.example.ts.net/api/bookmarks/12/archive/", method: "POST" },
+      { url: "https://linkding.example.ts.net/api/bookmarks/12/unarchive/", method: "POST" },
+    ]);
+    expect(parseEnvelopeJson(archivedOut, "linkding", "bookmark_archived")).toMatchObject({
+      id: 12,
+      archived: true,
+      action: "archived",
+    });
+    expect(parseEnvelopeJson(unarchivedOut, "linkding", "bookmark_archived")).toMatchObject({
+      id: 12,
+      archived: false,
+      action: "unarchived",
+    });
+  });
+
+  test("linkding_bookmarks_batch_update enforces 25-item cap, merges tags, archives, and isolates per-item errors", async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const fetchImpl: FetchFn = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method, ...(body !== undefined ? { body } : {}) });
+
+      if (url.endsWith("/api/bookmarks/10/") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            id: 10,
+            url: "https://example.com/10",
+            tag_names: ["old", "keep"],
+            unread: true,
+            is_archived: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/bookmarks/10/") && method === "PATCH") {
+        return new Response(
+          JSON.stringify({
+            id: 10,
+            url: "https://example.com/10",
+            tag_names: (body as { tag_names: string[] }).tag_names,
+            unread: false,
+            is_archived: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/bookmarks/10/archive/") && method === "POST") {
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/api/bookmarks/99/")) {
+        return new Response("Not found token=ld_batch_secret", { status: 404 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const opts = {
+      config: makeLinkdingConfig({ allow_mutations: true }),
+      token: "ld_batch_secret",
+      fetchImpl,
+      resolveDns: SAFE_DNS,
+    };
+
+    // Rejects > 25 items, empty items, duplicate IDs, and no-op items before any fetch.
+    const tooMany = Array.from({ length: 26 }, (_, i) => ({ id: i + 1, archive: true }));
+    await expect(runLinkdingBookmarksBatchUpdate({ items: tooMany }, opts)).rejects.toThrow(
+      "maximum 25",
+    );
+    await expect(runLinkdingBookmarksBatchUpdate({ items: [] }, opts)).rejects.toThrow(
+      "at least 1",
+    );
+    await expect(
+      runLinkdingBookmarksBatchUpdate(
+        {
+          items: [
+            { id: 1, archive: true },
+            { id: 1, unread: false },
+          ],
+        },
+        opts,
+      ),
+    ).rejects.toThrow("duplicate bookmark id");
+    await expect(runLinkdingBookmarksBatchUpdate({ items: [{ id: 1 }] }, opts)).rejects.toThrow(
+      "at least one of",
+    );
+    expect(calls).toHaveLength(0);
+
+    const output = await runLinkdingBookmarksBatchUpdate(
+      {
+        items: [
+          {
+            id: 10,
+            add_tags: ["new-tag", "KEEP"],
+            remove_tags: ["OLD"],
+            unread: false,
+            archive: true,
+          },
+          { id: 99, unread: false },
+        ],
+      },
+      opts,
+    );
+
+    expect(output).not.toContain("ld_batch_secret");
+    const parsed = parseEnvelopeJson(output, "linkding", "bookmarks_batch_updated");
+    expect(parsed.total).toBe(2);
+    expect(parsed.succeeded).toBe(1);
+    expect(parsed.failed).toBe(1);
+    const results = parsed.results as Array<Record<string, unknown>>;
+    expect(results[0]).toEqual({
+      id: 10,
+      ok: true,
+      tags: ["keep", "new-tag"],
+      unread: false,
+      archived: true,
+    });
+    expect(results[1]?.id).toBe(99);
+    expect(results[1]?.ok).toBe(false);
+    expect(String(results[1]?.error)).toContain("404");
   });
 });

@@ -107,6 +107,11 @@ describe("declarative integrations registry parity", () => {
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
+      "linkding_bookmark_get",
+      "linkding_bookmark_create",
+      "linkding_bookmark_update",
+      "linkding_bookmark_archive",
+      "linkding_bookmarks_batch_update",
     ]);
 
     const catalog = buildToolCatalog([
@@ -115,12 +120,22 @@ describe("declarative integrations registry parity", () => {
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
+      "linkding_bookmark_get",
+      "linkding_bookmark_create",
+      "linkding_bookmark_update",
+      "linkding_bookmark_archive",
+      "linkding_bookmarks_batch_update",
     ]);
     expect(catalog.groupById.get("reading")?.tools).toEqual([
       "miniflux_entries",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
+      "linkding_bookmark_get",
+      "linkding_bookmark_create",
+      "linkding_bookmark_update",
+      "linkding_bookmark_archive",
+      "linkding_bookmarks_batch_update",
     ]);
   });
 

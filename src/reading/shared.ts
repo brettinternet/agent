@@ -18,47 +18,64 @@ export const MAX_QUERY_CHARS = 200;
 export const MAX_FILTER_CHARS = 100;
 
 export const READING_TOOL_GROUP_SUMMARY =
-  "Read-only self-hosted reading lists: Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`) and Linkding saved bookmarks/tags (`linkding_bookmarks`, `linkding_tags`)";
+  "Self-hosted reading lists: read-only Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`) and Linkding bookmarks/tags (`linkding_bookmarks`, `linkding_tags`, `linkding_bookmark_get`, plus optional Tier-2 approval-gated bookmark writes)";
+
+export function createReadingServiceBaseFields(defaultTokenEnv: string) {
+  return {
+    enabled: z.boolean().default(false),
+    base_url: z.string().max(2048).default(""),
+    allow_insecure_local: z.boolean().default(false),
+    token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").default(defaultTokenEnv),
+    timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
+    max_output_chars: z.number().int().min(500).max(32_000).default(10_000),
+  };
+}
+
+export function refineReadingServiceBaseUrl(
+  label: string,
+  val: { enabled: boolean; base_url: string; allow_insecure_local: boolean },
+  ctx: z.RefinementCtx,
+): void {
+  const trimmedUrl = val.base_url.trim();
+  if (val.enabled && !trimmedUrl) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["base_url"],
+      message: `${label}.base_url is required when ${label}.enabled is true`,
+    });
+    return;
+  }
+  if (trimmedUrl) {
+    const err = validateHomelabEndpointUrl(
+      trimmedUrl,
+      val.allow_insecure_local,
+      `${label}.base_url`,
+    );
+    if (err) {
+      ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
+    }
+  }
+}
 
 export function createReadingServiceConfigSchema(label: string, defaultTokenEnv: string) {
   return z
-    .object({
-      enabled: z.boolean().default(false),
-      base_url: z.string().max(2048).default(""),
-      allow_insecure_local: z.boolean().default(false),
-      token_env: z
-        .string()
-        .regex(ENV_NAME_RE, "invalid env variable name")
-        .default(defaultTokenEnv),
-      timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
-      max_output_chars: z.number().int().min(500).max(32_000).default(10_000),
-    })
-    .superRefine((val, ctx) => {
-      const trimmedUrl = val.base_url.trim();
-      if (val.enabled && !trimmedUrl) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["base_url"],
-          message: `${label}.base_url is required when ${label}.enabled is true`,
-        });
-        return;
-      }
-      if (trimmedUrl) {
-        const err = validateHomelabEndpointUrl(
-          trimmedUrl,
-          val.allow_insecure_local,
-          `${label}.base_url`,
-        );
-        if (err) {
-          ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
-        }
-      }
-    });
+    .object(createReadingServiceBaseFields(defaultTokenEnv))
+    .superRefine((val, ctx) => refineReadingServiceBaseUrl(label, val, ctx));
 }
 
 export function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Rejects control characters except LF (`\n`), CR (`\r`), and TAB (`\t`) for multiline text fields. */
+export function hasDisallowedMultilineControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
@@ -153,7 +170,7 @@ export function formatUntrustedReadingOutput(
   return formatUntrustedOutput(source, kind, payload, {
     maxChars: options.maxChars,
     sourceLabel,
-    trimmableKeys: ["entries", "feeds", "bookmarks", "tags"],
+    trimmableKeys: ["entries", "feeds", "bookmarks", "tags", "results"],
     updateReturnedCount: true,
     secrets: [options.secretToken],
     fallbackMessage: `${sourceLabel} output exceeded max_output_chars; narrow query or limit.`,
@@ -173,20 +190,27 @@ export interface ReadingRequestOptions {
   resolveDns?: DnsResolver;
 }
 
-export async function requestReadingJson<T>(
+export interface ReadingRequestInit {
+  method?: "GET" | "POST" | "PATCH";
+  body?: Record<string, unknown>;
+}
+
+async function sendReadingRequest(
   opts: ReadingRequestOptions,
   apiPath: string,
-  schema: z.ZodType<T>,
-): Promise<T> {
+  init: ReadingRequestInit = {},
+): Promise<Response> {
   const safeBase = await assertSafeReadingUrl(opts.baseUrl, {
     allowInsecureLocal: opts.allowInsecureLocal,
     label: opts.label,
     resolveDns: opts.resolveDns,
   });
   const url = joinEndpointPath(safeBase, apiPath);
+  const method = init.method ?? "GET";
+  const hasBody = init.body !== undefined;
 
   const response = await fetchBounded(url, {
-    method: "GET",
+    method,
     redirect: "manual",
     timeoutMs: opts.timeoutMs,
     fetchImpl: opts.fetchImpl,
@@ -195,8 +219,10 @@ export async function requestReadingJson<T>(
     headers: {
       ...opts.authHeader,
       Accept: "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       "User-Agent": `personal-agent-${opts.service.toLowerCase()}/1.0`,
     },
+    ...(hasBody ? { body: JSON.stringify(init.body) } : {}),
   });
 
   if (response.status >= 300 && response.status < 400) {
@@ -227,6 +253,17 @@ export async function requestReadingJson<T>(
     );
   }
 
+  return response;
+}
+
+export async function requestReadingJson<T>(
+  opts: ReadingRequestOptions,
+  apiPath: string,
+  schema: z.ZodType<T>,
+  init?: ReadingRequestInit,
+): Promise<T> {
+  const response = await sendReadingRequest(opts, apiPath, init);
+
   const { text, exceeded } = await readBoundedBody(response, MAX_RESPONSE_BYTES);
   if (exceeded) {
     throw new Error(
@@ -251,4 +288,13 @@ export async function requestReadingJson<T>(
   }
 
   return parsed.data;
+}
+
+export async function requestReadingNoContent(
+  opts: ReadingRequestOptions,
+  apiPath: string,
+  init: ReadingRequestInit,
+): Promise<void> {
+  const response = await sendReadingRequest(opts, apiPath, init);
+  await response.body?.cancel().catch(() => {});
 }

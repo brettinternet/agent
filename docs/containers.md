@@ -1757,14 +1757,16 @@ Security & guardrails:
 
 ## Miniflux & Linkding reading-list integration
 
-`agent` includes a strictly read-only `reading` tool group for self-hosted
+`agent` includes a `reading` tool group for self-hosted
 [Miniflux](https://miniflux.app/) RSS feeds (`miniflux_entries`,
-`miniflux_feeds`) and [Linkding](https://linkding.link/) bookmarks
-(`linkding_bookmarks`, `linkding_tags`) so the assistant can summarize unread
-articles, search saved references by keyword or tag, and compile daily digests.
+`miniflux_feeds` — strictly read-only) and [Linkding](https://linkding.link/)
+bookmarks (`linkding_bookmarks`, `linkding_tags`, `linkding_bookmark_get` —
+read-only by default, with optional Tier-2 approval-gated bookmark writes) so
+the assistant can summarize unread articles, search saved references by keyword
+or tag, compile daily digests, and optionally organize bookmarks.
 
-1. **Create read-only API tokens** in Miniflux (Settings → API Keys) and/or
-   Linkding (Settings → Integrations → REST API) and store them in gitignored
+1. **Create API tokens** in Miniflux (Settings → API Keys) and/or Linkding
+   (Settings → Integrations → REST API) and store them in gitignored
    `.env.local` (or pass them as container environment variables; Varlock marks
    both variables sensitive and fail-closed in `.env.schema`):
 
@@ -1790,6 +1792,8 @@ articles, search saved references by keyword or tag, and compile daily digests.
      enabled: true
      base_url: https://linkding.example.ts.net
      allow_insecure_local: false
+     # Opt in to Tier-2 approval-gated bookmark writes (default false):
+     allow_mutations: false
      token_env: LINKDING_API_TOKEN
      timeout_ms: 10000
      max_output_chars: 10000
@@ -1797,10 +1801,16 @@ articles, search saved references by keyword or tag, and compile daily digests.
 
 Security & guardrails:
 
-- **Strictly read-only:** only `GET` requests are issued (`/v1/entries`,
-  `/v1/feeds/{id}/entries`, `/v1/feeds`, `/api/bookmarks/`,
-  `/api/bookmarks/archived/`, `/api/tags/`). No mark-as-read, create, edit, or
-  delete endpoints are exposed.
+- **Read-only by default, fail-closed opt-in writes for Linkding:** Miniflux
+  issues only `GET` requests (`/v1/entries`, `/v1/feeds/{id}/entries`,
+  `/v1/feeds`). Linkding defaults to read-only (`linkding_bookmarks`,
+  `linkding_tags`, `linkding_bookmark_get`). Only when
+  `linkding.allow_mutations: true` is explicitly set are
+  `linkding_bookmark_create`, `linkding_bookmark_update`,
+  `linkding_bookmark_archive`, and `linkding_bookmarks_batch_update` (capped at
+  25 bookmarks per call) registered, and every write remains Tier-2
+  approval-gated in `PolicyGate` and `policy.approve`. Permanent `DELETE` is
+  omitted (prefer non-destructive archive).
 - **SSRF & token protection:** `base_url` rejects embedded credentials, query or
   fragment strings, path traversal, cloud metadata/link-local/multicast IPs
   (both literal and DNS-resolved), plaintext `http://` to public IPs, and all

@@ -380,10 +380,12 @@ miniflux:
   # token_env: MINIFLUX_API_TOKEN
 
 linkding:
-  # Opt-in strictly read-only Linkding bookmarks integration (requires LINKDING_API_TOKEN in .env.local).
+  # Opt-in Linkding bookmarks integration (requires LINKDING_API_TOKEN in .env.local).
+  # Read-only by default; opt in to Tier-2 approval-gated writes with allow_mutations: true.
   enabled: false
   # base_url: https://linkding.example.ts.net
   # allow_insecure_local: false
+  # allow_mutations: false # enables Tier-2 approval-gated linkding_bookmark_create / linkding_bookmark_update / linkding_bookmark_archive / linkding_bookmarks_batch_update
   # token_env: LINKDING_API_TOKEN
 
 media:

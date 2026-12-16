@@ -1456,4 +1456,75 @@ describe("PolicyGate 3-tier enforcement", () => {
       db.close();
     }
   });
+
+  it("enforces Tier-2 approval for Linkding write/batch tools while keeping read-only Linkding tools Tier-1", () => {
+    const db = new Database(":memory:");
+    try {
+      // Even with policy.approve empty, Linkding write tools fail closed to Tier-2 approval.
+      const gate = new PolicyGate(db, {
+        deny: [],
+        approve: [],
+        allow_reminder_lists: [],
+        allow_note_folders: [],
+        allow_calendars: [],
+      });
+
+      for (const readTool of ["linkding_bookmarks", "linkding_tags", "linkding_bookmark_get"]) {
+        expect(gate.evaluate(readTool, { id: 1 })).toEqual({ tier: "allow" });
+      }
+
+      const writeCases: Array<{ tool: string; args: Record<string, unknown>; snippet: string }> = [
+        {
+          tool: "linkding_bookmark_create",
+          args: { url: "https://example.com/article", title: "Article", tag_names: ["tech"] },
+          snippet: "Create Linkding bookmark",
+        },
+        {
+          tool: "linkding_bookmark_update",
+          args: { id: 42, title: "Updated", unread: false },
+          snippet: "Update Linkding bookmark #42",
+        },
+        {
+          tool: "linkding_bookmark_archive",
+          args: { id: 42, archived: true },
+          snippet: "Archive Linkding bookmark #42",
+        },
+        {
+          tool: "linkding_bookmarks_batch_update",
+          args: { items: [{ id: 10, add_tags: ["reading"], archive: true }] },
+          snippet: "Batch update 1 Linkding bookmark(s)",
+        },
+      ];
+
+      for (const { tool, args, snippet } of writeCases) {
+        const decision = gate.evaluate(tool, args);
+        expect(decision.tier).toBe("approve");
+        if (decision.tier === "approve") {
+          expect(decision.summary).toContain(snippet);
+          const record = gate.requestApproval(tool, args, decision.summary);
+          expect(record.hostBadge).toBe("linkding");
+        }
+      }
+
+      // Single-use approval binds to canonical arguments and rejects tampered args.
+      const batchArgs = { items: [{ id: 10, add_tags: ["reading"], archive: true }] };
+      const pending = gate.requestApproval(
+        "linkding_bookmarks_batch_update",
+        batchArgs,
+        "Batch update 1 Linkding bookmark(s)",
+      );
+      gate.resolve(pending.id, "approved");
+      expect(
+        gate.consumeApproved("linkding_bookmarks_batch_update", {
+          items: [{ id: 10, add_tags: ["reading"], archive: false }],
+        }),
+      ).toBeNull();
+      expect(gate.consumeApproved("linkding_bookmarks_batch_update", batchArgs)?.id).toBe(
+        pending.id,
+      );
+      expect(gate.consumeApproved("linkding_bookmarks_batch_update", batchArgs)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
 });
