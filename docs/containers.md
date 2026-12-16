@@ -50,8 +50,8 @@ Hardening baked into `Dockerfile`:
   keys, `config`, and `known_hosts`.
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
-  `agent watch-pull`, `agent help`), using `exec bun` so the daemon stays PID 1
-  with zero wrapper overhead.
+  `agent watch-pull`, `agent migrate-state`, `agent help`), using `exec bun` so
+  the daemon stays PID 1 with zero wrapper overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
@@ -517,6 +517,259 @@ Pin it in `work-phi:~/.ssh/authorized_keys` with a dedicated key:
 restrict,command="/Users/example/bin/watch-pull-restricted" ssh-ed25519 AAAA... agent-watch-work-phi@example
 ```
 
+## Cutover checklist: macOS Telegram -> Containerized Linux Unharness
+
+Use this end-to-end checklist when migrating an existing macOS Telegram
+deployment to a containerized Linux homelab host running Unharness without
+losing curated memory, MCP OAuth tokens, or paired Unharness devices.
+
+### 1. Prepare read-only config, persona, skills, and SSH mounts
+
+Keep per-member configuration, persona, allowlisted skills, and outbound SSH
+keys in host-side read-only directories mounted into the container:
+
+```yaml
+volumes:
+  - agent_member_a_state:/app/.state
+  - ./deploy/member-a/agent.local.yaml:/app/agent.local.yaml:ro
+  - ./deploy/member-a/SOUL.local.md:/app/SOUL.local.md:ro
+  - ./deploy/member-a/skills:/app/skills:ro
+  - ./deploy/member-a/ssh/config:/home/bun/.ssh/config:ro
+  - ./deploy/member-a/ssh/known_hosts:/home/bun/.ssh/known_hosts:ro
+  - ./deploy/member-a/ssh/id_ed25519:/home/bun/.ssh/id_ed25519:ro
+```
+
+In `deploy/member-a/agent.local.yaml`, explicitly allowlist mounted skills
+(`skills` is fail-closed), enable Unharness, disable Telegram on the container
+(or keep Telegram off until cutover), and enable built-in periodic Watch pulls:
+
+```yaml
+channels:
+  telegram:
+    enabled: false
+  unharness:
+    enabled: true
+    bind: 0.0.0.0
+    port: 4174
+    public_origin: https://agent-a.example.com
+
+skills:
+  dirs:
+    - /app/skills
+  allow:
+    - triage-playbook
+    - weekly-review
+
+watch:
+  pull_interval_seconds: 300
+  proactive_triage: true
+  proactive_min_priority: normal
+```
+
+Start the container once so it initializes `/app/.state` (`0700` owned by UID
+`1000`), generates its own `usp-vapid.json`, and lets you pair your Unharness
+devices (`agent pair`) before migrating curated state.
+
+### 2. Migrate curated memory and MCP OAuth credentials selectively
+
+**Never copy `.state/` wholesale between hosts.** Copying `app.sqlite`,
+`usp-vapid.json`, or `session.sqlite` overwrites the container's paired
+`usp_devices`, Web Push VAPID keypair, and Pi Durable session checkpoints.
+
+Use `scripts/migrate-state.ts` (`task state:export` / `agent migrate-state`) to
+transfer only `memory_items`, curated `memory/*.md` + `memory/daily/*.md` files,
+and `mcp-auth.json`. It leaves target `usp_devices`, `usp-vapid.json`,
+`session.sqlite`, and target-only MCP credentials untouched.
+
+Preview the import first with `--dry-run` (streaming over SSH avoids writing
+plaintext OAuth tokens to disk on either host):
+
+```sh
+# Dry-run: stream macOS export over SSH into the container without writing changes
+bun scripts/migrate-state.ts export --output - \
+  | ssh homelab.example.ts.net \
+      'docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+         agent migrate-state import --input - --dry-run'
+
+# Apply: import memory_items, memory/*.md, and mcp-auth.json (default: --on-conflict skip)
+bun scripts/migrate-state.ts export --output - \
+  | ssh homelab.example.ts.net \
+      'docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+         agent migrate-state import --input -'
+```
+
+If you prefer an intermediate file instead of streaming, `export --output`
+writes atomically with mode `0600` (remove it with `trash` after import):
+
+```sh
+task state:export -- --output /tmp/agent-state-bundle.json
+# Transfer /tmp/agent-state-bundle.json privately, then inside the container:
+agent migrate-state import --input /tmp/agent-state-bundle.json --on-conflict skip
+```
+
+Conflict and scope flags:
+
+- `--on-conflict skip` (default): keeps existing container rows, Markdown files,
+  and MCP server credentials intact (safe for idempotent re-runs).
+- `--on-conflict overwrite`: replaces matching `memory_items` IDs, Markdown
+  files, and matching `mcp-auth.json` server entries while still preserving
+  target-only MCP servers, `usp_devices`, `usp-vapid.json`, and
+  `session.sqlite`.
+- `--no-memory-files` / `--no-mcp-auth` / `--no-memory`: narrow the transfer to
+  specific slices when needed.
+
+Restart the container (`docker compose restart agent-member-a`) after importing
+if you want fresh MCP connections to pick up newly imported credentials
+immediately.
+
+### 3. Expose Agent Inbox privately only and reconfigure MCP clients
+
+The Agent Inbox (`POST /mcp` and `POST /v1/events`, default port `8766`) is for
+trusted coding agents and the Mac Host MCP Bridge — **never** expose it through
+public Traefik or Cloudflare Tunnel routers.
+
+Enable Inbox in `deploy/member-a/agent.local.yaml` and publish it **only** to
+host loopback (`127.0.0.1`) in Compose:
+
+```yaml
+# deploy/member-a/agent.local.yaml
+inbox:
+  enabled: true
+  bind: 0.0.0.0
+  port: 8766
+  rate_limit_per_minute: 10
+```
+
+```yaml
+# docker-compose.yaml (excerpt on agent-member-a)
+ports:
+  - "127.0.0.1:8766:8766"
+environment:
+  AGENT_INBOX_TOKENS: "coding-agent:<token-16-plus-chars>,mac-bridge:<token-16-plus-chars>"
+```
+
+Publish the loopback port exclusively to your private tailnet with Tailscale
+Serve:
+
+```sh
+tailscale serve --bg --https=8766 http://127.0.0.1:8766
+```
+
+Reconfigure clients to point at the private tailnet Inbox endpoint:
+
+- **External coding-agent MCP clients** (Pi, Claude Code, Codex, etc.): change
+  the Streamable HTTP MCP server URL from `http://127.0.0.1:8766/mcp` to
+  `https://homelab.example.ts.net:8766/mcp` with header
+  `Authorization: Bearer <coding-agent-token>`.
+- **Mac Host MCP Bridge (`HerdrWatcher` -> Inbox forwarding):** update
+  `.env.local` on the Mac to point at the private container Inbox URL, then
+  reinstall/restart the bridge LaunchAgent:
+
+```dotenv
+HOST_MCP_BRIDGE_INBOX_URL=https://homelab.example.ts.net:8766
+HOST_MCP_BRIDGE_INBOX_TOKEN=<mac-bridge-token>
+```
+
+### 4. Take consistent SQLite backups (`app.sqlite` and `session.sqlite`)
+
+Both `app.sqlite` and `session.sqlite` run in WAL mode (`journal_mode = WAL`).
+Never back up live SQLite files with raw `cp` or `tar` alone, which can capture
+inconsistent `-wal` / `-shm` frames.
+
+Use SQLite's online backup API (`VACUUM INTO` or `sqlite3 ... ".backup ..."`) so
+every backup snapshot is transactionally consistent even while the daemon is
+running:
+
+```sh
+BACKUP_DIR="/var/backups/agent-member-a/$(date -u +%Y%m%dT%H%M%SZ)"
+install -d -m 0700 "$BACKUP_DIR"
+
+# Consistent online snapshots of both SQLite databases inside the container
+docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+  bun -e '
+    import { Database } from "bun:sqlite";
+    for (const name of ["app.sqlite", "session.sqlite"]) {
+      const db = new Database(`/app/.state/${name}`);
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec(`VACUUM INTO '\''/tmp/backup-${name}'\''`);
+      db.close();
+    }
+  '
+
+docker compose -f /srv/agent/docker-compose.yaml cp \
+  agent-member-a:/tmp/backup-app.sqlite "$BACKUP_DIR/app.sqlite"
+docker compose -f /srv/agent/docker-compose.yaml cp \
+  agent-member-a:/tmp/backup-session.sqlite "$BACKUP_DIR/session.sqlite"
+docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+  rm -f /tmp/backup-app.sqlite /tmp/backup-session.sqlite
+
+# Also copy private JSON credentials, VAPID keys, and curated Markdown memory
+docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+  tar -C /app/.state -cf - memory mcp-auth.json usp-vapid.json 2>/dev/null \
+  | tar -C "$BACKUP_DIR" -xf -
+chmod 0600 "$BACKUP_DIR"/*.sqlite "$BACKUP_DIR"/*.json 2>/dev/null || true
+```
+
+Store backup archives encrypted at rest (for example with `restic` or `borg`),
+because `mcp-auth.json` and `usp-vapid.json` contain private credentials.
+
+### 5. Verify container readiness before decommissioning macOS
+
+Confirm every path works on the container before stopping the macOS daemon:
+
+1. `docker compose exec agent-member-a agent doctor --offline` reports no
+   errors.
+2. `docker compose exec agent-member-a agent watch-pull --dry-run` succeeds for
+   every configured `watch.pull_sources` entry (standard and `restricted`).
+3. Unharness PWA pairs via `agent pair`, streams SSE replies, renders Tier-2
+   approval cards, and delivers Web Push notifications when backgrounded.
+4. A read-only bridged macOS tool (`calendar_events` or `herdr_snapshot`) works
+   end-to-end over the PQ SSH forced-command socket bridge.
+5. A test `notify_assistant` call from a coding client reaches the private
+   Tailscale Inbox endpoint and appears in Unharness.
+
+### 6. Decommission the macOS Telegram LaunchAgent and `noon` `watch-pull` jobs
+
+Once the container is verified, retire the local macOS Telegram daemon and
+external `watch-pull` scheduler while keeping local Watch triage active:
+
+1. **Retire or convert the `com.local.agent` LaunchAgent on the Mac:**
+   - **If you keep macOS integrations via the Mac Host MCP Bridge:** switch
+     `com.local.agent` in-place from daemon mode to Unix-socket bridge mode.
+     This stops Telegram polling immediately while preserving the signed
+     `~/Applications/<macos.app_name>.app` TCC grants:
+
+     ```sh
+     task service:bridge:install -- --groups macos,herdr,watch,tell,repos
+     task service:status
+     ```
+
+   - **If you no longer need any macOS integrations on this Mac:** uninstall the
+     LaunchAgent completely:
+
+     ```sh
+     task service:uninstall
+     ```
+
+2. **Disable `agent`'s `noon` `watch-pull` job on the Mac:**
+   - Because the Linux container now runs `watch.pull_interval_seconds` inside
+     the daemon, retire the Mac's `agent` `watch-pull` schedule in `noon` (and
+     set `watch.ingest_enabled: false` / remove `watch.pull_sources` in the
+     Mac's `agent.local.yaml` so `scripts/watch-pull.ts` exits `78` noop if ever
+     invoked).
+   - If you uninstalled `com.local.agent`, also disable `agent`'s `noon`
+     `watchdog` job (if you switched `com.local.agent` to bridge mode,
+     `watchdog` can remain enabled to monitor the bridge LaunchAgent).
+
+3. **Keep local `watch` (`../watch`) triage running:**
+   - Do **not** stop or uninstall `../watch`'s own `noon` triage jobs on the Mac
+     (or on remote `work-a` / `work-phi` hosts). Local `watch` must continue
+     refreshing `.state/inbox.json` and `.state/relay-inbox.json` so the
+     container can pull snapshots over PQ SSH.
+   - Because Watch consumer leases are time-bounded (`lease_ttl_seconds`), if
+     the homelab container ever goes down, local `watch` automatically fails
+     open and resumes direct Tell notifications once the lease expires.
+
 ## Day-2 operations
 
 ```sh
@@ -531,6 +784,10 @@ docker compose -f docker-compose.example.yaml exec agent-member-a \
 # Trigger an on-demand Watch pull dry-run over PQ SSH
 docker compose -f docker-compose.example.yaml exec agent-member-a \
   agent watch-pull --dry-run
+
+# Selectively import curated memory & MCP OAuth credentials (dry-run first)
+docker compose -f docker-compose.example.yaml exec -T agent-member-a \
+  agent migrate-state import --input - --dry-run < /tmp/agent-state-bundle.json
 
 # Gracefully drain in-flight turns and restart
 docker compose -f docker-compose.example.yaml restart agent-member-a

@@ -17,6 +17,7 @@ Commands:
   doctor         Run configuration and readiness diagnostics
   healthcheck    Probe daemon health (container HEALTHCHECK)
   watch-pull     Pull Watch snapshots over SSH on demand
+  migrate-state  Export/import memory_items, memory files, and mcp-auth.json
   version        Show build version / Git SHA
   help           Show this help message
 
@@ -57,6 +58,9 @@ case "$cmd" in
     ;;
   watch-pull)
     exec bun scripts/watch-pull.ts "$@"
+    ;;
+  migrate-state)
+    exec bun scripts/migrate-state.ts "$@"
     ;;
   version|-v|--version)
     print_version
