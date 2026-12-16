@@ -155,6 +155,10 @@ export interface ServiceConfigSummary {
       allowedDomainsCount: number;
       allowServicesCount: number;
     };
+    homelab?: {
+      enabled: boolean;
+      enabledSubsystems: readonly string[];
+    };
     mcpServers: ReadonlyArray<{
       name: string;
       host?: string;
@@ -858,6 +862,11 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     ...(summary.integrations.homeAssistant
       ? [
           `Home Assistant: ${summary.integrations.homeAssistant.enabled ? `enabled (allowed_domains=${summary.integrations.homeAssistant.allowedDomainsCount}, allow_services=${summary.integrations.homeAssistant.allowServicesCount})` : "disabled"}`,
+        ]
+      : []),
+    ...(summary.integrations.homelab
+      ? [
+          `Homelab health: ${summary.integrations.homelab.enabled ? `enabled (subsystems=${fmtList(summary.integrations.homelab.enabledSubsystems)})` : "disabled"}`,
         ]
       : []),
     summary.integrations.mcpServers.length > 0

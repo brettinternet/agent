@@ -1248,6 +1248,136 @@ Security & guardrails:
   `mealie.base_url` and `MEALIE_API_TOKEN` configuration without making network
   calls.
 
+## Homelab infrastructure health integration
+
+`agent` includes a strictly read-only `homelab` tool group (`homelab_health`)
+for answering infrastructure health questions and running proactive triage
+checks across four opt-in subsystems:
+
+- **Docker containers & restarts:** queries a read-only Docker socket proxy
+  (`GET /containers/json?all=true` and best-effort `GET /containers/{id}/json`)
+  and discards raw `Env`, `Mounts`, `Binds`, `Labels`, and `Cmd` fields.
+- **Scrutiny SMART drive status:** queries `GET /api/summary` and returns only
+  drive name, model, protocol, capacity, SMART/Scrutiny status, temperature, and
+  power-on hours (omitting serial numbers, WWNs, and raw host paths).
+- **Restic backup freshness:** reads either a read-only HTTP JSON status
+  endpoint (`base_url`) or an `O_NOFOLLOW`-confined read-only JSON status file
+  (`status_file`), flagging snapshots older than `max_age_hours` while omitting
+  backed-up host paths, usernames, and repository URLs.
+- **AdGuard Home DNS summary:** queries `GET /control/status` and
+  `GET /control/stats` for aggregate query/block counts and protection status
+  (omitting client IPs, top domains, and query logs).
+
+### 1. Run a read-only Docker socket proxy sidecar
+
+Never mount `/var/run/docker.sock` directly into the `agent` container. Instead,
+place `tecnativa/docker-socket-proxy` on an internal Compose network with
+read-only container access only (`CONTAINERS=1`, `POST=0`):
+
+```yaml
+services:
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run
+    environment:
+      CONTAINERS: "1"
+      POST: "0"
+      ALLOW_START: "0"
+      ALLOW_STOP: "0"
+      ALLOW_RESTARTS: "0"
+      IMAGES: "0"
+      NETWORKS: "0"
+      VOLUMES: "0"
+      EXEC: "0"
+      SYSTEM: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - homelab-internal
+
+  agent-member-a:
+    # ... existing hardened agent service ...
+    volumes:
+      - agent_member_a_state:/app/.state
+      - ./deploy/member-a/agent.local.yaml:/app/agent.local.yaml:ro
+      - ./deploy/member-a/SOUL.local.md:/app/SOUL.local.md:ro
+      # Optional read-only Restic status JSON written by a host backup timer
+      - /var/lib/restic-status/restic-status.json:/app/homelab/restic-status.json:ro
+    networks:
+      - homelab-internal
+
+networks:
+  homelab-internal:
+    internal: true
+```
+
+To populate the optional Restic status file from a host systemd timer or cron
+job without giving the container Restic credentials:
+
+```sh
+restic snapshots --latest 5 --json > /var/lib/restic-status/restic-status.json.tmp \
+  && mv /var/lib/restic-status/restic-status.json.tmp /var/lib/restic-status/restic-status.json
+```
+
+### 2. Configure credentials and `homelab` in `agent.local.yaml`
+
+Supply any optional credentials via Varlock in `.env.local` (or Docker Compose
+secrets/env vars):
+
+```dotenv
+ADGUARD_USERNAME=<read-only-adguard-user>
+ADGUARD_PASSWORD=<adguard-password>
+# Optional Bearer tokens if endpoints sit behind an auth proxy:
+# HOMELAB_DOCKER_TOKEN=<token>
+# HOMELAB_SCRUTINY_TOKEN=<token>
+# HOMELAB_RESTIC_TOKEN=<token>
+```
+
+Enable only the subsystems present in your homelab in `agent.local.yaml`:
+
+```yaml
+homelab:
+  enabled: true
+  timeout_ms: 8000
+  max_output_chars: 8000
+  docker:
+    enabled: true
+    base_url: http://docker-socket-proxy:2375
+    allow_insecure_local: true
+  scrutiny:
+    enabled: true
+    base_url: https://scrutiny.example.ts.net
+  restic:
+    enabled: true
+    status_file: /app/homelab/restic-status.json
+    max_age_hours: 36
+  adguard:
+    enabled: true
+    base_url: https://adguard.example.ts.net
+    username_env: ADGUARD_USERNAME
+    password_env: ADGUARD_PASSWORD
+```
+
+Security guardrails enforced in host code:
+
+- **Zero mutating actions:** only `GET` requests and `O_NOFOLLOW` regular-file
+  reads are performed; no container restart, exec, backup trigger, or DNS write
+  tools exist.
+- **SSRF & redirect protection:** every `base_url` rejects embedded credentials,
+  query/fragment/path traversal, cloud metadata/link-local/multicast IPs
+  (literal and DNS-resolved), plaintext `http://` to public IPs, and all `3xx`
+  redirects so `Authorization` headers never leak across origins.
+- **Graceful partial-outage degradation & redaction:** disabled subsystems
+  return `"disabled"` without network I/O; unreachable or timed-out subsystems
+  return `"unreachable"` with redacted errors while healthy subsystems still
+  report normally. Bearer tokens, Basic Auth credentials, JWTs, secret-like env
+  assignments, and sensitive host paths are scrubbed from all outputs, and
+  responses are bounded to `max_output_chars` inside `<homelab_health_data>`
+  untrusted-data delimiters.
+
 ## Day-2 operations
 
 ```sh

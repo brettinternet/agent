@@ -78,6 +78,7 @@ import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
 import { createHomeAssistantTools } from "./home-assistant/tools.ts";
+import { createHomelabTools, HOMELAB_SUBSYSTEMS } from "./homelab/tools.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
@@ -658,6 +659,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           allowedDomainsCount: config.home_assistant.allowed_domains.length,
           allowServicesCount: config.home_assistant.allow_services.length,
         },
+        homelab: {
+          enabled: config.homelab.enabled,
+          enabledSubsystems: HOMELAB_SUBSYSTEMS.filter((sub) => config.homelab[sub].enabled),
+        },
         mcpServers: Object.entries(config.mcp.servers)
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => {
@@ -764,6 +769,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createWebTools(config.web),
     ...createHomeAssistantTools({ config: config.home_assistant }),
     ...createMealieTools(config.mealie),
+    ...createHomelabTools({ config: config.homelab }),
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
   ];
