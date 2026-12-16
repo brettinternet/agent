@@ -346,3 +346,25 @@ homelab:
     token_env: ""
     username_env: ADGUARD_USERNAME
     password_env: ADGUARD_PASSWORD
+
+miniflux:
+  # Opt-in strictly read-only Miniflux RSS integration (`miniflux_entries`, `miniflux_feeds`).
+  # Set MINIFLUX_API_TOKEN in gitignored .env.local (managed by Varlock).
+  enabled: false
+  base_url: ""
+  # Require https:// unless loopback; set true only for private LAN/Docker/tailnet HTTP endpoints.
+  allow_insecure_local: false
+  token_env: MINIFLUX_API_TOKEN
+  timeout_ms: 10000
+  max_output_chars: 10000
+
+linkding:
+  # Opt-in strictly read-only Linkding bookmarks integration (`linkding_bookmarks`, `linkding_tags`).
+  # Set LINKDING_API_TOKEN in gitignored .env.local (managed by Varlock).
+  enabled: false
+  base_url: ""
+  # Require https:// unless loopback; set true only for private LAN/Docker/tailnet HTTP endpoints.
+  allow_insecure_local: false
+  token_env: LINKDING_API_TOKEN
+  timeout_ms: 10000
+  max_output_chars: 10000

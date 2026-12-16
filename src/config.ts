@@ -9,6 +9,7 @@ import {
 } from "./home-assistant/tools.ts";
 import { validateHomelabEndpointUrl, validateHomelabStatusFilePath } from "./homelab/tools.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
+import { validateReadingBaseUrl } from "./reading/tools.ts";
 import {
   isValidTimezone,
   parseScheduleInput,
@@ -774,6 +775,54 @@ export const HomelabConfigSchema = z
 
 export type HomelabConfig = z.infer<typeof HomelabConfigSchema>;
 
+function createReadingServiceConfigSchema(label: string, defaultTokenEnv: string) {
+  return z
+    .object({
+      enabled: z.boolean().default(false),
+      base_url: z.string().max(2048).default(""),
+      allow_insecure_local: z.boolean().default(false),
+      token_env: z
+        .string()
+        .regex(ENV_NAME_RE, "invalid env variable name")
+        .default(defaultTokenEnv),
+      timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
+      max_output_chars: z.number().int().min(500).max(32_000).default(10_000),
+    })
+    .superRefine((val, ctx) => {
+      const trimmedUrl = val.base_url.trim();
+      if (val.enabled && !trimmedUrl) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["base_url"],
+          message: `${label}.base_url is required when ${label}.enabled is true`,
+        });
+        return;
+      }
+      if (trimmedUrl) {
+        const err = validateReadingBaseUrl(
+          trimmedUrl,
+          val.allow_insecure_local,
+          `${label}.base_url`,
+        );
+        if (err) {
+          ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
+        }
+      }
+    });
+}
+
+export const MinifluxConfigSchema = createReadingServiceConfigSchema(
+  "miniflux",
+  "MINIFLUX_API_TOKEN",
+);
+export type MinifluxConfig = z.infer<typeof MinifluxConfigSchema>;
+
+export const LinkdingConfigSchema = createReadingServiceConfigSchema(
+  "linkding",
+  "LINKDING_API_TOKEN",
+);
+export type LinkdingConfig = z.infer<typeof LinkdingConfigSchema>;
+
 export const WatchPullSourceSchema = z.object({
   host: z
     .string()
@@ -1332,6 +1381,22 @@ export const AgentConfigSchema = z
         username_env: "ADGUARD_USERNAME",
         password_env: "ADGUARD_PASSWORD",
       },
+    }),
+    miniflux: MinifluxConfigSchema.default({
+      enabled: false,
+      base_url: "",
+      allow_insecure_local: false,
+      token_env: "MINIFLUX_API_TOKEN",
+      timeout_ms: 10_000,
+      max_output_chars: 10_000,
+    }),
+    linkding: LinkdingConfigSchema.default({
+      enabled: false,
+      base_url: "",
+      allow_insecure_local: false,
+      token_env: "LINKDING_API_TOKEN",
+      timeout_ms: 10_000,
+      max_output_chars: 10_000,
     }),
   })
   .superRefine((val, ctx) => {

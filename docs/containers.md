@@ -1610,6 +1610,67 @@ Security & guardrails:
   scope allowlists and `GITHUB_TOKEN` configuration without making network
   calls.
 
+## Miniflux & Linkding reading-list integration
+
+`agent` includes a strictly read-only `reading` tool group for self-hosted
+[Miniflux](https://miniflux.app/) RSS feeds (`miniflux_entries`,
+`miniflux_feeds`) and [Linkding](https://linkding.link/) bookmarks
+(`linkding_bookmarks`, `linkding_tags`) so the assistant can summarize unread
+articles, search saved references by keyword or tag, and compile daily digests.
+
+1. **Create read-only API tokens** in Miniflux (Settings → API Keys) and/or
+   Linkding (Settings → Integrations → REST API) and store them in gitignored
+   `.env.local` (or pass them as container environment variables; Varlock marks
+   both variables sensitive and fail-closed in `.env.schema`):
+
+   ```dotenv
+   MINIFLUX_API_TOKEN=<miniflux-api-key>
+   LINKDING_API_TOKEN=<linkding-api-token>
+   ```
+
+2. **Enable one or both services in `agent.local.yaml`** (each is independent
+   and disabled by default):
+
+   ```yaml
+   miniflux:
+     enabled: true
+     base_url: https://miniflux.example.ts.net
+     # Set true only for private Docker/LAN/tailnet http:// URLs:
+     allow_insecure_local: false
+     token_env: MINIFLUX_API_TOKEN
+     timeout_ms: 10000
+     max_output_chars: 10000
+
+   linkding:
+     enabled: true
+     base_url: https://linkding.example.ts.net
+     allow_insecure_local: false
+     token_env: LINKDING_API_TOKEN
+     timeout_ms: 10000
+     max_output_chars: 10000
+   ```
+
+Security & guardrails:
+
+- **Strictly read-only:** only `GET` requests are issued (`/v1/entries`,
+  `/v1/feeds/{id}/entries`, `/v1/feeds`, `/api/bookmarks/`,
+  `/api/bookmarks/archived/`, `/api/tags/`). No mark-as-read, create, edit, or
+  delete endpoints are exposed.
+- **SSRF & token protection:** `base_url` rejects embedded credentials, query or
+  fragment strings, path traversal, cloud metadata/link-local/multicast IPs
+  (both literal and DNS-resolved), plaintext `http://` to public IPs, and all
+  `3xx` redirects (preventing `X-Auth-Token` or `Authorization: Token` header
+  forwarding). API tokens, auth headers, JWTs, URL credentials, and sensitive
+  query parameters are redacted from all outputs and error messages.
+- **Untrusted external data & bounded output:** Miniflux HTML content is
+  stripped of `<script>`/`<style>` blocks and tags into bounded plain-text
+  excerpts; all payloads are validated with Zod, truncated within
+  `max_output_chars`, and wrapped in
+  `<external_data source="miniflux|linkding" ... untrusted="true">` with JSON
+  angle brackets escaped to prevent tag breakout.
+- **Diagnostics:** run `agent doctor --offline` (or `task doctor`) to verify
+  `base_url` and token environment variables without making network calls.
+
 ## Day-2 operations
 
 ```sh
