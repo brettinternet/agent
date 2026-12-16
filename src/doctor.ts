@@ -14,7 +14,11 @@ import {
 } from "./config.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
-import { resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
+import {
+  resolveDeepModelSelection,
+  resolveModelSelection,
+  resolveTriageModelSelection,
+} from "./models.ts";
 import { resolveWatchIngestCredentials } from "./watch/ingest.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
@@ -268,6 +272,36 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           detail: hasKey
             ? `${deep.model.provider}/${deep.model.modelId} (thinking=${deep.thinkingLevel}, ${envKey} set)`
             : `${deep.model.provider}/${deep.model.modelId} missing ${envKey} in .env.local`,
+        });
+      }
+    }
+
+    if (
+      config.inbox.triage.enabled ||
+      config.model.triage ||
+      env.AGENT_TRIAGE_PROVIDER ||
+      env.AGENT_TRIAGE_MODEL
+    ) {
+      const triage = resolveTriageModelSelection(env, primary, config.model.triage);
+      if (triage.model.provider === "faux" || triage.model.provider === "openai-codex") {
+        const hasCred =
+          triage.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
+        checks.push({
+          name: "triage_model",
+          status: hasCred ? "pass" : "fail",
+          detail: hasCred
+            ? `${triage.model.provider}/${triage.model.modelId} (thinking=${triage.thinkingLevel})`
+            : `${triage.model.provider}/${triage.model.modelId} missing OAuth credentials`,
+        });
+      } else {
+        const envKey = PROVIDER_ENV_KEY[triage.model.provider];
+        const hasKey = Boolean(envKey && env[envKey]?.trim());
+        checks.push({
+          name: "triage_model",
+          status: hasKey ? "pass" : "fail",
+          detail: hasKey
+            ? `${triage.model.provider}/${triage.model.modelId} (thinking=${triage.thinkingLevel}, ${envKey} set)`
+            : `${triage.model.provider}/${triage.model.modelId} missing ${envKey} in .env.local`,
         });
       }
     }

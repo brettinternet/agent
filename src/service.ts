@@ -336,6 +336,7 @@ function formatDirectApprovalReply(toolName: string, summary: string, rawOutput:
 
 export interface AgentService {
   readonly harness: Harness;
+  readonly models: Models;
   readonly root: Conversation;
   readonly store: OwnedStore;
   readonly events: SessionEventBus;
@@ -1648,6 +1649,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
     return {
       harness,
+      models,
       root,
       store,
       events,

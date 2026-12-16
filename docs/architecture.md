@@ -94,8 +94,12 @@ structural boundaries enforce safety:
    down/up flap debounce/self-resolution, `quiet_hours` downgrade, restart-safe
    SQLite proactive LLM wake budgets, secret-redacted high-urgency fail-open
    direct delivery onto `SessionEventBus` and Telegram, and zero-LLM-on-empty
-   scheduled digest flushes), and injects triaged events inside escaped
-   `<external_agent_event>` untrusted-data tags.
+   scheduled digest flushes), optionally classifies immediate events via a
+   stateless, tool-free Layer-1 triage model (`src/inbox/triage.ts`,
+   `model.triage` / `inbox.triage`) with bounded `notifications.md` preferences
+   and per-client history injected as demarcated untrusted data (waking the main
+   Pi Durable session only on `escalate_to_main`), and injects triaged events
+   inside escaped `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.

@@ -13,6 +13,12 @@ model:
   #   provider: openrouter
   #   id: anthropic/claude-opus-4.6
   #   thinking: high
+  # Optional fast, low-cost stateless triage model for Layer-1 inbox classification.
+  # Inherits primary provider/model when omitted; defaults to thinking: off.
+  # triage:
+  #   provider: openrouter
+  #   id: google/gemini-2.5-flash
+  #   thinking: off
 
 tools:
   # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
@@ -33,6 +39,7 @@ memory:
     - preferences.md
     - projects.md
     - people.md
+    - notifications.md
   # Maximum characters injected per curated memory file.
   max_core_chars: 4000
 
@@ -210,6 +217,12 @@ inbox:
     schedule: "0 8,20 * * *"
     max_events_per_digest: 50
     include_self_resolved: true
+  # Optional stateless Layer-1 cheap-model triage for immediate events (zero main-session history, zero tools).
+  triage:
+    enabled: false
+    timeout_ms: 15000
+    max_recent_events: 5
+    max_prefs_chars: 4000
 
 system:
   # Read-only redacted host diagnostics (`system_info`: pressure, battery, memory, thermal, disk, top processes, network, ports, service health).

@@ -110,6 +110,32 @@ export function resolveDeepModelSelection(
   };
 }
 
+export function resolveTriageModelSelection(
+  env: Record<string, string | undefined>,
+  primary: ModelSelection,
+  configTriage?: { provider?: string; id?: string; thinking?: string },
+): ModelSelection {
+  const providerRaw = env.AGENT_TRIAGE_PROVIDER || configTriage?.provider || primary.model.provider;
+  if (!(SUPPORTED_PROVIDERS as readonly string[]).includes(providerRaw)) {
+    throw new Error(`Unsupported triage provider: ${providerRaw}`);
+  }
+  const provider = providerRaw as SupportedProvider;
+  const modelId =
+    env.AGENT_TRIAGE_MODEL ||
+    configTriage?.id ||
+    (provider === primary.model.provider
+      ? primary.model.modelId
+      : DEFAULT_MODEL_BY_PROVIDER[provider]);
+  const thinkingRaw = env.AGENT_TRIAGE_THINKING || configTriage?.thinking || "off";
+  if (!isThinkingLevel(thinkingRaw)) {
+    throw new Error(`Invalid triage thinking level: ${thinkingRaw}`);
+  }
+  return {
+    model: { provider, modelId },
+    thinkingLevel: thinkingRaw,
+  };
+}
+
 type OpenRouterApi = "openai-completions" | "anthropic-messages";
 
 function withOpenRouterFallbackModels(

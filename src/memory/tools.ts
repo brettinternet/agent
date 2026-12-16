@@ -535,7 +535,7 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
   const memoryReadCore = defineTool({
     name: "memory_read_core",
     description:
-      "Read one of the curated Markdown core memory files (e.g. profile.md, preferences.md, projects.md, people.md).",
+      "Read one of the curated Markdown core memory files (e.g. profile.md, preferences.md, projects.md, people.md, notifications.md).",
     parameters: Type.Object(
       {
         file: Type.String({ minLength: 4, maxLength: 64 }),

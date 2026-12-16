@@ -14,6 +14,11 @@ model:
     # Optional stronger model/provider for complex or parallel background tasks.
     # Inherits primary provider/model when omitted.
     thinking: high
+  # triage:
+  #   # Optional fast, low-cost stateless model for Layer-1 inbox event triage (defaults to thinking: off).
+  #   provider: openrouter
+  #   id: google/gemini-2.5-flash
+  #   thinking: off
 
 tools:
   lazy_loading: true
@@ -250,6 +255,12 @@ inbox:
   #   timezone: America/New_York
   #   max_events_per_digest: 50
   #   include_self_resolved: true
+  # triage:
+  #   # Stateless Layer-1 cheap-model triage for immediate events (zero main-session history, zero tools).
+  #   enabled: true
+  #   timeout_ms: 15000
+  #   max_recent_events: 5
+  #   max_prefs_chars: 4000
 
 system:
   enabled: true

@@ -379,6 +379,17 @@ export const InboxDigestConfigSchema = z
 
 export type InboxDigestConfig = z.infer<typeof InboxDigestConfigSchema>;
 
+export const InboxTriageConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    timeout_ms: z.number().int().min(1_000).max(120_000).default(15_000),
+    max_recent_events: z.number().int().min(0).max(50).default(5),
+    max_prefs_chars: z.number().int().min(200).max(32_000).default(4_000),
+  })
+  .strict();
+
+export type InboxTriageConfig = z.infer<typeof InboxTriageConfigSchema>;
+
 export const InboxConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
@@ -398,6 +409,12 @@ export const InboxConfigSchema = z.object({
     schedule: "0 8,20 * * *",
     max_events_per_digest: 50,
     include_self_resolved: true,
+  }),
+  triage: InboxTriageConfigSchema.default({
+    enabled: false,
+    timeout_ms: 15_000,
+    max_recent_events: 5,
+    max_prefs_chars: 4_000,
   }),
 });
 
@@ -580,6 +597,13 @@ export const AgentConfigSchema = z
             thinking: ThinkingSchema.optional(),
           })
           .optional(),
+        triage: z
+          .object({
+            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
+            id: z.string().min(1).optional(),
+            thinking: ThinkingSchema.optional(),
+          })
+          .optional(),
       })
       .default({ provider: "faux" }),
     tools: z
@@ -602,11 +626,23 @@ export const AgentConfigSchema = z
       .object({
         core_files: z
           .array(z.string().regex(/^[a-zA-Z0-9._-]+\.md$/))
-          .default(["profile.md", "preferences.md", "projects.md", "people.md"]),
+          .default([
+            "profile.md",
+            "preferences.md",
+            "projects.md",
+            "people.md",
+            "notifications.md",
+          ]),
         max_core_chars: z.number().int().positive().max(32_000).default(4000),
       })
       .default({
-        core_files: ["profile.md", "preferences.md", "projects.md", "people.md"],
+        core_files: [
+          "profile.md",
+          "preferences.md",
+          "projects.md",
+          "people.md",
+          "notifications.md",
+        ],
         max_core_chars: 4000,
       }),
     policy: z
@@ -926,6 +962,12 @@ export const AgentConfigSchema = z
         schedule: "0 8,20 * * *",
         max_events_per_digest: 50,
         include_self_resolved: true,
+      },
+      triage: {
+        enabled: false,
+        timeout_ms: 15_000,
+        max_recent_events: 5,
+        max_prefs_chars: 4_000,
       },
     }),
     system: SystemConfigSchema.default({

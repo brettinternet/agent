@@ -141,6 +141,19 @@ deterministic host-side Layer-0 routing before any LLM call:
   schedule, skipping the LLM completely when 0 events are queued. Proactive
   inbox alerts and digests deliver to both Unharness Web Push (with per-alert
   stacking tags and `low` urgency for digests) and Telegram.
+- **Stateless Layer-1 triage model tier (`model.triage` + `inbox.triage`):**
+  opt-in (`inbox.triage.enabled: true`, disabled by default) single-shot
+  classification using `model.triage` (`provider`, `id`, `thinking` defaulting
+  to `off`; overridable via `AGENT_TRIAGE_PROVIDER`, `AGENT_TRIAGE_MODEL`,
+  `AGENT_TRIAGE_THINKING`) with zero main-session history and zero tools bound.
+  Injects bounded curated `notifications.md` preferences and last-`N` per-client
+  history strictly as demarcated untrusted data, validates strict JSON
+  (`ignore | batch | notify_now | escalate_to_main`), wakes the main Pi Durable
+  session only on `escalate_to_main`, delivers `notify_now` directly to
+  Unharness Web Push and Telegram, and fails safely on timeouts/errors/invalid
+  JSON (high urgency fails open; low/normal queues for digest). Updating
+  `notifications.md` tunes Layer-1 triage immediately, and digests can suggest
+  `inbox.sources.<client>` rules to push recurring noise to $0 Layer-0 handling.
 
 ## Tell escalation routing
 
