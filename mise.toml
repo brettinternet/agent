@@ -2,7 +2,6 @@
 
 [tool_alias]
 backlog = "github:brettinternet/backlog"
-hum = "github:brettinternet/hum"
 tell = "github:brettinternet/tell"
 varlock = "github:dmno-dev/varlock"
 worklease = "github:brettinternet/worklease"
@@ -13,7 +12,6 @@ betterleaks = "1.10.1"
 biome = "2.6.10"
 bun = "1.4.5"
 ffmpeg = "latest"
-hum = { version = "latest", minimum_release_age = "0" }
 lefthook = "latest"
 prettier = "3.10.2"
 shellcheck = "0.12.0"

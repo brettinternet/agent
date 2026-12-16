@@ -302,9 +302,9 @@ mcp:
 
 ## Running Continuously on macOS (`launchd`)
 
-Use `hum up --detach` during development. For persistent login/boot execution
-across sleep/wake cycles, run `task service:install` to build a minimal signed
-native `.app` wrapper at `~/Applications/<macos.app_name>.app` (default
+Use `task start` during development. For persistent login/boot execution across
+sleep/wake cycles, run `task service:install` to build a minimal signed native
+`.app` wrapper at `~/Applications/<macos.app_name>.app` (default
 `Personal Agent`, configurable in `agent.local.yaml`) and install the per-user
 LaunchAgent at `~/Library/LaunchAgents/com.local.agent.plist` with
 `KeepAlive: true` and private log paths inside `.local/logs/`.
