@@ -5,11 +5,14 @@ import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
 import type {
   AgentConfig,
+  GithubConfig,
   HomeAssistantConfig,
   McpServerConfig,
   McpServerConfigInput,
   TrustProfile,
 } from "../config.ts";
+import { validateGithubMutationScope } from "../github/client.ts";
+import { GITHUB_MUTATING_TOOL_SET } from "../github/tools.ts";
 import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 import { MEALIE_MUTATING_TOOL_SET } from "../mealie/tools.ts";
@@ -437,6 +440,58 @@ function summarizeCall(
       const qty = typeof args.quantity === "number" ? `${args.quantity}x ` : "";
       return `Add Mealie shopping item ${qty}"${trimBounded(String(args.note ?? "?"), 100)}" to list ${trimBounded(String(args.list_id ?? "?"), 64)}`;
     }
+    case "github_comment_create": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const num = String(args.issue_number ?? "?");
+      const body = trimBounded(String(args.body ?? ""), 140);
+      return `Comment on GitHub ${repo}#${num}: "${body}"`;
+    }
+    case "github_issue_create": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const title = trimBounded(String(args.title ?? "?"), 100);
+      return `Create GitHub issue in ${repo}: "${title}"`;
+    }
+    case "github_issue_edit": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const num = String(args.issue_number ?? "?");
+      const fields: string[] = [];
+      if (typeof args.title === "string") fields.push(`title="${trimBounded(args.title, 60)}"`);
+      if (typeof args.state === "string") fields.push(`state=${args.state}`);
+      if (Array.isArray(args.labels)) fields.push(`labels=${args.labels.length}`);
+      return `Edit GitHub issue ${repo}#${num}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
+    }
+    case "github_pr_create": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const title = trimBounded(String(args.title ?? "?"), 100);
+      const head = trimBounded(String(args.head ?? "?"), 48);
+      const base = trimBounded(String(args.base ?? "?"), 48);
+      return `Create GitHub PR in ${repo} (${head} -> ${base}): "${title}"`;
+    }
+    case "github_pr_edit": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const num = String(args.pull_number ?? "?");
+      const fields: string[] = [];
+      if (typeof args.title === "string") fields.push(`title="${trimBounded(args.title, 60)}"`);
+      if (typeof args.state === "string") fields.push(`state=${args.state}`);
+      if (typeof args.base === "string") fields.push(`base=${trimBounded(args.base, 48)}`);
+      return `Edit GitHub PR ${repo}#${num}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
+    }
+    case "github_labels_add": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const num = String(args.issue_number ?? "?");
+      const labels = Array.isArray(args.labels)
+        ? args.labels.map((l) => trimBounded(String(l), 32)).join(", ")
+        : "?";
+      return `Add GitHub labels [${labels}] to ${repo}#${num}`;
+    }
+    case "github_reaction_add": {
+      const repo = trimBounded(String(args.repo ?? "?"), 96);
+      const target =
+        args.comment_id !== undefined
+          ? `comment ${String(args.comment_id)}`
+          : `#${String(args.issue_number ?? "?")}`;
+      return `Add GitHub reaction ${String(args.content ?? "?")} on ${repo} ${target}`;
+    }
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
   }
@@ -500,11 +555,10 @@ function buildBoundedPreview(raw: Record<string, unknown>): string {
   return canonicalJson({ _truncated: true, keys });
 }
 
-function detectCrossHostSource(
-  mcpMeta: McpResolvedToolPolicy | undefined,
+function detectCrossHostSourceForTarget(
+  targetHost: string,
   evalContext?: PolicyEvalContext,
 ): string | null {
-  if (!mcpMeta?.isMutating) return null;
   const sourceHosts: string[] = [];
   if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
   if (evalContext?.sourceHosts) {
@@ -512,8 +566,16 @@ function detectCrossHostSource(
       if (host.trim()) sourceHosts.push(host.trim());
     }
   }
-  const targetLower = mcpMeta.host.trim().toLowerCase();
+  const targetLower = targetHost.trim().toLowerCase();
   return sourceHosts.find((src) => src.toLowerCase() !== targetLower) ?? null;
+}
+
+function detectCrossHostSource(
+  mcpMeta: McpResolvedToolPolicy | undefined,
+  evalContext?: PolicyEvalContext,
+): string | null {
+  if (!mcpMeta?.isMutating) return null;
+  return detectCrossHostSourceForTarget(mcpMeta.host, evalContext);
 }
 
 function dedupeWarnings(warnings: readonly string[]): string[] {
@@ -540,7 +602,13 @@ function buildApprovalPresentation(
   const crossHostSource = detectCrossHostSource(mcpMeta, evalContext);
   if (crossHostSource && mcpMeta) {
     warnings.push(`CROSS-HOST WARNING (source: ${crossHostSource} -> target: ${mcpMeta.host})`);
-  } else if (summary.startsWith("CROSS-HOST WARNING")) {
+  } else if (GITHUB_MUTATING_TOOL_SET.has(toolName)) {
+    const githubCrossHost = detectCrossHostSourceForTarget("github", evalContext);
+    if (githubCrossHost) {
+      warnings.push(`CROSS-HOST WARNING (source: ${githubCrossHost} -> target: github)`);
+    }
+  }
+  if (warnings.length === 0 && summary.startsWith("CROSS-HOST WARNING")) {
     const firstLine = summary.split("\n", 1)[0]?.trim();
     if (firstLine) warnings.push(firstLine);
   }
@@ -823,6 +891,96 @@ function buildApprovalPresentation(
           quantity: args.quantity,
         }),
       };
+    case "github_comment_create":
+      return {
+        title: `Comment on ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          issue_number: args.issue_number,
+          body: args.body,
+        }),
+      };
+    case "github_issue_create":
+      return {
+        title: `Create issue in ${trimBounded(String(args.repo ?? "?"), 64)}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          title: args.title,
+          body: args.body,
+          labels: args.labels,
+          assignees: args.assignees,
+        }),
+      };
+    case "github_issue_edit":
+      return {
+        title: `Edit issue ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          issue_number: args.issue_number,
+          title: args.title,
+          state: args.state,
+          labels: args.labels,
+          assignees: args.assignees,
+          body: args.body,
+        }),
+      };
+    case "github_pr_create":
+      return {
+        title: `Create PR in ${trimBounded(String(args.repo ?? "?"), 64)}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          title: args.title,
+          head: args.head,
+          base: args.base,
+          draft: args.draft,
+          body: args.body,
+        }),
+      };
+    case "github_pr_edit":
+      return {
+        title: `Edit PR ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.pull_number ?? "?")}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          pull_number: args.pull_number,
+          title: args.title,
+          state: args.state,
+          base: args.base,
+          body: args.body,
+        }),
+      };
+    case "github_labels_add":
+      return {
+        title: `Add labels to ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          issue_number: args.issue_number,
+          labels: args.labels,
+        }),
+      };
+    case "github_reaction_add":
+      return {
+        title: `Add reaction ${String(args.content ?? "?")} on ${trimBounded(String(args.repo ?? "?"), 64)}`,
+        hostBadge: "github",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          repo: args.repo,
+          issue_number: args.issue_number,
+          comment_id: args.comment_id,
+          content: args.content,
+        }),
+      };
     default:
       return {
         title: `Run ${toolName}`,
@@ -891,6 +1049,7 @@ export class PolicyGate {
   private readonly restrictedHosts: ReadonlySet<string>;
   private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
   private readonly homeAssistant?: HomeAssistantConfig;
+  private readonly github?: GithubConfig;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -908,11 +1067,13 @@ export class PolicyGate {
       hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
       herdrRestrictedReadRoots?: Readonly<Record<string, readonly string[]>>;
       homeAssistant?: HomeAssistantConfig;
+      github?: GithubConfig;
     } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
     this.homeAssistant = options.homeAssistant;
+    this.github = options.github;
     this.mcpToolPolicies = options.mcpServers
       ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
@@ -940,7 +1101,12 @@ export class PolicyGate {
         mcpApprovals.push(mcpPolicy.normalizedName);
       }
     }
-    this.approveSet = new Set([...policy.approve, ...mcpApprovals, ...MEALIE_MUTATING_TOOL_SET]);
+    this.approveSet = new Set([
+      ...policy.approve,
+      ...mcpApprovals,
+      ...MEALIE_MUTATING_TOOL_SET,
+      ...GITHUB_MUTATING_TOOL_SET,
+    ]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
     );
@@ -1066,6 +1232,24 @@ export class PolicyGate {
         return { tier: "deny", reason: validation.reason };
       }
       return { tier: "approve", summary: summarizeCall(toolName, rawArgs) };
+    }
+
+    // Personal GitHub mutating actions: fail closed on allow_mutations and repo allowlist,
+    // ALWAYS require Tier-2 approval, and preserve cross-host mutation warnings.
+    if (GITHUB_MUTATING_TOOL_SET.has(toolName)) {
+      if (this.github) {
+        const validation = validateGithubMutationScope(this.github, rawArgs);
+        if (!validation.ok) {
+          return { tier: "deny", reason: validation.reason };
+        }
+      }
+      const baseSummary = summarizeCall(toolName, rawArgs);
+      const mismatchSource = detectCrossHostSourceForTarget("github", evalContext);
+      if (mismatchSource) {
+        const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: github)`;
+        return { tier: "approve", summary: `${banner}\n${baseSummary}` };
+      }
+      return { tier: "approve", summary: baseSummary };
     }
 
     const mcpMeta = this.mcpToolPolicies.get(toolName);

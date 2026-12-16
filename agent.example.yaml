@@ -132,6 +132,19 @@ mealie:
   # timeout_ms: 15000
   # max_output_chars: 12000
 
+github:
+  # Narrow, fail-closed personal GitHub integration (requires GITHUB_TOKEN fine-grained PAT in .env.local).
+  enabled: false
+  # allowed_owners:
+  #   - octocat
+  # allowed_repos:
+  #   - octocat/hello-world
+  # allow_mutations: false # enables Tier-2 approval-gated issue/PR/comment/label/reaction writes
+  # api_base_url: https://api.github.com
+  # token_env: GITHUB_TOKEN
+  # timeout_ms: 15000
+  # max_output_chars: 12000
+
 mcp:
   servers: {}
   # Uncomment any stdio or authenticated Streamable HTTP MCP servers you want to expose
