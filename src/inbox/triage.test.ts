@@ -232,6 +232,27 @@ describe("Layer-1 stateless inbox triage", () => {
     const fenced = parseTriageDecision('```json\n{"action":"ignore","reason":"noise"}\n```');
     expect(fenced.ok).toBe(true);
 
+    // Blank/null optional fields emitted by smaller triage models normalize to undefined
+    // for non-notify_now actions, while notify_now still requires a non-empty summary.
+    const blankOptional = parseTriageDecision(
+      JSON.stringify({
+        action: "batch",
+        urgency: null,
+        summary: "",
+        reason: "low-priority smoke test",
+        suggested_rule: "   ",
+      }),
+    );
+    expect(blankOptional).toEqual({
+      ok: true,
+      decision: { action: "batch", reason: "low-priority smoke test" },
+    });
+    expect(
+      parseTriageDecision(
+        JSON.stringify({ action: "notify_now", summary: "   ", reason: "empty summary" }),
+      ).ok,
+    ).toBe(false);
+
     // Router fallback behavior: high urgency fails open; low/normal queues for digest; zero main-session calls; zero retries.
     const { models, modelRef, capturedContexts } = createFauxTriageModels([
       "{malformed json",

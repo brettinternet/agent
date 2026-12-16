@@ -16,13 +16,16 @@ export type TriageAction = z.infer<typeof TriageActionSchema>;
 export const TriageUrgencySchema = z.enum(["low", "normal", "high"]);
 export type TriageUrgency = z.infer<typeof TriageUrgencySchema>;
 
+const blankToUndefined = (value: unknown): unknown =>
+  value === null || (typeof value === "string" && value.trim() === "") ? undefined : value;
+
 export const TriageDecisionSchema = z
   .object({
     action: TriageActionSchema,
-    urgency: TriageUrgencySchema.optional(),
-    summary: z.string().trim().min(1).max(400).optional(),
+    urgency: z.preprocess(blankToUndefined, TriageUrgencySchema.optional()),
+    summary: z.preprocess(blankToUndefined, z.string().trim().min(1).max(400).optional()),
     reason: z.string().trim().min(1).max(240),
-    suggested_rule: z.string().trim().min(1).max(300).optional(),
+    suggested_rule: z.preprocess(blankToUndefined, z.string().trim().min(1).max(300).optional()),
   })
   .strict()
   .superRefine((val, ctx) => {
