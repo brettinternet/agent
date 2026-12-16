@@ -58,12 +58,12 @@ export type McpHeadersCredential = z.infer<typeof McpHeadersCredentialSchema>;
 export type McpEnvCredential = z.infer<typeof McpEnvCredentialSchema>;
 export type McpAuthRecord = z.infer<typeof McpAuthRecordSchema>;
 
-const McpAuthFileSchema = z.object({
+export const McpAuthFileSchema = z.object({
   version: z.literal(1),
   servers: z.record(z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/), McpAuthRecordSchema),
 });
 
-type McpAuthFile = z.infer<typeof McpAuthFileSchema>;
+export type McpAuthFile = z.infer<typeof McpAuthFileSchema>;
 
 export interface McpAuthSummary {
   serverName: string;

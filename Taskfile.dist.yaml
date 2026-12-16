@@ -38,6 +38,18 @@ tasks:
     desc: Mint a single-use 90s Unharness USP pairing link (#pair=<code>)
     cmd: mise exec bun -- bun scripts/pair.ts {{.CLI_ARGS}}
 
+  state:export:
+    desc:
+      Selectively export memory_items, curated memory files, and mcp-auth.json
+      (excludes usp_devices, usp-vapid.json, and session.sqlite)
+    cmd: mise exec bun -- bun scripts/migrate-state.ts export {{.CLI_ARGS}}
+
+  state:import:
+    desc:
+      Selectively import memory_items, curated memory files, and mcp-auth.json
+      without overwriting usp_devices, usp-vapid.json, or session.sqlite
+    cmd: mise exec bun -- bun scripts/migrate-state.ts import {{.CLI_ARGS}}
+
   mcp:login:
     desc:
       Authenticate a configured MCP server (OAuth 2.1 PKCE, bearer, headers, or
