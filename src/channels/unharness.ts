@@ -1106,6 +1106,16 @@ export class UnharnessChannel {
         );
         break;
       }
+      case "message.deleted": {
+        this.mainSession.appendDurable(
+          "message.deleted",
+          {
+            message_id: event.data.messageId,
+          },
+          durableOpts,
+        );
+        break;
+      }
       case "tool.started": {
         this.mainSession.appendDurable(
           "tool.started",
@@ -1492,6 +1502,24 @@ export class UnharnessChannel {
       });
     }
 
+    const messageDeleteMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(subPath);
+    if (method === "DELETE" && messageDeleteMatch?.[1] && messageDeleteMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+
+      const sessionId = decodeURIComponent(messageDeleteMatch[1]);
+      if (sessionId !== DEFAULT_SESSION_ID) {
+        return problemResponse(404, "not_found", {
+          detail: `Session "${sessionId}" not found`,
+        });
+      }
+
+      return this.handleDeleteMessage(decodeURIComponent(messageDeleteMatch[2]));
+    }
+
     const sessionMatch = /^\/sessions\/([^/]+)\/(events|history|messages|read|stop)$/.exec(subPath);
     if (sessionMatch?.[1] && sessionMatch[2]) {
       const sessionId = decodeURIComponent(sessionMatch[1]);
@@ -1647,6 +1675,7 @@ export class UnharnessChannel {
       commands: UNHARNESS_COMMANDS.map((cmd) => ({ ...cmd })),
       capabilities: {
         create_session: false,
+        delete_message: true,
         steer: true,
         follow_up: true,
         stop: true,
@@ -1900,6 +1929,34 @@ export class UnharnessChannel {
       });
     }
     return jsonResponse(execution.value, 202);
+  }
+
+  private handleDeleteMessage(messageId: string): Response {
+    if (this.mainSession.isMessageDeleted(messageId)) {
+      return new Response(null, { status: 204 });
+    }
+    if (!this.mainSession.hasMessage(messageId)) {
+      return problemResponse(404, "not_found", {
+        detail: `Message "${messageId}" not found`,
+      });
+    }
+    if (
+      this.mainSession.isMessageActivelyQueued(messageId) ||
+      this.queuedMessages.some((item) => item.messageId === messageId)
+    ) {
+      return problemResponse(409, "run_active", {
+        detail: `Queued message "${messageId}" must be canceled before removing`,
+      });
+    }
+
+    this.service.events.emitDurable(
+      {
+        type: "message.deleted",
+        messageId,
+      },
+      DEFAULT_SESSION_ID,
+    );
+    return new Response(null, { status: 204 });
   }
 
   private async handleReadCursor(request: Request): Promise<Response> {

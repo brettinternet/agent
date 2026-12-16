@@ -63,6 +63,10 @@ export type DurableEventPayload =
       status: "started" | "canceled";
     }
   | {
+      type: "message.deleted";
+      messageId: string;
+    }
+  | {
       type: "tool.started";
       toolCallId: string;
       name: string;

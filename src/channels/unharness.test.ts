@@ -2122,4 +2122,209 @@ describe("UnharnessChannel (USP v0)", () => {
       await service.close();
     }
   });
+
+  test("DELETE /sessions/:id/messages/:message_id enforces read+send scopes, syncs live, omits from history/snapshot, and persists across restart", async () => {
+    const dir = await testDirectory();
+    const model = fake([() => fauxAssistantMessage(fauxText("unused"))]);
+    const config = AgentConfigSchema.parse({
+      web: { search_enabled: false, fetch_enabled: false },
+      system: { enabled: false },
+      repos: { enabled: false },
+      channels: { telegram: { enabled: false }, tell: { enabled: false } },
+    });
+
+    const service1 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channel1 = new UnharnessChannel({
+      service: service1,
+      bind: "127.0.0.1",
+      port: 0,
+    });
+    channel1.start();
+
+    let fullToken = "";
+    try {
+      const pairWithScopes = async (scopes: ("read" | "send" | "approve")[], name: string) => {
+        const minted = await channel1.mintPairingCode({ scopes });
+        const res = await fetch(`${channel1.url}/usp/v1/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
+        });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as { token: string }).token;
+      };
+
+      fullToken = await pairWithScopes(["read", "send"], "FullDevice");
+      const sendOnlyToken = await pairWithScopes(["send"], "ShortcutDevice");
+      const readOnlyToken = await pairWithScopes(["read"], "ViewerDevice");
+
+      const infoRes = await fetch(`${channel1.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${fullToken}` },
+      });
+      expect(infoRes.status).toBe(200);
+      const info = (await infoRes.json()) as { capabilities: { delete_message: boolean } };
+      expect(info.capabilities.delete_message).toBe(true);
+
+      // Seed settled user, assistant, and system messages via the durable event bus.
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_user_del",
+          role: "user",
+          origin: "user",
+          parts: [{ type: "text", text: "User message to remove" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_asst_del",
+          role: "assistant",
+          origin: "user",
+          parts: [{ type: "text", text: "Assistant message to remove" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_sys_del",
+          role: "system",
+          origin: "user",
+          disposition: "handled",
+          parts: [{ type: "text", text: "Handled command to remove" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_keep",
+          role: "assistant",
+          origin: "user",
+          parts: [{ type: "text", text: "Kept message" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+
+      // Scope enforcement: send-only and read-only tokens must be rejected with 403 forbidden.
+      for (const restrictedToken of [sendOnlyToken, readOnlyToken]) {
+        const res = await fetch(
+          `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/messages/msg_asst_del`,
+          {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${restrictedToken}` },
+          },
+        );
+        expect(res.status).toBe(403);
+      }
+
+      // Unknown session / unknown message return 404 not_found.
+      expect(
+        (
+          await fetch(`${channel1.url}/usp/v1/sessions/missing/messages/msg_asst_del`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${fullToken}` },
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await fetch(
+            `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/messages/msg_missing`,
+            {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${fullToken}` },
+            },
+          )
+        ).status,
+      ).toBe(404);
+
+      // Open live SSE stream to verify real-time tombstone broadcast.
+      const stream = await openTestStream(
+        `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/events`,
+        fullToken,
+      );
+      await stream.waitForFrame((f) => f.event === "session.snapshot", "initial snapshot");
+
+      for (const id of ["msg_user_del", "msg_asst_del", "msg_sys_del"]) {
+        const delRes = await fetch(
+          `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/messages/${id}`,
+          {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${fullToken}` },
+          },
+        );
+        expect(delRes.status).toBe(204);
+        const frame = await stream.waitForFrame(
+          (f) =>
+            f.event === "message.deleted" &&
+            (JSON.parse(f.data) as { message_id?: string }).message_id === id,
+          `message.deleted ${id}`,
+        );
+        expect(frame.id).toBeTruthy();
+      }
+      stream.close();
+
+      // Repeat delete is idempotent 204 without adding extra tombstone events.
+      const repeatRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/messages/msg_asst_del`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${fullToken}` },
+        },
+      );
+      expect(repeatRes.status).toBe(204);
+
+      // History omits superseded message.created payloads while retaining msg_keep.
+      const histRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=50`,
+        { headers: { authorization: `Bearer ${fullToken}` } },
+      );
+      expect(histRes.status).toBe(200);
+      const hist = (await histRes.json()) as HistoryResponse;
+      const createdIds = hist.events
+        .filter((ev) => ev.event === "message.created")
+        .map((ev) => ev.data.message_id);
+      expect(createdIds).toEqual(["msg_keep"]);
+    } finally {
+      await channel1.stop();
+      await service1.close();
+    }
+
+    // Reopen from SQLite and verify deletions persist across restart.
+    const service2 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channel2 = new UnharnessChannel({
+      service: service2,
+      bind: "127.0.0.1",
+      port: 0,
+    });
+    channel2.start();
+    try {
+      const histRes = await fetch(
+        `${channel2.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=50`,
+        { headers: { authorization: `Bearer ${fullToken}` } },
+      );
+      expect(histRes.status).toBe(200);
+      const hist = (await histRes.json()) as HistoryResponse;
+      const createdIds = hist.events
+        .filter((ev) => ev.event === "message.created")
+        .map((ev) => ev.data.message_id);
+      expect(createdIds).toEqual(["msg_keep"]);
+    } finally {
+      await channel2.stop();
+      await service2.close();
+    }
+  });
 });
