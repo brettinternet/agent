@@ -76,7 +76,10 @@ structural boundaries enforce safety:
    passive result entry to the conversation transcript. A prompt injection
    cannot alter recipients or message bodies after approval. Explicit personal
    allowlists (`policy.allow_reminder_lists`, `policy.allow_note_folders`,
-   `policy.allow_calendars`) optionally promote matching writes to Tier 1.
+   `policy.allow_calendars`) optionally promote matching writes to Tier 1 for
+   native macOS tools and explicitly configured non-restricted
+   `macos_bridge: true` MCP servers (without weakening cross-host warnings or
+   `restricted` host rules).
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256

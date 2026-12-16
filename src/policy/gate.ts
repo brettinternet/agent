@@ -998,19 +998,25 @@ export class PolicyGate {
       return { tier: "allow" };
     }
     // Conditional Tier-1 auto-allow for explicitly allowlisted personal workspaces.
-    if (toolName === "reminders_add" || toolName === "reminders_complete") {
+    // Applies to native macOS tools and explicitly configured non-restricted macOS MCP bridges.
+    const personalTool = !mcpMeta
+      ? toolName
+      : mcpMeta.macosBridge && mcpMeta.trustProfile !== "restricted"
+        ? mcpMeta.rawToolName
+        : null;
+    if (personalTool === "reminders_add" || personalTool === "reminders_complete") {
       const list = typeof rawArgs.list === "string" ? rawArgs.list.trim().toLowerCase() : "";
       if (list && this.allowReminderLists.has(list)) {
         return { tier: "allow" };
       }
     }
-    if (toolName === "notes_append") {
+    if (personalTool === "notes_append") {
       const folder = typeof rawArgs.folder === "string" ? rawArgs.folder.trim().toLowerCase() : "";
       if (folder && this.allowNoteFolders.has(folder)) {
         return { tier: "allow" };
       }
     }
-    if (toolName === "calendar_create" && this.allowCalendars.size > 0) {
+    if (personalTool === "calendar_create" && this.allowCalendars.size > 0) {
       const topCal =
         typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
       if (Array.isArray(rawArgs.events)) {
@@ -1032,7 +1038,7 @@ export class PolicyGate {
         return { tier: "allow" };
       }
     }
-    if (toolName === "calendar_update" && this.allowCalendars.size > 0) {
+    if (personalTool === "calendar_update" && this.allowCalendars.size > 0) {
       const curCal =
         typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
       const targetCal =

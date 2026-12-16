@@ -142,6 +142,7 @@ export interface McpResolvedToolPolicy {
   serverName: string;
   host: string;
   trustProfile: TrustProfile;
+  macosBridge: boolean;
   rawToolName: string;
   classification: McpToolClassification;
   isMutating: boolean;
@@ -328,28 +329,27 @@ export function resolveMcpToolPolicy(
   const isPrepareTool = matchesToolSuffix(rawToolName, PREPARE_TOOL_SUFFIXES);
   const isBoundedAutoTool = matchesToolSuffix(rawToolName, BOUNDED_AUTO_TOOL_SUFFIXES);
 
+  const base = {
+    normalizedName,
+    serverName,
+    host,
+    trustProfile,
+    macosBridge: cfg.macos_bridge,
+    rawToolName,
+    classification,
+    isMutating,
+  };
+
   if (cfg.delegation === "observe") {
     if (isMutating) {
       return {
-        normalizedName,
-        serverName,
-        host,
-        trustProfile,
-        rawToolName,
-        classification,
-        isMutating,
+        ...base,
         tier: "deny",
         denyReason: `MCP tool ${rawToolName} on host ${host} is blocked by delegation rung "observe" (read-only).`,
       };
     }
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: explicitApprove ? "approve" : "allow",
     };
   }
@@ -357,13 +357,7 @@ export function resolveMcpToolPolicy(
   if (cfg.delegation === "prepare") {
     if (isMutating && !isPrepareTool) {
       return {
-        normalizedName,
-        serverName,
-        host,
-        trustProfile,
-        rawToolName,
-        classification,
-        isMutating,
+        ...base,
         tier: "deny",
         denyReason: `MCP tool ${rawToolName} on host ${host} is blocked by delegation rung "prepare" (read + draft_stage only).`,
       };
@@ -371,36 +365,18 @@ export function resolveMcpToolPolicy(
     if (trustProfile === "restricted" && isMutating) {
       if (explicitApprove) {
         return {
-          normalizedName,
-          serverName,
-          host,
-          trustProfile,
-          rawToolName,
-          classification,
-          isMutating,
+          ...base,
           tier: "approve",
         };
       }
       return {
-        normalizedName,
-        serverName,
-        host,
-        trustProfile,
-        rawToolName,
-        classification,
-        isMutating,
+        ...base,
         tier: "deny",
         denyReason: `MCP mutating tool ${rawToolName} on restricted host ${host} is denied by default (list in approve_tools for Tier-2 approval).`,
       };
     }
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: explicitApprove ? "approve" : "allow",
     };
   }
@@ -410,24 +386,12 @@ export function resolveMcpToolPolicy(
   if (trustProfile === "restricted" && isMutating) {
     if (explicitApprove) {
       return {
-        normalizedName,
-        serverName,
-        host,
-        trustProfile,
-        rawToolName,
-        classification,
-        isMutating,
+        ...base,
         tier: "approve",
       };
     }
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: "deny",
       denyReason: `MCP mutating tool ${rawToolName} on restricted host ${host} is denied by default (list in approve_tools for Tier-2 approval).`,
     };
@@ -435,13 +399,7 @@ export function resolveMcpToolPolicy(
 
   if (explicitApprove) {
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: "approve",
     };
   }
@@ -449,13 +407,7 @@ export function resolveMcpToolPolicy(
   if (cfg.delegation === "bounded_auto") {
     const allowed = !isMutating || isPrepareTool || isBoundedAutoTool || explicitAutoAllow;
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: allowed ? "allow" : "approve",
     };
   }
@@ -463,13 +415,7 @@ export function resolveMcpToolPolicy(
   if (cfg.delegation === "approve") {
     const allowed = !isMutating || isPrepareTool || explicitAutoAllow;
     return {
-      normalizedName,
-      serverName,
-      host,
-      trustProfile,
-      rawToolName,
-      classification,
-      isMutating,
+      ...base,
       tier: allowed ? "allow" : "approve",
     };
   }
@@ -477,13 +423,7 @@ export function resolveMcpToolPolicy(
   // Default (no explicit delegation rung): fail closed on write/unknown tools unless auto-allowed.
   const allowed = !isMutating || explicitAutoAllow;
   return {
-    normalizedName,
-    serverName,
-    host,
-    trustProfile,
-    rawToolName,
-    classification,
-    isMutating,
+    ...base,
     tier: allowed ? "allow" : "approve",
   };
 }
@@ -1185,6 +1125,12 @@ export interface McpBridgeHandle {
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   tools: Array<ReturnType<typeof defineTool<any, any>>>;
   approvalTools: string[];
+  hasTool(serverName: string, rawToolName: string): boolean;
+  callTool(
+    serverName: string,
+    rawToolName: string,
+    args?: Record<string, unknown>,
+  ): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -1199,6 +1145,7 @@ export async function openMcpBridge(
   options: OpenMcpBridgeOptions = {},
 ): Promise<McpBridgeHandle> {
   const clients: McpClient[] = [];
+  const serverClients = new Map<string, { client: McpClient; allowedTools: Set<string> }>();
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const tools: Array<ReturnType<typeof defineTool<any, any>>> = [];
   const approvalTools: string[] = [];
@@ -1260,7 +1207,9 @@ export async function openMcpBridge(
 
     if (cfg.lazy) {
       clients.push(client);
-      for (const allowedName of new Set(cfg.allow_tools)) {
+      const allowedTools = new Set(cfg.allow_tools);
+      serverClients.set(serverName, { client, allowedTools });
+      for (const allowedName of allowedTools) {
         registerTool({ name: allowedName });
       }
       continue;
@@ -1270,11 +1219,14 @@ export async function openMcpBridge(
       const discovered = await client.start();
       clients.push(client);
       const allowSet = new Set(cfg.allow_tools);
+      const registeredTools = new Set<string>();
 
       for (const desc of discovered) {
         if (!allowSet.has(desc.name)) continue;
+        registeredTools.add(desc.name);
         registerTool(desc);
       }
+      serverClients.set(serverName, { client, allowedTools: registeredTools });
     } catch (error) {
       await client.close();
       onWarn?.(
@@ -1286,6 +1238,20 @@ export async function openMcpBridge(
   return {
     tools,
     approvalTools,
+    hasTool(serverName: string, rawToolName: string): boolean {
+      return serverClients.get(serverName)?.allowedTools.has(rawToolName) ?? false;
+    },
+    async callTool(
+      serverName: string,
+      rawToolName: string,
+      args: Record<string, unknown> = {},
+    ): Promise<string> {
+      const entry = serverClients.get(serverName);
+      if (!entry?.allowedTools.has(rawToolName)) {
+        throw new Error(`MCP tool "${rawToolName}" is not available on server "${serverName}"`);
+      }
+      return entry.client.callTool(rawToolName, args);
+    },
     async close() {
       await Promise.all(clients.map((c) => c.close()));
     },
