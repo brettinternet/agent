@@ -149,6 +149,11 @@ export interface ServiceConfigSummary {
       outdatedPackages: boolean;
       allowedLaunchdLabels: readonly string[];
     };
+    homeAssistant?: {
+      enabled: boolean;
+      allowedDomainsCount: number;
+      allowServicesCount: number;
+    };
     mcpServers: ReadonlyArray<{
       name: string;
       host?: string;
@@ -844,6 +849,11 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Web: search=${summary.integrations.web.searchEnabled ? "on" : "off"}, fetch=${summary.integrations.web.fetchEnabled ? "on" : "off"}`,
     `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,
     `System: enabled=${summary.integrations.system.enabled}, allow_actions=${summary.integrations.system.allowActions}, outdated_packages=${summary.integrations.system.outdatedPackages}, launchd_labels=${fmtList(summary.integrations.system.allowedLaunchdLabels)}`,
+    ...(summary.integrations.homeAssistant
+      ? [
+          `Home Assistant: ${summary.integrations.homeAssistant.enabled ? `enabled (allowed_domains=${summary.integrations.homeAssistant.allowedDomainsCount}, allow_services=${summary.integrations.homeAssistant.allowServicesCount})` : "disabled"}`,
+        ]
+      : []),
     summary.integrations.mcpServers.length > 0
       ? `MCP servers (${summary.integrations.mcpServers.length}):\n${summary.integrations.mcpServers
           .map(

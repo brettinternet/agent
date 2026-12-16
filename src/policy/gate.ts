@@ -5,10 +5,12 @@ import type { ToolCall } from "@earendil-works/pi-ai";
 import { hook, ToolTask } from "@earendil-works/pi-durable";
 import type {
   AgentConfig,
+  HomeAssistantConfig,
   McpServerConfig,
   McpServerConfigInput,
   TrustProfile,
 } from "../config.ts";
+import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 
 export type PolicyDecision =
@@ -376,6 +378,26 @@ function summarizeCall(
           return `Run system_action(${action})`;
       }
     }
+    case "ha_call_service": {
+      const domain = typeof args.domain === "string" ? args.domain.trim() : "?";
+      const service = typeof args.service === "string" ? args.service.trim() : "?";
+      const targets: string[] = [];
+      if (typeof args.entity_id === "string" && args.entity_id.trim()) {
+        targets.push(args.entity_id.trim());
+      } else if (Array.isArray(args.entity_id)) {
+        for (const item of args.entity_id) {
+          if (typeof item === "string" && item.trim()) targets.push(item.trim());
+        }
+      }
+      if (typeof args.area_id === "string" && args.area_id.trim()) {
+        targets.push(`area:${args.area_id.trim()}`);
+      }
+      const targetStr =
+        targets.length > 0
+          ? ` on ${targets.slice(0, 4).join(", ")}${targets.length > 4 ? ` (+${targets.length - 4} more)` : ""}`
+          : "";
+      return `Call Home Assistant service ${domain}.${service}${targetStr}`;
+    }
     case "schedule_create": {
       const label = String(args.label ?? "?");
       const cadence =
@@ -662,6 +684,19 @@ function buildApprovalPresentation(
           muted: args.muted,
         }),
       };
+    case "ha_call_service":
+      return {
+        title: summarizeCall(toolName, args),
+        hostBadge: "home_assistant",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          domain: args.domain,
+          service: args.service,
+          entity_id: args.entity_id,
+          area_id: args.area_id,
+          service_data: args.service_data,
+        }),
+      };
     case "herdr_agent_start": {
       const machine =
         typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
@@ -815,6 +850,7 @@ export class PolicyGate {
   private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
   private readonly restrictedHosts: ReadonlySet<string>;
   private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
+  private readonly homeAssistant?: HomeAssistantConfig;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -831,10 +867,12 @@ export class PolicyGate {
       mcpServers?: Record<string, McpServerConfig | McpServerConfigInput>;
       hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
       herdrRestrictedReadRoots?: Readonly<Record<string, readonly string[]>>;
+      homeAssistant?: HomeAssistantConfig;
     } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
+    this.homeAssistant = options.homeAssistant;
     this.mcpToolPolicies = options.mcpServers
       ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
@@ -972,6 +1010,22 @@ export class PolicyGate {
           reason: `Saving external_observed memory from restricted host "${restrictedHost}" is blocked by host trust policy. Only user_stated memories may be persisted for restricted hosts.`,
         };
       }
+    }
+
+    // Home Assistant mutating service calls: fail closed on allow_services / allow_entities
+    // and ALWAYS require Tier-2 approval (never auto-allowed).
+    if (toolName === "ha_call_service") {
+      if (!this.homeAssistant) {
+        return {
+          tier: "deny",
+          reason: "Home Assistant integration is not configured on this host.",
+        };
+      }
+      const validation = validateHomeAssistantServiceCall(this.homeAssistant, rawArgs);
+      if (!validation.ok) {
+        return { tier: "deny", reason: validation.reason };
+      }
+      return { tier: "approve", summary: summarizeCall(toolName, rawArgs) };
     }
 
     const mcpMeta = this.mcpToolPolicies.get(toolName);

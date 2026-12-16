@@ -696,6 +696,31 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8b. Home Assistant
+  if (config.home_assistant.enabled) {
+    const tokenPresent = Boolean(env[config.home_assistant.token_env]?.trim());
+    let origin = config.home_assistant.base_url;
+    try {
+      origin = new URL(config.home_assistant.base_url).origin;
+    } catch {
+      // Keep raw string if somehow invalid
+    }
+    const scopeDetail = `domains=${config.home_assistant.allowed_domains.length || "all"}, allow_services=${config.home_assistant.allow_services.length}`;
+    if (!tokenPresent) {
+      checks.push({
+        name: "home_assistant",
+        status: "fail",
+        detail: `enabled (${origin}) but ${config.home_assistant.token_env} is missing in .env.local`,
+      });
+    } else {
+      checks.push({
+        name: "home_assistant",
+        status: "pass",
+        detail: `configured (${origin}; ${scopeDetail})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 
