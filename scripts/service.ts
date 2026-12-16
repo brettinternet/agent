@@ -1,16 +1,145 @@
 #!/usr/bin/env bun
 /**
- * Manage a reboot-safe macOS launchd LaunchAgent for `agent`.
- * Usage: bun scripts/service.ts <install|start|stop|restart|status|logs|uninstall>
+ * Manage a reboot-safe macOS launchd LaunchAgent for `agent` (full daemon or Mac Host MCP Bridge).
+ * Usage: bun scripts/service.ts <install [--mode daemon|bridge ...]|start|stop|restart|status|logs|uninstall>
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { appBundlePaths, ensureMacosAppBundle } from "../src/macos/app-bundle.ts";
+import { type HostBridgeToolGroup, parseHostBridgeGroups } from "../src/mcp/host-bridge.ts";
 
 export const SERVICE_LABEL = "com.local.agent";
 export const LAUNCHD_EXIT_TIMEOUT_SECONDS = 35;
+export const DEFAULT_BRIDGE_GROUPS: readonly HostBridgeToolGroup[] = [
+  "macos",
+  "herdr",
+  "watch",
+  "tell",
+];
+
+export type ServiceMode = "daemon" | "bridge";
+
+export interface BridgeLaunchOptions {
+  socketPath: string;
+  groups: readonly HostBridgeToolGroup[];
+  allowTools?: readonly string[];
+  stateDbPath?: string;
+  inboxUrl?: string;
+  watchHerdr?: boolean;
+}
+
+export interface ServiceInstallArgs {
+  mode: ServiceMode;
+  socketPath: string | null;
+  groups: HostBridgeToolGroup[] | null;
+  allowTools: string[] | null;
+  stateDbPath: string | null;
+  inboxUrl: string | null;
+  watchHerdr: boolean;
+}
+
+export function parseServiceInstallArgs(
+  argv: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+): ServiceInstallArgs {
+  let mode: ServiceMode = "daemon";
+  let socketPath: string | null = null;
+  const rawGroups: string[] = [];
+  let allowTools: string[] | null = null;
+  let stateDbPath: string | null = null;
+  let inboxUrl: string | null = null;
+  let watchHerdr = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--bridge") {
+      mode = "bridge";
+    } else if (arg === "--mode" && argv[i + 1] !== undefined) {
+      const val = (argv[++i] ?? "").trim().toLowerCase();
+      if (val !== "daemon" && val !== "bridge") {
+        throw new Error(`Invalid --mode "${val}". Expected "daemon" or "bridge".`);
+      }
+      mode = val;
+    } else if (arg?.startsWith("--mode=")) {
+      const val = arg.slice("--mode=".length).trim().toLowerCase();
+      if (val !== "daemon" && val !== "bridge") {
+        throw new Error(`Invalid --mode "${val}". Expected "daemon" or "bridge".`);
+      }
+      mode = val;
+    } else if (arg === "--socket" && argv[i + 1] !== undefined) {
+      socketPath = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--socket=")) {
+      socketPath = arg.slice("--socket=".length).trim() || null;
+    } else if ((arg === "--groups" || arg === "--group") && argv[i + 1] !== undefined) {
+      rawGroups.push(argv[++i] ?? "");
+    } else if (arg?.startsWith("--groups=")) {
+      rawGroups.push(arg.slice("--groups=".length));
+    } else if (arg?.startsWith("--group=")) {
+      rawGroups.push(arg.slice("--group=".length));
+    } else if (arg === "--allow-tools" && argv[i + 1] !== undefined) {
+      const items = (argv[++i] ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      allowTools = [...(allowTools ?? []), ...items];
+    } else if (arg?.startsWith("--allow-tools=")) {
+      const items = arg
+        .slice("--allow-tools=".length)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      allowTools = [...(allowTools ?? []), ...items];
+    } else if (arg === "--state-db" && argv[i + 1] !== undefined) {
+      stateDbPath = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--state-db=")) {
+      stateDbPath = arg.slice("--state-db=".length).trim() || null;
+    } else if (arg === "--inbox-url" && argv[i + 1] !== undefined) {
+      inboxUrl = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--inbox-url=")) {
+      inboxUrl = arg.slice("--inbox-url=".length).trim() || null;
+    } else if (arg === "--watch-herdr") {
+      watchHerdr = true;
+    } else {
+      throw new Error(`Unknown install argument: ${arg}`);
+    }
+  }
+
+  if (mode === "bridge") {
+    if (!socketPath && env.HOST_MCP_BRIDGE_SOCKET?.trim()) {
+      socketPath = env.HOST_MCP_BRIDGE_SOCKET.trim();
+    }
+    if (rawGroups.length === 0 && env.HOST_MCP_BRIDGE_GROUPS?.trim()) {
+      rawGroups.push(env.HOST_MCP_BRIDGE_GROUPS);
+    }
+    if (!inboxUrl && env.HOST_MCP_BRIDGE_INBOX_URL?.trim()) {
+      inboxUrl = env.HOST_MCP_BRIDGE_INBOX_URL.trim();
+    }
+  }
+
+  return {
+    mode,
+    socketPath,
+    groups: rawGroups.length > 0 ? parseHostBridgeGroups(rawGroups) : null,
+    allowTools,
+    stateDbPath,
+    inboxUrl,
+    watchHerdr,
+  };
+}
+
+export function detectInstalledMode(plistContent: string): ServiceMode {
+  return plistContent.includes("scripts/host-mcp-bridge.ts") ? "bridge" : "daemon";
+}
 
 export interface LaunchctlResult {
   code: number;
@@ -192,13 +321,52 @@ export function renderLaunchAgentPlist(options: {
   label?: string;
   appExecutable?: string;
   bundleId?: string;
+  mode?: ServiceMode;
+  bridge?: BridgeLaunchOptions;
 }): string {
   const label = options.label ?? SERVICE_LABEL;
   const bundleId = options.bundleId ?? label;
+  const mode: ServiceMode = options.mode ?? "daemon";
   const stdoutLog = join(options.logDir, "agent.log");
   const stderrLog = join(options.logDir, "agent.err.log");
   const envSchema = join(options.repoRoot, ".env.schema");
   const envLocal = join(options.repoRoot, ".env.local");
+
+  let bunTargetArgs: string[];
+  if (mode === "bridge") {
+    const bridge = options.bridge;
+    if (!bridge?.socketPath.trim()) {
+      throw new Error("Bridge mode requires bridge.socketPath");
+    }
+    const groups = parseHostBridgeGroups(bridge.groups);
+    if (groups.length === 0) {
+      throw new Error("Bridge mode requires at least one allowlisted tool group");
+    }
+    bunTargetArgs = [
+      "scripts/host-mcp-bridge.ts",
+      "--listen-socket",
+      bridge.socketPath,
+      "--groups",
+      groups.join(","),
+      "--root",
+      options.repoRoot,
+    ];
+    if (bridge.stateDbPath?.trim()) {
+      bunTargetArgs.push("--state-db", bridge.stateDbPath.trim());
+    }
+    if (bridge.allowTools && bridge.allowTools.length > 0) {
+      bunTargetArgs.push("--allow-tools", bridge.allowTools.join(","));
+    }
+    if (bridge.inboxUrl?.trim()) {
+      bunTargetArgs.push("--inbox-url", bridge.inboxUrl.trim());
+    }
+    if (bridge.watchHerdr) {
+      bunTargetArgs.push("--watch-herdr");
+    }
+  } else {
+    bunTargetArgs = ["src/main.ts"];
+  }
+
   const programArgs = [
     ...(options.appExecutable ? [options.appExecutable] : []),
     options.miseBin,
@@ -216,7 +384,7 @@ export function renderLaunchAgentPlist(options: {
     "exec",
     "--",
     "bun",
-    "src/main.ts",
+    ...bunTargetArgs,
   ];
   const argLines = programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`).join("\n");
   const associatedBundleBlock = options.appExecutable
@@ -301,6 +469,13 @@ async function main() {
 
   switch (command) {
     case "install": {
+      let installArgs: ServiceInstallArgs;
+      try {
+        installArgs = parseServiceInstallArgs(process.argv.slice(3), process.env);
+      } catch (error) {
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+        process.exit(2);
+      }
       mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       mkdirSync(logDir, { recursive: true, mode: 0o700 });
@@ -327,6 +502,19 @@ async function main() {
           "/sbin",
         ]),
       ];
+      const canonicalStateDir = realpathSync(stateDir);
+      const bridgeConfig: BridgeLaunchOptions | undefined =
+        installArgs.mode === "bridge"
+          ? {
+              socketPath: installArgs.socketPath ?? join(canonicalStateDir, "host-mcp-bridge.sock"),
+              groups: installArgs.groups ?? DEFAULT_BRIDGE_GROUPS,
+              allowTools: installArgs.allowTools ?? undefined,
+              stateDbPath:
+                installArgs.stateDbPath ?? join(canonicalStateDir, "host-mcp-bridge.sqlite"),
+              inboxUrl: installArgs.inboxUrl ?? undefined,
+              watchHerdr: installArgs.watchHerdr,
+            }
+          : undefined;
       const content = renderLaunchAgentPlist({
         repoRoot,
         logDir,
@@ -334,6 +522,8 @@ async function main() {
         pathEnv: pathParts.join(":"),
         appExecutable: bundle.executablePath,
         bundleId: SERVICE_LABEL,
+        mode: installArgs.mode,
+        bridge: bridgeConfig,
       });
       writeFileSync(plist, content, { mode: 0o600 });
       // Reload if already bootstrapped so edits take effect immediately.
@@ -349,8 +539,9 @@ async function main() {
         process.exit(1);
       }
       const bundleState = bundle.rebuilt ? "built" : "reused";
+      const socketNote = bridgeConfig ? `\nBridge socket: ${bridgeConfig.socketPath}` : "";
       process.stdout.write(
-        `Installed and started ${SERVICE_LABEL} (${plist})\nApp bundle (${bundleState}): ${bundle.appPath}\n`,
+        `Installed and started ${SERVICE_LABEL} in ${installArgs.mode} mode (${plist})\nApp bundle (${bundleState}): ${bundle.appPath}${socketNote}\n`,
       );
       break;
     }
@@ -397,6 +588,7 @@ async function main() {
     }
     case "status": {
       const installed = existsSync(plist);
+      const mode = installed ? detectInstalledMode(readFileSync(plist, "utf8")) : null;
       const parsed = parseLaunchctlStatus(runLaunchctl(["print", serviceTarget]));
       const config = loadConfig(repoRoot);
       const bundle = appBundlePaths({ appName: config.macos.app_name });
@@ -405,6 +597,7 @@ async function main() {
           {
             label: SERVICE_LABEL,
             installed,
+            mode,
             loaded: parsed.loaded,
             running: parsed.running,
             pid: parsed.pid,

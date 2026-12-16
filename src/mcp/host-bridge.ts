@@ -1,4 +1,7 @@
 import { Database } from "bun:sqlite";
+import { chmod, lstat, mkdir, realpath, unlink } from "node:fs/promises";
+import net from "node:net";
+import { basename, dirname, resolve } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { defineTool } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "../channels/tell.ts";
@@ -11,14 +14,15 @@ import {
 } from "../config.ts";
 import { HerdrClient } from "../herdr/client.ts";
 import { createHerdrTools } from "../herdr/tools.ts";
-import { HerdrWatcher } from "../herdr/watcher.ts";
+import { HerdrWatcher, type WatchAlertEvent, type WatchAlertHandler } from "../herdr/watcher.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
+import { createGitInspectTools } from "../repos/git-inspect.ts";
 import { createCalendarAgendaTool } from "../watch/calendar.ts";
 import { WatchStore } from "../watch/store.ts";
 import { createWatchTools } from "../watch/tools.ts";
 
-export const HOST_BRIDGE_TOOL_GROUPS = ["macos", "herdr", "watch", "tell"] as const;
+export const HOST_BRIDGE_TOOL_GROUPS = ["macos", "herdr", "watch", "tell", "repos"] as const;
 export type HostBridgeToolGroup = (typeof HOST_BRIDGE_TOOL_GROUPS)[number];
 
 const HOST_BRIDGE_GROUP_SET = new Set<string>(HOST_BRIDGE_TOOL_GROUPS);
@@ -26,6 +30,8 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const MAX_RPC_LINE_BYTES = 1024 * 1024;
 const MAX_TOOL_OUTPUT_CHARS = 64 * 1024;
+const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+const DEFAULT_INBOX_TIMEOUT_MS = 10_000;
 
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous pi-durable tool registrations
 type AnyHostTool = ReturnType<typeof defineTool<any, any>>;
@@ -40,6 +46,21 @@ export interface JsonRpcResponse {
   id: string | number | null;
   result?: unknown;
   error?: JsonRpcErrorObject;
+}
+
+export interface HerdrInboxForwarderOptions {
+  /** Agent Inbox base URL or full `/v1/events` endpoint URL (http:// or https://). */
+  url: string;
+  /** Bearer token configured in `AGENT_INBOX_TOKENS` on the target Agent Inbox server. */
+  token: string;
+  /** Optional fetch implementation override for tests. */
+  fetch?: typeof fetch;
+  /** HTTP request timeout in milliseconds (default: 10000). */
+  timeoutMs?: number;
+  /** Optional clock override for idempotency keys. */
+  now?: () => number;
+  /** Optional concise error logger (never receives bearer tokens). */
+  onError?: (message: string) => void;
 }
 
 export interface HostBridgeOptions {
@@ -63,6 +84,14 @@ export interface HostBridgeOptions {
   stateDbPath?: string | null;
   /** Optional override for macOS Messages chat.db path. */
   chatDbPath?: string;
+  /** Optional Agent Inbox forwarder for persistent HerdrWatcher transitions. */
+  herdrInbox?: HerdrInboxForwarderOptions | null;
+  /** Optional Herdr Unix socket override for persistent HerdrWatcher. */
+  herdrSocketPath?: string;
+  /** Optional remote Herdr polling interval override in milliseconds. */
+  herdrRemotePollIntervalMs?: number;
+  /** Start persistent HerdrWatcher on `bridge.start()` (defaults to true when `herdrInbox` is set). */
+  startHerdrWatcher?: boolean;
   /** MCP serverInfo.name (default: "agent-host-mcp-bridge"). */
   serverName?: string;
   /** MCP serverInfo.version (default: "0.1.0"). */
@@ -74,12 +103,19 @@ export interface HostBridgeCliArgs {
   allowTools: string[] | null;
   rootDir: string;
   stateDbPath: string | null;
+  listenSocket: string | null;
+  connectSocket: string | null;
+  inboxUrl: string | null;
+  inboxToken: string | null;
+  watchHerdr: boolean;
   help: boolean;
 }
 
 export interface HostMcpBridge {
   readonly groups: readonly HostBridgeToolGroup[];
   readonly toolNames: readonly string[];
+  readonly herdrWatcher: HerdrWatcher | null;
+  start(): Promise<void>;
   handleLine(line: string): Promise<JsonRpcResponse | null>;
   handleMessage(message: unknown): Promise<JsonRpcResponse | null>;
   close(): void;
@@ -117,6 +153,11 @@ export function parseHostBridgeCliArgs(
   let allowTools: string[] | null = null;
   let rootDir = process.cwd();
   let stateDbPath: string | null = null;
+  let listenSocket: string | null = null;
+  let connectSocket: string | null = null;
+  let inboxUrl: string | null = null;
+  let inboxToken: string | null = null;
+  let watchHerdr = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -150,21 +191,170 @@ export function parseHostBridgeCliArgs(
       stateDbPath = argv[++i] ?? null;
     } else if (arg?.startsWith("--state-db=")) {
       stateDbPath = arg.slice("--state-db=".length) || null;
+    } else if (arg === "--listen-socket" && argv[i + 1] !== undefined) {
+      listenSocket = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--listen-socket=")) {
+      listenSocket = arg.slice("--listen-socket=".length).trim() || null;
+    } else if (arg === "--connect-socket" && argv[i + 1] !== undefined) {
+      connectSocket = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--connect-socket=")) {
+      connectSocket = arg.slice("--connect-socket=".length).trim() || null;
+    } else if (arg === "--inbox-url" && argv[i + 1] !== undefined) {
+      inboxUrl = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--inbox-url=")) {
+      inboxUrl = arg.slice("--inbox-url=".length).trim() || null;
+    } else if (arg === "--inbox-token" && argv[i + 1] !== undefined) {
+      inboxToken = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--inbox-token=")) {
+      inboxToken = arg.slice("--inbox-token=".length).trim() || null;
+    } else if (arg === "--watch-herdr") {
+      watchHerdr = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
 
-  if (rawGroups.length === 0 && env.HOST_MCP_BRIDGE_GROUPS?.trim()) {
+  if (listenSocket && connectSocket) {
+    throw new Error("--listen-socket and --connect-socket are mutually exclusive");
+  }
+
+  if (!listenSocket && !connectSocket && env.HOST_MCP_BRIDGE_SOCKET?.trim()) {
+    listenSocket = env.HOST_MCP_BRIDGE_SOCKET.trim();
+  }
+
+  if (rawGroups.length === 0 && !connectSocket && env.HOST_MCP_BRIDGE_GROUPS?.trim()) {
     rawGroups.push(env.HOST_MCP_BRIDGE_GROUPS);
   }
 
+  if (!inboxUrl && !connectSocket && env.HOST_MCP_BRIDGE_INBOX_URL?.trim()) {
+    inboxUrl = env.HOST_MCP_BRIDGE_INBOX_URL.trim();
+  }
+
+  if (!inboxToken && !connectSocket && env.HOST_MCP_BRIDGE_INBOX_TOKEN?.trim()) {
+    inboxToken = env.HOST_MCP_BRIDGE_INBOX_TOKEN.trim();
+  }
+
+  if (inboxUrl && !inboxToken && !help) {
+    throw new Error(
+      "HOST_MCP_BRIDGE_INBOX_TOKEN (or --inbox-token) is required when --inbox-url is configured",
+    );
+  }
+
   return {
-    groups: parseHostBridgeGroups(rawGroups),
+    groups: connectSocket ? [] : parseHostBridgeGroups(rawGroups),
     allowTools,
     rootDir,
     stateDbPath,
+    listenSocket,
+    connectSocket,
+    inboxUrl,
+    inboxToken,
+    watchHerdr: watchHerdr || Boolean(inboxUrl),
     help,
+  };
+}
+
+function normalizeInboxEventsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Agent Inbox URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Agent Inbox URL must use http:// or https:// (got ${parsed.protocol})`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = cleanPath.endsWith("/v1/events") ? cleanPath : `${cleanPath}/v1/events`;
+  return parsed.toString();
+}
+
+function sanitizeIdempotencySegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._:/-]+/g, "_").slice(0, 48) || "unknown";
+}
+
+function mapWatchAlertToInboxPayload(
+  event: WatchAlertEvent,
+  nowMs: number,
+): Record<string, unknown> {
+  const kind =
+    event.status === "blocked"
+      ? "blocked"
+      : event.status === "done"
+        ? "completed"
+        : event.status === "absent"
+          ? "alert"
+          : "update";
+  const urgency = event.status === "blocked" ? "high" : "normal";
+  const machinePrefix = event.machine ? `[${event.machine}] ` : "";
+  const summary = `${machinePrefix}Herdr agent "${event.name}" is ${event.status}`.slice(0, 300);
+  const project = (event.machine ? `herdr:${event.machine}` : "herdr:local").slice(0, 120);
+
+  const metaLines = [`machine: ${event.machine || "local"}`, `status: ${event.status}`];
+  if (event.workspaceId) metaLines.push(`workspace_id: ${event.workspaceId}`);
+  if (event.paneId) metaLines.push(`pane_id: ${event.paneId}`);
+  const tail = event.tail?.trim();
+  const detailsRaw = tail ? `${metaLines.join("\n")}\n\n${tail}` : metaLines.join("\n");
+  const details = detailsRaw.slice(0, 4096);
+
+  const secondBucket = Math.floor(nowMs / 1000);
+  const idempotencyKey = [
+    "herdr",
+    sanitizeIdempotencySegment(event.machine || "local"),
+    sanitizeIdempotencySegment(event.name),
+    sanitizeIdempotencySegment(event.status),
+    String(secondBucket),
+  ]
+    .join(":")
+    .slice(0, 128);
+
+  return {
+    kind,
+    summary,
+    details,
+    urgency,
+    project,
+    idempotency_key: idempotencyKey,
+  };
+}
+
+/**
+ * Creates a fail-closed alert handler that forwards HerdrWatcher state transitions
+ * to an authenticated Agent Inbox endpoint (`POST /v1/events`).
+ */
+export function createHerdrInboxForwarder(options: HerdrInboxForwarderOptions): WatchAlertHandler {
+  const endpoint = normalizeInboxEventsUrl(options.url);
+  const token = options.token.trim();
+  if (!token) {
+    throw new Error("Agent Inbox bearer token must be non-empty");
+  }
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_INBOX_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  const onError =
+    options.onError ?? ((msg: string) => process.stderr.write(`[host-mcp-bridge] ${msg}\n`));
+
+  return async (event) => {
+    const payload = mapWatchAlertToInboxPayload(event, now());
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        onError(`Herdr inbox forward rejected with HTTP ${response.status}`);
+      }
+    } catch (error) {
+      onError(
+        `Herdr inbox forward failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   };
 }
 
@@ -207,8 +397,8 @@ function boundToolContent(
 
 /**
  * Builds a narrow, fail-closed Host MCP Bridge exposing ONLY explicitly allowlisted
- * tool groups (`macos`, `herdr`, `watch`, `tell`) while enforcing all host containment
- * invariants locally inside the bridge process.
+ * tool groups (`macos`, `herdr`, `watch`, `tell`, `repos`) while enforcing all host
+ * containment invariants locally inside the bridge process.
  */
 export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const groups = parseHostBridgeGroups(options.groups);
@@ -228,8 +418,18 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
       ? new Set(options.allowTools.map((t) => t.trim()).filter(Boolean))
       : null;
 
-  const needsDb =
-    selectedGroups.has("watch") || (selectedGroups.has("herdr") && config.herdr.enabled);
+  const herdrInboxHandler = options.herdrInbox
+    ? createHerdrInboxForwarder(options.herdrInbox)
+    : undefined;
+  const wantHerdrWatcher =
+    config.herdr.enabled &&
+    (selectedGroups.has("herdr") ||
+      Boolean(herdrInboxHandler) ||
+      Boolean(options.startHerdrWatcher));
+  const shouldStartHerdrWatcher =
+    wantHerdrWatcher && (options.startHerdrWatcher ?? Boolean(herdrInboxHandler));
+
+  const needsDb = selectedGroups.has("watch") || wantHerdrWatcher;
   let ownedDb: Database | null = null;
   let db: Database | null = options.db ?? null;
   if (needsDb && !db) {
@@ -281,17 +481,31 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     candidateTools.push(...createWatchTools(watchStore));
   }
 
-  if (selectedGroups.has("herdr") && config.herdr.enabled && db) {
+  let herdrWatcher: HerdrWatcher | null = null;
+  if (wantHerdrWatcher && db) {
     const client = new HerdrClient(config.herdr, runner, { hostTrustProfiles });
-    const watcher = new HerdrWatcher(db, client, {
+    herdrWatcher = new HerdrWatcher(db, client, {
       ignoreFocused: config.herdr.ignore_focused,
+      onAlert: herdrInboxHandler,
+      socketPath: options.herdrSocketPath,
+      remotePollIntervalMs: options.herdrRemotePollIntervalMs,
     });
-    candidateTools.push(...createHerdrTools(client, watcher));
+    if (selectedGroups.has("herdr")) {
+      candidateTools.push(...createHerdrTools(client, herdrWatcher));
+    }
   }
 
   if (selectedGroups.has("tell") && config.channels.tell.enabled) {
     const tell = new TellNotifier(config.channels.tell, runner);
     candidateTools.push(...createTellTools(tell));
+  }
+
+  if (selectedGroups.has("repos") && config.repos.enabled) {
+    const repoAllowedRoots =
+      config.repos.allowed_roots.length > 0
+        ? config.repos.allowed_roots
+        : config.herdr.allowed_roots;
+    candidateTools.push(...createGitInspectTools(repoAllowedRoots, runner));
   }
 
   const toolMap = new Map<string, AnyHostTool>();
@@ -450,11 +664,25 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   return {
     groups,
     toolNames: [...toolMap.keys()],
+    herdrWatcher,
+    async start() {
+      if (closed) return;
+      if (shouldStartHerdrWatcher && herdrWatcher) {
+        await herdrWatcher.start();
+      }
+    },
     handleLine,
     handleMessage,
     close() {
       if (closed) return;
       closed = true;
+      if (herdrWatcher) {
+        try {
+          herdrWatcher.stop();
+        } catch {
+          // Ignore watcher shutdown errors
+        }
+      }
       if (ownedDb) {
         try {
           ownedDb.close();
@@ -509,6 +737,7 @@ export async function serveHostMcpBridge(
   };
 
   try {
+    await bridge.start();
     while (!aborted) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -544,5 +773,408 @@ export async function serveHostMcpBridge(
     }
     reader.releaseLock();
     bridge.close();
+  }
+}
+
+async function assertCanonicalSocketParent(
+  socketPath: string,
+  createIfMissing: boolean,
+): Promise<string> {
+  const trimmed = socketPath.trim();
+  if (!trimmed) {
+    throw new Error("Socket path must be non-empty");
+  }
+  const resolvedSocket = resolve(trimmed);
+  const name = basename(resolvedSocket);
+  if (!name || name === "." || name === "..") {
+    throw new Error(`Invalid socket path: "${socketPath}"`);
+  }
+  if (Buffer.byteLength(resolvedSocket, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `Socket path exceeds ${MAX_UNIX_SOCKET_PATH_BYTES}-byte Unix domain socket limit: "${resolvedSocket}"`,
+    );
+  }
+
+  const parentDir = dirname(resolvedSocket);
+  if (createIfMissing) {
+    await mkdir(parentDir, { recursive: true, mode: 0o700 });
+  }
+  const parentInfo = await lstat(parentDir);
+  const uid = process.getuid?.();
+  if (
+    !parentInfo.isDirectory() ||
+    parentInfo.isSymbolicLink() ||
+    (uid !== undefined && parentInfo.uid !== uid) ||
+    (parentInfo.mode & 0o077) !== 0 ||
+    (await realpath(parentDir)) !== parentDir
+  ) {
+    throw new Error(
+      "Socket parent directory must be canonical, owner-only (0700), and not a symlink",
+    );
+  }
+  return resolvedSocket;
+}
+
+function probeSocketActive(socketPath: string, timeoutMs = 500): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (active: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolvePromise(active);
+    };
+    const sock = net.createConnection({ path: socketPath });
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+async function safeUnlinkOwnedSocket(socketPath: string): Promise<void> {
+  try {
+    const st = await lstat(socketPath);
+    const uid = process.getuid?.();
+    if (!st.isSymbolicLink() && st.isSocket() && (uid === undefined || st.uid === uid)) {
+      await unlink(socketPath);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+export async function validateListenSocketPath(socketPath: string): Promise<string> {
+  const canonicalSocket = await assertCanonicalSocketParent(socketPath, true);
+  const uid = process.getuid?.();
+  try {
+    const st = await lstat(canonicalSocket);
+    if (st.isSymbolicLink()) {
+      throw new Error("Socket path must not be a symlink");
+    }
+    if (!st.isSocket()) {
+      throw new Error("Socket path already exists and is not a Unix domain socket");
+    }
+    if (uid !== undefined && st.uid !== uid) {
+      throw new Error("Existing socket is not owned by the current user");
+    }
+    if (await probeSocketActive(canonicalSocket)) {
+      throw new Error(`Socket is already in use: ${canonicalSocket}`);
+    }
+    await unlink(canonicalSocket);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  return canonicalSocket;
+}
+
+export async function validateConnectSocketPath(socketPath: string): Promise<string> {
+  const canonicalSocket = await assertCanonicalSocketParent(socketPath, false);
+  const st = await lstat(canonicalSocket);
+  const uid = process.getuid?.();
+  if (st.isSymbolicLink()) {
+    throw new Error("Socket path must not be a symlink");
+  }
+  if (!st.isSocket()) {
+    throw new Error("Target path is not a Unix domain socket");
+  }
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error("Socket is not owned by the current user");
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error("Socket must be owner-only (0600)");
+  }
+  return canonicalSocket;
+}
+
+export interface ServeSocketOptions {
+  socketPath: string;
+  signal?: AbortSignal;
+}
+
+export interface HostMcpSocketServer {
+  readonly socketPath: string;
+  readonly closed: Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Serves a HostMcpBridge over an owner-only (0600) Unix domain socket in a canonical,
+ * non-symlinked owner-only (0700) parent directory. Supports concurrent and sequential
+ * JSON-RPC 2.0 clients and unlinks the socket cleanly on shutdown.
+ */
+export async function startHostMcpBridgeSocket(
+  bridge: HostMcpBridge,
+  options: ServeSocketOptions,
+): Promise<HostMcpSocketServer> {
+  const canonicalSocket = await validateListenSocketPath(options.socketPath);
+  const activeSockets = new Set<net.Socket>();
+
+  const server = net.createServer((socket) => {
+    activeSockets.add(socket);
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let chain = Promise.resolve();
+
+    const enqueueLine = (line: string) => {
+      chain = chain
+        .then(async () => {
+          if (socket.destroyed) return;
+          const response = await bridge.handleLine(line);
+          if (response && !socket.destroyed && socket.writable) {
+            socket.write(`${JSON.stringify(response)}\n`);
+          }
+        })
+        .catch(() => {
+          if (!socket.destroyed) socket.destroy();
+        });
+    };
+
+    socket.on("data", (chunk) => {
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      if (buffer.indexOf("\n") === -1 && Buffer.byteLength(buffer, "utf8") > MAX_RPC_LINE_BYTES) {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(
+            `${JSON.stringify(formatError(null, -32600, `Request exceeds ${MAX_RPC_LINE_BYTES} byte limit`))}\n`,
+          );
+        }
+        buffer = "";
+        return;
+      }
+      for (let nl = buffer.indexOf("\n"); nl !== -1; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        enqueueLine(line);
+      }
+    });
+
+    socket.on("end", () => {
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        enqueueLine(buffer);
+        buffer = "";
+      }
+      void chain.finally(() => {
+        if (!socket.destroyed) socket.end();
+      });
+    });
+
+    socket.on("error", () => {
+      activeSockets.delete(socket);
+    });
+
+    socket.on("close", () => {
+      activeSockets.delete(socket);
+    });
+  });
+
+  const prevUmask = process.umask(0o177);
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      const onError = (err: Error) => {
+        server.off("listening", onListening);
+        rejectListen(err);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolveListen();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(canonicalSocket);
+    });
+  } finally {
+    process.umask(prevUmask);
+  }
+
+  try {
+    await chmod(canonicalSocket, 0o600);
+    await bridge.start();
+  } catch (error) {
+    server.close();
+    bridge.close();
+    await safeUnlinkOwnedSocket(canonicalSocket).catch(() => {});
+    throw error;
+  }
+
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>((resolvePromise) => {
+    resolveClosed = resolvePromise;
+  });
+
+  let closingPromise: Promise<void> | null = null;
+  const onAbort = () => {
+    void close();
+  };
+
+  const close = (): Promise<void> => {
+    if (closingPromise) return closingPromise;
+    closingPromise = (async () => {
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolveServerClose) => {
+        server.close(() => resolveServerClose());
+      });
+      bridge.close();
+      await safeUnlinkOwnedSocket(canonicalSocket).catch(() => {});
+      resolveClosed();
+    })();
+    return closingPromise;
+  };
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      await close();
+    } else {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  return {
+    socketPath: canonicalSocket,
+    closed,
+    close,
+  };
+}
+
+export interface ProxyStdioToSocketOptions {
+  socketPath: string;
+  input?: ReadableStream<Uint8Array>;
+  write?: (chunk: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Proxies newline-delimited JSON-RPC 2.0 traffic bidirectionally between stdio and a
+ * validated owner-only (0600) Host MCP Bridge Unix domain socket (for SSH forced commands).
+ */
+export async function proxyStdioToSocket(options: ProxyStdioToSocketOptions): Promise<void> {
+  const canonicalSocket = await validateConnectSocketPath(options.socketPath);
+  const input = options.input ?? Bun.stdin.stream();
+  const write = options.write ?? ((chunk: string) => process.stdout.write(chunk));
+
+  const socket = net.createConnection({ path: canonicalSocket });
+  await new Promise<void>((resolveConnect, rejectConnect) => {
+    const onError = (err: Error) => {
+      socket.off("connect", onConnect);
+      rejectConnect(err);
+    };
+    const onConnect = () => {
+      socket.off("error", onError);
+      resolveConnect();
+    };
+    socket.once("error", onError);
+    socket.once("connect", onConnect);
+  });
+
+  const reader = input.getReader();
+  const stdinDecoder = new TextDecoder();
+  const socketDecoder = new TextDecoder();
+  let stdinBuffer = "";
+  let socketBuffer = "";
+  let done = false;
+
+  let resolveSocketClosed!: () => void;
+  const socketClosed = new Promise<void>((resolvePromise) => {
+    resolveSocketClosed = resolvePromise;
+  });
+
+  const stopAll = () => {
+    if (done) return;
+    done = true;
+    void reader.cancel().catch(() => {});
+    if (!socket.destroyed) socket.destroy();
+    resolveSocketClosed();
+  };
+
+  socket.on("data", (chunk) => {
+    if (done) return;
+    socketBuffer +=
+      typeof chunk === "string" ? chunk : socketDecoder.decode(chunk, { stream: true });
+    for (let nl = socketBuffer.indexOf("\n"); nl !== -1; nl = socketBuffer.indexOf("\n")) {
+      const line = socketBuffer.slice(0, nl);
+      socketBuffer = socketBuffer.slice(nl + 1);
+      write(`${line}\n`);
+    }
+  });
+
+  socket.on("end", () => {
+    socketBuffer += socketDecoder.decode();
+    if (socketBuffer.length > 0 && !done) {
+      write(socketBuffer.endsWith("\n") ? socketBuffer : `${socketBuffer}\n`);
+      socketBuffer = "";
+    }
+  });
+
+  socket.on("error", () => {
+    stopAll();
+  });
+
+  socket.on("close", () => {
+    done = true;
+    void reader.cancel().catch(() => {});
+    resolveSocketClosed();
+  });
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      stopAll();
+    } else {
+      options.signal.addEventListener("abort", stopAll, { once: true });
+    }
+  }
+
+  try {
+    while (!done) {
+      const { done: eof, value } = await reader.read();
+      if (eof) break;
+      if (!value) continue;
+      stdinBuffer += stdinDecoder.decode(value, { stream: true });
+
+      if (
+        stdinBuffer.indexOf("\n") === -1 &&
+        Buffer.byteLength(stdinBuffer, "utf8") > MAX_RPC_LINE_BYTES
+      ) {
+        write(
+          `${JSON.stringify(formatError(null, -32600, `Request exceeds ${MAX_RPC_LINE_BYTES} byte limit`))}\n`,
+        );
+        stdinBuffer = "";
+        continue;
+      }
+
+      for (let nl = stdinBuffer.indexOf("\n"); nl !== -1; nl = stdinBuffer.indexOf("\n")) {
+        const line = stdinBuffer.slice(0, nl);
+        stdinBuffer = stdinBuffer.slice(nl + 1);
+        if (!socket.destroyed && socket.writable) {
+          socket.write(`${line}\n`);
+        }
+      }
+    }
+
+    if (!done) {
+      stdinBuffer += stdinDecoder.decode();
+      if (stdinBuffer.trim().length > 0 && !socket.destroyed && socket.writable) {
+        socket.write(`${stdinBuffer}\n`);
+      }
+      if (!socket.destroyed) {
+        socket.end();
+      }
+      await socketClosed;
+    }
+  } finally {
+    if (options.signal) {
+      options.signal.removeEventListener("abort", stopAll);
+    }
+    reader.releaseLock();
+    if (!socket.destroyed) socket.destroy();
   }
 }
