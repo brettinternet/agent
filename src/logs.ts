@@ -14,6 +14,7 @@ export type LogStreamName = keyof typeof ALLOWED_LOG_FILES;
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,
+  /\bX-API-Key\s*:\s*[^\s,;]+/gi,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
   /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g,
   /\b\d{6,12}:[A-Za-z0-9_-]{20,}\b/g, // Telegram bot tokens

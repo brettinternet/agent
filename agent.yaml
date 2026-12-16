@@ -65,6 +65,8 @@ policy:
     - schedule_update
     - mealie_mealplan_add
     - mealie_shopping_item_add
+    - sparkyfitness_log_entry
+    - sparkyfitness_log_workout
     - github_comment_create
     - github_issue_create
     - github_issue_edit
@@ -212,6 +214,19 @@ mealie:
   # Opt in to Tier-2 approval-gated mutations (`mealie_mealplan_add`, `mealie_shopping_item_add`).
   allow_mutations: false
   token_env: MEALIE_API_TOKEN
+  timeout_ms: 15000
+  max_output_chars: 12000
+
+sparkyfitness:
+  # Narrow, fail-closed SparkyFitness nutrition, workout, and goal integration.
+  # Requires SPARKYFITNESS_API_KEY (Varlock-managed) in .env.local and sparkyfitness.base_url (or SPARKYFITNESS_BASE_URL).
+  enabled: false
+  base_url: ""
+  # Require https:// unless base_url is loopback or allow_insecure_local: true (e.g. private Docker/LAN network).
+  allow_insecure_local: false
+  # Opt in to Tier-2 approval-gated logging (`sparkyfitness_log_entry`, `sparkyfitness_log_workout`).
+  allow_mutations: false
+  api_key_env: SPARKYFITNESS_API_KEY
   timeout_ms: 15000
   max_output_chars: 12000
 
