@@ -1251,6 +1251,75 @@ Security & guardrails:
   `mealie.base_url` and `MEALIE_API_TOKEN` configuration without making network
   calls.
 
+## SparkyFitness nutrition, workout & goal integration
+
+Connect `agent` to a self-hosted
+[SparkyFitness](https://github.com/CodeWithCJ/SparkyFitness) instance to query
+bounded daily/multi-day nutrition summaries, workout sessions, and daily goals,
+with optional Tier-2 approval-gated entry and workout logging.
+
+1. Generate an API key in SparkyFitness (**Settings → Developer & Integrations →
+   API Key Management**; grant `health_data_write` only if enabling
+   `allow_mutations: true`) and store it in gitignored `.env.local` (Varlock
+   marks `SPARKYFITNESS_API_KEY` sensitive and fail-closed in `.env.schema`):
+
+```dotenv
+SPARKYFITNESS_API_KEY=<sparkyfitness-api-key>
+# Optional override instead of sparkyfitness.base_url in agent.local.yaml:
+# SPARKYFITNESS_BASE_URL=https://fitness.example.com
+```
+
+2. Enable the integration in `deploy/member-a/agent.local.yaml` (or host
+   `agent.local.yaml`):
+
+```yaml
+sparkyfitness:
+  enabled: true
+  base_url: https://fitness.example.com
+  # Set true only when reaching SparkyFitness over a private Docker network or trusted LAN http:// URL:
+  allow_insecure_local: false
+  # Keep false for strictly read-only summaries; set true to expose Tier-2 approval-gated logging:
+  allow_mutations: false
+  # Optional bounds & custom API key variable name (defaults shown):
+  api_key_env: SPARKYFITNESS_API_KEY
+  timeout_ms: 15000
+  max_output_chars: 12000
+```
+
+Tools exposed under the `sparkyfitness` tool group:
+
+- **Read-only (Tier-1 auto):** `sparkyfitness_nutrition_summary` (single-day
+  detail via `GET /api/daily-summary` or 1–14 day range via
+  `GET /api/daily-summary/range`), `sparkyfitness_workout_summary`
+  (`GET /api/exercise-entries/by-date`), and `sparkyfitness_goals_summary`
+  (`GET /api/goals/for-date`).
+- **Approval-gated logging (Tier-2, only when `allow_mutations: true`):**
+  `sparkyfitness_log_entry` (logs `water`, `weight`, `step`, or
+  `Active Calories` via `POST /api/health-data`) and `sparkyfitness_log_workout`
+  (logs an `ExerciseSession` via `POST /api/health-data`).
+
+Security & guardrails:
+
+- **Fail-closed:** disabled by default (`sparkyfitness.enabled: false`),
+  requires `https://` unless `base_url` is loopback or
+  `allow_insecure_local: true`, refuses embedded URL credentials and HTTP 3xx
+  redirects (so `X-API-Key` is never forwarded), and strictly validates dates,
+  ISO timestamps, source IDs, and API response schemas.
+- **Tier-2 approval for mutations:** when `sparkyfitness.allow_mutations: true`,
+  `sparkyfitness_log_entry` and `sparkyfitness_log_workout` are unconditionally
+  enforced as Tier-2 approvals in `PolicyGate`
+  (`SHA-256(toolName + canonicalArgs)`).
+- **Credential isolation:** API keys are sent only via the `X-API-Key` header,
+  never placed in URLs, sanitized out of error messages, and redacted from
+  `agent_logs` output.
+- **Untrusted external data framing:** all read-only SparkyFitness outputs are
+  bounded by `max_output_chars` and wrapped in
+  `<external_data source="sparkyfitness" ... untrusted="true">` with JSON angle
+  brackets escaped to prevent tag breakout.
+- **Diagnostics:** run `agent doctor --offline` (or `task doctor`) to verify
+  `sparkyfitness.base_url` and `SPARKYFITNESS_API_KEY` configuration without
+  making network calls.
+
 ## Homelab infrastructure health integration
 
 `agent` includes a strictly read-only `homelab` tool group (`homelab_health`)

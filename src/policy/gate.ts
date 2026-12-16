@@ -17,6 +17,7 @@ import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 import { MEALIE_MUTATING_TOOL_SET } from "../mealie/tools.ts";
 import { SEERR_MUTATING_TOOL_SET } from "../media/tools.ts";
+import { SPARKYFITNESS_MUTATING_TOOL_SET } from "../sparkyfitness/tools.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -440,6 +441,18 @@ function summarizeCall(
     case "mealie_shopping_item_add": {
       const qty = typeof args.quantity === "number" ? `${args.quantity}x ` : "";
       return `Add Mealie shopping item ${qty}"${trimBounded(String(args.note ?? "?"), 100)}" to list ${trimBounded(String(args.list_id ?? "?"), 64)}`;
+    }
+    case "sparkyfitness_log_entry": {
+      const type = trimBounded(String(args.type ?? "?"), 32);
+      const val = String(args.value ?? "?");
+      const date = typeof args.date === "string" && args.date.trim() ? ` on ${args.date}` : "";
+      return `Log SparkyFitness ${type} entry (${val})${date}`;
+    }
+    case "sparkyfitness_log_workout": {
+      const activity = trimBounded(String(args.activity_type ?? "?"), 80);
+      const mins = String(args.duration_minutes ?? "?");
+      const date = typeof args.date === "string" && args.date.trim() ? ` on ${args.date}` : "";
+      return `Log SparkyFitness workout "${activity}" (${mins}m)${date}`;
     }
     case "github_comment_create": {
       const repo = trimBounded(String(args.repo ?? "?"), 96);
@@ -913,6 +926,32 @@ function buildApprovalPresentation(
           quantity: args.quantity,
         }),
       };
+    case "sparkyfitness_log_entry":
+      return {
+        title: `Log SparkyFitness ${trimBounded(String(args.type ?? "entry"), 24)} (${String(args.value ?? "?")})`,
+        hostBadge: "sparkyfitness",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          type: args.type,
+          value: args.value,
+          date: args.date,
+          timestamp: args.timestamp,
+        }),
+      };
+    case "sparkyfitness_log_workout":
+      return {
+        title: `Log SparkyFitness workout "${trimBounded(String(args.activity_type ?? "?"), 64)}"`,
+        hostBadge: "sparkyfitness",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          activity_type: args.activity_type,
+          duration_minutes: args.duration_minutes,
+          date: args.date,
+          calories_burned: args.calories_burned,
+          distance_km: args.distance_km,
+          source_id: args.source_id,
+        }),
+      };
     case "github_comment_create":
       return {
         title: `Comment on ${trimBounded(String(args.repo ?? "?"), 64)}#${String(args.issue_number ?? "?")}`,
@@ -1161,6 +1200,7 @@ export class PolicyGate {
       ...policy.approve,
       ...mcpApprovals,
       ...MEALIE_MUTATING_TOOL_SET,
+      ...SPARKYFITNESS_MUTATING_TOOL_SET,
       ...GITHUB_MUTATING_TOOL_SET,
       ...SEERR_MUTATING_TOOL_SET,
     ]);

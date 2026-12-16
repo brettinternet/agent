@@ -143,6 +143,7 @@ export interface ServiceConfigSummary {
     };
     web: { searchEnabled: boolean; fetchEnabled: boolean };
     mealie?: { enabled: boolean; allowMutations: boolean; configured: boolean };
+    sparkyfitness?: { enabled: boolean; allowMutations: boolean; configured: boolean };
     github?: {
       enabled: boolean;
       allowMutations: boolean;
@@ -861,6 +862,11 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     ...(summary.integrations.mealie
       ? [
           `Mealie: ${summary.integrations.mealie.enabled ? `enabled (configured=${summary.integrations.mealie.configured}, allow_mutations=${summary.integrations.mealie.allowMutations})` : "disabled"}`,
+        ]
+      : []),
+    ...(summary.integrations.sparkyfitness
+      ? [
+          `SparkyFitness: ${summary.integrations.sparkyfitness.enabled ? `enabled (configured=${summary.integrations.sparkyfitness.configured}, allow_mutations=${summary.integrations.sparkyfitness.allowMutations})` : "disabled"}`,
         ]
       : []),
     `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,

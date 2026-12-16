@@ -119,6 +119,18 @@ const STATIC_GROUPS: ReadonlyArray<{
     ],
   },
   {
+    id: "sparkyfitness",
+    summary:
+      "Read SparkyFitness nutrition, workout, and goal summaries, and optionally log health entries or workouts with Tier-2 approval",
+    tools: [
+      "sparkyfitness_nutrition_summary",
+      "sparkyfitness_workout_summary",
+      "sparkyfitness_goals_summary",
+      "sparkyfitness_log_entry",
+      "sparkyfitness_log_workout",
+    ],
+  },
+  {
     id: "homelab",
     summary:
       "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary)",

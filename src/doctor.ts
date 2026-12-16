@@ -874,6 +874,31 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8c2. SparkyFitness integration (if enabled)
+  if (config.sparkyfitness.enabled) {
+    const baseUrl = config.sparkyfitness.base_url.trim();
+    const hasApiKey = Boolean(env[config.sparkyfitness.api_key_env]?.trim());
+    if (!baseUrl) {
+      checks.push({
+        name: "sparkyfitness",
+        status: "fail",
+        detail: "enabled but sparkyfitness.base_url (or SPARKYFITNESS_BASE_URL) is not configured",
+      });
+    } else if (!hasApiKey) {
+      checks.push({
+        name: "sparkyfitness",
+        status: "fail",
+        detail: `enabled but ${config.sparkyfitness.api_key_env} is not set in .env.local`,
+      });
+    } else {
+      checks.push({
+        name: "sparkyfitness",
+        status: "pass",
+        detail: `ready (api key via ${config.sparkyfitness.api_key_env}; mutations=${config.sparkyfitness.allow_mutations ? "approval-gated" : "disabled"})`,
+      });
+    }
+  }
+
   // 8d. Homelab infrastructure health (strictly read-only)
   if (config.homelab.enabled) {
     const enabledSubs: string[] = [];

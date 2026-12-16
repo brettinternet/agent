@@ -113,6 +113,7 @@ import {
   updateSchedule,
 } from "./schedules/schedules.ts";
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
+import { createSparkyFitnessTools } from "./sparkyfitness/tools.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
@@ -341,6 +342,12 @@ function formatDirectApprovalReply(toolName: string, summary: string, rawOutput:
       }
       if (toolName === "mealie_shopping_item_add" && parsed.created === true) {
         return `Added Mealie shopping item **${String(parsed.note ?? "?")}** to list \`${String(parsed.list_id ?? "?")}\`.`;
+      }
+      if (toolName === "sparkyfitness_log_entry" && parsed.logged === true) {
+        return `Logged SparkyFitness **${String(parsed.type ?? "entry")}** (${String(parsed.value ?? "?")}) on ${String(parsed.date ?? "?")}.`;
+      }
+      if (toolName === "sparkyfitness_log_workout" && parsed.logged === true) {
+        return `Logged SparkyFitness workout **${String(parsed.activity_type ?? "?")}** (${String(parsed.duration_minutes ?? "?")}m) on ${String(parsed.date ?? "?")}.`;
       }
       if (toolName === "github_comment_create" && parsed.created === true) {
         return `Commented on GitHub \`${String(parsed.repo ?? "?")}#${String(parsed.issue_number ?? "?")}\`${parsed.html_url ? ` (${String(parsed.html_url)})` : ""}.`;
@@ -677,6 +684,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           allowMutations: config.mealie.allow_mutations,
           configured: Boolean(config.mealie.base_url.trim()),
         },
+        sparkyfitness: {
+          enabled: config.sparkyfitness.enabled,
+          allowMutations: config.sparkyfitness.allow_mutations,
+          configured: Boolean(config.sparkyfitness.base_url.trim()),
+        },
         github: {
           enabled: config.github.enabled,
           allowMutations: config.github.allow_mutations,
@@ -821,6 +833,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createWebTools(config.web),
     ...createHomeAssistantTools({ config: config.home_assistant }),
     ...createMealieTools(config.mealie),
+    ...createSparkyFitnessTools(config.sparkyfitness),
     ...createHomelabTools({ config: config.homelab }),
     ...createGithubTools(config.github),
     ...createMinifluxTools({ config: config.miniflux }),
