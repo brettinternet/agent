@@ -3,22 +3,24 @@
 ## Runtime Overview
 
 ```text
-Telegram Bot (long-polling) ──┐
-Local CLI (`task chat`) ──────┼──▶ AgentService (Bun + @earendil-works/pi-durable)
-Inbound MCP / HTTP Inbox ─────┤         │
-NDJSON stdin / scripts ───────┘         ├── Storage: BunSqliteStorage (.state/session.sqlite)
-                                        │            + exclusive lock (.state/owner.sqlite)
+Unharness PWA (`usp/1` SSE) ──┐
+Telegram Bot (long-polling) ──┼──▶ AgentService (Bun + @earendil-works/pi-durable)
+Local CLI (`task chat`) ──────┤         │
+Inbound MCP / HTTP Inbox ─────┤         ├── Storage: BunSqliteStorage (.state/session.sqlite)
+NDJSON stdin / scripts ───────┘         │            + exclusive lock (.state/owner.sqlite)
                                         │            + app DB (.state/app.sqlite)
                                         ├── SessionEventBus (live pub/sub + durable session_events replay log)
                                         ├── ArtifactStore (.state/artifacts/ blobs + app.sqlite metadata)
+                                        ├── Compaction (`beforeCompact` + `api.memo` + `[#entryId]` anchors + FTS5 recall)
                                         ├── PolicyGate (beforeTool hook: Tier 1/2/3 + SHA-256 approvals)
                                         ├── MemoryStore (curated Markdown + daily notes + SQLite FTS5)
-                                        ├── Reminders (one-shot durable Pi tasks with runtime.sleep)
-                                        ├── Schedules (recurring durable Pi tasks, DST-safe cron/interval, isolated runs)
-                                        ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot)
+                                        ├── DeepWorker (`agent.deep_worker` background tasks on `model.deep`)
+                                        ├── Reminders & Schedules (durable Pi tasks, DST-safe cron/interval, isolated runs)
+                                        ├── Integrations (`src/integrations/` declarative registry + shared HTTP/SSRF/output helpers)
+                                        ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot + periodic PQ SSH pull)
                                         ├── TellNotifier (`tell --json notify` + `tell pushover cancel` escalation bridge)
-                                        ├── HerdrClient + HerdrWatcher (CLI + Unix socket supervision)
-                                        └── macOS Tools (argv-only JXA, vault reader, read-only chat.db)
+                                        ├── HerdrClient + HerdrWatcher (CLI + Unix socket / remote machine supervision)
+                                        └── macOS, Vault & Skills (argv-only JXA, O_NOFOLLOW Markdown vault, fail-closed `skill_read`)
 ```
 
 ## Storage & Crash Recovery
@@ -44,27 +46,59 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
   (rendered PNG visuals, `<copy>` drafts, declarative `card` artifacts
-  `application/vnd.unharness.card+json` for structured direct-executed tools
-  such as `herdr_snapshot`, untruncated `json` artifacts for generic
-  direct-executed JSON tool outputs including `[host=... server=...]`
-  MCP-prefixed payloads, and oversized `>4 KiB` tool outputs) read and written
-  with canonical path containment and `O_NOFOLLOW`, served lazily over
-  `GET /usp/v1/artifacts/:id` with `ETag` / `304 Not Modified` and
-  `X-Content-Type-Options: nosniff`.
-- Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) acts as a
-  complete primary delivery and Web Push channel even when
-  `channels.telegram.enabled` is `false` (displaying full deep-worker results
-  with `<copy>` draft artifacts, proactive Watch triage replies, and proactive
-  Herdr watcher alerts with Web Push doorbells). It persists hashed device
-  tokens (`usp_devices`), single-use pairing code hashes (`usp_pairing_codes`),
-  and push subscriptions (`usp_push_subscriptions`) in `.state/app.sqlite`,
-  auto-generates owner-only (`0600`) P-256 VAPID keys in `.state/usp-vapid.json`
-  (or loads `UNHARNESS_VAPID_*` env overrides) for pure-WebCrypto RFC 8291/8292
-  declarative push doorbells + AES-256-GCM sealed previews, exposes
-  `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG), and enforces exact
+  `application/vnd.unharness.card+json` for native inbox alerts and structured
+  direct-executed tools such as `herdr_snapshot`, untruncated `json` artifacts
+  for generic direct-executed JSON tool outputs including
+  `[host=... server=...]` MCP-prefixed payloads, and oversized `>4 KiB` tool
+  outputs) read and written with canonical path containment and `O_NOFOLLOW`,
+  served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
+  `304 Not Modified` and `X-Content-Type-Options: nosniff`.
+- Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
+  `usp/1` under `/usp/v1` and acts as a complete primary delivery and Web Push
+  channel even when `channels.telegram.enabled` is `false` (displaying full
+  deep-worker results with `<copy>` draft artifacts, proactive Watch triage
+  replies, native inbox alert cards, and proactive Herdr watcher alerts with Web
+  Push doorbells). It persists hashed device tokens (`usp_devices`), single-use
+  pairing code hashes (`usp_pairing_codes`), and push subscriptions
+  (`usp_push_subscriptions`) in `.state/app.sqlite`; auto-generates owner-only
+  (`0600`) P-256 VAPID keys in `.state/usp-vapid.json` (or loads
+  `UNHARNESS_VAPID_*` env overrides) for pure-WebCrypto RFC 8291/8292
+  declarative push doorbells + AES-256-GCM sealed previews; suppresses Web Push
+  for actively viewing devices via `POST /usp/v1/presence` (in-memory
+  `DevicePresenceRegistry`); supports message deletion via
+  `DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted` SSE
+  events (`delete_message` capability); exposes `POST /usp/v1/transcribe`
+  (Opus/MP4/M4A/OGG, local or OpenRouter-first cloud STT); and enforces exact
   `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict` cookies behind HTTPS /
   `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate limiting
   on `POST /usp/v1/pair`.
+
+## Context, Compaction, Deep Workers & Lazy Tools
+
+- **Context lifecycle (`src/context.ts`, `src/compaction.ts`):** When active
+  context exceeds `context.max_tokens` (default `100000`), a Pi Durable
+  `beforeCompact` hook summarizes older turns using optional `model.compaction`
+  (`AGENT_COMPACTION_PROVIDER/MODEL/THINKING`, thinking defaulting to `off`),
+  persisted via `api.memo` for crash safety and falling back to built-in
+  compaction on error. Prompts inject `[#entryId]` markers and append a
+  deterministic merged `## Transcript Anchors` footer so the model can jump
+  directly to earlier entries via `history_read(entry_id)`. Compaction bubbles
+  stay hidden in chat UIs, and `context.idle_reset_hours` (default `8`) ignores
+  synthetic prompts so background turns never mask real idle time.
+- **FTS5 transcript recall (`src/memory/transcript-index.ts`):**
+  `history_recall` queries a lazily synced, conversation-scoped `transcript_fts`
+  (`porter unicode61`) index in `.state/app.sqlite` with BM25 ranking and
+  automatic AND→OR→substring fallback across the full transcript.
+- **Deep worker (`src/deep-worker.ts`):** `/deep <request>` and `run_deep_task`
+  spawn a durable background task (`agent.deep_worker`) running `model.deep`
+  (default thinking `high` on live providers), tracked via `deep_task_status`
+  and delivering final results plus `<copy>` artifacts to Unharness and
+  Telegram.
+- **Lazy tool loading (`src/tool-groups.ts`):** With `tools.lazy_loading: true`,
+  only core tools load on every turn; domain groups (`memory_admin`,
+  `reminders`, `schedules`, `calendar`, `notes`, `comms`, `watch`, `herdr`,
+  `repos`, `system`, integration groups, and `mcp_<server>`) load on demand via
+  `enable_tools` (or are passed explicitly to `run_deep_task`).
 
 ## Threat Model & Prompt Injection Defenses
 
@@ -99,24 +133,26 @@ structural boundaries enforce safety:
    (`src/inbox/router.ts`: per-source modes, `min_urgency`, cooldown dedup,
    down/up flap debounce/self-resolution, `quiet_hours` downgrade, restart-safe
    SQLite proactive LLM wake budgets, secret-redacted high-urgency fail-open
-   direct delivery onto `SessionEventBus` and Telegram, and zero-LLM-on-empty
-   scheduled digest flushes), optionally classifies immediate events via a
-   stateless, tool-free Layer-1 triage model (`src/inbox/triage.ts`,
-   `model.triage` / `inbox.triage`) with bounded `notifications.md` preferences
-   and per-client history injected as demarcated untrusted data (waking the main
-   Pi Durable session only on `escalate_to_main`), accepts optional structured
-   Herdr coordinates (`herdr`: `machine`, `agent`, `pane_id`, `workspace_id` in
-   JSON body or `X-Herdr-*` headers) with restricted-host trust propagation, and
-   injects triaged events inside escaped `<external_agent_event>` untrusted-data
-   tags.
+   direct delivery onto `SessionEventBus` as native Unharness alert cards and
+   Telegram, ntfy emoji shortcode tag mapping in `src/inbox/adapters.ts`, and
+   zero-LLM-on-empty scheduled digest flushes), optionally classifies immediate
+   events via a stateless, tool-free Layer-1 triage model
+   (`src/inbox/triage.ts`, `model.triage` / `inbox.triage`) with bounded
+   `notifications.md` preferences and per-client history injected as demarcated
+   untrusted data (waking the main Pi Durable session only on
+   `escalate_to_main`), accepts optional structured Herdr coordinates (`herdr`:
+   `machine`, `agent`, `pane_id`, `workspace_id` in JSON body or `X-Herdr-*`
+   headers) with restricted-host trust propagation, and injects triaged events
+   inside escaped `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.
-5. **Vault path confinement:** `notes_search` and `notes_read_vault` enforce
-   `O_NOFOLLOW` confinement, reject symlinks or relative paths escaping
+5. **Vault & skill path confinement:** `notes_search` and `notes_read_vault`
+   enforce `O_NOFOLLOW` confinement, reject symlinks or relative paths escaping
    `notes.vault_dir` (or legacy `macos.notes_vault_dir`), and block sensitive
    paths (`.env*`, `.ssh`, `.state`, `agent.local.yaml`, `SOUL.local.md`,
-   keys/certs).
+   keys/certs). `skill_read` (`src/skills/loader.ts`) fails closed to skill
+   directory names explicitly listed in `skills.allow`.
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git

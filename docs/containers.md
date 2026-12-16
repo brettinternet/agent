@@ -51,8 +51,8 @@ Hardening baked into `Dockerfile`:
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
   `agent watch-pull`, `agent migrate-state`, `agent reset-history`,
-  `agent help`), using `exec bun` so the daemon stays PID 1 with zero wrapper
-  overhead.
+  `agent version`, `agent help`), using `exec bun` so the daemon stays PID 1
+  with zero wrapper overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
@@ -161,8 +161,8 @@ Traefik v3 and `cloudflared`:
    - `responseforwarding.flushinterval: "100ms"` so SSE text/thinking deltas
      stream without proxy buffering.
    - A dedicated higher-priority router (`priority: "100"`) for
-     `Path(\`/usp/v1/pair\`)` with rate limiting (`average: 5`, `burst:
-     10`, `period: 1m`), protecting the only unauthenticated API endpoint.
+     ``Path(`/usp/v1/pair`)`` with rate limiting (`average: 5`, `burst: 10`,
+     `period: 1m`), protecting the only unauthenticated API endpoint.
 4. Start the stack:
 
 ```sh
@@ -991,9 +991,13 @@ inbox:
 
 If an external SaaS webhook (such as hosted Healthchecks.io) must reach an
 adapter through Traefik, scope the public Traefik router rule strictly to the
-adapter paths
-(`Path(\`/gotify/message\`)`, `PathPrefix(\`/ntfy/\`)`, or `Path(\`/pushover/1/messages.json\`)`) and **never** expose `/mcp`or`/v1/events`publicly. Keep`allow_query_token:
-false` so tokens are never passed in reverse-proxy query logs. See
+adapter paths (``Path(`/gotify/message`)``, ``PathPrefix(`/ntfy/`)``, or
+``Path(`/pushover/1/messages.json`)``) and **never** expose `/mcp` or
+`/v1/events` publicly. Keep `allow_query_token: false` so tokens are never
+passed in reverse-proxy query logs. Direct inbox alerts render as native
+Unharness alert cards (`application/vnd.unharness.card+json`) with structured
+markdown fields parsed cleanly and standard `ntfy` tag shortcodes (such as
+`warning`, `rotating_light`, `white_check_mark`) mapped to emoji. See
 [Notification-proxy ingress, dead-man switch & Pushover migration](#notification-proxy-ingress-dead-man-switch--pushover-migration)
 below for the full network topology, per-member isolation, dead-man switch, and
 migration checklist.

@@ -19,6 +19,11 @@ model:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
+  # compaction:
+  #   # Optional fast, low-cost model for durable context compaction summaries (defaults to thinking: off).
+  #   provider: openrouter
+  #   id: google/gemini-2.5-flash
+  #   thinking: off
 
 tools:
   lazy_loading: true
@@ -66,17 +71,17 @@ channels:
     enabled: false
     voice:
       enabled: true
-      provider: auto # auto (local mlx_whisper -> whisper-cli) | openai
+      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
       allow_cloud_fallback: false
   tell:
     enabled: true
-    # Escalate unacknowledged high/emergency proactive Telegram alerts via Tell after a delay:
+    # Escalate unacknowledged high/emergency proactive Watch alerts via Tell after a delay:
     # escalation:
     #   enabled: true
     #   high_delay_minutes: 15
     #   emergency_delay_minutes: 5
   unharness:
-    # Optional Unharness Session Protocol (USP v0) channel running alongside Telegram.
+    # Optional Unharness Session Protocol (usp/1 at /usp/v1) channel (works standalone or alongside Telegram).
     # Mint a 90s single-use pairing link with `task pair`.
     enabled: false
     # bind: 127.0.0.1

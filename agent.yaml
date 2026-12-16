@@ -148,7 +148,7 @@ channels:
       high_delay_minutes: 15
       emergency_delay_minutes: 5
   unharness:
-    # Optional Unharness Session Protocol (USP v0) HTTP + resumable SSE channel.
+    # Optional Unharness Session Protocol (usp/1 at /usp/v1) HTTP + resumable SSE channel.
     # Bind to 127.0.0.1 behind Tailscale Serve HTTPS for same-origin PWA serving.
     enabled: false
     bind: 127.0.0.1

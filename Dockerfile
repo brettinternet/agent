@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Hardened multi-stage Linux container for `agent` (Bun + Pi Durable + Unharness USP v0).
+# Hardened multi-stage Linux container for `agent` (Bun + Pi Durable + Unharness usp/1).
 #
 # Build with the sibling `@unharness/protocol` package (and optional built PWA
 # bundle `apps/web/dist`) via BuildKit named contexts:
