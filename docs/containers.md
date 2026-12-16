@@ -187,31 +187,69 @@ Tailscale sidecar/node hostname (`agent-a.example.ts.net`,
 `UNHARNESS_PUBLIC_URL` values so session cookies and Origins stay strictly
 isolated.
 
-## Mac Host MCP Bridge (SSH stdio)
+## Mac Host MCP Bridge (Aqua LaunchAgent + PQ SSH forced command)
 
 When running `agent` inside a Linux container while keeping macOS-native
 integrations (Apple Calendar/Reminders/Notes/Mail/Messages, Herdr supervision,
-local Watch inspection, or Tell notifications) on a Mac, expose ONLY explicitly
-allowlisted tool groups from the Mac via `scripts/host-mcp-bridge.ts`:
+local Watch inspection, Tell notifications, or read-only `git_inspect` over
+local repositories) on a Mac, run `scripts/host-mcp-bridge.ts` inside the Mac's
+signed Aqua LaunchAgent (`~/Applications/<macos.app_name>.app`, bundle ID
+`com.local.agent`) listening on an owner-only (`0600`) Unix domain socket:
 
 ```sh
-bun scripts/host-mcp-bridge.ts --groups macos,herdr,watch,tell --root /Users/example/dev/agent
+# Install (or switch) the signed .app LaunchAgent into Unix-socket bridge mode.
+# Preserves existing macOS TCC grants (Calendar, Reminders, Contacts, Notes,
+# Mail, Full Disk Access for chat.db) without granting sshd any TCC permissions.
+task service:bridge:install -- --groups macos,herdr,watch,tell,repos
+
+# Gracefully restart the bridge LaunchAgent (SIGTERM unlinks the socket cleanly)
+task service:restart
 ```
 
-The bridge is fail-closed over newline-delimited JSON-RPC 2.0 stdio:
+By default, bridge mode listens on `<repo>/.state/host-mcp-bridge.sock` (`0600`
+inside canonical `0700` `.state/`) and stores Watch/Herdr state in
+`<repo>/.state/host-mcp-bridge.sqlite`.
+
+To forward local and remote `HerdrWatcher` agent state transitions directly to
+the containerized agent's authenticated Agent Inbox (`POST /v1/events`), set
+these variables in gitignored `.env.local` before running
+`task service:bridge:install` (Varlock resolves `HOST_MCP_BRIDGE_INBOX_TOKEN`
+fail-closed without exposing it in the plist or process arguments):
+
+```dotenv
+HOST_MCP_BRIDGE_INBOX_URL=https://agent.example.ts.net
+HOST_MCP_BRIDGE_INBOX_TOKEN=<client-token-at-least-16-chars>
+```
+
+On the Mac, restrict the container's SSH key in `~/.ssh/authorized_keys` to a
+forced command that only proxies newline-delimited JSON-RPC 2.0 stdio to the
+owner-only socket (`sshd` never touches AppleScript, EventKit, or `chat.db`):
+
+```text
+restrict,command="/Users/example/.local/share/mise/shims/bun /Users/example/dev/agent/scripts/host-mcp-bridge.ts --connect-socket /Users/example/dev/agent/.state/host-mcp-bridge.sock" ssh-ed25519 AAAA... container-agent@example
+```
+
+The bridge is fail-closed across every mode (stdio, `--listen-socket`, and
+`--connect-socket`):
 
 - **Explicit allowlist:** exposes zero tools unless `--groups` (or
   `HOST_MCP_BRIDGE_GROUPS`) lists one or more of `macos`, `herdr`, `watch`,
-  `tell`, with optional `--allow-tools` narrowing and `policy.deny` filtering.
-  Generic shell execution and arbitrary filesystem tools are never exposed.
+  `tell`, `repos`, with optional `--allow-tools` narrowing and `policy.deny`
+  filtering. Generic shell execution and arbitrary filesystem tools are never
+  exposed.
 - **Local containment preserved:** `herdr.allowed_roots`,
   `herdr.restricted_read_roots`, `herdr.ignore_focused`,
-  `trust_profile: restricted`, `O_NOFOLLOW` notes vault confinement, and
-  argv-only subprocess execution all remain enforced inside the bridge process
-  on the Mac.
+  `trust_profile: restricted`, `repos.allowed_roots` + sensitive-path blocking,
+  `O_NOFOLLOW` notes vault confinement, and argv-only subprocess execution all
+  remain enforced inside the bridge process on the Mac.
+- **Socket hardening:** `--listen-socket` and `--connect-socket` both verify a
+  canonical, non-symlinked, owner-only (`0700`) parent directory and owner-only
+  (`0600`) socket owned by the current UID, and `--listen-socket` unlinks its
+  socket cleanly on `SIGTERM`/`SIGINT`.
 
-Configure the containerized Linux agent to invoke the bridge outward over SSH
-using post-quantum `mlkem768x25519-sha256` key exchange:
+Configure the containerized Linux agent to connect outward over SSH using
+post-quantum `mlkem768x25519-sha256` key exchange (the forced command in
+`authorized_keys` handles `--connect-socket` automatically):
 
 ```yaml
 mcp:
@@ -227,17 +265,25 @@ mcp:
         - BatchMode=yes
         - -o
         - KexAlgorithms=mlkem768x25519-sha256
+        - -i
+        - /app/.state/ssh/id_ed25519
         - mac-host.example.ts.net
-        - bun /Users/example/dev/agent/scripts/host-mcp-bridge.ts --groups
-          macos,herdr,watch,tell --root /Users/example/dev/agent
       allow_tools:
         - host_time
         - calendar_events
         - herdr_snapshot
         - watch_inbox
         - tell_notify
+        - git_inspect
       approve_tools:
         - tell_notify
+```
+
+For one-shot local testing without the LaunchAgent daemon, direct stdio mode
+remains available:
+
+```sh
+bun scripts/host-mcp-bridge.ts --groups macos,herdr,watch,tell,repos --root /Users/example/dev/agent
 ```
 
 ## Day-2 operations

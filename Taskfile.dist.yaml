@@ -83,7 +83,15 @@ tasks:
 
   service:install:
     desc: Install and start the reboot-safe macOS launchd service
-    cmd: mise exec bun -- bun scripts/service.ts install
+    cmd: mise exec bun -- bun scripts/service.ts install {{.CLI_ARGS}}
+
+  service:bridge:install:
+    desc:
+      Install and start the signed macOS .app LaunchAgent in Host MCP Bridge
+      socket mode (preserves TCC identity)
+    cmd:
+      mise exec bun -- bun scripts/service.ts install --mode bridge
+      {{.CLI_ARGS}}
 
   service:start:
     desc: Start the installed launchd service

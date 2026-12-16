@@ -1,14 +1,19 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
+import { InboxStore } from "../inbox/store.ts";
 import type { CommandExecOptions, CommandResult, CommandRunner } from "../macos/runner.ts";
 import { openMcpBridge } from "./bridge.ts";
 import {
+  createHerdrInboxForwarder,
   createHostMcpBridge,
   parseHostBridgeCliArgs,
   parseHostBridgeGroups,
+  startHostMcpBridgeSocket,
 } from "./host-bridge.ts";
 
 class StubRunner implements CommandRunner {
@@ -514,6 +519,449 @@ describe("Host MCP Bridge", () => {
       } finally {
         await clientBridge.close();
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports optional repos (git_inspect) group with allowed_roots and sensitive-path containment", async () => {
+    const base = await realpath(tmpdir());
+    const dir = await mkdtemp(join(base, "ahb-repos-"));
+    const allowedRoot = join(dir, "allowed");
+    const repoDir = join(allowedRoot, "demo");
+    const outsideRepo = join(dir, "outside-repo");
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(outsideRepo, { recursive: true });
+
+    const runGit = (cwd: string, args: string[]) => {
+      const res = Bun.spawnSync(["/usr/bin/git", ...args], {
+        cwd,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(new TextDecoder().decode(res.stderr));
+      }
+    };
+
+    try {
+      for (const r of [repoDir, outsideRepo]) {
+        runGit(r, ["init", "-q"]);
+        runGit(r, ["config", "user.email", "test@example.com"]);
+        runGit(r, ["config", "user.name", "Test User"]);
+      }
+      await writeFile(join(repoDir, "README.md"), "# Demo Repo\n");
+      await writeFile(join(repoDir, ".env"), "SECRET_TOKEN=super-secret-value\n");
+      runGit(repoDir, ["add", "README.md", ".env"]);
+      runGit(repoDir, ["commit", "-q", "-m", "initial"]);
+
+      await writeFile(join(outsideRepo, "README.md"), "# Outside\n");
+      runGit(outsideRepo, ["add", "README.md"]);
+      runGit(outsideRepo, ["commit", "-q", "-m", "initial"]);
+
+      // Fail-closed when repos.enabled is false even if repos group is requested.
+      const disabledBridge = createHostMcpBridge({
+        groups: ["repos"],
+        config: AgentConfigSchema.parse({
+          repos: { enabled: false, allowed_roots: [allowedRoot] },
+        }),
+      });
+      expect(disabledBridge.toolNames).toEqual([]);
+      disabledBridge.close();
+
+      // Enabled with allowed_roots exposes git_inspect and enforces containment locally.
+      const bridge = createHostMcpBridge({
+        groups: ["repos"],
+        config: AgentConfigSchema.parse({
+          repos: { enabled: true, allowed_roots: [allowedRoot] },
+        }),
+      });
+      try {
+        expect(bridge.toolNames).toEqual(["git_inspect"]);
+
+        // Safe tracked file succeeds.
+        const safeRes = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "git_inspect",
+            arguments: { action: "show_file", repository: repoDir, path: "README.md" },
+          },
+        });
+        const safeOut = safeRes?.result as {
+          isError?: boolean;
+          content: Array<{ type: string; text: string }>;
+        };
+        expect(safeOut.isError).toBeUndefined();
+        expect(safeOut.content[0]?.text).toContain("# Demo Repo");
+
+        // Sensitive path (.env) is blocked locally.
+        const envRes = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "git_inspect",
+            arguments: { action: "show_file", repository: repoDir, path: ".env" },
+          },
+        });
+        const envOut = envRes?.result as {
+          isError?: boolean;
+          content: Array<{ type: string; text: string }>;
+        };
+        expect(envOut.isError).toBe(true);
+        expect(envOut.content[0]?.text).not.toContain("super-secret-value");
+
+        // Repo outside allowed_roots is rejected.
+        const outsideRes = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "git_inspect",
+            arguments: { action: "overview", repository: outsideRepo },
+          },
+        });
+        const outsideOut = outsideRes?.result as {
+          isError?: boolean;
+          content: Array<{ type: string; text: string }>;
+        };
+        expect(outsideOut.isError).toBe(true);
+        expect(outsideOut.content[0]?.text).toContain("outside configured allowed_roots");
+      } finally {
+        bridge.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards local and remote HerdrWatcher transitions to an authenticated Agent Inbox endpoint", async () => {
+    expect(() =>
+      createHerdrInboxForwarder({ url: "ftp://example.com", token: "secret-token-123456" }),
+    ).toThrow(/http:\/\/ or https:\/\//);
+    expect(() => createHerdrInboxForwarder({ url: "http://127.0.0.1:8766", token: "   " })).toThrow(
+      /non-empty/,
+    );
+    expect(() =>
+      parseHostBridgeCliArgs(["--groups", "herdr", "--inbox-url", "http://127.0.0.1:8766"], {}),
+    ).toThrow(/HOST_MCP_BRIDGE_INBOX_TOKEN/);
+
+    const inboxDb = new Database(":memory:");
+    const inboxStore = new InboxStore(inboxDb);
+    const token = "bridge-inbox-token-0123456789";
+    const credentials = parseInboxTokens(`mac-bridge:${token}`);
+    const received: Array<{
+      client: string;
+      kind: string;
+      urgency: string;
+      project: string | null;
+      summary: string;
+    }> = [];
+
+    const inboxServer = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials,
+      store: inboxStore,
+      onEvent(event) {
+        received.push({
+          client: event.client,
+          kind: event.kind,
+          urgency: event.urgency,
+          project: event.project,
+          summary: event.summary,
+        });
+      },
+    });
+
+    const runner = new StubRunner(() => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        result: {
+          read: { pane_id: "w1:p1", text: "Waiting on user confirmation", truncated: false },
+        },
+      }),
+      stderr: "",
+    }));
+
+    const config = AgentConfigSchema.parse({
+      herdr: {
+        enabled: true,
+        session: "test",
+        allowed_machines: ["work-a"],
+        ignore_focused: true,
+      },
+    });
+
+    const bridge = createHostMcpBridge({
+      groups: ["herdr"],
+      config,
+      runner,
+      herdrInbox: {
+        url: inboxServer.url,
+        token,
+      },
+    });
+
+    try {
+      expect(bridge.herdrWatcher).not.toBeNull();
+      bridge.herdrWatcher?.watch(["local-worker"], ["blocked", "done"]);
+      bridge.herdrWatcher?.watch(["remote-worker"], ["blocked", "done"], "work-a");
+
+      await bridge.herdrWatcher?.reconcile(
+        [
+          {
+            name: "local-worker",
+            agent: "pi",
+            agent_status: "blocked",
+            pane_id: "w1:p1",
+            tab_id: "w1:t1",
+            workspace_id: "w1",
+            cwd: "/tmp",
+            focused: false,
+            state_change_seq: 1,
+          },
+        ],
+        "",
+      );
+
+      await bridge.herdrWatcher?.reconcile(
+        [
+          {
+            name: "remote-worker",
+            agent: "pi",
+            agent_status: "done",
+            pane_id: "w2:p2",
+            tab_id: "w2:t1",
+            workspace_id: "w2",
+            cwd: "/tmp",
+            focused: false,
+            state_change_seq: 2,
+          },
+        ],
+        "work-a",
+      );
+
+      expect(received).toHaveLength(2);
+      expect(received[0]).toMatchObject({
+        client: "mac-bridge",
+        kind: "blocked",
+        urgency: "high",
+        project: "herdr:local",
+      });
+      expect(received[0]?.summary).toContain('Herdr agent "local-worker" is blocked');
+
+      expect(received[1]).toMatchObject({
+        client: "mac-bridge",
+        kind: "completed",
+        urgency: "normal",
+        project: "herdr:work-a",
+      });
+      expect(received[1]?.summary).toContain('[work-a] Herdr agent "remote-worker" is done');
+    } finally {
+      bridge.close();
+      await inboxServer.stop();
+      inboxDb.close();
+    }
+  });
+
+  it("enforces 0600 socket permissions, canonical non-symlinked parent dirs, concurrent/sequential stdio<->socket round-trips, fail-closed allowlists, and clean SIGTERM unlink", async () => {
+    expect(() =>
+      parseHostBridgeCliArgs(["--listen-socket", "/tmp/a.sock", "--connect-socket", "/tmp/b.sock"]),
+    ).toThrow(/mutually exclusive/);
+
+    const base = await realpath(tmpdir());
+    const dir = await mkdtemp(join(base, "ahb-sock-"));
+    const sockDir = join(dir, "s");
+    await mkdir(sockDir, { mode: 0o700 });
+    await chmod(sockDir, 0o700);
+
+    const symlinkParent = join(dir, "sym");
+    await symlink(sockDir, symlinkParent);
+
+    const wideDir = join(dir, "wide");
+    await mkdir(wideDir, { mode: 0o755 });
+    await chmod(wideDir, 0o755);
+
+    const scriptPath = join(process.cwd(), "scripts/host-mcp-bridge.ts");
+    const socketPath = join(sockDir, "b.sock");
+
+    await writeFile(
+      join(dir, "agent.yaml"),
+      [
+        "macos:",
+        "  calendar: false",
+        "  reminders: false",
+        "  contacts: false",
+        "  notes: false",
+        "  mail: false",
+        "  imessage_read: false",
+        "  imessage_send: false",
+        "channels:",
+        "  tell:",
+        "    enabled: false",
+      ].join("\n"),
+    );
+
+    try {
+      // 1. Rejects symlinked parent directory and non-0700 parent directory (fail-closed).
+      const guardBridge = createHostMcpBridge({
+        groups: ["macos"],
+        config: AgentConfigSchema.parse({}),
+      });
+      try {
+        await expect(
+          startHostMcpBridgeSocket(guardBridge, { socketPath: join(symlinkParent, "x.sock") }),
+        ).rejects.toThrow(/canonical, owner-only/);
+        await expect(
+          startHostMcpBridgeSocket(guardBridge, { socketPath: join(wideDir, "x.sock") }),
+        ).rejects.toThrow(/canonical, owner-only/);
+      } finally {
+        guardBridge.close();
+      }
+
+      // 2. Spawn --listen-socket daemon subprocess and verify 0600 permissions.
+      const daemon = Bun.spawn(
+        [
+          process.execPath,
+          scriptPath,
+          "--listen-socket",
+          socketPath,
+          "--groups",
+          "macos,watch",
+          "--root",
+          dir,
+        ],
+        { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Wait for socket to appear on disk.
+      const deadline = Date.now() + 5000;
+      let sockStat: Awaited<ReturnType<typeof lstat>> | null = null;
+      while (Date.now() < deadline) {
+        try {
+          sockStat = await lstat(socketPath);
+          if (sockStat.isSocket()) break;
+        } catch {
+          // Not bound yet
+        }
+        await Bun.sleep(25);
+      }
+      expect(sockStat?.isSocket()).toBe(true);
+      expect((sockStat?.mode ?? 0) & 0o777).toBe(0o600);
+
+      // 3. Sequential + concurrent JSON-RPC stdio<->socket round-trips via --connect-socket.
+      const runProxySession = async (clientIndex: number) => {
+        const proxy = Bun.spawn([process.execPath, scriptPath, "--connect-socket", socketPath], {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const reader = proxy.stdout.getReader();
+        const state = { buffer: "" };
+        const send = (msg: Record<string, unknown>) => {
+          proxy.stdin.write(`${JSON.stringify(msg)}\n`);
+        };
+
+        // Sequential pipelined requests within one proxy session.
+        send({
+          jsonrpc: "2.0",
+          id: clientIndex * 10 + 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "t", version: "1" },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: clientIndex * 10 + 2,
+          method: "tools/list",
+          params: {},
+        });
+        send({
+          jsonrpc: "2.0",
+          id: clientIndex * 10 + 3,
+          method: "tools/call",
+          params: { name: "host_time", arguments: {} },
+        });
+        // Non-allowlisted tool fails closed over socket.
+        send({
+          jsonrpc: "2.0",
+          id: clientIndex * 10 + 4,
+          method: "tools/call",
+          params: { name: "tell_notify", arguments: { body: "nope" } },
+        });
+
+        const initResp = JSON.parse(await readLineFromStream(reader, state)) as {
+          id: number;
+          result: { protocolVersion: string };
+        };
+        const listResp = JSON.parse(await readLineFromStream(reader, state)) as {
+          id: number;
+          result: { tools: Array<{ name: string }> };
+        };
+        const timeResp = JSON.parse(await readLineFromStream(reader, state)) as {
+          id: number;
+          result: { content: Array<{ type: string; text: string }> };
+        };
+        const deniedResp = JSON.parse(await readLineFromStream(reader, state)) as {
+          id: number;
+          error?: { code: number; message: string };
+        };
+
+        proxy.stdin.end();
+        reader.releaseLock();
+        const exitCode = await proxy.exited;
+
+        expect(exitCode).toBe(0);
+        expect(initResp.id).toBe(clientIndex * 10 + 1);
+        expect(initResp.result.protocolVersion).toBe("2024-11-05");
+        const toolNames = listResp.result.tools.map((t) => t.name);
+        expect(toolNames).toContain("host_time");
+        expect(toolNames).toContain("watch_sources");
+        expect(toolNames).not.toContain("tell_notify");
+        expect(toolNames).not.toContain("git_inspect");
+        expect(JSON.parse(timeResp.result.content[0]?.text ?? "{}")).toHaveProperty("utc_iso");
+        expect(deniedResp.error?.code).toBe(-32602);
+        expect(deniedResp.error?.message).toContain("not allowlisted");
+      };
+
+      // Run 3 concurrent proxy clients + 1 sequential client afterwards.
+      await Promise.all([runProxySession(1), runProxySession(2), runProxySession(3)]);
+      await runProxySession(4);
+
+      // 4. Interoperability with StdioMcpClient (openMcpBridge) through --connect-socket.
+      const clientBridge = await openMcpBridge(
+        {
+          mac_host: {
+            enabled: true,
+            command: [process.execPath, scriptPath, "--connect-socket", socketPath],
+            allow_tools: ["host_time"],
+            timeout_ms: 5000,
+          },
+        },
+        dir,
+      );
+      try {
+        expect(clientBridge.tools.map((t) => t.name)).toEqual(["mcp_mac_host_host_time"]);
+        const timeTool = clientBridge.tools[0];
+        const out = await timeTool?.execute({}, {} as never, {} as never);
+        expect(
+          JSON.parse(out?.content?.[0]?.type === "text" ? out.content[0].text : "{}"),
+        ).toHaveProperty("utc_iso");
+      } finally {
+        await clientBridge.close();
+      }
+
+      // 5. Clean SIGTERM shutdown unlinks the socket and exits 0.
+      daemon.kill("SIGTERM");
+      const daemonExit = await daemon.exited;
+      expect(daemonExit).toBe(0);
+      await expect(lstat(socketPath)).rejects.toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
