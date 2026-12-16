@@ -306,7 +306,10 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
           );
           const settled = await submission.wait(taskContext);
           if (settled.status === "done" && settled.type === "input") {
-            const answerEntry = await runtime.entry(AssistantEntry, settled.answer, taskContext);
+            const view = await runtime.context(childConversationId, taskContext, settled.answer);
+            const answerEntry = view.entries.find(
+              (entry) => entry.id === settled.answer && AssistantEntry.is(entry),
+            );
             text = extractTextFromEntry(answerEntry);
           } else {
             status = "failed";

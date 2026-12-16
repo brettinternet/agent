@@ -263,7 +263,8 @@ export interface ProactiveWatchTriageOptions {
     prompt: string,
     sourceHost?: string,
   ) => Promise<{ text: string | null; answerId?: number } | null>;
-  deliverToTelegram: (text: string, answerId?: number) => Promise<boolean>;
+  deliverToTelegram?: (text: string, answerId?: number) => Promise<boolean>;
+  isUnharnessEnabled?: boolean | (() => boolean);
   onEscalatableAlert?: (alert: {
     host: string;
     priority: "high" | "emergency";
@@ -275,7 +276,8 @@ export interface ProactiveWatchTriageOptions {
 /**
  * Handles a Watch ingest delta for proactive assistant triage:
  * filters by minimum priority, wraps in untrusted XML tags, honors `NO_REPLY`,
- * delivers non-silent replies to Telegram, and arms escalation for high/emergency alerts.
+ * delivers non-silent replies to Telegram and/or Unharness, and arms escalation
+ * for high/emergency alerts whenever at least one delivery channel received it.
  */
 export function createProactiveWatchDeltaHandler(
   options: ProactiveWatchTriageOptions,
@@ -297,7 +299,14 @@ export function createProactiveWatchDeltaHandler(
       return { submitted: true, suppressed: true, delivered: false, escalated: false };
     }
 
-    const delivered = await options.deliverToTelegram(text, reply?.answerId);
+    const telegramDelivered = options.deliverToTelegram
+      ? await options.deliverToTelegram(text, reply?.answerId)
+      : false;
+    const unharnessDelivered =
+      typeof options.isUnharnessEnabled === "function"
+        ? options.isUnharnessEnabled()
+        : Boolean(options.isUnharnessEnabled);
+    const delivered = telegramDelivered || unharnessDelivered;
     const highest = highestDeltaPriority(qualifying);
     let escalated = false;
     if (

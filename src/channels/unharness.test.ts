@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import {
@@ -1549,6 +1551,246 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await devChannel.stop();
       await service.close();
+    }
+  });
+
+  test("delivers full deep-worker output with <copy> draft artifacts and Herdr alert Web Push when Telegram is disabled", async () => {
+    const dir = await testDirectory();
+    const socketDir = await mkdtemp(join(tmpdir(), "agent-uh-sock-"));
+    const herdrSocketPath = join(socketDir, "herdr.sock");
+    const socketServer = net.createServer((conn) => {
+      let buf = "";
+      conn.setEncoding("utf8");
+      conn.on("data", (chunk) => {
+        buf += chunk;
+        if (buf.includes("events.subscribe")) {
+          conn.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { subscribed: true } })}\n`,
+          );
+          setTimeout(() => {
+            conn.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "agent.status",
+                params: {
+                  seq: 1,
+                  agent: {
+                    name: "worker-1",
+                    status: "blocked",
+                    focused: false,
+                    pane_id: "pane-1",
+                  },
+                },
+              })}\n`,
+            );
+          }, 25);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => socketServer.listen(herdrSocketPath, resolve));
+
+    const longBody = `${"A".repeat(700)} TAIL_MARKER_END\n\n<copy>Ready-to-send summary for the team.</copy>`;
+    const { models, model } = fake([fauxAssistantMessage(longBody)]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        channels: { telegram: { enabled: false }, tell: { enabled: false } },
+        herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
+      }),
+      runner: {
+        async exec(argv) {
+          const cmd = argv[0];
+          if (cmd === "herdr" && argv.includes("status")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ running: true, socket: herdrSocketPath }),
+              stderr: "",
+            };
+          }
+          if (cmd === "herdr" && argv.includes("agent") && argv.includes("list")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                result: {
+                  type: "agent_list",
+                  agents: [
+                    {
+                      name: "worker-1",
+                      agent: "pi",
+                      agent_status: "blocked",
+                      pane_id: "w1:p1",
+                      tab_id: "w1:t1",
+                      workspace_id: "w1",
+                      focused: false,
+                      state_change_seq: 1,
+                    },
+                  ],
+                },
+              }),
+              stderr: "",
+            };
+          }
+          if (cmd === "herdr" && argv.includes("read")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                result: {
+                  type: "pane_read",
+                  read: {
+                    pane_id: "w1:p1",
+                    text: "Waiting on user confirmation",
+                    truncated: false,
+                  },
+                },
+              }),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "{}", stderr: "" };
+        },
+      },
+    });
+
+    const dispatched: PushSendInput[] = [];
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://agent.example.com",
+      pushTransport: async (input) => {
+        dispatched.push(input);
+        return { ok: true, status: 201 };
+      },
+    });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Phone", credential: "bearer" }),
+      });
+      const dev = (await pairRes.json()) as { token: string };
+      const previewKey = randomBase64Url(32);
+      const subRes = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://web.push.apple.com/QExampleTelegramDisabled",
+          keys: {
+            p256dh: generateVapidKeyPairSync().publicKey,
+            auth: bytesToBase64Url(randomBytes(16)),
+          },
+          preview_key: previewKey,
+        }),
+      });
+      expect(subRes.status).toBe(200);
+
+      // 1. Deep-worker completion emits full durable message.created + <copy> draft artifact + Web Push.
+      const deepJob = await service.startDeepTask({
+        label: "Long report",
+        goal: "Write a long report with a copy draft",
+      });
+      const deepMsg = await waitFor(() =>
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0, 200)
+          .events.find(
+            (ev) =>
+              ev.type === "message.created" &&
+              ev.data.type === "message.created" &&
+              ev.data.origin === "proactive" &&
+              ev.data.source === `deep:${deepJob.id}`,
+          ),
+      );
+      if (deepMsg.data.type !== "message.created") {
+        throw new Error("Expected message.created");
+      }
+      const deepMessageId = deepMsg.data.messageId;
+      expect(deepMsg.data.role).toBe("assistant");
+      const textPart = deepMsg.data.parts.find((p) => p.type === "text");
+      expect(textPart?.type === "text" && textPart.text).toContain("TAIL_MARKER_END");
+      const artifactPart = deepMsg.data.parts.find((p) => p.type === "artifact");
+      expect(artifactPart).toBeDefined();
+      if (artifactPart?.type !== "artifact") throw new Error("Expected draft artifact part");
+      const draftArtifactEv = service.events
+        .replay(DEFAULT_SESSION_ID, 0, 200)
+        .events.find(
+          (ev) =>
+            ev.type === "artifact.created" &&
+            ev.data.type === "artifact.created" &&
+            ev.data.artifactId === artifactPart.artifactId,
+        );
+      expect(draftArtifactEv?.data.type === "artifact.created" && draftArtifactEv.data.kind).toBe(
+        "draft",
+      );
+      expect(
+        draftArtifactEv?.data.type === "artifact.created" && draftArtifactEv.data.inlinePreview,
+      ).toBe("Ready-to-send summary for the team.");
+
+      const deepPush = await waitFor(() =>
+        dispatched.find((d) => d.message.notification.data.target_id === deepMessageId),
+      );
+      expect(deepPush.urgency).toBe("high");
+      const openedDeep = await openPreview(previewKey, deepPush.message.notification.data);
+      expect(openedDeep?.body).toContain("Long report");
+
+      // 2. Proactive Herdr watcher alert (role=system, origin=proactive) dispatches Web Push.
+      dispatched.length = 0;
+      const herdr = service.herdr;
+      if (!herdr) throw new Error("Expected herdr integration");
+      herdr.watcher.watch(["worker-1"], ["blocked"]);
+      await herdr.watcher.start();
+
+      const herdrMsg = await waitFor(() =>
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0, 200)
+          .events.find(
+            (ev) =>
+              ev.type === "message.created" &&
+              ev.data.type === "message.created" &&
+              ev.data.role === "system" &&
+              ev.data.origin === "proactive" &&
+              ev.data.source === "herdr:local",
+          ),
+      );
+      if (herdrMsg.data.type !== "message.created") {
+        throw new Error("Expected herdr message.created");
+      }
+      const herdrMessageId = herdrMsg.data.messageId;
+      const herdrPush = await waitFor(() =>
+        dispatched.find((d) => d.message.notification.data.target_id === herdrMessageId),
+      );
+      expect(herdrPush.message.notification.data.kind).toBe("message");
+      expect(herdrPush.urgency).toBe("high");
+      const openedHerdr = await openPreview(previewKey, herdrPush.message.notification.data);
+      expect(openedHerdr?.body).toContain('Herdr agent "worker-1" is blocked');
+
+      // 3. System messages with origin="user" (e.g. slash command replies) must NOT dispatch Web Push.
+      dispatched.length = 0;
+      service.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_sys_user_origin",
+          role: "system",
+          origin: "user",
+          parts: [{ type: "text", text: "Slash command reply" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      await Bun.sleep(50);
+      expect(dispatched).toHaveLength(0);
+    } finally {
+      await channel.stop();
+      await service.close();
+      socketServer.close();
+      await rm(socketDir, { recursive: true, force: true });
     }
   });
 });

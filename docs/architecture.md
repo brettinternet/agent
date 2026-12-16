@@ -45,16 +45,20 @@ NDJSON stdin / scripts ───────┘         ├── Storage: BunSq
   read and written with canonical path containment and `O_NOFOLLOW`, served
   lazily over `GET /usp/v1/artifacts/:id` with `ETag` / `304 Not Modified` and
   `X-Content-Type-Options: nosniff`.
-- Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) persists
-  hashed device tokens (`usp_devices`), single-use pairing code hashes
-  (`usp_pairing_codes`), and push subscriptions (`usp_push_subscriptions`) in
-  `.state/app.sqlite`, auto-generates owner-only (`0600`) P-256 VAPID keys in
-  `.state/usp-vapid.json` (or loads `UNHARNESS_VAPID_*` env overrides) for
-  pure-WebCrypto RFC 8291/8292 declarative push doorbells + AES-256-GCM sealed
-  previews, exposes `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG), and enforces
-  exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict` cookies behind
-  HTTPS / `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate
-  limiting on `POST /usp/v1/pair`.
+- Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) acts as a
+  complete primary delivery and Web Push channel even when
+  `channels.telegram.enabled` is `false` (displaying full deep-worker results
+  with `<copy>` draft artifacts, proactive Watch triage replies, and proactive
+  Herdr watcher alerts with Web Push doorbells). It persists hashed device
+  tokens (`usp_devices`), single-use pairing code hashes (`usp_pairing_codes`),
+  and push subscriptions (`usp_push_subscriptions`) in `.state/app.sqlite`,
+  auto-generates owner-only (`0600`) P-256 VAPID keys in `.state/usp-vapid.json`
+  (or loads `UNHARNESS_VAPID_*` env overrides) for pure-WebCrypto RFC 8291/8292
+  declarative push doorbells + AES-256-GCM sealed previews, exposes
+  `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG), and enforces exact
+  `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict` cookies behind HTTPS /
+  `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate limiting
+  on `POST /usp/v1/pair`.
 
 ## Threat Model & Prompt Injection Defenses
 
@@ -141,14 +145,14 @@ notify:
   once acknowledged or resolved.
 - **Durable unacknowledged escalation timers (`src/channels/escalation.ts`):**
   When `channels.tell.escalation.enabled` is `true`, delivered `high` or
-  `emergency` proactive Watch Telegram alerts arm a Pi Durable sleeping task
-  (`agent.escalation`) with a unique `agent-<id>` Pushover tag. If
-  unacknowledged after `high_delay_minutes` / `emergency_delay_minutes`, the
-  task escalates via `TellNotifier.notify` (`high`/`warning` or
-  `critical`/`failure`). User Telegram replies, approval resolutions, and
-  `/ack [id|all]` mark active escalations acknowledged, abort pending timers,
-  and call `TellNotifier.cancelPushoverTag` automatically for active critical
-  alerts.
+  `emergency` proactive Watch alerts (delivered via Telegram and/or Unharness)
+  arm a Pi Durable sleeping task (`agent.escalation`) with a unique `agent-<id>`
+  Pushover tag. If unacknowledged after `high_delay_minutes` /
+  `emergency_delay_minutes`, the task escalates via `TellNotifier.notify`
+  (`high`/`warning` or `critical`/`failure`). User replies, approval
+  resolutions, and `/ack [id|all]` mark active escalations acknowledged, abort
+  pending timers, and call `TellNotifier.cancelPushoverTag` automatically for
+  active critical alerts.
 
 ## Transport for Multi-Host Watch Consolidation
 
