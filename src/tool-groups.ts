@@ -119,6 +119,12 @@ const STATIC_GROUPS: ReadonlyArray<{
     ],
   },
   {
+    id: "homelab",
+    summary:
+      "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary)",
+    tools: ["homelab_health"],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",

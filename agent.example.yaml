@@ -321,3 +321,25 @@ home_assistant:
   #   - light.turn_off
   #   - climate.set_temperature
   # allow_entities: []
+
+homelab:
+  # Opt-in strictly read-only homelab infrastructure health probes (`homelab_health`).
+  enabled: false
+  # timeout_ms: 8000
+  # max_output_chars: 8000
+  # docker:
+  #   enabled: true
+  #   base_url: http://docker-socket-proxy:2375
+  #   allow_insecure_local: true
+  # scrutiny:
+  #   enabled: true
+  #   base_url: https://scrutiny.example.ts.net
+  # restic:
+  #   enabled: true
+  #   status_file: /app/homelab/restic-status.json
+  #   max_age_hours: 36
+  # adguard:
+  #   enabled: true
+  #   base_url: https://adguard.example.ts.net
+  #   username_env: ADGUARD_USERNAME
+  #   password_env: ADGUARD_PASSWORD

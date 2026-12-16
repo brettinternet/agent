@@ -780,6 +780,55 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8d. Homelab infrastructure health (strictly read-only)
+  if (config.homelab.enabled) {
+    const enabledSubs: string[] = [];
+    const warnings: string[] = [];
+
+    for (const sub of ["docker", "scrutiny", "restic", "adguard"] as const) {
+      const cfg = config.homelab[sub];
+      if (!cfg.enabled) continue;
+      enabledSubs.push(sub);
+      if (cfg.token_env && !env[cfg.token_env]?.trim()) {
+        warnings.push(`${sub}: ${cfg.token_env} not set`);
+      }
+    }
+    if (config.homelab.adguard.enabled && !config.homelab.adguard.token_env) {
+      const userEnv = config.homelab.adguard.username_env;
+      const passEnv = config.homelab.adguard.password_env;
+      const hasUser = Boolean(userEnv && env[userEnv]?.trim());
+      const hasPass = Boolean(passEnv && env[passEnv]?.trim());
+      if (hasUser !== hasPass) {
+        warnings.push(`adguard: both ${userEnv} and ${passEnv} must be set for Basic Auth`);
+      }
+    }
+    if (config.homelab.restic.enabled && config.homelab.restic.status_file.trim()) {
+      if (!existsSync(config.homelab.restic.status_file.trim())) {
+        warnings.push("restic: status_file does not exist yet");
+      }
+    }
+
+    if (enabledSubs.length === 0) {
+      checks.push({
+        name: "homelab",
+        status: "warn",
+        detail: "enabled but no subsystems (docker, scrutiny, restic, adguard) are enabled",
+      });
+    } else if (warnings.length > 0) {
+      checks.push({
+        name: "homelab",
+        status: "warn",
+        detail: `subsystems=${enabledSubs.join(",")} (${warnings.join("; ")})`,
+      });
+    } else {
+      checks.push({
+        name: "homelab",
+        status: "pass",
+        detail: `configured (read-only; subsystems=${enabledSubs.join(",")})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 
