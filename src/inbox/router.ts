@@ -9,6 +9,7 @@ import {
 } from "../config.ts";
 import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
 import {
+  buildInboxAlertCard,
   classifyFlapTransition,
   computeFlapGroupKey,
   computeSummaryHash,
@@ -110,6 +111,10 @@ export interface DirectEventBusAlert {
   readonly text: string;
   readonly pushUrgency: "low" | "normal" | "high";
   readonly notificationTag: string;
+  readonly card?: {
+    readonly title: string;
+    readonly json: string;
+  };
 }
 
 export type RouteOutcome =
@@ -153,7 +158,7 @@ export interface InboxRouterOptions {
   ) => Promise<InboxSubmitReply | null>;
   readonly triageEvent?: (event: InboxEventRecord) => Promise<TriageOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
-  readonly emitToEventBus?: (alert: DirectEventBusAlert) => void;
+  readonly emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -414,14 +419,23 @@ export class InboxRouter {
       if (decision.action === "notify_now") {
         const alertText = formatTriageNotifyAlert(event, decision);
         const urgency = decision.urgency ?? event.urgency;
+        const card = buildInboxAlertCard(event, {
+          mode: "triage",
+          summaryOverride: decision.summary,
+          urgencyOverride: urgency,
+        });
         const tag = `inbox:${safeClient}:${event.id}`;
         if (this.emitToEventBus) {
-          this.emitToEventBus({
+          await this.emitToEventBus({
             messageId: `msg_inbox_triage_${event.id}`,
             source: `inbox:triage:${safeClient}`,
             text: alertText,
             pushUrgency: urgency,
             notificationTag: tag,
+            card: {
+              title: card.title ?? event.summary,
+              json: JSON.stringify(card),
+            },
           });
         }
         if (this.deliverToTelegram) {
@@ -477,16 +491,21 @@ export class InboxRouter {
 
   private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<void> {
     const alertText = formatFailOpenAlert(event, reason);
+    const card = buildInboxAlertCard(event, { mode: "direct" });
     const safeClient = sanitizeSegment(event.client);
     const tag = `inbox:${safeClient}:${event.id}`;
 
     if (this.emitToEventBus) {
-      this.emitToEventBus({
+      await this.emitToEventBus({
         messageId: `msg_inbox_${event.id}`,
         source: `inbox:failopen:${safeClient}`,
         text: alertText,
         pushUrgency: "high",
         notificationTag: tag,
+        card: {
+          title: card.title ?? event.summary,
+          json: JSON.stringify(card),
+        },
       });
     }
     if (this.deliverToTelegram) {

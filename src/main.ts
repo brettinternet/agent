@@ -1,5 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { CARD_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
+import { MAX_INLINE_PREVIEW_BYTES } from "./artifacts/store.ts";
 import {
   buildSchedulesKeyboard,
   executeScheduleAction,
@@ -207,7 +209,55 @@ async function main() {
         await telegram.sendText(lastChatId, text, { entryId });
         return true;
       },
-      emitToEventBus: (alert) => {
+      emitToEventBus: async (alert) => {
+        if (alert.card) {
+          try {
+            const cardInlinePreview =
+              Buffer.byteLength(alert.card.json, "utf8") <= MAX_INLINE_PREVIEW_BYTES
+                ? alert.card.json
+                : null;
+            const cardRecord = await service.artifacts.put({
+              sessionId: DEFAULT_SESSION_ID,
+              kind: "card",
+              title: alert.card.title,
+              mimeType: CARD_ARTIFACT_MIME_TYPE,
+              data: alert.card.json,
+              inlinePreview: cardInlinePreview,
+            });
+            service.events.emitDurable(
+              {
+                type: "artifact.created",
+                artifactId: cardRecord.id,
+                messageId: alert.messageId,
+                kind: cardRecord.kind,
+                title: cardRecord.title,
+                mimeType: cardRecord.mimeType,
+                byteSize: cardRecord.sizeBytes,
+                etag: cardRecord.etag,
+                ...(cardRecord.inlinePreview !== null
+                  ? { inlinePreview: cardRecord.inlinePreview }
+                  : {}),
+              },
+              DEFAULT_SESSION_ID,
+            );
+            service.events.emitDurable(
+              {
+                type: "message.created",
+                messageId: alert.messageId,
+                role: "assistant",
+                origin: "proactive",
+                source: alert.source,
+                pushUrgency: alert.pushUrgency,
+                notificationTag: alert.notificationTag,
+                parts: [{ type: "artifact", artifactId: cardRecord.id }],
+              },
+              DEFAULT_SESSION_ID,
+            );
+            return;
+          } catch {
+            // Fall back to plain-text alert emission if artifact persistence fails.
+          }
+        }
         service.events.emitDurable(
           {
             type: "message.created",

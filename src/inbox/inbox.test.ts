@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseCardArtifact } from "@unharness/protocol";
 import {
   isValidTopicSlug,
   mapGotifyPriority,
@@ -12,6 +13,7 @@ import {
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import {
+  buildInboxAlertCard,
   formatEventXml,
   formatFailOpenAlert,
   formatInboxEventPrompt,
@@ -720,6 +722,12 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
       expect(busAlerts[0]?.text).not.toContain("supersecret12345678");
       expect(busAlerts[0]?.text).not.toContain("sk-ant-abcdef0123456789012345");
       expect(busAlerts[0]?.text).toContain("[REDACTED]");
+      expect(busAlerts[0]?.text).not.toContain("Delivered directly without LLM triage");
+      expect(busAlerts[0]?.card).toBeDefined();
+      const parsedBusCard = parseCardArtifact(busAlerts[0]?.card?.json ?? "");
+      expect(parsedBusCard.ok).toBe(true);
+      expect(busAlerts[0]?.card?.json).not.toContain("supersecret12345678");
+      expect(busAlerts[0]?.card?.json).not.toContain("sk-ant-abcdef0123456789012345");
       expect(tgMessages[tgMessages.length - 1]).toContain("[Direct Alert · source-a]");
 
       // source-b takes the 3rd and final global daily wake (max_total_per_day = 3)
@@ -1248,7 +1256,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
           Authorization: `Basic ${basicPass}`,
           Title: "Nightly Backup is DOWN",
           Priority: "4",
-          Tags: "x,warning",
+          Tags: "x,warning,backup-prod",
           Click: "https://hc.example.com/checks/abc123",
           "Idempotency-Key": "hc-check-1",
         },
@@ -1272,10 +1280,11 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         project: "backups",
         kind: "alert",
         urgency: "high",
-        summary: "Nightly Backup is DOWN",
+        summary: "❌⚠️ Nightly Backup is DOWN",
       });
       expect(received[0]?.details).toContain('The check "Nightly Backup" is DOWN.');
-      expect(received[0]?.details).toContain("Tags: x, warning");
+      expect(received[0]?.details).toContain("Tags: backup-prod");
+      expect(received[0]?.details).not.toContain("Tags: x");
       expect(received[0]?.details).toContain("Click: https://hc.example.com/checks/abc123");
 
       // Idempotent retry returns same event id without firing onEvent or spending rate limit
@@ -1346,7 +1355,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         project: "homelab",
         kind: "update",
         urgency: "normal",
-        summary: "Uptime Kuma",
+        summary: "✅ Uptime Kuma",
       });
 
       // Mismatched JSON topic -> 400
@@ -1388,7 +1397,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         project: "healthchecks",
         kind: "alert",
         urgency: "high",
-        summary: "Backup check is DOWN",
+        summary: "🚨 Backup check is DOWN",
       });
 
       // Root POST /ntfy without topic or non-JSON -> 400 invalid_topic
@@ -1797,5 +1806,94 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       await server.stop();
       db.close();
     }
+  });
+
+  it("builds structured Unharness CardArtifacts for Healthchecks/ntfy alerts without duplicate projects or triage error footers", () => {
+    const downEvent: InboxEventRecord = {
+      id: "evt_hc_down",
+      client: "healthchecks",
+      kind: "alert",
+      urgency: "high",
+      project: "healthchecks",
+      summary: "TEST is DOWN",
+      details: [
+        "Reason: success signal did not arrive on time, grace time passed.",
+        "",
+        "Project: Homelab",
+        "Period: 1 day",
+        "Total Pings: 0",
+        "Last Ping: Never",
+        "",
+        "All the other checks are up.",
+        "",
+        "Tags: red_circle",
+        "Click: https://hc.example.com/checks/abc",
+      ].join("\n"),
+      idempotencyKey: null,
+      createdAt: 1_700_000_000_000,
+      status: "bypassed",
+      triagedAt: null,
+      decisionNote: null,
+    };
+
+    const card = buildInboxAlertCard(downEvent, { mode: "direct" });
+    const validated = parseCardArtifact(JSON.stringify(card));
+    expect(validated.ok).toBe(true);
+    expect(card.title).toBe("🔴 TEST is DOWN");
+    expect(card.subtitle).toBe("healthchecks");
+    expect(card.badge).toBe("Direct · High");
+    expect(card.tone).toBe("error");
+
+    const fieldsBlock = card.blocks.find((b) => b.type === "fields");
+    expect(fieldsBlock?.type).toBe("fields");
+    if (fieldsBlock?.type === "fields") {
+      expect(fieldsBlock.items).toEqual([
+        { label: "Reason", value: "success signal did not arrive on time, grace time passed." },
+        { label: "Project", value: "Homelab" },
+        { label: "Period", value: "1 day" },
+        { label: "Total Pings", value: "0" },
+        { label: "Last Ping", value: "Never" },
+      ]);
+    }
+    const calloutBlock = card.blocks.find((b) => b.type === "callout");
+    expect(calloutBlock).toEqual({
+      type: "callout",
+      tone: "neutral",
+      text: "All the other checks are up.",
+    });
+    const actionsBlock = card.blocks.find((b) => b.type === "actions");
+    expect(actionsBlock?.type).toBe("actions");
+    if (actionsBlock?.type === "actions") {
+      expect(actionsBlock.items[0]).toEqual({
+        action: "open_url",
+        label: "Open",
+        url: "https://hc.example.com/checks/abc",
+      });
+      expect(actionsBlock.items[1]?.action).toBe("send_message");
+    }
+
+    const plainText = formatFailOpenAlert(downEvent, "triage_provider_error");
+    expect(plainText).not.toContain("triage_provider_error");
+    expect(plainText).not.toContain("Delivered directly without LLM triage");
+    expect(plainText).not.toContain("Project: `healthchecks`");
+
+    const upEvent: InboxEventRecord = {
+      ...downEvent,
+      id: "evt_hc_up",
+      kind: "update",
+      urgency: "normal",
+      summary: "Backup is UP",
+      details: "Tags: green_circle, backup-prod",
+    };
+    const upCard = buildInboxAlertCard(upEvent, { mode: "triage" });
+    expect(parseCardArtifact(JSON.stringify(upCard)).ok).toBe(true);
+    expect(upCard.title).toBe("🟢 Backup is UP");
+    expect(upCard.tone).toBe("ok");
+    expect(upCard.badge).toBe("Resolved");
+    const upFields = upCard.blocks.find((b) => b.type === "fields");
+    expect(upFields).toEqual({
+      type: "fields",
+      items: [{ label: "Tags", value: "backup-prod" }],
+    });
   });
 });
