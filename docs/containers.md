@@ -1381,6 +1381,82 @@ Security guardrails enforced in host code:
   responses are bounded to `max_output_chars` inside `<homelab_health_data>`
   untrusted-data delimiters.
 
+## Seerr, Plex, and Tautulli media integration
+
+Connect `agent` to self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr)
+instances via the lazy `media` tool group for read-only library/activity
+inspection and optional Tier-2 approval-gated Seerr media requests:
+
+- **Plex (read-only):** `plex_library_search` searches movies, shows, episodes,
+  artists, and albums via `GET /hubs/search` (sending `X-Plex-Token` as a header
+  rather than a query parameter); `plex_recently_added` lists recently added
+  items globally or per library `section_id`.
+- **Tautulli (read-only):** `tautulli_activity` inspects active streams
+  (direct-play/transcode counts, bandwidth, sessions without user IPs or
+  emails), recently added items, or recent watch history via `/api/v2`.
+- **Seerr (read-only + optional Tier-2 writes):** `seerr_requests_list` checks
+  request status (all/pending/approved/available/failed or a single
+  `request_id`), and `seerr_search` looks up TMDB IDs and availability. When
+  `media.seerr.allow_mutations: true` is opted into, `seerr_request_create` and
+  `seerr_request_modify` (`approve`, `decline`, `retry`, `delete`, `update`) are
+  exposed and unconditionally require Tier-2 human approval via `PolicyGate`.
+
+1. Store API tokens in gitignored `.env.local` (managed fail-closed by Varlock)
+   or pass them as container environment variables:
+
+```dotenv
+PLEX_TOKEN=<plex-token>
+TAUTULLI_API_KEY=<tautulli-api-key>
+SEERR_API_KEY=<seerr-api-key>
+```
+
+2. Enable only the subsystems you run in `agent.local.yaml`:
+
+```yaml
+media:
+  enabled: true
+  timeout_ms: 10000
+  max_output_chars: 12000
+  plex:
+    enabled: true
+    base_url: https://plex.example.ts.net
+    token_env: PLEX_TOKEN
+  tautulli:
+    enabled: true
+    base_url: https://tautulli.example.ts.net
+    token_env: TAUTULLI_API_KEY
+  seerr:
+    enabled: true
+    base_url: https://seerr.example.ts.net
+    token_env: SEERR_API_KEY
+    # Opt in to Tier-2 approval-gated Seerr writes (`seerr_request_create`, `seerr_request_modify`):
+    allow_mutations: false
+```
+
+For services reachable only over an internal Docker Compose bridge or trusted
+LAN `http://` address (for example `http://seerr:5055`), set
+`allow_insecure_local: true` on that subsystem.
+
+Security guardrails enforced in host code:
+
+- **Fail-closed:** disabled by default (`media.enabled: false` and each
+  subsystem disabled); `seerr_request_create` and `seerr_request_modify` are not
+  registered unless `media.seerr.allow_mutations: true`.
+- **Tier-2 approval for Seerr writes:** `PolicyGate` unconditionally requires
+  out-of-band human approval for `seerr_request_create` and
+  `seerr_request_modify` (bound to `SHA-256(toolName + canonicalArgs)` and
+  consumed once), even if omitted from `policy.approve`.
+- **SSRF, redirect, and token-redaction protection:** every `base_url` blocks
+  embedded credentials, query/fragment/path traversal, metadata/link-local/
+  reserved IPs (literal and DNS-resolved), plaintext `http://` to public IPs,
+  and all `3xx` redirects. API tokens (`X-Plex-Token`, `X-Api-Key`, Tautulli
+  `apikey`), JWTs, URL credentials, and host paths are scrubbed from all
+  responses and error messages.
+- **Bounded untrusted data framing:** read-only responses are capped at 1 MiB on
+  the wire and formatted inside `<external_data source="..." untrusted="true">`
+  bounded to `max_output_chars`. Run `agent doctor` to verify subsystem URL and
+  Varlock token configuration without making network calls.
+
 ## Notification-proxy ingress, dead-man switch & Pushover migration
 
 When running `agent` as a Pushover replacement in the containerized household

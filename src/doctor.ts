@@ -979,6 +979,39 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8g. Media integration (Plex / Tautulli / Seerr)
+  if (config.media.enabled) {
+    const enabledSubs: string[] = [];
+    const missingTokens: string[] = [];
+    for (const sub of ["plex", "tautulli", "seerr"] as const) {
+      const cfg = config.media[sub];
+      if (!cfg.enabled) continue;
+      enabledSubs.push(sub);
+      if (!env[cfg.token_env]?.trim()) {
+        missingTokens.push(`${sub}:${cfg.token_env}`);
+      }
+    }
+    if (enabledSubs.length === 0) {
+      checks.push({
+        name: "media",
+        status: "warn",
+        detail: "enabled but no subsystems (plex, tautulli, seerr) are enabled",
+      });
+    } else if (missingTokens.length > 0) {
+      checks.push({
+        name: "media",
+        status: "fail",
+        detail: `enabled but missing tokens in .env.local: ${missingTokens.join(", ")}`,
+      });
+    } else {
+      checks.push({
+        name: "media",
+        status: "pass",
+        detail: `ready (subsystems=${enabledSubs.join(",")}; seerr_mutations=${config.media.seerr.allow_mutations ? "approval-gated" : "disabled"})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 

@@ -72,6 +72,8 @@ policy:
     - github_pr_edit
     - github_labels_add
     - github_reaction_add
+    - seerr_request_create
+    - seerr_request_modify
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -368,3 +370,28 @@ linkding:
   token_env: LINKDING_API_TOKEN
   timeout_ms: 10000
   max_output_chars: 10000
+
+media:
+  # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+  # Read-only Plex/Tautulli library, recently added, and activity inspection plus optional
+  # Tier-2 approval-gated Seerr media requests using Varlock-managed API tokens.
+  enabled: false
+  timeout_ms: 10000
+  max_output_chars: 12000
+  plex:
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    token_env: PLEX_TOKEN
+  tautulli:
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    token_env: TAUTULLI_API_KEY
+  seerr:
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    token_env: SEERR_API_KEY
+    # Opt in to Tier-2 approval-gated Seerr request creation/modification (`seerr_request_create`, `seerr_request_modify`).
+    allow_mutations: false

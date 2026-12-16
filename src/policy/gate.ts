@@ -16,6 +16,7 @@ import { GITHUB_MUTATING_TOOL_SET } from "../github/tools.ts";
 import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 import { MEALIE_MUTATING_TOOL_SET } from "../mealie/tools.ts";
+import { SEERR_MUTATING_TOOL_SET } from "../media/tools.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -491,6 +492,27 @@ function summarizeCall(
           ? `comment ${String(args.comment_id)}`
           : `#${String(args.issue_number ?? "?")}`;
       return `Add GitHub reaction ${String(args.content ?? "?")} on ${repo} ${target}`;
+    }
+    case "seerr_request_create": {
+      const mediaType = String(args.media_type ?? "media");
+      const mediaId = String(args.media_id ?? "?");
+      const title =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${trimBounded(args.title, 80)}" `
+          : "";
+      const quality = args.is_4k ? " [4K]" : "";
+      const seasons =
+        args.seasons === "all"
+          ? " (all seasons)"
+          : Array.isArray(args.seasons) && args.seasons.length > 0
+            ? ` (seasons ${args.seasons.slice(0, 8).join(",")})`
+            : "";
+      return `Request ${mediaType} in Seerr: ${title}(TMDB ${mediaId})${seasons}${quality}`;
+    }
+    case "seerr_request_modify": {
+      const action = String(args.action ?? "modify");
+      const requestId = String(args.request_id ?? "?");
+      return `${action.charAt(0).toUpperCase() + action.slice(1)} Seerr request #${requestId}`;
     }
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
@@ -981,6 +1003,40 @@ function buildApprovalPresentation(
           content: args.content,
         }),
       };
+    case "seerr_request_create":
+      return {
+        title:
+          typeof args.title === "string" && args.title.trim()
+            ? `Request ${trimBounded(String(args.media_type ?? "media"), 16)} "${trimBounded(args.title, 64)}" in Seerr`
+            : `Request ${trimBounded(String(args.media_type ?? "media"), 16)} (TMDB ${trimBounded(String(args.media_id ?? "?"), 16)}) in Seerr`,
+        hostBadge: "seerr",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          media_type: args.media_type,
+          media_id: args.media_id,
+          title: args.title,
+          seasons: args.seasons,
+          is_4k: args.is_4k,
+        }),
+      };
+    case "seerr_request_modify": {
+      const action = trimBounded(String(args.action ?? "modify"), 24);
+      if (action === "delete") {
+        warnings.push("Deletes an existing Seerr media request.");
+      }
+      return {
+        title: `${action.charAt(0).toUpperCase() + action.slice(1)} Seerr request #${trimBounded(String(args.request_id ?? "?"), 16)}`,
+        hostBadge: "seerr",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          request_id: args.request_id,
+          action: args.action,
+          media_type: args.media_type,
+          seasons: args.seasons,
+          is_4k: args.is_4k,
+        }),
+      };
+    }
     default:
       return {
         title: `Run ${toolName}`,
@@ -1106,6 +1162,7 @@ export class PolicyGate {
       ...mcpApprovals,
       ...MEALIE_MUTATING_TOOL_SET,
       ...GITHUB_MUTATING_TOOL_SET,
+      ...SEERR_MUTATING_TOOL_SET,
     ]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
