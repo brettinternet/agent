@@ -241,6 +241,13 @@ inbox:
   # port: 8766
   # rate_limit_per_minute: 10
   # retention_days: 30
+  # Opt-in Gotify (/gotify/message), ntfy (/ntfy/:topic), and Pushover (/pushover/1/messages.json) adapters:
+  # adapters:
+  #   gotify: false
+  #   ntfy: false
+  #   pushover: false
+  # Reject Gotify ?token= query auth by default (set true only for legacy clients that cannot send X-Gotify-Key):
+  # allow_query_token: false
   # Per-source deterministic routing keyed by authenticated AGENT_INBOX_TOKENS client name:
   # sources:
   #   uptime-kuma:

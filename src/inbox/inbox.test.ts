@@ -3,6 +3,12 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  isValidTopicSlug,
+  mapGotifyPriority,
+  mapNtfyPriority,
+  mapPushoverPriority,
+} from "./adapters.ts";
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import { formatInboxEventPrompt, type InboxEventRecord, InboxStore, isNoReply } from "./store.ts";
@@ -867,5 +873,663 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
       urgency: "high",
     });
     expect(fresh.event.summaryHash).toBeTruthy();
+  });
+});
+
+describe("Protocol adapter normalization helpers", () => {
+  it("maps Gotify, ntfy, and Pushover priorities and validates ntfy topic slugs", () => {
+    expect(mapGotifyPriority(0)).toEqual({ urgency: "low", kind: "update" });
+    expect(mapGotifyPriority(3)).toEqual({ urgency: "low", kind: "update" });
+    expect(mapGotifyPriority(4)).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapGotifyPriority(5)).toEqual({ urgency: "normal", kind: "alert" });
+    expect(mapGotifyPriority(7)).toEqual({ urgency: "normal", kind: "alert" });
+    expect(mapGotifyPriority(8)).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapGotifyPriority(10)).toEqual({ urgency: "high", kind: "alert" });
+
+    expect(mapNtfyPriority(1)).toEqual({ urgency: "low", kind: "update" });
+    expect(mapNtfyPriority("min")).toEqual({ urgency: "low", kind: "update" });
+    expect(mapNtfyPriority("low")).toEqual({ urgency: "low", kind: "update" });
+    expect(mapNtfyPriority(3)).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapNtfyPriority("default")).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapNtfyPriority(undefined)).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapNtfyPriority(4)).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapNtfyPriority("urgent")).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapNtfyPriority("max")).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapNtfyPriority("bogus")).toBeNull();
+
+    expect(mapPushoverPriority(-2)).toEqual({ urgency: "low", kind: "update" });
+    expect(mapPushoverPriority("-1")).toEqual({ urgency: "low", kind: "update" });
+    expect(mapPushoverPriority(0)).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapPushoverPriority(undefined)).toEqual({ urgency: "normal", kind: "update" });
+    expect(mapPushoverPriority("1")).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapPushoverPriority(2)).toEqual({ urgency: "high", kind: "alert" });
+    expect(mapPushoverPriority(3)).toBeNull();
+    expect(mapPushoverPriority("high")).toBeNull();
+
+    expect(isValidTopicSlug("homelab-alerts_01.prod")).toBe(true);
+    expect(isValidTopicSlug("")).toBe(false);
+    expect(isValidTopicSlug(".")).toBe(false);
+    expect(isValidTopicSlug("..")).toBe(false);
+    expect(isValidTopicSlug("a..b")).toBe(false);
+    expect(isValidTopicSlug("bad/topic")).toBe(false);
+    expect(isValidTopicSlug("bad topic")).toBe(false);
+    expect(isValidTopicSlug("a".repeat(65))).toBe(false);
+  });
+});
+
+describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
+  it("disables all adapter routes by default (fail-closed 404)", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db);
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`uptime-kuma:${TOKEN_A}`),
+      store,
+    });
+
+    try {
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message`, {
+            method: "POST",
+            headers: { "X-Gotify-Key": TOKEN_A, "Content-Type": "application/json" },
+            body: JSON.stringify({ message: "hello" }),
+          })
+        ).status,
+      ).toBe(404);
+
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/homelab`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_A}` },
+            body: "hello",
+          })
+        ).status,
+      ).toBe(404);
+
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token: TOKEN_A, message: "hello" }).toString(),
+          })
+        ).status,
+      ).toBe(404);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("handles Gotify JSON and form payloads, rejects ?token= by default, enforces limits and dedup", async () => {
+    const db = new Database(":memory:");
+    const now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`uptime-kuma:${TOKEN_A},apprise:${TOKEN_B}`),
+      store,
+      rateLimitPerMinute: 2,
+      adapters: { gotify: true },
+      allowQueryToken: false,
+      now: () => now,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    try {
+      // Missing/invalid auth -> 401
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: "unauth" }),
+          })
+        ).status,
+      ).toBe(401);
+
+      // ?token= query auth rejected by default when allowQueryToken is false
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message?token=${encodeURIComponent(TOKEN_A)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: "query auth blocked" }),
+          })
+        ).status,
+      ).toBe(401);
+
+      // Oversized payload > 16 KiB -> 413
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message`, {
+            method: "POST",
+            headers: { "X-Gotify-Key": TOKEN_A, "Content-Type": "application/json" },
+            body: JSON.stringify({ message: "x".repeat(20_000) }),
+          })
+        ).status,
+      ).toBe(413);
+
+      // Malformed/blank payload -> 400
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message`, {
+            method: "POST",
+            headers: { "X-Gotify-Key": TOKEN_A, "Content-Type": "application/json" },
+            body: JSON.stringify({ title: "No message" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // Realistic Uptime Kuma JSON payload via X-Gotify-Key + Idempotency-Key
+      const kumaRes = await fetch(`${server.url}/gotify/message`, {
+        method: "POST",
+        headers: {
+          "X-Gotify-Key": TOKEN_A,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "kuma-down-1",
+        },
+        body: JSON.stringify({
+          title: "Uptime Kuma",
+          message: "[Media Server] [Down] connect ECONNREFUSED 10.0.0.10:8096",
+          priority: 8,
+        }),
+      });
+      expect(kumaRes.status).toBe(200);
+      const kumaReceipt = (await kumaRes.json()) as {
+        id: number;
+        appid: number;
+        message: string;
+        title: string;
+        priority: number;
+        date: string;
+      };
+      expect(typeof kumaReceipt.id).toBe("number");
+      expect(kumaReceipt.appid).toBe(1);
+      expect(kumaReceipt.priority).toBe(8);
+      expect(kumaReceipt.title).toBe("Uptime Kuma");
+      expect(kumaReceipt.date).toBe(new Date(now).toISOString());
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        client: "uptime-kuma",
+        kind: "alert",
+        urgency: "high",
+        summary: "Uptime Kuma",
+        details: "[Media Server] [Down] connect ECONNREFUSED 10.0.0.10:8096",
+      });
+
+      // Deduplicated retry returns same Gotify numeric id without firing onEvent or spending rate limit
+      const kumaRetry = await fetch(`${server.url}/gotify/message`, {
+        method: "POST",
+        headers: {
+          "X-Gotify-Key": TOKEN_A,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "kuma-down-1",
+        },
+        body: JSON.stringify({
+          title: "Uptime Kuma",
+          message: "[Media Server] [Down] connect ECONNREFUSED 10.0.0.10:8096",
+          priority: 8,
+        }),
+      });
+      expect(kumaRetry.status).toBe(200);
+      const retryReceipt = (await kumaRetry.json()) as { id: number };
+      expect(retryReceipt.id).toBe(kumaReceipt.id);
+      expect(received).toHaveLength(1);
+
+      // Form-urlencoded payload via Bearer auth consumes 2nd rate-limit slot
+      const formRes = await fetch(`${server.url}/gotify/message`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          message: "First line summary\nSecond line details",
+          priority: "4",
+        }).toString(),
+      });
+      expect(formRes.status).toBe(200);
+      expect(received[1]).toMatchObject({
+        client: "uptime-kuma",
+        kind: "update",
+        urgency: "normal",
+        summary: "First line summary",
+        details: "First line summary\nSecond line details",
+      });
+
+      // 3rd request for uptime-kuma hits per-client rate limit -> 429
+      expect(
+        (
+          await fetch(`${server.url}/gotify/message`, {
+            method: "POST",
+            headers: { "X-Gotify-Key": TOKEN_A, "Content-Type": "application/json" },
+            body: JSON.stringify({ message: "Rate limited" }),
+          })
+        ).status,
+      ).toBe(429);
+
+      // Realistic Apprise gotify:// payload with extras under separate client
+      const appriseRes = await fetch(`${server.url}/gotify/message`, {
+        method: "POST",
+        headers: { "X-Gotify-Key": TOKEN_B, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Borgmatic Backup",
+          message: "Backup completed on nas-01 (4.2 GiB)",
+          priority: 3,
+          extras: { "client::display": { contentType: "text/markdown" } },
+        }),
+      });
+      expect(appriseRes.status).toBe(200);
+      expect(received[2]).toMatchObject({
+        client: "apprise",
+        kind: "update",
+        urgency: "low",
+        summary: "Borgmatic Backup",
+      });
+      expect(received[2]?.details).toContain("Backup completed on nas-01");
+      expect(received[2]?.details).toContain("Extras:");
+    } finally {
+      await server.stop();
+    }
+
+    // Opt-in allowQueryToken: true allows ?token= for legacy Gotify clients
+    const legacyServer = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`legacy-gotify:${TOKEN_A}`),
+      store,
+      adapters: { gotify: true },
+      allowQueryToken: true,
+      now: () => now,
+    });
+    try {
+      const legacyRes = await fetch(
+        `${legacyServer.url}/gotify/message?token=${encodeURIComponent(TOKEN_A)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Legacy", message: "Query token allowed", priority: 5 }),
+        },
+      );
+      expect(legacyRes.status).toBe(200);
+    } finally {
+      await legacyServer.stop();
+    }
+  });
+
+  it("handles ntfy POST/PUT plain-text and JSON payloads, Basic/Bearer auth, topic validation, and dedup", async () => {
+    const db = new Database(":memory:");
+    const now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`healthchecks:${TOKEN_A},apprise:${TOKEN_B}`),
+      store,
+      rateLimitPerMinute: 2,
+      adapters: { ntfy: true },
+      now: () => now,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    try {
+      // Unauthenticated -> 401
+      expect(
+        (await fetch(`${server.url}/ntfy/backups`, { method: "POST", body: "unauth" })).status,
+      ).toBe(401);
+
+      // Invalid topic slug -> 400
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/bad..topic`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_A}` },
+            body: "bad topic",
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/nested/topic`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_A}` },
+            body: "nested",
+          })
+        ).status,
+      ).toBe(400);
+
+      // Oversized payload > 16 KiB -> 413
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/backups`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_A}` },
+            body: "a".repeat(20_000),
+          })
+        ).status,
+      ).toBe(413);
+
+      // Invalid Click URL scheme -> 400
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/backups`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${TOKEN_A}`,
+              Click: "javascript:alert(1)",
+            },
+            body: "bad click",
+          })
+        ).status,
+      ).toBe(400);
+
+      // Realistic Healthchecks.io plain-text POST with Basic auth (token in password) + headers
+      const basicPass = Buffer.from(`hc:${TOKEN_A}`).toString("base64");
+      const hcRes = await fetch(`${server.url}/ntfy/backups`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basicPass}`,
+          Title: "Nightly Backup is DOWN",
+          Priority: "4",
+          Tags: "x,warning",
+          Click: "https://hc.example.com/checks/abc123",
+          "Idempotency-Key": "hc-check-1",
+        },
+        body: 'The check "Nightly Backup" is DOWN. Last ping was 2 hours ago.',
+      });
+      expect(hcRes.status).toBe(200);
+      const hcReceipt = (await hcRes.json()) as {
+        id: string;
+        time: number;
+        event: string;
+        topic: string;
+      };
+      expect(hcReceipt).toEqual({
+        id: received[0]?.id,
+        time: Math.floor(now / 1000),
+        event: "message",
+        topic: "backups",
+      });
+      expect(received[0]).toMatchObject({
+        client: "healthchecks",
+        project: "backups",
+        kind: "alert",
+        urgency: "high",
+        summary: "Nightly Backup is DOWN",
+      });
+      expect(received[0]?.details).toContain('The check "Nightly Backup" is DOWN.');
+      expect(received[0]?.details).toContain("Tags: x, warning");
+      expect(received[0]?.details).toContain("Click: https://hc.example.com/checks/abc123");
+
+      // Idempotent retry returns same event id without firing onEvent or spending rate limit
+      const hcRetry = await fetch(`${server.url}/ntfy/backups`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basicPass}`,
+          Title: "Nightly Backup is DOWN",
+          Priority: "4",
+          "Idempotency-Key": "hc-check-1",
+        },
+        body: 'The check "Nightly Backup" is DOWN.',
+      });
+      expect(hcRetry.status).toBe(200);
+      expect(((await hcRetry.json()) as { id: string }).id).toBe(hcReceipt.id);
+      expect(received).toHaveLength(1);
+
+      // PUT /ntfy/:topic with Basic auth (token in username) and X-* headers
+      const basicUser = Buffer.from(`${TOKEN_A}:`).toString("base64");
+      const putRes = await fetch(`${server.url}/ntfy/cron-jobs`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Basic ${basicUser}`,
+          "X-Title": "Weekly scrub finished",
+          "X-Priority": "low",
+        },
+        body: "0 errors on pool tank",
+      });
+      expect(putRes.status).toBe(200);
+      expect(received[1]).toMatchObject({
+        client: "healthchecks",
+        project: "cron-jobs",
+        kind: "update",
+        urgency: "low",
+        summary: "Weekly scrub finished",
+      });
+
+      // Rate limited on 3rd distinct event for healthchecks -> 429
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/backups`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_A}` },
+            body: "Third event",
+          })
+        ).status,
+      ).toBe(429);
+
+      // Realistic Apprise / Uptime Kuma JSON publish payload
+      const jsonRes = await fetch(`${server.url}/ntfy/homelab`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_B}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          topic: "homelab",
+          title: "Uptime Kuma",
+          message: "[DNS Resolver] [Up] Response time 12ms",
+          priority: 3,
+          tags: ["white_check_mark"],
+          click: "https://status.example.com/dashboard/2",
+        }),
+      });
+      expect(jsonRes.status).toBe(200);
+      expect(received[2]).toMatchObject({
+        client: "apprise",
+        project: "homelab",
+        kind: "update",
+        urgency: "normal",
+        summary: "Uptime Kuma",
+      });
+
+      // Mismatched JSON topic -> 400
+      expect(
+        (
+          await fetch(`${server.url}/ntfy/homelab`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${TOKEN_B}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ topic: "other-topic", message: "mismatch" }),
+          })
+        ).status,
+      ).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("handles Pushover form-urlencoded and JSON payloads, auth, priority mappings, limits, and dedup", async () => {
+    const db = new Database(":memory:");
+    const now = 1_700_000_000_000;
+    const store = new InboxStore(db, { now: () => now });
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`uptime-kuma:${TOKEN_A},healthchecks:${TOKEN_B}`),
+      store,
+      rateLimitPerMinute: 2,
+      adapters: { pushover: true },
+      now: () => now,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    try {
+      // Invalid or missing token -> 401
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              token: "wrong-pushover-token-0123456789",
+              user: "uSyntheticUserKey1234567890",
+              message: "unauth",
+            }).toString(),
+          })
+        ).status,
+      ).toBe(401);
+
+      // Oversized payload > 16 KiB -> 413
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: TOKEN_A, message: "z".repeat(20_000) }),
+          })
+        ).status,
+      ).toBe(413);
+
+      // Blank message or out-of-range priority -> 400
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token: TOKEN_A, message: "   " }).toString(),
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token: TOKEN_A, message: "hi", priority: "5" }).toString(),
+          })
+        ).status,
+      ).toBe(400);
+
+      // Realistic Uptime Kuma form-urlencoded Pushover payload
+      const kumaRes = await fetch(`${server.url}/pushover/1/messages.json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Idempotency-Key": "po-kuma-1",
+        },
+        body: new URLSearchParams({
+          token: TOKEN_A,
+          user: "uSyntheticUserKey1234567890",
+          title: "Uptime Kuma",
+          message: "[Reverse Proxy] [Down] HTTP 502 Bad Gateway",
+          priority: "1",
+          url: "https://status.example.com/dashboard/3",
+          url_title: "View Monitor",
+          device: "homelab-edge",
+          sound: "pushover",
+        }).toString(),
+      });
+      expect(kumaRes.status).toBe(200);
+      const kumaReceipt = (await kumaRes.json()) as { status: number; request: string };
+      expect(kumaReceipt).toEqual({ status: 1, request: received[0]?.id });
+      expect(received[0]).toMatchObject({
+        client: "uptime-kuma",
+        project: "homelab-edge",
+        kind: "alert",
+        urgency: "high",
+        summary: "Uptime Kuma",
+      });
+      expect(received[0]?.details).toContain("[Reverse Proxy] [Down] HTTP 502 Bad Gateway");
+      expect(received[0]?.details).toContain(
+        "View Monitor: https://status.example.com/dashboard/3",
+      );
+
+      // Idempotent retry returns same request ID without re-firing onEvent
+      const kumaRetry = await fetch(`${server.url}/pushover/1/messages.json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Idempotency-Key": "po-kuma-1",
+        },
+        body: new URLSearchParams({
+          token: TOKEN_A,
+          user: "uSyntheticUserKey1234567890",
+          title: "Uptime Kuma",
+          message: "[Reverse Proxy] [Down] HTTP 502 Bad Gateway",
+          priority: "1",
+        }).toString(),
+      });
+      expect(kumaRetry.status).toBe(200);
+      expect(((await kumaRetry.json()) as { request: string }).request).toBe(kumaReceipt.request);
+      expect(received).toHaveLength(1);
+
+      // JSON Pushover payload with low priority (-1)
+      const lowRes = await fetch(`${server.url}/pushover/1/messages.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: TOKEN_A,
+          user: "uSyntheticUserKey1234567890",
+          title: "Watchtower",
+          message: "Updated 1 container image",
+          priority: -1,
+        }),
+      });
+      expect(lowRes.status).toBe(200);
+      expect(received[1]).toMatchObject({
+        client: "uptime-kuma",
+        kind: "update",
+        urgency: "low",
+        summary: "Watchtower",
+      });
+
+      // Rate limited on 3rd distinct event for uptime-kuma -> 429
+      expect(
+        (
+          await fetch(`${server.url}/pushover/1/messages.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: TOKEN_A, message: "Too many" }),
+          })
+        ).status,
+      ).toBe(429);
+
+      // Separate client (healthchecks) still succeeds with normal priority (0)
+      const hcRes = await fetch(`${server.url}/pushover/1/messages.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          token: TOKEN_B,
+          user: "uSyntheticUserKey1234567890",
+          title: "Database Backup is UP",
+          message: "Backup check recovered.",
+          priority: "0",
+        }).toString(),
+      });
+      expect(hcRes.status).toBe(200);
+      expect(received[2]).toMatchObject({
+        client: "healthchecks",
+        kind: "update",
+        urgency: "normal",
+        summary: "Database Backup is UP",
+      });
+    } finally {
+      await server.stop();
+    }
   });
 });

@@ -970,6 +970,69 @@ HOST_MCP_BRIDGE_INBOX_URL=https://homelab.example.ts.net:8766
 HOST_MCP_BRIDGE_INBOX_TOKEN=<mac-bridge-token>
 ```
 
+#### Opt-in Gotify, ntfy, and Pushover adapters for monitors & webhooks
+
+Enable protocol-compatible routes in `deploy/member-a/agent.local.yaml` so
+self-hosted monitors (Uptime Kuma, Healthchecks.io, Borgmatic/Restic, Apprise,
+Grafana) push directly into `InboxStore` and Layer-0 routing without exposing
+`/mcp`:
+
+```yaml
+inbox:
+  enabled: true
+  bind: 0.0.0.0
+  port: 8766
+  adapters:
+    gotify: true
+    ntfy: true
+    pushover: true
+  allow_query_token: false
+```
+
+If an external SaaS webhook (such as hosted Healthchecks.io) must reach an
+adapter through Traefik, scope the public Traefik router rule strictly to the
+adapter path (for example
+`Path(\`/gotify/message\`)`, `PathPrefix(\`/ntfy/\`)`, or `Path(\`/pushover/1/messages.json\`)`) and **never** expose `/mcp`or`/v1/events`publicly. Keep`allow_query_token:
+false` so tokens are never passed in reverse-proxy query logs.
+
+Client configuration examples (using synthetic placeholders):
+
+- **Uptime Kuma:**
+  - **Gotify:** Server URL `https://homelab.example.ts.net:8766/gotify`,
+    Application Token `<uptime-kuma-token>`, Priority `8`.
+  - **ntfy:** Server URL `https://homelab.example.ts.net:8766/ntfy`, Topic
+    `homelab`, Authentication Method `Access Token` (`<uptime-kuma-token>`).
+- **Healthchecks.io:**
+  - **ntfy:** Server URL `https://alerts.example.com/ntfy`, Topic `backups`,
+    Access Token `<healthchecks-token>`.
+  - **Pushover (custom endpoint):**
+    `https://alerts.example.com/pushover/1/messages.json` with
+    `token=<healthchecks-token>` and `user=uSyntheticUserKey1234567890`.
+- **Apprise (`gotify://` and `ntfy://`):**
+  - `gotifys://homelab.example.ts.net:8766/gotify/<apprise-token>/?priority=normal`
+  - `ntfys://:<apprise-token>@homelab.example.ts.net:8766/ntfy/homelab`
+- **`curl` smoke tests:**
+
+```sh
+curl -X POST https://homelab.example.ts.net:8766/gotify/message \
+  -H "X-Gotify-Key: <uptime-kuma-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Uptime Kuma","message":"[Media] [Down] ECONNREFUSED","priority":8}'
+
+curl -X PUT https://homelab.example.ts.net:8766/ntfy/backups \
+  -H "Authorization: Bearer <healthchecks-token>" \
+  -H "X-Title: Nightly Backup" \
+  -H "X-Priority: high" \
+  -d "Restic snapshot failed on nas-01"
+
+curl -X POST https://homelab.example.ts.net:8766/pushover/1/messages.json \
+  -d "token=<uptime-kuma-token>" \
+  -d "user=uSyntheticUserKey1234567890" \
+  -d "title=Proxmox" \
+  -d "message=ZFS scrub warning on pool tank" \
+  -d "priority=1"
+```
+
 ### 4. Take consistent SQLite backups (`app.sqlite` and `session.sqlite`)
 
 Both `app.sqlite` and `session.sqlite` run in WAL mode (`journal_mode = WAL`).

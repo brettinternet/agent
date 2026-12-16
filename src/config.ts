@@ -424,12 +424,28 @@ export const InboxTriageConfigSchema = z
 
 export type InboxTriageConfig = z.infer<typeof InboxTriageConfigSchema>;
 
+export const InboxAdaptersConfigSchema = z
+  .object({
+    gotify: z.boolean().default(false),
+    ntfy: z.boolean().default(false),
+    pushover: z.boolean().default(false),
+  })
+  .strict();
+
+export type InboxAdaptersConfig = z.infer<typeof InboxAdaptersConfigSchema>;
+
 export const InboxConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
   port: z.number().int().min(1).max(65535).default(8766),
   rate_limit_per_minute: z.number().int().min(1).max(120).default(10),
   retention_days: z.number().int().min(1).max(365).default(30),
+  adapters: InboxAdaptersConfigSchema.default({
+    gotify: false,
+    ntfy: false,
+    pushover: false,
+  }),
+  allow_query_token: z.boolean().default(false),
   sources: z
     .record(z.string().regex(INBOX_CLIENT_RE, "invalid inbox client name"), InboxSourceConfigSchema)
     .default({}),
@@ -998,6 +1014,12 @@ export const AgentConfigSchema = z
       port: 8766,
       rate_limit_per_minute: 10,
       retention_days: 30,
+      adapters: {
+        gotify: false,
+        ntfy: false,
+        pushover: false,
+      },
+      allow_query_token: false,
       sources: {},
       budget: {
         max_per_source_per_hour: 6,
