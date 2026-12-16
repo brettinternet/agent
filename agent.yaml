@@ -53,6 +53,7 @@ policy:
     - herdr_agent_prompt
     - herdr_pane_close
     - system_action
+    - ha_call_service
     - schedule_create
     - schedule_update
   # Reminders lists where the assistant may add/complete items without asking.
@@ -236,3 +237,20 @@ skills:
   dirs: []
   allow: []
   max_chars: 12000
+
+home_assistant:
+  # Opt-in fail-closed Home Assistant integration (`ha_query` read-only + `ha_call_service` Tier-2 approval-gated).
+  # Set HOME_ASSISTANT_TOKEN (Long-Lived Access Token) in gitignored .env.local.
+  enabled: false
+  base_url: ""
+  # Require HTTPS unless loopback; set true only for trusted private LAN/tailnet HTTP endpoints.
+  allow_insecure_local: false
+  token_env: HOME_ASSISTANT_TOKEN
+  timeout_ms: 10000
+  max_output_chars: 8000
+  # Optional read-only domain filter (empty = all domains).
+  allowed_domains: []
+  # Fail-closed mutating service allowlist (`domain.service`, e.g. light.turn_on). Empty = read-only.
+  allow_services: []
+  # Optional entity allowlist for mutating service calls (`domain.object_id`).
+  allow_entities: []

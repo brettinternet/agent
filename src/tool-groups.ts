@@ -100,6 +100,12 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["git_inspect"],
   },
   {
+    id: "home_assistant",
+    summary:
+      "Read-only Home Assistant state, summary, presence, and history queries (`ha_query`) and Tier-2 approval-gated allowlisted service calls (`ha_call_service`)",
+    tools: ["ha_query", "ha_call_service"],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",

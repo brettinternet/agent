@@ -1,6 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import {
+  HA_DOMAIN_RE,
+  HA_ENTITY_ID_RE,
+  HA_SERVICE_REF_RE,
+  validateHomeAssistantBaseUrl,
+} from "./home-assistant/tools.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 import {
   isValidTimezone,
@@ -447,6 +453,50 @@ export const SkillsConfigSchema = z.object({
 
 export type SkillsConfig = z.infer<typeof SkillsConfigSchema>;
 
+export const HomeAssistantConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    base_url: z.string().max(2048).default(""),
+    allow_insecure_local: z.boolean().default(false),
+    token_env: z
+      .string()
+      .regex(ENV_NAME_RE, "invalid env variable name")
+      .default("HOME_ASSISTANT_TOKEN"),
+    timeout_ms: z.number().int().min(1000).max(60_000).default(10_000),
+    max_output_chars: z.number().int().min(500).max(32_000).default(8_000),
+    allowed_domains: z
+      .array(z.string().regex(HA_DOMAIN_RE, "invalid Home Assistant domain"))
+      .max(64)
+      .default([]),
+    allow_services: z
+      .array(z.string().regex(HA_SERVICE_REF_RE, "must be domain.service"))
+      .max(128)
+      .default([]),
+    allow_entities: z
+      .array(z.string().regex(HA_ENTITY_ID_RE, "must be domain.object_id"))
+      .max(256)
+      .default([]),
+  })
+  .superRefine((val, ctx) => {
+    const trimmedUrl = val.base_url.trim();
+    if (val.enabled && !trimmedUrl) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["base_url"],
+        message: "home_assistant.base_url is required when home_assistant.enabled is true",
+      });
+      return;
+    }
+    if (trimmedUrl) {
+      const err = validateHomeAssistantBaseUrl(trimmedUrl, val.allow_insecure_local);
+      if (err) {
+        ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
+      }
+    }
+  });
+
+export type HomeAssistantConfig = z.infer<typeof HomeAssistantConfigSchema>;
+
 export const WatchPullSourceSchema = z.object({
   host: z
     .string()
@@ -576,6 +626,7 @@ export const AgentConfigSchema = z
             "herdr_agent_prompt",
             "herdr_pane_close",
             "system_action",
+            "ha_call_service",
             "schedule_create",
             "schedule_update",
           ]),
@@ -597,6 +648,7 @@ export const AgentConfigSchema = z
           "herdr_agent_prompt",
           "herdr_pane_close",
           "system_action",
+          "ha_call_service",
           "schedule_create",
           "schedule_update",
         ],
@@ -891,6 +943,17 @@ export const AgentConfigSchema = z
       dirs: [],
       allow: [],
       max_chars: 12_000,
+    }),
+    home_assistant: HomeAssistantConfigSchema.default({
+      enabled: false,
+      base_url: "",
+      allow_insecure_local: false,
+      token_env: "HOME_ASSISTANT_TOKEN",
+      timeout_ms: 10_000,
+      max_output_chars: 8_000,
+      allowed_domains: [],
+      allow_services: [],
+      allow_entities: [],
     }),
   })
   .superRefine((val, ctx) => {

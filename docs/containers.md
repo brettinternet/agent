@@ -1060,6 +1060,72 @@ keeping local Watch triage active:
      the homelab container ever goes down, local `watch` automatically fails
      open and resumes direct Tell notifications once the lease expires.
 
+## Home Assistant integration
+
+`agent` includes a fail-closed, schema-validated `home_assistant` tool group
+(`ha_query` for read-only inspection and `ha_call_service` for Tier-2
+approval-gated service calls) designed for both containerized homelab and macOS
+deployments.
+
+1. **Create a Long-Lived Access Token** in Home Assistant (Profile → Security →
+   Long-Lived Access Tokens) and supply it via Varlock in `.env.local` (or as a
+   Docker Compose secret/env var):
+
+   ```dotenv
+   HOME_ASSISTANT_TOKEN=<long-lived-access-token>
+   ```
+
+2. **Enable and scope `home_assistant` in `agent.local.yaml`** (per household
+   member container if desired):
+
+   ```yaml
+   home_assistant:
+     enabled: true
+     # Prefer HTTPS (e.g. Tailscale Serve or reverse proxy). Plaintext http:// is
+     # rejected unless loopback or `allow_insecure_local: true` on a private LAN/tailnet IP.
+     base_url: https://ha.example.ts.net
+     allow_insecure_local: false
+     token_env: HOME_ASSISTANT_TOKEN
+     timeout_ms: 10000
+     max_output_chars: 8000
+     # Optional read scope (empty = all domains)
+     allowed_domains:
+       - light
+       - climate
+       - sensor
+       - binary_sensor
+       - person
+     # Fail-closed mutating service allowlist (empty = read-only; ha_call_service is not exposed)
+     allow_services:
+       - light.turn_on
+       - light.turn_off
+       - climate.set_temperature
+     # Optional entity allowlist for mutating service calls
+     allow_entities:
+       - light.living_room
+       - climate.downstairs
+   ```
+
+Security guardrails enforced in host code:
+
+- **SSRF & token protection:** `base_url` rejects embedded credentials,
+  query/fragment/path traversal, cloud metadata/link-local/multicast IPs (both
+  literal and DNS-resolved), plaintext `http://` to public IPs, and all `3xx`
+  redirects (so the `Authorization: Bearer` header is never forwarded across
+  origins). Bearer tokens, JWTs, and sensitive entity attributes
+  (`access_token`, `token`, `password`, etc.) are redacted from all tool outputs
+  and errors.
+- **Untrusted-data framing & bounded output:** `ha_query` supports `states`,
+  `summary` (by domain and area), `presence` (`person.*`, omitting raw GPS
+  coordinates), and bounded `history` (up to 7 days). Responses are truncated to
+  `max_output_chars` and wrapped in `<home_assistant_data>` untrusted-data
+  delimiters.
+- **Tier-2 approval for mutations:** `ha_call_service` is hard-denied by
+  `PolicyGate` if `domain.service` is not in `allow_services` (or `entity_id` is
+  not in `allow_entities` when configured), and every allowlisted call always
+  requires one-tap Tier-2 human approval bound to
+  `SHA-256(toolName + canonicalArgs)`.
+
 ## Day-2 operations
 
 ```sh

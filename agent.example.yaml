@@ -275,3 +275,21 @@ skills:
   #   - user-voice
   dirs: []
   allow: []
+
+home_assistant:
+  # Opt-in Home Assistant integration (set HOME_ASSISTANT_TOKEN in .env.local).
+  enabled: false
+  # base_url: https://ha.example.ts.net
+  # allow_insecure_local: false
+  # token_env: HOME_ASSISTANT_TOKEN
+  # allowed_domains:
+  #   - light
+  #   - climate
+  #   - sensor
+  #   - binary_sensor
+  #   - person
+  # allow_services:
+  #   - light.turn_on
+  #   - light.turn_off
+  #   - climate.set_temperature
+  # allow_entities: []
