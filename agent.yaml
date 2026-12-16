@@ -63,6 +63,8 @@ policy:
     - ha_call_service
     - schedule_create
     - schedule_update
+    - mealie_mealplan_add
+    - mealie_shopping_item_add
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -190,6 +192,19 @@ web:
   search_enabled: true
   fetch_enabled: true
   search_model: openai/gpt-4o-mini
+
+mealie:
+  # Narrow, fail-closed Mealie recipe, meal-plan, and shopping-list integration.
+  # Requires MEALIE_API_TOKEN (Varlock-managed) in .env.local and mealie.base_url (or MEALIE_BASE_URL).
+  enabled: false
+  base_url: ""
+  # Require https:// unless base_url is loopback or allow_insecure_local: true (e.g. private Docker/LAN network).
+  allow_insecure_local: false
+  # Opt in to Tier-2 approval-gated mutations (`mealie_mealplan_add`, `mealie_shopping_item_add`).
+  allow_mutations: false
+  token_env: MEALIE_API_TOKEN
+  timeout_ms: 15000
+  max_output_chars: 12000
 
 mcp:
   # Stdio and authenticated Streamable HTTP MCP servers (fail-closed: every enabled server requires an explicit allow_tools list).

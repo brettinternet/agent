@@ -85,6 +85,40 @@ function validateHttpUrl(
   return null;
 }
 
+export function validateMealieBaseUrl(rawUrl: string, allowInsecureLocal: boolean): string | null {
+  const err = validateHttpUrl(rawUrl, allowInsecureLocal, "Mealie base_url");
+  if (err) return err;
+  const parsed = new URL(rawUrl);
+  if (parsed.search || parsed.hash) {
+    return "Mealie base_url must not contain query parameters or fragments";
+  }
+  return null;
+}
+
+export const MealieConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    base_url: z.string().max(2048).default(""),
+    allow_insecure_local: z.boolean().default(false),
+    allow_mutations: z.boolean().default(false),
+    token_env: z
+      .string()
+      .regex(ENV_NAME_RE, "invalid env variable name")
+      .default("MEALIE_API_TOKEN"),
+    timeout_ms: z.number().int().min(1000).max(60_000).default(15_000),
+    max_output_chars: z.number().int().min(500).max(24_000).default(12_000),
+  })
+  .superRefine((val, ctx) => {
+    const trimmed = val.base_url.trim();
+    if (!trimmed) return;
+    const err = validateMealieBaseUrl(trimmed, val.allow_insecure_local);
+    if (err) {
+      ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
+    }
+  });
+
+export type MealieConfig = z.infer<typeof MealieConfigSchema>;
+
 export const McpAuthConfigSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("none"),
@@ -665,6 +699,8 @@ export const AgentConfigSchema = z
             "ha_call_service",
             "schedule_create",
             "schedule_update",
+            "mealie_mealplan_add",
+            "mealie_shopping_item_add",
           ]),
         allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
         allow_note_folders: z.array(z.string().min(1)).default([]),
@@ -687,6 +723,8 @@ export const AgentConfigSchema = z
           "ha_call_service",
           "schedule_create",
           "schedule_update",
+          "mealie_mealplan_add",
+          "mealie_shopping_item_add",
         ],
         allow_reminder_lists: ["Agent", "Watch"],
         allow_note_folders: [],
@@ -937,6 +975,15 @@ export const AgentConfigSchema = z
       search_enabled: true,
       fetch_enabled: true,
       search_model: "openai/gpt-4o-mini",
+    }),
+    mealie: MealieConfigSchema.default({
+      enabled: false,
+      base_url: "",
+      allow_insecure_local: false,
+      allow_mutations: false,
+      token_env: "MEALIE_API_TOKEN",
+      timeout_ms: 15_000,
+      max_output_chars: 12_000,
     }),
     mcp: z
       .object({
@@ -1263,6 +1310,14 @@ export function loadConfig(
   }
   if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
     parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
+  }
+  if (env.MEALIE_BASE_URL?.trim()) {
+    const mealieUrl = env.MEALIE_BASE_URL.trim();
+    const err = validateMealieBaseUrl(mealieUrl, parsed.mealie.allow_insecure_local);
+    if (err) {
+      throw new Error(`Invalid MEALIE_BASE_URL: ${err}`);
+    }
+    parsed.mealie.base_url = mealieUrl;
   }
 
   return parsed;

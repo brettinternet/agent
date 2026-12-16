@@ -1126,6 +1126,65 @@ Security guardrails enforced in host code:
   requires one-tap Tier-2 human approval bound to
   `SHA-256(toolName + canonicalArgs)`.
 
+## Mealie recipe & meal-plan integration
+
+Connect `agent` to a self-hosted [Mealie](https://mealie.io/) instance to search
+recipes, inspect ingredients (and bridge them into allowlisted Reminders grocery
+lists), check upcoming meal plans, and read Mealie shopping lists — with
+optional Tier-2 approval-gated writes.
+
+1. Store the Mealie API token in gitignored `.env.local` (or pass it as a
+   container environment variable; Varlock marks `MEALIE_API_TOKEN` sensitive
+   and fail-closed in `.env.schema`):
+
+```dotenv
+MEALIE_API_TOKEN=<mealie-api-token>
+# Optional override instead of mealie.base_url in agent.local.yaml:
+# MEALIE_BASE_URL=https://mealie.example.com
+```
+
+2. Enable the integration in `deploy/member-a/agent.local.yaml` (or host
+   `agent.local.yaml`):
+
+```yaml
+mealie:
+  enabled: true
+  base_url: https://mealie.example.com
+  # Set true only when reaching Mealie over a private Docker network or trusted LAN http:// URL:
+  allow_insecure_local: false
+  # Keep false for strictly read-only access; set true to expose Tier-2 approval-gated mutations:
+  allow_mutations: false
+  # Optional bounds & custom token variable name (defaults shown):
+  token_env: MEALIE_API_TOKEN
+  timeout_ms: 15000
+  max_output_chars: 12000
+```
+
+3. Optional grocery-list bridging with Reminders: add your grocery Reminders
+   list name to `policy.allow_reminder_lists` (e.g. `Groceries`) so the
+   assistant can read recipe ingredients via `mealie_recipe_get` or unchecked
+   Mealie shopping items via `mealie_shopping_lists` and add them to Reminders
+   without leaving Mealie mutating access enabled.
+
+Security & guardrails:
+
+- **Fail-closed:** disabled by default (`mealie.enabled: false`), requires
+  `https://` unless `base_url` is loopback or `allow_insecure_local: true`,
+  refuses embedded URL credentials and HTTP 3xx redirects (so bearer tokens are
+  never forwarded), and rejects invalid slugs, IDs, dates, and API response
+  schemas.
+- **Tier-2 approval for mutations:** when `mealie.allow_mutations: true`,
+  `mealie_mealplan_add` and `mealie_shopping_item_add` are unconditionally
+  enforced as Tier-2 approvals in `PolicyGate`
+  (`SHA-256(toolName + canonicalArgs)`).
+- **Untrusted external data framing:** all read-only Mealie tool outputs are
+  bounded by `max_output_chars` and wrapped in
+  `<external_data source="mealie" ... untrusted="true">` with JSON angle
+  brackets escaped to prevent tag breakout.
+- **Diagnostics:** run `agent doctor --offline` (or `task doctor`) to verify
+  `mealie.base_url` and `MEALIE_API_TOKEN` configuration without making network
+  calls.
+
 ## Day-2 operations
 
 ```sh

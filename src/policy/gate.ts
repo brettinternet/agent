@@ -12,6 +12,7 @@ import type {
 } from "../config.ts";
 import { validateHomeAssistantServiceCall } from "../home-assistant/tools.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
+import { MEALIE_MUTATING_TOOL_SET } from "../mealie/tools.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -421,6 +422,21 @@ function summarizeCall(
       if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
       return `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
     }
+    case "mealie_mealplan_add": {
+      const date = String(args.date ?? "?");
+      const entryType = String(args.entry_type ?? "?");
+      const target =
+        typeof args.title === "string" && args.title.trim()
+          ? `"${trimBounded(args.title, 80)}"`
+          : args.recipe_id
+            ? `recipe ${trimBounded(String(args.recipe_id), 64)}`
+            : "?";
+      return `Add Mealie ${entryType} meal plan on ${date}: ${target}`;
+    }
+    case "mealie_shopping_item_add": {
+      const qty = typeof args.quantity === "number" ? `${args.quantity}x ` : "";
+      return `Add Mealie shopping item ${qty}"${trimBounded(String(args.note ?? "?"), 100)}" to list ${trimBounded(String(args.list_id ?? "?"), 64)}`;
+    }
     default:
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
   }
@@ -783,6 +799,30 @@ function buildApprovalPresentation(
           goal: args.goal,
         }),
       };
+    case "mealie_mealplan_add":
+      return {
+        title: `Add Mealie ${trimBounded(String(args.entry_type ?? "meal"), 24)} on ${trimBounded(String(args.date ?? "?"), 16)}`,
+        hostBadge: "mealie",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          date: args.date,
+          entry_type: args.entry_type,
+          recipe_id: args.recipe_id,
+          title: args.title,
+          text: args.text,
+        }),
+      };
+    case "mealie_shopping_item_add":
+      return {
+        title: `Add Mealie shopping item "${trimBounded(String(args.note ?? "?"), 64)}"`,
+        hostBadge: "mealie",
+        warnings: dedupeWarnings(warnings),
+        previewJson: buildBoundedPreview({
+          list_id: args.list_id,
+          note: args.note,
+          quantity: args.quantity,
+        }),
+      };
     default:
       return {
         title: `Run ${toolName}`,
@@ -900,7 +940,7 @@ export class PolicyGate {
         mcpApprovals.push(mcpPolicy.normalizedName);
       }
     }
-    this.approveSet = new Set([...policy.approve, ...mcpApprovals]);
+    this.approveSet = new Set([...policy.approve, ...mcpApprovals, ...MEALIE_MUTATING_TOOL_SET]);
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
     );
