@@ -813,6 +813,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       buildModels: () => f.models,
       model: f.model,
       config,
+      soulPrompt: "You are a concise test assistant.",
     });
     try {
       await service.ask("small-1", "Hi there");
