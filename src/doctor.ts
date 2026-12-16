@@ -6,12 +6,14 @@ import { parseAllowedUsers } from "./channels/telegram.ts";
 import {
   type AgentConfig,
   collectHostTrustProfiles,
+  isLoopbackHost,
   listHostTrustProfiles,
   loadConfig,
   resolveHostTrustProfile,
   resolveLocalPath,
   resolveNotesVaultDir,
 } from "./config.ts";
+import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import {
@@ -491,6 +493,98 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         ? `${config.watch.pull_sources.length} SSH pull source(s)${scheduleNote}: ${labels}`
         : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false and pull_interval_seconds=0`,
     });
+  }
+
+  // 6b. Agent Inbox & notification-proxy checks
+  if (config.inbox.enabled) {
+    const enabledAdapters = (["gotify", "ntfy", "pushover"] as const).filter(
+      (name) => config.inbox.adapters[name],
+    );
+    const adapterSummary =
+      enabledAdapters.length > 0 ? `; adapters=${enabledAdapters.join(",")}` : "";
+
+    let inboxCredentials: ReturnType<typeof parseInboxTokens> = [];
+    let inboxCredentialsError: string | null = null;
+    try {
+      inboxCredentials = parseInboxTokens(env.AGENT_INBOX_TOKENS);
+    } catch (error) {
+      inboxCredentialsError = error instanceof Error ? error.message : String(error);
+    }
+
+    if (inboxCredentialsError) {
+      checks.push({
+        name: "inbox",
+        status: "fail",
+        detail: `enabled${enabledAdapters.length > 0 ? ` (adapters: ${enabledAdapters.join(", ")})` : ""} but AGENT_INBOX_TOKENS is invalid/missing: ${inboxCredentialsError}`,
+      });
+    } else {
+      let health = "offline";
+      if (!offline) {
+        const probeHost =
+          config.inbox.bind === "0.0.0.0" || config.inbox.bind === "::"
+            ? "127.0.0.1"
+            : config.inbox.bind;
+        try {
+          const res = await fetchImpl(`http://${probeHost}:${config.inbox.port}/healthz`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          health = res.ok ? "listening" : `HTTP ${res.status}`;
+        } catch {
+          health = "not listening";
+        }
+      }
+      checks.push({
+        name: "inbox",
+        status: "pass",
+        detail: `${config.inbox.bind}:${config.inbox.port} (${health}; ${inboxCredentials.length} client(s)${adapterSummary})`,
+      });
+    }
+
+    if (config.inbox.allow_query_token && !isLoopbackHost(config.inbox.bind)) {
+      checks.push({
+        name: "inbox:query_token",
+        status: "warn",
+        detail: `inbox.allow_query_token=true with non-loopback bind (${config.inbox.bind}) risks leaking ?token= secrets in proxy/access logs; prefer X-Gotify-Key header or bind to 127.0.0.1`,
+      });
+    }
+
+    const hasOutboundChannel =
+      config.channels.unharness.enabled ||
+      config.channels.telegram.enabled ||
+      config.channels.tell.enabled;
+    if (config.inbox.budget.fail_open_high_urgency && !hasOutboundChannel) {
+      checks.push({
+        name: "inbox:fail_open",
+        status: "warn",
+        detail:
+          "inbox.budget.fail_open_high_urgency=true but no outbound channel (unharness, telegram, or tell) is enabled to deliver fail-open alerts",
+      });
+    }
+
+    if (enabledAdapters.length > 0) {
+      const clientNames = new Set<string>([
+        ...Object.keys(config.inbox.sources),
+        ...inboxCredentials.map((c) => c.client),
+      ]);
+      const unrestrictedClients = [...clientNames].filter(
+        (client) => resolveHostTrustProfile(config, client) !== "restricted",
+      );
+      if (unrestrictedClients.length > 0) {
+        checks.push({
+          name: "inbox:trust",
+          status: "warn",
+          detail: `webhook adapter(s) enabled (${enabledAdapters.join(", ")}) with non-restricted inbox client(s): ${unrestrictedClients.join(", ")} — set trust_profile: restricted for untrusted external webhook sources`,
+        });
+      } else if (clientNames.size > 0) {
+        checks.push({
+          name: "inbox:trust",
+          status: "pass",
+          detail: `all ${clientNames.size} webhook client(s) enforce trust_profile=restricted`,
+        });
+      }
+    }
+  } else {
+    checks.push({ name: "inbox", status: "info", detail: "disabled" });
   }
 
   // 7. Optional integrations

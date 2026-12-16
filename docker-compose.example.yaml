@@ -1,8 +1,14 @@
 # Public-safe household deployment example for `agent` behind Traefik + Cloudflare Tunnel.
 #
 # Isolation model:
-#   - One container, one 0700 `.state/` volume, one `agent.local.yaml` (with scoped MCP
-#     servers), and one HTTPS origin per household member.
+#   - One container, one 0700 `.state/` volume (`app.sqlite`), one `agent.local.yaml`
+#     (with scoped MCP servers), one `AGENT_INBOX_TOKENS` secret, and one HTTPS origin
+#     per household member.
+#   - Internal `notify` Docker bridge network (`internal: true`) lets LAN/Compose monitors
+#     (Uptime Kuma, Proxmox/backup runners, Home Assistant) POST directly to
+#     `http://agent-member-a:8766/gotify/message` or `/ntfy/<topic>` with zero public exposure.
+#   - Optional zero-LLM dead-man switch (`--profile deadman`) probes `/healthz` and pings an
+#     external Healthchecks.io monitor whose alert channel bypasses `agent` completely.
 #   - Same-origin Unharness PWA served read-only from `/srv/unharness-web`.
 #   - For Tailscale Serve HTTPS instead of Traefik + Cloudflare Tunnel, see docs/containers.md.
 #
@@ -56,6 +62,8 @@ services:
       AGENT_SHUTDOWN_DRAIN_MS: "25000"
       ANTHROPIC_API_KEY: "${MEMBER_A_ANTHROPIC_API_KEY:-}"
       OPENROUTER_API_KEY: "${MEMBER_A_OPENROUTER_API_KEY:-}"
+      # Per-member Agent Inbox tokens ("client:token,..."); never shared across household members:
+      AGENT_INBOX_TOKENS: "${MEMBER_A_INBOX_TOKENS:-}"
       UNHARNESS_ENABLED: "true"
       UNHARNESS_BIND: "0.0.0.0"
       UNHARNESS_PORT: "4174"
@@ -79,6 +87,7 @@ services:
       # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/id_ed25519:/home/bun/.ssh/id_ed25519:ro"
     networks:
       - edge
+      - notify
     labels:
       traefik.enable: "true"
 
@@ -102,6 +111,22 @@ services:
       traefik.http.services.agent-member-a.loadbalancer.server.port: "4174"
       traefik.http.services.agent-member-a.loadbalancer.responseforwarding.flushinterval: "100ms"
 
+      # Optional narrow, path-scoped, rate-limited Traefik router for external SaaS webhooks
+      # (e.g. hosted Healthchecks.io). Exposes ONLY /gotify/message, /ntfy/*, and
+      # /pushover/1/messages.json on port 8766 — explicitly excludes /mcp and /v1/events
+      # (which stay strictly internal-only on `notify` or Tailscale Serve).
+      # Keep `inbox.allow_query_token: false` and `trust_profile: restricted` on external sources.
+      # traefik.http.routers.agent-member-a-webhooks.rule:
+      #   "Host(`alerts-a.${PUBLIC_DOMAIN:-example.com}`) && (Path(`/gotify/message`) || PathPrefix(`/ntfy/`) || Path(`/pushover/1/messages.json`))"
+      # traefik.http.routers.agent-member-a-webhooks.entrypoints: "web"
+      # traefik.http.routers.agent-member-a-webhooks.priority: "100"
+      # traefik.http.routers.agent-member-a-webhooks.middlewares: "agent-webhook-ratelimit"
+      # traefik.http.routers.agent-member-a-webhooks.service: "agent-member-a-inbox"
+      # traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.average: "30"
+      # traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.burst: "60"
+      # traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.period: "1m"
+      # traefik.http.services.agent-member-a-inbox.loadbalancer.server.port: "8766"
+
   # Second household member: fully isolated container, .state/ volume, MCP config, and subdomain.
   agent-member-b:
     image: "${AGENT_IMAGE:-personal-agent:local}"
@@ -120,6 +145,7 @@ services:
       AGENT_SHUTDOWN_DRAIN_MS: "25000"
       ANTHROPIC_API_KEY: "${MEMBER_B_ANTHROPIC_API_KEY:-}"
       OPENROUTER_API_KEY: "${MEMBER_B_OPENROUTER_API_KEY:-}"
+      AGENT_INBOX_TOKENS: "${MEMBER_B_INBOX_TOKENS:-}"
       UNHARNESS_ENABLED: "true"
       UNHARNESS_BIND: "0.0.0.0"
       UNHARNESS_PORT: "4174"
@@ -132,6 +158,7 @@ services:
       - "${UNHARNESS_WEB_DIST_DIR:-../unharness/apps/web/dist}:/srv/unharness-web:ro"
     networks:
       - edge
+      - notify
     labels:
       traefik.enable: "true"
 
@@ -149,9 +176,50 @@ services:
       traefik.http.services.agent-member-b.loadbalancer.server.port: "4174"
       traefik.http.services.agent-member-b.loadbalancer.responseforwarding.flushinterval: "100ms"
 
+  # Optional zero-LLM dead-man switch (enable with `docker compose --profile deadman up -d`).
+  # Probes agent-member-a's unauthenticated /healthz every 60s and pings an external
+  # Healthchecks.io monitor whose alert channel bypasses `agent` completely (Pushover/email/SMS).
+  deadman-member-a:
+    image: curlimages/curl:8.13.0
+    profiles:
+      - deadman
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HEALTHZ_URL: "http://agent-member-a:4174/healthz"
+      DEADMAN_PING_URL:
+        "${MEMBER_A_DEADMAN_PING_URL:?set MEMBER_A_DEADMAN_PING_URL}"
+      PING_INTERVAL_SECONDS: "60"
+    entrypoint:
+      - /bin/sh
+      - -c
+    command:
+      - |
+        while true; do
+          if curl -fsS --max-time 5 "$$HEALTHZ_URL" >/dev/null; then
+            curl -fsS --max-time 10 --retry 2 "$$DEADMAN_PING_URL" >/dev/null || true
+          fi
+          sleep "$$PING_INTERVAL_SECONDS"
+        done
+    depends_on:
+      - agent-member-a
+    networks:
+      - edge
+      - notify
+
 networks:
   edge:
     driver: bridge
+  # Internal-only bridge network for LAN/Compose notification producers (Uptime Kuma,
+  # Proxmox/backup runners, Home Assistant) -> http://agent-member-a:8766/{gotify,ntfy,pushover}.
+  # Zero public ingress or internet egress on this bridge.
+  notify:
+    driver: bridge
+    internal: true
 
 volumes:
   agent_member_a_state:

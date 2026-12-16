@@ -58,7 +58,7 @@ const FORBIDDEN_MCP_HEADERS = new Set([
   "mcp-protocol-version",
 ]);
 
-function isLoopbackHost(hostname: string): boolean {
+export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   return host === "127.0.0.1" || host === "::1" || host === "localhost";
 }

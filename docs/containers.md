@@ -991,9 +991,12 @@ inbox:
 
 If an external SaaS webhook (such as hosted Healthchecks.io) must reach an
 adapter through Traefik, scope the public Traefik router rule strictly to the
-adapter path (for example
-`Path(\`/gotify/message\`)`, `PathPrefix(\`/ntfy/\`)`, or `Path(\`/pushover/1/messages.json\`)`) and **never** expose `/mcp`or`/v1/events`publicly. Keep`allow_query_token:
-false` so tokens are never passed in reverse-proxy query logs.
+adapter paths
+(`Path(\`/gotify/message\`)`, `PathPrefix(\`/ntfy/\`)`, or `Path(\`/pushover/1/messages.json\`)`) and **never** expose `/mcp`or`/v1/events`publicly. Keep`allow_query_token:
+false` so tokens are never passed in reverse-proxy query logs. See
+[Notification-proxy ingress, dead-man switch & Pushover migration](#notification-proxy-ingress-dead-man-switch--pushover-migration)
+below for the full network topology, per-member isolation, dead-man switch, and
+migration checklist.
 
 Client configuration examples (using synthetic placeholders):
 
@@ -1377,6 +1380,167 @@ Security guardrails enforced in host code:
   assignments, and sensitive host paths are scrubbed from all outputs, and
   responses are bounded to `max_output_chars` inside `<homelab_health_data>`
   untrusted-data delimiters.
+
+## Notification-proxy ingress, dead-man switch & Pushover migration
+
+When running `agent` as a Pushover replacement in the containerized household
+deployment, keep internal monitors off the public internet, isolate every
+household member's tokens and state, validate configuration with `agent doctor`,
+and run an independent zero-LLM dead-man switch so a host, network, or LLM
+outage still pages the operator.
+
+### 1. Internal Docker / Tailnet ingress (zero public exposure)
+
+[docker-compose.example.yaml](../docker-compose.example.yaml) attaches each
+member container to an internal-only Docker bridge network (`notify`,
+`internal: true`) alongside `edge`. Self-hosted LAN and Compose services (Uptime
+Kuma, Proxmox/backup runners, Home Assistant) on `notify` POST directly to the
+container's internal hostname with zero public exposure:
+
+- Gotify: `http://agent-member-a:8766/gotify/message` (`X-Gotify-Key: <token>`)
+- ntfy: `http://agent-member-a:8766/ntfy/<topic>`
+  (`Authorization: Bearer <token>`)
+- Pushover: `http://agent-member-a:8766/pushover/1/messages.json`
+
+For LAN hosts outside the Compose stack, bind port `8766` only to host loopback
+(`127.0.0.1:8766:8766`) or your host's Tailscale IP and publish it privately via
+`tailscale serve --bg --https=8766 http://127.0.0.1:8766`.
+
+### 2. Optional path-scoped, rate-limited Traefik webhook router (excluding `/mcp`)
+
+If an external SaaS monitor (for example hosted Healthchecks.io or an external
+uptime probe for `acme.example.com`) must push webhooks through Cloudflare
+Tunnel + Traefik, uncomment the narrow `agent-member-a-webhooks` router in
+[docker-compose.example.yaml](../docker-compose.example.yaml):
+
+```yaml
+traefik.http.routers.agent-member-a-webhooks.rule:
+  "Host(`alerts-a.${PUBLIC_DOMAIN:-example.com}`) && (Path(`/gotify/message`) ||
+  PathPrefix(`/ntfy/`) || Path(`/pushover/1/messages.json`))"
+traefik.http.routers.agent-member-a-webhooks.entrypoints: "web"
+traefik.http.routers.agent-member-a-webhooks.priority: "100"
+traefik.http.routers.agent-member-a-webhooks.middlewares: "agent-webhook-ratelimit"
+traefik.http.routers.agent-member-a-webhooks.service: "agent-member-a-inbox"
+traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.average: "30"
+traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.burst: "60"
+traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.period: "1m"
+traefik.http.services.agent-member-a-inbox.loadbalancer.server.port: "8766"
+```
+
+- **Explicitly excludes `/mcp` and `/v1/events`:** Traefik matches only the
+  three adapter paths on `alerts-a.example.com` and returns `404` for `/mcp`,
+  `/v1/events`, and all other routes.
+- **Keep `inbox.allow_query_token: false`:** forces header/body authentication
+  (`X-Gotify-Key`, `Authorization: Bearer`) so secrets never appear in
+  reverse-proxy or tunnel URL logs.
+
+### 3. Per-member household isolation & `trust_profile: restricted`
+
+Never share `AGENT_INBOX_TOKENS` or `.state/app.sqlite` across household
+members. Each member container (`agent-member-a`, `agent-member-b`) receives its
+own `MEMBER_*_INBOX_TOKENS` environment variable, its own `.state/` volume
+(`agent_member_a_state` / `agent_member_b_state`), and its own
+`deploy/member-*/agent.local.yaml`.
+
+Mark untrusted external SaaS webhook sources with `trust_profile: restricted` in
+`deploy/member-a/agent.local.yaml`:
+
+```yaml
+inbox:
+  enabled: true
+  bind: 0.0.0.0
+  port: 8766
+  adapters:
+    gotify: true
+    ntfy: true
+    pushover: false
+  allow_query_token: false
+  sources:
+    uptime-kuma:
+      mode: immediate
+      min_urgency: normal
+      cooldown_seconds: 300
+      flap_debounce_seconds: 90
+      trust_profile: restricted
+    healthchecks:
+      mode: immediate
+      min_urgency: normal
+      trust_profile: restricted
+    backups:
+      mode: digest
+      trust_profile: restricted
+  budget:
+    max_per_source_per_hour: 6
+    max_total_per_day: 30
+    fail_open_high_urgency: true
+```
+
+Run `agent doctor --offline` after any notification-proxy change:
+
+```sh
+docker compose -f docker-compose.example.yaml exec agent-member-a \
+  agent doctor --offline
+```
+
+`agent doctor` validates `AGENT_INBOX_TOKENS` (fail-closed) and warns when:
+
+- `inbox.allow_query_token: true` is paired with a non-loopback `inbox.bind`,
+- `inbox.budget.fail_open_high_urgency: true` is set with no enabled outbound
+  channel (`unharness`, `telegram`, or `tell`), or
+- webhook adapters are enabled with non-restricted (`standard`) inbox client
+  trust profiles.
+
+### 4. Zero-LLM dead-man switch (independent alert channel)
+
+`agent` must never be the sole monitor of its own availability. If the container
+host crashes, home internet drops, or the LLM provider has an outage, an
+external dead-man switch must still page you over an independent channel (direct
+Pushover, email, or SMS) with zero LLM involvement.
+
+**Option A — Compose sidecar (`--profile deadman`):**
+
+[docker-compose.example.yaml](../docker-compose.example.yaml) includes a
+hardened `deadman-member-a` sidecar (`read_only: true`, `cap_drop: ALL`) that
+checks `http://agent-member-a:4174/healthz` every 60 seconds and pings an
+external Healthchecks.io monitor URL (`MEMBER_A_DEADMAN_PING_URL`):
+
+```sh
+MEMBER_A_DEADMAN_PING_URL="https://hc-ping.com/00000000-0000-0000-0000-000000000000" \
+  docker compose -f docker-compose.example.yaml --profile deadman up -d
+```
+
+**Option B — Host `cron` / `systemd` timer:**
+
+```cron
+* * * * * curl -fsS --max-time 5 http://127.0.0.1:4174/healthz >/dev/null && curl -fsS --max-time 10 https://hc-ping.com/00000000-0000-0000-0000-000000000000 >/dev/null
+```
+
+Configure the Healthchecks.io check with a 2–5 minute period + grace window and
+route its failure notification **directly** to Pushover, email, or SMS — never
+back into `agent`.
+
+### 5. Phased Pushover migration checklist
+
+Migrate gradually so noisy sources prove out your routing rules before touching
+higher-signal alerts:
+
+1. **Phase 1 — Noisy sources first (2–3 low-risk producers):**
+   - Point 2–3 chatty Pushover sources (for example nightly backup summaries,
+     media/download stack notifications, or flapping LAN monitors) at
+     `http://agent-member-a:8766/gotify/message` or `/ntfy/<topic>`.
+   - Keep `inbox.digest.enabled: true` and verify cooldowns, flap debounce,
+     quiet hours, and `notifications.md` volume-control feedback over 3–7 days.
+2. **Phase 2 — Medium & higher-signal service alerts:**
+   - Migrate service health monitors (Uptime Kuma app checks, CI/homelab job
+     failures) with per-source `inbox.sources.<client>` rules, `min_urgency`,
+     and `trust_profile: restricted` on external SaaS webhooks.
+   - Verify `agent doctor --offline` passes with zero errors and no unintended
+     `inbox:*` warnings, and confirm `fail_open_high_urgency` delivers directly
+     to Unharness/Telegram when the hourly/daily LLM wake budget is exhausted.
+3. **Phase 3 — Keep critical infrastructure out-of-band (never migrate):**
+   - Leave critical host/UPS power-loss alerts, hypervisor/NAS hardware faults,
+     router/WAN outage monitors, and the `/healthz` dead-man switch on an
+     independent Pushover/email/SMS path that bypasses `agent` completely.
 
 ## Day-2 operations
 
