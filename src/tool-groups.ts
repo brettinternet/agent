@@ -125,6 +125,25 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["homelab_health"],
   },
   {
+    id: "github",
+    summary:
+      "Read-only personal GitHub inspection (repos, issues, PRs, CI checks/workflow runs, notifications) scoped to allowed owners/repos, plus optional Tier-2 approval-gated writes",
+    tools: [
+      "github_repos_list",
+      "github_issues_list",
+      "github_prs_list",
+      "github_checks_list",
+      "github_notifications_list",
+      "github_comment_create",
+      "github_issue_create",
+      "github_issue_edit",
+      "github_pr_create",
+      "github_pr_edit",
+      "github_labels_add",
+      "github_reaction_add",
+    ],
+  },
+  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",

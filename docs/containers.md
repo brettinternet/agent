@@ -1542,6 +1542,74 @@ higher-signal alerts:
      router/WAN outage monitors, and the `/healthz` dead-man switch on an
      independent Pushover/email/SMS path that bypasses `agent` completely.
 
+## Personal GitHub integration
+
+Connect a containerized `agent` directly to personal GitHub repositories 24/7
+without relying on a workstation relay — supporting read-only inspection of
+repositories, issues, pull requests, CI checks/workflow runs, and notifications,
+plus optional Tier-2 approval-gated writes.
+
+1. Create a **fine-grained personal access token** scoped strictly to your
+   personal account/repositories:
+   - Read-only permissions: `Metadata: Read`, `Issues: Read`,
+     `Pull requests: Read`, `Actions: Read`, `Checks: Read`, and
+     `Notifications: Read` (classic PAT `notifications` scope if needed for
+     `/notifications`).
+   - Only grant `Issues: Read and write` / `Pull requests: Read and write` if
+     you also intend to enable `github.allow_mutations: true`.
+
+2. Store the token in gitignored `.env.local` (or pass it as a container
+   environment variable; `.env.schema` marks `GITHUB_TOKEN` sensitive and
+   fail-closed by default):
+
+```dotenv
+GITHUB_TOKEN=github_pat_...
+```
+
+3. Enable the integration with an explicit owner/repo allowlist in
+   `deploy/member-a/agent.local.yaml` (or host `agent.local.yaml`):
+
+```yaml
+github:
+  enabled: true
+  # Fail-closed: at least one owner or owner/repo entry is required.
+  allowed_owners:
+    - example-user
+  allowed_repos:
+    - example-org/personal-project
+  # Keep false for strictly read-only inspection; set true to expose Tier-2 approval-gated writes:
+  allow_mutations: false
+  # Optional overrides (defaults shown):
+  api_base_url: https://api.github.com
+  token_env: GITHUB_TOKEN
+  timeout_ms: 15000
+  max_output_chars: 12000
+```
+
+Security & guardrails:
+
+- **Fail-closed scoping:** disabled by default (`github.enabled: false`),
+  requires `https://` `api_base_url` with no embedded credentials or redirects,
+  and refuses startup or tool execution without an explicit `allowed_owners` /
+  `allowed_repos` allowlist. Out-of-scope repositories and notifications are
+  filtered out or rejected before returning data.
+- **Tier-2 approval & cross-host warnings:** when
+  `github.allow_mutations: true`, `github_comment_create`,
+  `github_issue_create`, `github_issue_edit`, `github_pr_create`,
+  `github_pr_edit`, `github_labels_add`, and `github_reaction_add` are
+  unconditionally enforced as Tier-2 approvals in `PolicyGate`
+  (`SHA-256(toolName + canonicalArgs)`), fail closed on out-of-scope repos
+  before prompting, and attach `CROSS-HOST WARNING` banners if triggered during
+  a turn originating from another host (such as `work-a`).
+- **Secret redaction & untrusted framing:** GitHub tokens (`ghp_*`,
+  `github_pat_*`, `Bearer ...`, and the active token value) are redacted from
+  errors, logs, and tool outputs. Read-only responses are bounded by
+  `max_output_chars` and wrapped in
+  `<external_data source="github" ... untrusted="true">`.
+- **Diagnostics:** run `agent doctor --offline` (or `task doctor`) to verify
+  scope allowlists and `GITHUB_TOKEN` configuration without making network
+  calls.
+
 ## Day-2 operations
 
 ```sh

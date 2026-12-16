@@ -143,6 +143,12 @@ export interface ServiceConfigSummary {
     };
     web: { searchEnabled: boolean; fetchEnabled: boolean };
     mealie?: { enabled: boolean; allowMutations: boolean; configured: boolean };
+    github?: {
+      enabled: boolean;
+      allowMutations: boolean;
+      allowedOwnerCount: number;
+      allowedRepoCount: number;
+    };
     inbox: { enabled: boolean; retentionDays: number };
     system: {
       enabled: boolean;

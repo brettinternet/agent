@@ -65,6 +65,13 @@ policy:
     - schedule_update
     - mealie_mealplan_add
     - mealie_shopping_item_add
+    - github_comment_create
+    - github_issue_create
+    - github_issue_edit
+    - github_pr_create
+    - github_pr_edit
+    - github_labels_add
+    - github_reaction_add
   # Reminders lists where the assistant may add/complete items without asking.
   allow_reminder_lists:
     - Agent
@@ -203,6 +210,20 @@ mealie:
   # Opt in to Tier-2 approval-gated mutations (`mealie_mealplan_add`, `mealie_shopping_item_add`).
   allow_mutations: false
   token_env: MEALIE_API_TOKEN
+  timeout_ms: 15000
+  max_output_chars: 12000
+
+github:
+  # Narrow, fail-closed personal GitHub integration (read-only by default).
+  # Requires GITHUB_TOKEN (Varlock-managed fine-grained PAT) in .env.local and at least one
+  # entry in allowed_owners or allowed_repos when enabled.
+  enabled: false
+  api_base_url: https://api.github.com
+  allowed_owners: []
+  allowed_repos: []
+  # Opt in to Tier-2 approval-gated writes (commenting, creating/editing issues & PRs, labels, reactions).
+  allow_mutations: false
+  token_env: GITHUB_TOKEN
   timeout_ms: 15000
   max_output_chars: 12000
 

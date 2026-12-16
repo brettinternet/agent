@@ -923,6 +923,32 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
+  // 8e. Personal GitHub integration (if enabled)
+  if (config.github.enabled) {
+    const hasScope =
+      config.github.allowed_owners.length > 0 || config.github.allowed_repos.length > 0;
+    const hasToken = Boolean(env[config.github.token_env]?.trim());
+    if (!hasScope) {
+      checks.push({
+        name: "github",
+        status: "fail",
+        detail: "enabled but neither github.allowed_owners nor github.allowed_repos is configured",
+      });
+    } else if (!hasToken) {
+      checks.push({
+        name: "github",
+        status: "fail",
+        detail: `enabled but ${config.github.token_env} is not set in .env.local`,
+      });
+    } else {
+      checks.push({
+        name: "github",
+        status: "pass",
+        detail: `ready (token via ${config.github.token_env}; owners=${config.github.allowed_owners.length}, repos=${config.github.allowed_repos.length}, mutations=${config.github.allow_mutations ? "approval-gated" : "disabled"})`,
+      });
+    }
+  }
+
   // 9. Service
   checks.push(checkLaunchdService(platform));
 

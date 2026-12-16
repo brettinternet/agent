@@ -18,6 +18,8 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g,
   /\b\d{6,12}:[A-Za-z0-9_-]{20,}\b/g, // Telegram bot tokens
   /\b(xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
 ];
 
 /** Redacts token-like patterns before returning log excerpts to the model. */
