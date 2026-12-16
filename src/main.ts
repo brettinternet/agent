@@ -19,6 +19,7 @@ import { InboxStore } from "./inbox/store.ts";
 import { InboxTriageRunner } from "./inbox/triage.ts";
 import {
   buildAgentModels,
+  resolveCompactionModelSelection,
   resolveDeepModelSelection,
   resolveModelSelection,
   resolveTriageModelSelection,
@@ -37,6 +38,7 @@ async function main() {
   const config = loadConfig(process.cwd(), process.env);
   const primary = resolveModelSelection(process.env, config.model);
   const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
+  const compaction = resolveCompactionModelSelection(process.env, primary, config.model.compaction);
   const triage =
     (config.inbox.enabled || config.herdr.enabled) && config.inbox.triage.enabled
       ? resolveTriageModelSelection(process.env, primary, config.model.triage)
@@ -50,12 +52,15 @@ async function main() {
     buildModels: (credentials) =>
       buildAgentModels(credentials, model.provider, process.env, model.modelId, [
         deep.model,
+        compaction.model,
         ...(triage ? [triage.model] : []),
       ]),
     model,
     thinkingLevel,
     deepModel: deep.model,
     deepThinkingLevel: deep.thinkingLevel,
+    compactionModel: compaction.model,
+    compactionThinkingLevel: compaction.thinkingLevel,
     config,
     onReminderFired: async (rem) => {
       const chatId = telegram?.getLastChatId();

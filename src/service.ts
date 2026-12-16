@@ -42,6 +42,7 @@ import {
 import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
+import { createCompactionHook } from "./compaction.ts";
 import {
   type AgentConfig,
   AgentConfigSchema,
@@ -90,6 +91,7 @@ import { createMealieTools } from "./mealie/tools.ts";
 import { createMediaTools, MEDIA_SUBSYSTEMS } from "./media/tools.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
+import { TranscriptIndex } from "./memory/transcript-index.ts";
 import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
 import { createLinkdingTools, createMinifluxTools } from "./reading/tools.ts";
 import {
@@ -235,6 +237,8 @@ export interface OpenServiceOptions {
   thinkingLevel?: ModelThinkingLevel;
   deepModel?: ModelRef;
   deepThinkingLevel?: ModelThinkingLevel;
+  compactionModel?: ModelRef;
+  compactionThinkingLevel?: ModelThinkingLevel;
   config?: AgentConfig;
   rootDir?: string;
   soulPrompt?: string;
@@ -309,6 +313,7 @@ export interface AgentService {
   readonly events: SessionEventBus;
   readonly artifacts: ArtifactStore;
   readonly memory: MemoryStore;
+  readonly transcriptIndex: TranscriptIndex;
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
   readonly tell: TellNotifier;
@@ -317,6 +322,8 @@ export interface AgentService {
   readonly thinkingLevel: ModelThinkingLevel;
   readonly deepModel: ModelRef;
   readonly deepThinkingLevel: ModelThinkingLevel;
+  readonly compactionModel: ModelRef;
+  readonly compactionThinkingLevel: ModelThinkingLevel;
   readonly lazyToolsEnabled: boolean;
   setThinkingLevel(level: ModelThinkingLevel): Promise<void>;
   startDeepTask(input: EnqueueDeepJobInput): Promise<DeepJobRecord>;
@@ -366,6 +373,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let currentThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
   const deepModel: ModelRef = options.deepModel ?? options.model;
   const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? currentThinkingLevel;
+  const compactionModel: ModelRef = options.compactionModel ?? options.model;
+  const compactionThinkingLevel: ModelThinkingLevel = options.compactionThinkingLevel ?? "off";
   const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
   const skills = new SkillCatalog(rootDir, config.skills);
@@ -385,6 +394,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     coreFiles: config.memory.core_files,
     maxCoreChars: config.memory.max_core_chars,
   });
+  const transcriptIndex = new TranscriptIndex(store.appDb);
   const hostTrustProfiles = collectHostTrustProfiles(config);
   const restrictedHosts = collectRestrictedHosts(config);
   const localWatchPath = resolveLocalPath(rootDir, config.watch.local_path);
@@ -671,7 +681,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         );
 
   const baseTools = [
-    ...createMemoryTools(memory, { restrictedHosts }),
+    ...createMemoryTools(memory, { restrictedHosts, transcriptIndex }),
     ...createReminderTools(reminderTask, {
       abortTask: (taskId, ctx) => {
         if (!harnessRef) throw new Error("Agent harness not initialized");
@@ -1062,11 +1072,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return [...hosts];
   };
 
+  let modelsRef: Models | null = null;
+  const compactionHook = createCompactionHook({
+    getModels: () => modelsRef,
+    modelRef: compactionModel,
+    thinkingLevel: compactionThinkingLevel,
+    now: nowFn,
+  });
+
   const extension = defineExtension({
     name: "agent",
     tools: allTools,
     tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
-    hooks: [policy.createHook({ resolveSourceHosts: resolveTurnSourceHosts })],
+    hooks: [policy.createHook({ resolveSourceHosts: resolveTurnSourceHosts }), compactionHook],
     sections: [
       section("identity", () => soul),
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
@@ -1084,6 +1102,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let models: Models;
   try {
     models = options.buildModels(store.credentials);
+    modelsRef = models;
     const selected = models.getModel(options.model.provider, options.model.modelId);
     if (!selected || !getSupportedThinkingLevels(selected).includes(currentThinkingLevel)) {
       throw new Error("Unsupported model or thinking level");
@@ -1091,6 +1110,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     const selectedDeep = models.getModel(deepModel.provider, deepModel.modelId);
     if (!selectedDeep || !getSupportedThinkingLevels(selectedDeep).includes(deepThinkingLevel)) {
       throw new Error("Unsupported deep model or thinking level");
+    }
+    const selectedCompaction = models.getModel(compactionModel.provider, compactionModel.modelId);
+    if (
+      !selectedCompaction ||
+      (options.compactionThinkingLevel !== undefined &&
+        !getSupportedThinkingLevels(selectedCompaction).includes(compactionThinkingLevel))
+    ) {
+      throw new Error("Unsupported compaction model or thinking level");
     }
     harness = await Harness.open(
       store.storage,
@@ -1749,6 +1776,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       events,
       artifacts,
       memory,
+      transcriptIndex,
       watch,
       policy,
       tell,
@@ -1759,6 +1787,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       deepModel,
       deepThinkingLevel,
+      compactionModel,
+      compactionThinkingLevel,
       lazyToolsEnabled: config.tools.lazy_loading,
       setThinkingLevel,
       startDeepTask: (input) =>

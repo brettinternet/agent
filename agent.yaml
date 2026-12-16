@@ -19,6 +19,12 @@ model:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
+  # Optional fast, low-cost model for durable context compaction summaries.
+  # Inherits primary provider/model when omitted; defaults to thinking: off.
+  # compaction:
+  #   provider: openrouter
+  #   id: google/gemini-2.5-flash
+  #   thinking: off
 
 tools:
   # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.

@@ -4,8 +4,10 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ConversationId, EntryId, EntryRecord, Tx } from "@earendil-works/pi-durable";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
+import { TranscriptIndex } from "./transcript-index.ts";
 
 describe("MemoryStore", () => {
   it("indexes and searches durable memories with FTS5 and filters by provenance", async () => {
@@ -200,6 +202,145 @@ describe("MemoryStore", () => {
     } finally {
       db.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function makeMockTx(entriesByConv: Record<string, EntryRecord[]>): Tx {
+  return {
+    async scanEntries(
+      query: { conversationId: ConversationId; minEntryId?: number; maxEntryId?: number },
+      limit: number,
+    ) {
+      const list = entriesByConv[String(query.conversationId)] ?? [];
+      const min = query.minEntryId ?? 1;
+      const max = query.maxEntryId ?? Number.MAX_SAFE_INTEGER;
+      const filtered = list
+        .filter((e) => e.id >= min && e.id <= max)
+        .sort((a, b) => b.id - a.id)
+        .slice(0, limit);
+      return { items: filtered, next: undefined };
+    },
+  } as unknown as Tx;
+}
+
+function makeUserEntry(id: number, text: string, timestamp: number): EntryRecord {
+  return {
+    id: id as EntryId,
+    kind: "pi.user",
+    model: [{ role: "user", content: text, timestamp }],
+  } as unknown as EntryRecord;
+}
+
+function makeToolEntry(id: number, toolName: string, text: string, timestamp: number): EntryRecord {
+  return {
+    id: id as EntryId,
+    kind: "pi.tool-result",
+    model: [
+      {
+        role: "toolResult",
+        toolCallId: `call-${id}`,
+        toolName,
+        content: [{ type: "text", text }],
+        isError: false,
+        timestamp,
+      },
+    ],
+  } as unknown as EntryRecord;
+}
+
+describe("TranscriptIndex FTS5 recall", () => {
+  it("syncs incrementally, isolates conversations, stems via FTS5, falls back AND->OR->substring, and paginates without switching modes", async () => {
+    const db = new Database(":memory:");
+    try {
+      const index = new TranscriptIndex(db);
+      const rootId = "conv-main" as unknown as ConversationId;
+      const otherId = "conv-other" as unknown as ConversationId;
+
+      const t1 = Date.parse("2026-04-01T10:00:00Z");
+      const t2 = Date.parse("2026-04-02T10:00:00Z");
+      const t3 = Date.parse("2026-04-03T10:00:00Z");
+
+      const rootEntries: EntryRecord[] = [
+        makeUserEntry(1, "Booked an Austin flight for Thursday morning.", t1),
+        makeToolEntry(2, "history_recall", "Noise self-recall result mentioning Austin flight", t1),
+        makeUserEntry(3, "Release tag is v1.2-rc/beta7 on staging.", t2),
+        makeUserEntry(4, "Remember to pack adapter for Austin trip.", t3),
+      ];
+      const otherEntries: EntryRecord[] = [
+        makeUserEntry(1, "Private foreign chat about Austin flight and cobalt zebra.", t1),
+      ];
+
+      const tx = makeMockTx({
+        "conv-main": rootEntries,
+        "conv-other": otherEntries,
+      });
+
+      expect(await index.syncConversation(tx, rootId)).toBe(3); // skips history_recall
+      expect(await index.syncConversation(tx, otherId)).toBe(1);
+      // Second sync with no new entries is a no-op.
+      expect(await index.syncConversation(tx, rootId)).toBe(0);
+
+      // Porter stemming ("flights" matches "flight") + conversation isolation (no foreign chat).
+      const stemmed = index.search(rootId, {
+        query: "austin flights",
+        limit: 10,
+        sort: "relevance",
+      });
+      expect(stemmed.matchMode).toBe("all");
+      expect(stemmed.matches.map((m) => m.entryId)).toEqual([1]);
+
+      // Foreign-only term must never leak into conv-main.
+      const isolated = index.search(rootId, {
+        query: "cobalt zebra",
+        limit: 10,
+        sort: "relevance",
+      });
+      expect(isolated.matches).toEqual([]);
+
+      // Automatic AND -> OR fallback when one term does not exist.
+      const orFallback = index.search(rootId, {
+        query: "austin nonexistentword",
+        limit: 10,
+        sort: "relevance",
+      });
+      expect(orFallback.matchMode).toBe("any");
+      expect(orFallback.matches.map((m) => m.entryId).sort()).toEqual([1, 4]);
+
+      // Substring fallback for punctuation/code fragments.
+      const sub = index.search(rootId, { query: "v1.2-rc/beta7", limit: 10, sort: "relevance" });
+      expect(sub.matches.map((m) => m.entryId)).toEqual([3]);
+
+      // Page 2 past the end of an AND match must stay in "all" mode (never switch to "any").
+      const pastEnd = index.search(rootId, {
+        query: "austin flights",
+        limit: 10,
+        sort: "relevance",
+        page: 2,
+      });
+      expect(pastEnd.matchMode).toBe("all");
+      expect(pastEnd.matches).toEqual([]);
+
+      // Active-turn boundary excludes entryId >= excludeFromEntryId.
+      const bounded = index.search(rootId, {
+        query: "austin",
+        limit: 10,
+        sort: "recent",
+        excludeFromEntryId: 4,
+      });
+      expect(bounded.matches.map((m) => m.entryId)).toEqual([1]);
+
+      // Incremental sync picks up newly appended entries only.
+      rootEntries.push(makeUserEntry(5, "Austin dinner confirmed at 7pm.", t3 + 1000));
+      expect(await index.syncConversation(tx, rootId)).toBe(1);
+      const afterAppend = index.search(rootId, {
+        query: "dinner confirmed",
+        limit: 10,
+        sort: "recent",
+      });
+      expect(afterAppend.matches.map((m) => m.entryId)).toEqual([5]);
+    } finally {
+      db.close();
     }
   });
 });

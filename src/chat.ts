@@ -12,24 +12,35 @@ import {
 } from "./channels/media.ts";
 import { stripCopyTags } from "./channels/telegram-format.ts";
 import { loadConfig } from "./config.ts";
-import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
+import {
+  buildAgentModels,
+  resolveCompactionModelSelection,
+  resolveDeepModelSelection,
+  resolveModelSelection,
+} from "./models.ts";
 import { openService } from "./service.ts";
 
 async function chat() {
   const config = loadConfig(process.cwd(), process.env);
   const primary = resolveModelSelection(process.env, config.model);
   const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
+  const compaction = resolveCompactionModelSelection(process.env, primary, config.model.compaction);
   const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
   const service = await openService({
     directory: stateDir,
     buildModels: (credentials) =>
-      buildAgentModels(credentials, model.provider, process.env, model.modelId, [deep.model]),
+      buildAgentModels(credentials, model.provider, process.env, model.modelId, [
+        deep.model,
+        compaction.model,
+      ]),
     model,
     thinkingLevel,
     deepModel: deep.model,
     deepThinkingLevel: deep.thinkingLevel,
+    compactionModel: compaction.model,
+    compactionThinkingLevel: compaction.thinkingLevel,
     config,
     onScheduleRun: (event) => {
       const text =

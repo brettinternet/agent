@@ -9,7 +9,11 @@ import {
   resolveHostTrustProfile,
   resolveNotesVaultDir,
 } from "./config.ts";
-import { resolveModelSelection, resolveTriageModelSelection } from "./models.ts";
+import {
+  resolveCompactionModelSelection,
+  resolveModelSelection,
+  resolveTriageModelSelection,
+} from "./models.ts";
 
 describe("config loading and merging", () => {
   it("deep-merges objects and replaces arrays from agent.local.yaml", async () => {
@@ -651,6 +655,61 @@ describe("config loading and merging", () => {
       expect(() =>
         resolveTriageModelSelection({ AGENT_TRIAGE_THINKING: "turbo" }, primary),
       ).toThrow(/Invalid triage thinking level/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves optional model.compaction and AGENT_COMPACTION_* overrides defaulting to thinking=off", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-compaction-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: anthropic\n  thinking: high\n");
+      const defaults = loadConfig(dir, {});
+      expect(defaults.model.compaction).toBeUndefined();
+
+      const primary = resolveModelSelection({}, defaults.model);
+      expect(resolveCompactionModelSelection({}, primary, defaults.model.compaction)).toEqual({
+        model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+        thinkingLevel: "off",
+      });
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "model:",
+          "  provider: anthropic",
+          "  compaction:",
+          "    provider: openrouter",
+          "    id: google/gemini-2.5-flash",
+        ].join("\n"),
+      );
+      const configured = loadConfig(dir, {});
+      expect(resolveCompactionModelSelection({}, primary, configured.model.compaction)).toEqual({
+        model: { provider: "openrouter", modelId: "google/gemini-2.5-flash" },
+        thinkingLevel: "off",
+      });
+
+      expect(
+        resolveCompactionModelSelection(
+          {
+            AGENT_COMPACTION_PROVIDER: "openai",
+            AGENT_COMPACTION_MODEL: "gpt-4o-mini",
+            AGENT_COMPACTION_THINKING: "low",
+          },
+          primary,
+          configured.model.compaction,
+        ),
+      ).toEqual({
+        model: { provider: "openai", modelId: "gpt-4o-mini" },
+        thinkingLevel: "low",
+      });
+
+      expect(() =>
+        resolveCompactionModelSelection({ AGENT_COMPACTION_PROVIDER: "invalid" }, primary),
+      ).toThrow(/Unsupported compaction provider/);
+      expect(() =>
+        resolveCompactionModelSelection({ AGENT_COMPACTION_THINKING: "turbo" }, primary),
+      ).toThrow(/Invalid compaction thinking level/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

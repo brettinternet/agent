@@ -17,6 +17,7 @@ import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import {
+  resolveCompactionModelSelection,
   resolveDeepModelSelection,
   resolveModelSelection,
   resolveTriageModelSelection,
@@ -304,6 +305,36 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           detail: hasKey
             ? `${triage.model.provider}/${triage.model.modelId} (thinking=${triage.thinkingLevel}, ${envKey} set)`
             : `${triage.model.provider}/${triage.model.modelId} missing ${envKey} in .env.local`,
+        });
+      }
+    }
+
+    if (
+      config.model.compaction ||
+      env.AGENT_COMPACTION_PROVIDER ||
+      env.AGENT_COMPACTION_MODEL ||
+      env.AGENT_COMPACTION_THINKING
+    ) {
+      const compaction = resolveCompactionModelSelection(env, primary, config.model.compaction);
+      if (compaction.model.provider === "faux" || compaction.model.provider === "openai-codex") {
+        const hasCred =
+          compaction.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
+        checks.push({
+          name: "compaction_model",
+          status: hasCred ? "pass" : "fail",
+          detail: hasCred
+            ? `${compaction.model.provider}/${compaction.model.modelId} (thinking=${compaction.thinkingLevel})`
+            : `${compaction.model.provider}/${compaction.model.modelId} missing OAuth credentials`,
+        });
+      } else {
+        const envKey = PROVIDER_ENV_KEY[compaction.model.provider];
+        const hasKey = Boolean(envKey && env[envKey]?.trim());
+        checks.push({
+          name: "compaction_model",
+          status: hasKey ? "pass" : "fail",
+          detail: hasKey
+            ? `${compaction.model.provider}/${compaction.model.modelId} (thinking=${compaction.thinkingLevel}, ${envKey} set)`
+            : `${compaction.model.provider}/${compaction.model.modelId} missing ${envKey} in .env.local`,
         });
       }
     }

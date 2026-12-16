@@ -17,6 +17,8 @@ export interface StatusSnapshot {
   thinkingLevel: string;
   deepModel?: ModelRef;
   deepThinkingLevel?: string;
+  compactionModel?: ModelRef;
+  compactionThinkingLevel?: string;
   lazyToolsEnabled?: boolean;
   activeDeepJobs?: readonly DeepJobRecord[];
   activeSchedules?: readonly ScheduleRecord[];
@@ -76,6 +78,16 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
     const lazySuffix = snapshot.lazyToolsEnabled ? " · lazy tools" : "";
     lines.push(
       `- **Deep worker:** \`${snapshot.deepModel.provider}/${snapshot.deepModel.modelId}\` · thinking \`${deepThinking}\`${lazySuffix}`,
+    );
+  }
+  if (
+    snapshot.compactionModel &&
+    (snapshot.compactionModel.provider !== snapshot.provider ||
+      snapshot.compactionModel.modelId !== snapshot.modelId)
+  ) {
+    const compactThinking = snapshot.compactionThinkingLevel ?? "off";
+    lines.push(
+      `- **Compaction:** \`${snapshot.compactionModel.provider}/${snapshot.compactionModel.modelId}\` · thinking \`${compactThinking}\``,
     );
   }
   if (snapshot.activeDeepJobs && snapshot.activeDeepJobs.length > 0) {
@@ -346,6 +358,8 @@ export async function handleSlashCommand(
         thinkingLevel: service.thinkingLevel,
         deepModel: service.deepModel,
         deepThinkingLevel: service.deepThinkingLevel,
+        compactionModel: service.compactionModel,
+        compactionThinkingLevel: service.compactionThinkingLevel,
         lazyToolsEnabled: service.lazyToolsEnabled,
         activeDeepJobs,
         activeSchedules,

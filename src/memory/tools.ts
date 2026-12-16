@@ -9,23 +9,29 @@ import {
 } from "@earendil-works/pi-durable";
 import { findRestrictedHostInMemoryArgs } from "../policy/gate.ts";
 import { MEMORY_KINDS, MEMORY_PROVENANCES, type MemoryStore } from "./store.ts";
+import {
+  buildExcerpt,
+  entryRole,
+  entryToolName,
+  extractEntryText,
+  extractEntryTimestampMs,
+  type HistoryRole,
+  isSelfHistoryEntry,
+  parseTimeBound,
+  RECALL_ENTRY_KINDS,
+  type TranscriptIndex,
+  type TranscriptMatchMode,
+  type TranscriptSortMode,
+} from "./transcript-index.ts";
 
-const RECALL_ENTRY_KINDS = new Set([
-  "pi.user",
-  "pi.assistant",
-  "pi.tool-result",
-  "agent.deep_result",
-]);
-const SELF_HISTORY_TOOLS = new Set(["history_recall", "history_read"]);
-const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+export type { HistoryRole, TranscriptMatchMode, TranscriptSortMode } from "./transcript-index.ts";
 
 const SCAN_BATCH_SIZE = 100;
 const DEFAULT_RECALL_LIMIT = 10;
 const MAX_RECALL_LIMIT = 25;
+const MAX_RECALL_PAGE = 100;
 const DEFAULT_MAX_SCAN = 1000;
 const MAX_SCAN_LIMIT = 5000;
-const EXCERPT_MAX_CHARS = 512;
-const EXCERPT_LEAD_CHARS = 80;
 
 const DEFAULT_READ_CONTEXT = 3;
 const MAX_READ_CONTEXT = 20;
@@ -35,15 +41,6 @@ const MAX_READ_MAX_CHARS = 8000;
 const MAX_READ_TOTAL_CHARS = 24_000;
 const READ_BEFORE_MAX_SCAN = 200;
 const READ_AFTER_MAX_SCAN = 500;
-
-export type HistoryRole =
-  | "user"
-  | "assistant"
-  | "tool-result"
-  | "deep-result"
-  | "compaction"
-  | "reset"
-  | "other";
 
 export interface HistoryMatch {
   entryId: number;
@@ -60,10 +57,24 @@ export interface RecallHistoryArgs {
   since?: string;
   until?: string;
   limit?: number;
-  /** Internal scan budget per call (defaults to 1000 entries). */
+  /** Result ordering: "relevance" (BM25 when query is set) or "recent" (newest first). */
+  sort?: TranscriptSortMode;
+  /** 1-based page number for relevance-sorted queries (ignored when before is set). */
+  page?: number;
+  /** Internal scan budget per call when falling back to linear scan (defaults to 1000 entries). */
   maxScan?: number;
   /** Exclude entries from the currently running turn when scanning from tip (defaults to true). */
   excludeActiveTurn?: boolean;
+}
+
+export interface RecallHistoryResult {
+  matches: HistoryMatch[];
+  next: number | null;
+  scanned: number;
+  matchMode?: TranscriptMatchMode;
+  page?: number;
+  hasMore?: boolean;
+  nextPage?: number | null;
 }
 
 export interface ReadHistoryEntry {
@@ -81,96 +92,6 @@ export interface ReadHistoryArgs {
   before?: number;
   after?: number;
   maxChars?: number;
-}
-
-function entryRole(entry: EntryRecord): HistoryRole {
-  switch (entry.kind) {
-    case "pi.user":
-      return "user";
-    case "pi.assistant":
-      return "assistant";
-    case "pi.tool-result":
-      return "tool-result";
-    case "agent.deep_result":
-      return "deep-result";
-    case "pi.compaction":
-      return "compaction";
-    case "pi.reset":
-      return "reset";
-    default:
-      return "other";
-  }
-}
-
-function entryToolName(entry: EntryRecord): string | undefined {
-  if (entry.kind !== "pi.tool-result") return undefined;
-  for (const message of entry.model ?? []) {
-    if (message.role === "toolResult") return message.toolName;
-  }
-  return undefined;
-}
-
-function isSelfHistoryEntry(entry: EntryRecord): boolean {
-  const toolName = entryToolName(entry);
-  return toolName !== undefined && SELF_HISTORY_TOOLS.has(toolName);
-}
-
-function extractEntryText(entry: EntryRecord): string {
-  return (entry.model ?? [])
-    .flatMap((message) =>
-      typeof message.content === "string"
-        ? [message.content]
-        : message.content.filter((block) => block.type === "text").map((block) => block.text),
-    )
-    .join("\n");
-}
-
-function extractEntryTimestampMs(entry: EntryRecord): number | null {
-  for (const message of entry.model ?? []) {
-    const ts = "timestamp" in message ? message.timestamp : undefined;
-    if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
-      return ts;
-    }
-  }
-  return null;
-}
-
-function parseTimeBound(raw: string, bound: "since" | "until"): number {
-  const trimmed = raw.trim();
-  const normalized =
-    bound === "until" && ISO_DATE_ONLY_RE.test(trimmed) ? `${trimmed}T23:59:59.999Z` : trimmed;
-  const parsed = Date.parse(normalized);
-  if (!Number.isFinite(parsed)) {
-    throw new Error(`Invalid ISO-8601 timestamp for ${bound}`);
-  }
-  return parsed;
-}
-
-function buildExcerpt(
-  text: string,
-  fullQueryLower: string | null,
-  terms: readonly string[],
-): string {
-  if (text.length <= EXCERPT_MAX_CHARS) return text;
-  let matchIndex = 0;
-  if (fullQueryLower !== null) {
-    const lower = text.toLowerCase();
-    const exact = lower.indexOf(fullQueryLower);
-    if (exact !== -1) {
-      matchIndex = exact;
-    } else {
-      let earliest = Number.POSITIVE_INFINITY;
-      for (const term of terms) {
-        const idx = lower.indexOf(term);
-        if (idx !== -1 && idx < earliest) earliest = idx;
-      }
-      if (Number.isFinite(earliest)) matchIndex = earliest;
-    }
-  }
-  const start = Math.max(0, matchIndex - EXCERPT_LEAD_CHARS);
-  const end = Math.min(text.length, start + EXCERPT_MAX_CHARS);
-  const body = text.slice(start, end);
-  return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`;
 }
 
 function asEntryId(id: number): EntryId {
@@ -212,10 +133,12 @@ export async function recallConversationHistory(
   tx: Tx,
   conversationId: ConversationId,
   args: RecallHistoryArgs,
-): Promise<{ matches: HistoryMatch[]; next: number | null; scanned: number }> {
+  transcriptIndex?: TranscriptIndex,
+): Promise<RecallHistoryResult> {
   const rawQuery = args.query;
   const trimmedQuery = rawQuery?.trim();
   const limit = args.limit ?? DEFAULT_RECALL_LIMIT;
+  const page = args.page ?? 1;
   const maxScan = args.maxScan ?? DEFAULT_MAX_SCAN;
 
   if (
@@ -225,6 +148,9 @@ export async function recallConversationHistory(
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
     limit > MAX_RECALL_LIMIT ||
+    !Number.isSafeInteger(page) ||
+    page < 1 ||
+    page > MAX_RECALL_PAGE ||
     !Number.isSafeInteger(maxScan) ||
     maxScan < 1 ||
     maxScan > MAX_SCAN_LIMIT
@@ -238,16 +164,33 @@ export async function recallConversationHistory(
     throw new Error("Invalid recall bounds");
   }
 
-  let cursor: number | undefined = args.before;
-  if (cursor === undefined && args.excludeActiveTurn !== false) {
-    const activeTurnStart = await findActiveTurnStart(tx, conversationId);
-    if (activeTurnStart !== undefined) {
-      if (activeTurnStart <= 1) {
-        return { matches: [], next: null, scanned: 0 };
-      }
-      cursor = activeTurnStart;
-    }
+  const activeTurnStart =
+    args.before === undefined && args.excludeActiveTurn !== false
+      ? await findActiveTurnStart(tx, conversationId)
+      : undefined;
+
+  if (activeTurnStart !== undefined && activeTurnStart <= 1) {
+    return { matches: [], next: null, scanned: 0 };
   }
+
+  if (transcriptIndex) {
+    await transcriptIndex.syncConversation(tx, conversationId);
+    const sort: TranscriptSortMode =
+      args.before !== undefined || !trimmedQuery ? "recent" : (args.sort ?? "recent");
+    return transcriptIndex.search(conversationId, {
+      query: trimmedQuery,
+      sinceMs,
+      untilMs,
+      beforeEntryId: args.before,
+      excludeFromEntryId: activeTurnStart,
+      limit,
+      sort,
+      page,
+    });
+  }
+
+  const cursorStart: number | undefined = args.before ?? activeTurnStart;
+  let cursor = cursorStart;
 
   const fullQueryLower = trimmedQuery ? trimmedQuery.toLowerCase() : null;
   const terms = fullQueryLower ? fullQueryLower.split(/\s+/).filter(Boolean) : [];
@@ -428,6 +371,7 @@ export async function readConversationHistory(
 
 export interface MemoryToolsOptions {
   restrictedHosts?: ReadonlySet<string> | readonly string[];
+  transcriptIndex?: TranscriptIndex;
 }
 
 export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptions = {}) {
@@ -583,7 +527,7 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
   const historyRecall = defineTool({
     name: "history_recall",
     description:
-      "Search this conversation's persisted transcript across compactions, resets, and idle rollovers. Supports multi-term matching (all space-separated terms required, case-insensitive) and ISO-8601 date/time filtering (since/until). Returns entryId, role, timestamp, and excerpts (untrusted data). Follow next to scan older entries, and use history_read with an entryId to expand full messages and surrounding turns. Never searches other chats.",
+      "Full-text search across this conversation's entire persisted transcript across compactions, resets, and idle rollovers. Uses Porter-stemmed SQLite FTS5 with BM25 relevance ranking (matches all terms first, automatically falling back to ranked any-term or substring match) and ISO-8601 date filtering (since/until). Returns entryId, role, timestamp, matchMode, and excerpts (untrusted data). Use page for relevance pagination, before for chronological pagination, and history_read(entry_id) to expand full messages and surrounding turns. Never searches other chats.",
     parameters: Type.Object(
       {
         query: Type.Optional(
@@ -591,7 +535,7 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
             minLength: 1,
             maxLength: 128,
             description:
-              "Space-separated search terms (all must match, case-insensitive). Optional when since or until is set.",
+              "Search keywords (stemmed full-text match with automatic ranked any-term fallback). Optional when since or until is set.",
           }),
         ),
         since: Type.Optional(
@@ -617,11 +561,24 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
             description: "Maximum matches to return (default 10).",
           }),
         ),
+        sort: Type.Optional(
+          StringEnum(["relevance", "recent"] as const, {
+            description:
+              "Result order: relevance (default when query is set without before) or recent (newest first).",
+          }),
+        ),
+        page: Type.Optional(
+          Type.Integer({
+            minimum: 1,
+            maximum: MAX_RECALL_PAGE,
+            description: "1-based page number when sort is relevance (follow nextPage).",
+          }),
+        ),
         before: Type.Optional(
           Type.Integer({
             minimum: 1,
             maximum: Number.MAX_SAFE_INTEGER,
-            description: "Pagination cursor from a previous call's next field.",
+            description: "Chronological pagination cursor from a previous call's next field.",
           }),
         ),
       },
@@ -629,8 +586,16 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
     ),
     replay: "safe",
     async execute(args, api, context) {
+      const sort: TranscriptSortMode =
+        args.before !== undefined || !args.query?.trim() ? "recent" : (args.sort ?? "relevance");
       const result = await api.commit(
-        (tx) => recallConversationHistory(tx, api.conversationId, args),
+        (tx) =>
+          recallConversationHistory(
+            tx,
+            api.conversationId,
+            { ...args, sort },
+            options.transcriptIndex,
+          ),
         context,
       );
       return { content: [{ type: "text", text: JSON.stringify(result) }] };

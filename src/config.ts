@@ -1019,6 +1019,13 @@ export const AgentConfigSchema = z
             thinking: ThinkingSchema.optional(),
           })
           .optional(),
+        compaction: z
+          .object({
+            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
+            id: z.string().min(1).optional(),
+            thinking: ThinkingSchema.optional(),
+          })
+          .optional(),
       })
       .default({ provider: "faux" }),
     tools: z

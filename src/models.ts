@@ -136,6 +136,33 @@ export function resolveTriageModelSelection(
   };
 }
 
+export function resolveCompactionModelSelection(
+  env: Record<string, string | undefined>,
+  primary: ModelSelection,
+  configCompaction?: { provider?: string; id?: string; thinking?: string },
+): ModelSelection {
+  const providerRaw =
+    env.AGENT_COMPACTION_PROVIDER || configCompaction?.provider || primary.model.provider;
+  if (!(SUPPORTED_PROVIDERS as readonly string[]).includes(providerRaw)) {
+    throw new Error(`Unsupported compaction provider: ${providerRaw}`);
+  }
+  const provider = providerRaw as SupportedProvider;
+  const modelId =
+    env.AGENT_COMPACTION_MODEL ||
+    configCompaction?.id ||
+    (provider === primary.model.provider
+      ? primary.model.modelId
+      : DEFAULT_MODEL_BY_PROVIDER[provider]);
+  const thinkingRaw = env.AGENT_COMPACTION_THINKING || configCompaction?.thinking || "off";
+  if (!isThinkingLevel(thinkingRaw)) {
+    throw new Error(`Invalid compaction thinking level: ${thinkingRaw}`);
+  }
+  return {
+    model: { provider, modelId },
+    thinkingLevel: thinkingRaw,
+  };
+}
+
 type OpenRouterApi = "openai-completions" | "anthropic-messages";
 
 function withOpenRouterFallbackModels(

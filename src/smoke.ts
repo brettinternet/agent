@@ -2,13 +2,19 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { AssistantEntry } from "@earendil-works/pi-durable";
 import { loadConfig } from "./config.ts";
-import { buildAgentModels, resolveDeepModelSelection, resolveModelSelection } from "./models.ts";
+import {
+  buildAgentModels,
+  resolveCompactionModelSelection,
+  resolveDeepModelSelection,
+  resolveModelSelection,
+} from "./models.ts";
 import { openService } from "./service.ts";
 
 async function smoke() {
   const config = loadConfig(process.cwd(), process.env);
   const primary = resolveModelSelection(process.env, config.model);
   const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
+  const compaction = resolveCompactionModelSelection(process.env, primary, config.model.compaction);
   const { model, thinkingLevel } = primary;
   if (model.provider === "faux") {
     throw new Error("Real provider must be explicitly selected for smoke check");
@@ -16,11 +22,16 @@ async function smoke() {
   const service = await openService({
     directory: process.env.AGENT_STATE_DIR || ".state",
     buildModels: (credentials) =>
-      buildAgentModels(credentials, model.provider, process.env, model.modelId, [deep.model]),
+      buildAgentModels(credentials, model.provider, process.env, model.modelId, [
+        deep.model,
+        compaction.model,
+      ]),
     model,
     thinkingLevel,
     deepModel: deep.model,
     deepThinkingLevel: deep.thinkingLevel,
+    compactionModel: compaction.model,
+    compactionThinkingLevel: compaction.thinkingLevel,
     config,
   });
   try {
