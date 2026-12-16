@@ -15,7 +15,7 @@ Telegram (text + voice) / CLI ──▶ agent (Bun + pi-durable SQLite, launchd)
                                     ├── Web & MCP   web_search · SSRF-safe web_fetch · allowlisted stdio & OAuth/HTTP MCP
                                     ├── Watch       local .state/ + authenticated LAN snapshot ingest
                                     ├── Herdr       snapshot · read · worktree agent launches · socket alerts
-                                    └── Tell        proactive alerts and Noon watchdog escalation
+                                    └── Tell        proactive alerts and durable escalation
 ```
 
 Tracked files are public-safe. Personal overrides, secrets, and state stay in

@@ -729,10 +729,10 @@ Confirm every path works on the container before stopping the macOS daemon:
 5. A test `notify_assistant` call from a coding client reaches the private
    Tailscale Inbox endpoint and appears in Unharness.
 
-### 6. Decommission the macOS Telegram LaunchAgent and `noon` `watch-pull` jobs
+### 6. Decommission the macOS Telegram LaunchAgent
 
-Once the container is verified, retire the local macOS Telegram daemon and
-external `watch-pull` scheduler while keeping local Watch triage active:
+Once the container is verified, retire the local macOS Telegram daemon while
+keeping local Watch triage active:
 
 1. **Retire or convert the `com.local.agent` LaunchAgent on the Mac:**
    - **If you keep macOS integrations via the Mac Host MCP Bridge:** switch
@@ -752,17 +752,7 @@ external `watch-pull` scheduler while keeping local Watch triage active:
      task service:uninstall
      ```
 
-2. **Disable `agent`'s `noon` `watch-pull` job on the Mac:**
-   - Because the Linux container now runs `watch.pull_interval_seconds` inside
-     the daemon, retire the Mac's `agent` `watch-pull` schedule in `noon` (and
-     set `watch.ingest_enabled: false` / remove `watch.pull_sources` in the
-     Mac's `agent.local.yaml` so `scripts/watch-pull.ts` exits `78` noop if ever
-     invoked).
-   - If you uninstalled `com.local.agent`, also disable `agent`'s `noon`
-     `watchdog` job (if you switched `com.local.agent` to bridge mode,
-     `watchdog` can remain enabled to monitor the bridge LaunchAgent).
-
-3. **Keep local `watch` (`../watch`) triage running:**
+2. **Keep local `watch` (`../watch`) triage running:**
    - Do **not** stop or uninstall `../watch`'s own `noon` triage jobs on the Mac
      (or on remote `work-a` / `work-phi` hosts). Local `watch` must continue
      refreshing `.state/inbox.json` and `.state/relay-inbox.json` so the

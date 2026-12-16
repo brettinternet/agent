@@ -15,7 +15,7 @@
  * Watch instances defer routine notifications to this agent while remaining
  * standalone fail-open whenever the lease expires.
  *
- * Exits 78 (noon noop) when Watch ingest or pull_sources are not configured.
+ * Exits 78 (noop) when Watch ingest or pull_sources are not configured.
  */
 import { loadConfig, resolveHostTrustProfile } from "../src/config.ts";
 import {

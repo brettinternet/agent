@@ -3,7 +3,6 @@
 [tool_alias]
 backlog = "github:brettinternet/backlog"
 hum = "github:brettinternet/hum"
-noon = "github:brettinternet/noon"
 tell = "github:brettinternet/tell"
 varlock = "github:dmno-dev/varlock"
 worklease = "github:brettinternet/worklease"
@@ -16,7 +15,6 @@ bun = "1.4.5"
 ffmpeg = "latest"
 hum = { version = "latest", minimum_release_age = "0" }
 lefthook = "latest"
-noon = { version = "latest", minimum_release_age = "0" }
 prettier = "3.10.2"
 shellcheck = "0.12.0"
 task = "3.55.0"
