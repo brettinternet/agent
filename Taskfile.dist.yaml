@@ -93,8 +93,8 @@ tasks:
 
   service:bridge:install:
     desc:
-      Install and start the signed macOS .app LaunchAgent in Host MCP Bridge
-      socket mode (preserves TCC identity)
+      Install and start the Host MCP Bridge service (signed macOS LaunchAgent or
+      Linux systemd user unit)
     cmd:
       mise exec bun -- bun scripts/service.ts install --mode bridge
       {{.CLI_ARGS}}

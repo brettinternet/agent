@@ -356,6 +356,238 @@ remains available:
 bun scripts/host-mcp-bridge.ts --groups macos,herdr,watch,tell,repos --root /Users/example/dev/agent
 ```
 
+### Mobile workstation bridges & Tailscale hostnames
+
+If a bridged macOS workstation is a laptop that sleeps or roams off-LAN, do not
+target a LAN IP (`192.168.x.x`) or mDNS `.local` address in the container's SSH
+config — both break as soon as the laptop changes networks:
+
+- **Use the stable Tailscale MagicDNS hostname** (`mac-host.example.ts.net`) in
+  `deploy/member-a/ssh/config` and pre-populate
+  `deploy/member-a/ssh/known_hosts` against that exact hostname
+  (`ssh-keyscan -t ed25519 mac-host.example.ts.net >> deploy/member-a/ssh/known_hosts`).
+- **Keep `lazy: true`** on the mobile `mac_host` MCP server so the container
+  starts cleanly while the laptop is asleep or offline, spawns SSH on demand,
+  and transparently reconnects once the laptop wakes on any network with
+  Tailscale connected.
+- **Point mobile `HerdrWatcher` forwarding at Tailscale Serve:** if you keep
+  `HerdrWatcher` enabled on a roaming Mac, set
+  `HOST_MCP_BRIDGE_INBOX_URL=https://homelab.example.ts.net:8766` (the private
+  Tailscale Serve Inbox endpoint) rather than a LAN IP so alerts still deliver
+  off-LAN.
+- **Move always-on multi-host Herdr supervision to the Linux container host**
+  (below) and scope the Mac bridge to macOS-native groups
+  (`--groups macos,watch,tell`) so remote Herdr machines remain supervised even
+  when the Mac is asleep or off-LAN.
+
+## Linux Host Herdr Bridge (systemd user unit + Unix socket or PQ SSH)
+
+To remove the macOS workstation bridge as a single point of failure for
+multi-host Herdr supervision, run a narrow
+`scripts/host-mcp-bridge.ts --groups herdr,repos` daemon directly on the
+always-on Linux container host (or another always-on Linux host with `herdr` and
+SSH access to your allowlisted remote machines). Because `macos.*` integrations
+are automatically disabled on Linux, this bridge exposes only the explicitly
+allowlisted `herdr` and `repos` tools while enforcing `herdr.allowed_machines`,
+`herdr.allowed_roots`, `herdr.restricted_read_roots`, `herdr.ignore_focused`,
+`repos.allowed_roots`, and `HerdrWatcher` Agent Inbox forwarding locally on the
+Linux host.
+
+### 1. Configure the Linux host bridge
+
+On the Linux host checkout (for example `/home/example/dev/agent`), configure
+gitignored `agent.local.yaml` with the remote Herdr machines and strictness
+policies you want supervised:
+
+```yaml
+hosts:
+  work-phi:
+    trust_profile: restricted
+
+herdr:
+  enabled: true
+  session: default
+  allowed_roots:
+    - /home/example/dev
+  allowed_machines:
+    - work-a
+    - work-phi
+  restricted_read_roots:
+    work-phi:
+      - /srv/public
+  ignore_focused: true
+
+repos:
+  enabled: true
+  allowed_roots:
+    - /home/example/dev
+```
+
+In gitignored `.env.local` on the Linux host, point `HerdrWatcher` at the
+container's loopback-published Agent Inbox (or private Tailscale Serve URL if
+running on a separate Linux host) so remote agent `blocked` / `done` / `absent`
+transitions wake the containerized assistant automatically:
+
+```dotenv
+HOST_MCP_BRIDGE_INBOX_URL=http://127.0.0.1:8766
+HOST_MCP_BRIDGE_INBOX_TOKEN=<linux-herdr-inbox-token-at-least-16-chars>
+```
+
+Add the matching client token to `AGENT_INBOX_TOKENS` in the container's
+environment (for example `linux-herdr:<linux-herdr-inbox-token>`).
+
+### 2. Install and enable the systemd user unit
+
+On Linux, `task service:bridge:install` renders and enables
+`~/.config/systemd/user/agent-host-mcp-bridge.service` with `UMask=0077`,
+`KillSignal=SIGTERM`, `NoNewPrivileges=true`, `PrivateTmp=true`, and Varlock
+secret injection (so `HOST_MCP_BRIDGE_INBOX_TOKEN` never appears in the unit
+file or process arguments):
+
+```sh
+# Install and start ~/.config/systemd/user/agent-host-mcp-bridge.service
+task service:bridge:install -- --groups herdr,repos
+
+# Allow the user unit to start at boot and stay running without an active login session
+loginctl enable-linger "$USER"
+
+# Inspect status, logs, or restart cleanly (SIGTERM unlinks the socket)
+task service:status
+task service:logs
+task service:restart
+```
+
+By default, the unit listens on `<repo>/.state/host-mcp-bridge.sock` (`0600`
+inside `0700` `.state/`) and persists `HerdrWatcher` watches in
+`<repo>/.state/host-mcp-bridge.sqlite`. The rendered unit looks like:
+
+```ini
+[Unit]
+Description=Agent Host MCP Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/example/dev/agent
+Environment="PATH=/home/example/.local/bin:/home/example/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
+Environment="HOME=/home/example"
+UMask=0077
+ExecStart=/home/example/.local/bin/mise exec varlock -- varlock run -p /home/example/dev/agent/.env.schema -p /home/example/dev/agent/.env.local -- /home/example/.local/bin/mise exec -- bun scripts/host-mcp-bridge.ts --listen-socket /home/example/dev/agent/.state/host-mcp-bridge.sock --groups herdr,repos --root /home/example/dev/agent --state-db /home/example/dev/agent/.state/host-mcp-bridge.sqlite --inbox-url http://127.0.0.1:8766
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
+```
+
+### 3. Connect the container to the Linux host bridge
+
+Choose either forced-command PQ SSH (recommended when the host user UID differs
+from container UID `1000` or when the bridge runs on a separate Linux host) or a
+bind-mounted owner-only Unix socket (zero SSH hop on the same host when the host
+service user matches UID `1000`):
+
+**Option A — Forced-command PQ SSH:**
+
+Pin a dedicated container SSH key in `~/.ssh/authorized_keys` on the Linux host:
+
+```text
+restrict,command="/home/example/.local/share/mise/shims/bun /home/example/dev/agent/scripts/host-mcp-bridge.ts --connect-socket /home/example/dev/agent/.state/host-mcp-bridge.sock" ssh-ed25519 AAAA... agent-linux-herdr@example
+```
+
+Register `linux_herdr` in the container's `deploy/member-a/agent.local.yaml`:
+
+```yaml
+mcp:
+  servers:
+    linux_herdr:
+      enabled: true
+      host: linux-host
+      trust_profile: standard
+      lazy: true
+      command:
+        - ssh
+        - -o
+        - BatchMode=yes
+        - -o
+        - StrictHostKeyChecking=yes
+        - -o
+        - KexAlgorithms=mlkem768x25519-sha256
+        - -i
+        - /home/bun/.ssh/id_ed25519_herdr
+        - homelab.example.ts.net
+      allow_tools:
+        - herdr_snapshot
+        - herdr_read
+        - herdr_watch
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
+        - git_inspect
+      approve_tools:
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
+```
+
+**Option B — Bind-mounted owner-only Unix socket (same host, UID 1000):**
+
+When the Linux host bridge runs under UID `1000` (matching the container's `bun`
+user) and listens inside a dedicated `0700` socket directory (for example
+`/srv/agent-bridge/host-mcp-bridge.sock`, passed via `--socket`), bind-mount
+only that socket directory into the container:
+
+```yaml
+# docker-compose.yaml (excerpt on agent-member-a)
+volumes:
+  - /srv/agent-bridge:/run/agent-bridge:rw
+```
+
+Then connect directly without SSH using the image's bundled bridge client:
+
+```yaml
+mcp:
+  servers:
+    linux_herdr:
+      enabled: true
+      host: linux-host
+      trust_profile: standard
+      lazy: true
+      command:
+        - bun
+        - /app/scripts/host-mcp-bridge.ts
+        - --connect-socket
+        - /run/agent-bridge/host-mcp-bridge.sock
+      allow_tools:
+        - herdr_snapshot
+        - herdr_read
+        - herdr_watch
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
+        - git_inspect
+      approve_tools:
+        - herdr_open
+        - herdr_agent_start
+        - herdr_agent_prompt
+        - herdr_pane_close
+```
+
+Because `herdr_snapshot`, `herdr_read`, and `git_inspect` are read-only
+(Tier-1), the containerized agent can inspect allowlisted remote Herdr machines
+directly while mutating operations (`herdr_open`, `herdr_agent_start`,
+`herdr_agent_prompt`, `herdr_pane_close`) remain gated behind Tier-2 approval
+and `restricted_read_roots` / `ignore_focused` remain enforced inside the Linux
+host bridge process.
+
 ## Outbound Post-Quantum SSH & Built-in Periodic Watch Pull
 
 Containers can initiate outward SSH connections for both the Mac Host MCP Bridge

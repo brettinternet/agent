@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 /**
- * Manage a reboot-safe macOS launchd LaunchAgent for `agent` (full daemon or Mac Host MCP Bridge).
+ * Manage a reboot-safe host service for `agent`:
+ * - macOS (`darwin`): launchd LaunchAgent (full daemon or Mac Host MCP Bridge)
+ * - Linux (`linux`): systemd user unit (`agent-host-mcp-bridge.service`) for the Linux Host MCP Bridge
  * Usage: bun scripts/service.ts <install [--mode daemon|bridge ...]|start|stop|restart|status|logs|uninstall>
  */
 import {
@@ -19,6 +21,7 @@ import { appBundlePaths, ensureMacosAppBundle } from "../src/macos/app-bundle.ts
 import { type HostBridgeToolGroup, parseHostBridgeGroups } from "../src/mcp/host-bridge.ts";
 
 export const SERVICE_LABEL = "com.local.agent";
+export const SYSTEMD_BRIDGE_UNIT = "agent-host-mcp-bridge.service";
 export const LAUNCHD_EXIT_TIMEOUT_SECONDS = 35;
 export const DEFAULT_BRIDGE_GROUPS: readonly HostBridgeToolGroup[] = [
   "macos",
@@ -26,6 +29,7 @@ export const DEFAULT_BRIDGE_GROUPS: readonly HostBridgeToolGroup[] = [
   "watch",
   "tell",
 ];
+export const DEFAULT_LINUX_BRIDGE_GROUPS: readonly HostBridgeToolGroup[] = ["herdr", "repos"];
 
 export type ServiceMode = "daemon" | "bridge";
 
@@ -313,6 +317,38 @@ function escapeXml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
+function buildBridgeTargetArgs(repoRoot: string, bridge: BridgeLaunchOptions): string[] {
+  if (!bridge.socketPath.trim()) {
+    throw new Error("Bridge mode requires bridge.socketPath");
+  }
+  const groups = parseHostBridgeGroups(bridge.groups);
+  if (groups.length === 0) {
+    throw new Error("Bridge mode requires at least one allowlisted tool group");
+  }
+  const bunTargetArgs = [
+    "scripts/host-mcp-bridge.ts",
+    "--listen-socket",
+    bridge.socketPath,
+    "--groups",
+    groups.join(","),
+    "--root",
+    repoRoot,
+  ];
+  if (bridge.stateDbPath?.trim()) {
+    bunTargetArgs.push("--state-db", bridge.stateDbPath.trim());
+  }
+  if (bridge.allowTools && bridge.allowTools.length > 0) {
+    bunTargetArgs.push("--allow-tools", bridge.allowTools.join(","));
+  }
+  if (bridge.inboxUrl?.trim()) {
+    bunTargetArgs.push("--inbox-url", bridge.inboxUrl.trim());
+  }
+  if (bridge.watchHerdr) {
+    bunTargetArgs.push("--watch-herdr");
+  }
+  return bunTargetArgs;
+}
+
 export function renderLaunchAgentPlist(options: {
   repoRoot: string;
   logDir: string;
@@ -334,35 +370,10 @@ export function renderLaunchAgentPlist(options: {
 
   let bunTargetArgs: string[];
   if (mode === "bridge") {
-    const bridge = options.bridge;
-    if (!bridge?.socketPath.trim()) {
-      throw new Error("Bridge mode requires bridge.socketPath");
+    if (!options.bridge) {
+      throw new Error("Bridge mode requires bridge options");
     }
-    const groups = parseHostBridgeGroups(bridge.groups);
-    if (groups.length === 0) {
-      throw new Error("Bridge mode requires at least one allowlisted tool group");
-    }
-    bunTargetArgs = [
-      "scripts/host-mcp-bridge.ts",
-      "--listen-socket",
-      bridge.socketPath,
-      "--groups",
-      groups.join(","),
-      "--root",
-      options.repoRoot,
-    ];
-    if (bridge.stateDbPath?.trim()) {
-      bunTargetArgs.push("--state-db", bridge.stateDbPath.trim());
-    }
-    if (bridge.allowTools && bridge.allowTools.length > 0) {
-      bunTargetArgs.push("--allow-tools", bridge.allowTools.join(","));
-    }
-    if (bridge.inboxUrl?.trim()) {
-      bunTargetArgs.push("--inbox-url", bridge.inboxUrl.trim());
-    }
-    if (bridge.watchHerdr) {
-      bunTargetArgs.push("--watch-herdr");
-    }
+    bunTargetArgs = buildBridgeTargetArgs(options.repoRoot, options.bridge);
   } else {
     bunTargetArgs = ["src/main.ts"];
   }
@@ -428,6 +439,141 @@ ${argLines}
 `;
 }
 
+export function systemdUnitPath(home = homedir(), xdgConfigHome?: string): string {
+  const configRoot = xdgConfigHome?.trim() ? resolve(xdgConfigHome.trim()) : join(home, ".config");
+  return join(configRoot, "systemd", "user", SYSTEMD_BRIDGE_UNIT);
+}
+
+function assertSafeSystemdString(value: string, fieldName: string): void {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid ${fieldName}: control characters are not allowed in systemd units`);
+  }
+}
+
+function escapeSystemdSpecifier(value: string, fieldName: string): string {
+  assertSafeSystemdString(value, fieldName);
+  return value.replaceAll("%", "%%");
+}
+
+function escapeSystemdValue(value: string, fieldName: string): string {
+  assertSafeSystemdString(value, fieldName);
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
+}
+
+function escapeSystemdExecArg(arg: string): string {
+  const escaped = escapeSystemdValue(arg, "ExecStart argument");
+  if (/[\s"'\\]/.test(arg) || arg.length === 0) {
+    return `"${escaped}"`;
+  }
+  return escaped;
+}
+
+export function renderSystemdBridgeUnit(options: {
+  repoRoot: string;
+  miseBin: string;
+  pathEnv: string;
+  homeDir?: string;
+  bridge: BridgeLaunchOptions;
+  description?: string;
+}): string {
+  const description = options.description ?? "Agent Host MCP Bridge";
+  assertSafeSystemdString(description, "Description");
+  const homeDir = options.homeDir ?? homedir();
+  const envSchema = join(options.repoRoot, ".env.schema");
+  const envLocal = join(options.repoRoot, ".env.local");
+  const bunTargetArgs = buildBridgeTargetArgs(options.repoRoot, options.bridge);
+
+  const execArgv = [
+    options.miseBin,
+    "exec",
+    "varlock",
+    "--",
+    "varlock",
+    "run",
+    "-p",
+    envSchema,
+    "-p",
+    envLocal,
+    "--",
+    options.miseBin,
+    "exec",
+    "--",
+    "bun",
+    ...bunTargetArgs,
+  ];
+  const execStart = execArgv.map(escapeSystemdExecArg).join(" ");
+
+  return `[Unit]
+Description=${description}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${escapeSystemdSpecifier(options.repoRoot, "WorkingDirectory")}
+Environment="PATH=${escapeSystemdValue(options.pathEnv, "PATH")}"
+Environment="HOME=${escapeSystemdValue(homeDir, "HOME")}"
+UMask=0077
+ExecStart=${execStart}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=${LAUNCHD_EXIT_TIMEOUT_SECONDS}
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+export interface SystemctlStatus {
+  loaded: boolean;
+  active: boolean;
+  running: boolean;
+  pid: number | null;
+  result: string | null;
+}
+
+export function parseSystemctlShowStatus(res: LaunchctlResult): SystemctlStatus {
+  if (res.code !== 0) {
+    return { loaded: false, active: false, running: false, pid: null, result: null };
+  }
+  const fields = new Map<string, string>();
+  for (const line of res.stdout.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    fields.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+  }
+  const loadState = fields.get("LoadState") ?? "";
+  const activeState = fields.get("ActiveState") ?? "";
+  const subState = fields.get("SubState") ?? "";
+  const pidRaw = Number(fields.get("MainPID") ?? "0");
+  const result = fields.get("Result") || null;
+  const loaded = loadState === "loaded";
+  const active = activeState === "active";
+  const running = active && subState === "running";
+  return {
+    loaded,
+    active,
+    running,
+    pid: Number.isInteger(pidRaw) && pidRaw > 0 ? pidRaw : null,
+    result,
+  };
+}
+
+function runSystemctlUser(args: string[]): LaunchctlResult {
+  const proc = Bun.spawnSync(["systemctl", "--user", ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    code: proc.exitCode,
+    stdout: new TextDecoder().decode(proc.stdout),
+    stderr: new TextDecoder().decode(proc.stderr),
+  };
+}
+
 function runLaunchctl(args: string[]): { code: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(["/bin/launchctl", ...args], {
     stdout: "pipe",
@@ -454,14 +600,197 @@ function findMiseBin(): string {
   throw new Error("mise binary not found on PATH");
 }
 
-async function main() {
-  if (process.platform !== "darwin") {
-    process.stderr.write("launchd service manager is macOS-only.\n");
-    process.exit(1);
+async function mainLinux(command: string, repoRoot: string, stateDir: string): Promise<void> {
+  const unitFile = systemdUnitPath(homedir(), process.env.XDG_CONFIG_HOME);
+
+  switch (command) {
+    case "install": {
+      let installArgs: ServiceInstallArgs;
+      try {
+        installArgs = parseServiceInstallArgs(process.argv.slice(3), process.env);
+      } catch (error) {
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+        process.exit(2);
+      }
+      if (installArgs.mode !== "bridge") {
+        process.stderr.write(
+          "Linux systemd user service supports --mode bridge only (run the agent daemon in a container or pass `task service:bridge:install -- --groups herdr,repos`).\n",
+        );
+        process.exit(2);
+      }
+      mkdirSync(dirname(unitFile), { recursive: true, mode: 0o700 });
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      chmodSync(stateDir, 0o700);
+      const miseBin = findMiseBin();
+      const pathParts = [
+        ...new Set([
+          dirname(miseBin),
+          join(homedir(), ".local", "share", "mise", "shims"),
+          join(homedir(), ".local", "bin"),
+          "/usr/local/bin",
+          "/usr/bin",
+          "/bin",
+        ]),
+      ];
+      const canonicalStateDir = realpathSync(stateDir);
+      const bridgeConfig: BridgeLaunchOptions = {
+        socketPath: installArgs.socketPath ?? join(canonicalStateDir, "host-mcp-bridge.sock"),
+        groups: installArgs.groups ?? DEFAULT_LINUX_BRIDGE_GROUPS,
+        allowTools: installArgs.allowTools ?? undefined,
+        stateDbPath: installArgs.stateDbPath ?? join(canonicalStateDir, "host-mcp-bridge.sqlite"),
+        inboxUrl: installArgs.inboxUrl ?? undefined,
+        watchHerdr: installArgs.watchHerdr,
+      };
+      const content = renderSystemdBridgeUnit({
+        repoRoot,
+        miseBin,
+        pathEnv: pathParts.join(":"),
+        homeDir: homedir(),
+        bridge: bridgeConfig,
+      });
+      writeFileSync(unitFile, content, { mode: 0o600 });
+      const reload = runSystemctlUser(["daemon-reload"]);
+      if (reload.code !== 0) {
+        process.stderr.write(`systemctl --user daemon-reload failed: ${reload.stderr.trim()}\n`);
+        process.exit(1);
+      }
+      const enable = runSystemctlUser(["enable", SYSTEMD_BRIDGE_UNIT]);
+      if (enable.code !== 0) {
+        process.stderr.write(
+          `systemctl --user enable ${SYSTEMD_BRIDGE_UNIT} failed: ${enable.stderr.trim()}\n`,
+        );
+        process.exit(1);
+      }
+      const restart = runSystemctlUser(["restart", SYSTEMD_BRIDGE_UNIT]);
+      if (restart.code !== 0) {
+        process.stderr.write(
+          `systemctl --user restart ${SYSTEMD_BRIDGE_UNIT} failed: ${restart.stderr.trim()}\n`,
+        );
+        process.exit(1);
+      }
+      process.stdout.write(
+        `Installed and started ${SYSTEMD_BRIDGE_UNIT} (${unitFile})\nBridge socket: ${bridgeConfig.socketPath}\nNote: run \`loginctl enable-linger "$USER"\` once so the user unit starts at boot and persists without an active login session.\n`,
+      );
+      break;
+    }
+    case "start": {
+      if (!existsSync(unitFile)) {
+        process.stderr.write(
+          "Bridge unit not installed; run `task service:bridge:install -- --groups herdr,repos` first.\n",
+        );
+        process.exit(1);
+      }
+      const res = runSystemctlUser(["start", SYSTEMD_BRIDGE_UNIT]);
+      if (res.code !== 0) {
+        process.stderr.write(`Failed to start ${SYSTEMD_BRIDGE_UNIT}: ${res.stderr.trim()}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Started ${SYSTEMD_BRIDGE_UNIT}\n`);
+      break;
+    }
+    case "stop": {
+      const res = runSystemctlUser(["stop", SYSTEMD_BRIDGE_UNIT]);
+      if (res.code !== 0) {
+        process.stderr.write(`Failed to stop ${SYSTEMD_BRIDGE_UNIT}: ${res.stderr.trim()}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Stopped ${SYSTEMD_BRIDGE_UNIT}\n`);
+      break;
+    }
+    case "restart": {
+      if (!existsSync(unitFile)) {
+        process.stderr.write(
+          "Bridge unit not installed; run `task service:bridge:install -- --groups herdr,repos` first.\n",
+        );
+        process.exit(1);
+      }
+      const res = runSystemctlUser(["restart", SYSTEMD_BRIDGE_UNIT]);
+      if (res.code !== 0) {
+        process.stderr.write(`Failed to restart ${SYSTEMD_BRIDGE_UNIT}: ${res.stderr.trim()}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Restarted ${SYSTEMD_BRIDGE_UNIT}\n`);
+      break;
+    }
+    case "status": {
+      const installed = existsSync(unitFile);
+      const parsed = parseSystemctlShowStatus(
+        runSystemctlUser([
+          "show",
+          SYSTEMD_BRIDGE_UNIT,
+          "-p",
+          "LoadState",
+          "-p",
+          "ActiveState",
+          "-p",
+          "SubState",
+          "-p",
+          "MainPID",
+          "-p",
+          "Result",
+        ]),
+      );
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            unit: SYSTEMD_BRIDGE_UNIT,
+            installed,
+            mode: installed ? "bridge" : null,
+            loaded: parsed.loaded,
+            active: parsed.active,
+            running: parsed.running,
+            pid: parsed.pid,
+            result: parsed.result,
+            unitPath: unitFile,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      break;
+    }
+    case "logs": {
+      const proc = Bun.spawnSync(
+        ["journalctl", "--user", "-u", SYSTEMD_BRIDGE_UNIT, "-n", "40", "--no-pager"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const out = new TextDecoder().decode(proc.stdout);
+      const err = new TextDecoder().decode(proc.stderr);
+      if (out) process.stdout.write(out);
+      if (proc.exitCode !== 0 && err) {
+        process.stderr.write(err);
+        process.exit(proc.exitCode);
+      }
+      break;
+    }
+    case "uninstall": {
+      runSystemctlUser(["disable", "--now", SYSTEMD_BRIDGE_UNIT]);
+      if (existsSync(unitFile)) unlinkSync(unitFile);
+      runSystemctlUser(["daemon-reload"]);
+      process.stdout.write(`Uninstalled ${SYSTEMD_BRIDGE_UNIT}\n`);
+      break;
+    }
+    default:
+      process.stderr.write(
+        "Usage: bun scripts/service.ts <install --mode bridge|start|stop|restart|status|logs|uninstall>\n",
+      );
+      process.exit(2);
   }
+}
+
+async function main() {
   const command = process.argv[2] ?? "status";
   const repoRoot = resolve(process.cwd());
   const stateDir = resolve(repoRoot, process.env.AGENT_STATE_DIR || ".state");
+
+  if (process.platform === "linux") {
+    await mainLinux(command, repoRoot, stateDir);
+    return;
+  }
+  if (process.platform !== "darwin") {
+    process.stderr.write("Service manager supports macOS (launchd) and Linux (systemd --user).\n");
+    process.exit(1);
+  }
   const logDir = resolve(repoRoot, ".local", "logs");
   const plist = plistPath();
   const domain = uidTarget();
