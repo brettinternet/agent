@@ -1808,7 +1808,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
     }
   });
 
-  it("builds structured Unharness CardArtifacts for Healthchecks/ntfy alerts without duplicate projects or triage error footers", () => {
+  it("builds structured Unharness CardArtifacts for Healthchecks/ntfy alerts without duplicate headers, markdown asterisks, or triage error footers", () => {
     const downEvent: InboxEventRecord = {
       id: "evt_hc_down",
       client: "healthchecks",
@@ -1819,10 +1819,10 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       details: [
         "Reason: success signal did not arrive on time, grace time passed.",
         "",
-        "Project: Homelab",
-        "Period: 1 day",
-        "Total Pings: 0",
-        "Last Ping: Never",
+        "**Project:** Dev",
+        "**Period:** 1 day",
+        "**Total Pings:** 0",
+        "**Last Ping:** Never",
         "",
         "All the other checks are up.",
         "",
@@ -1836,20 +1836,26 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       decisionNote: null,
     };
 
-    const card = buildInboxAlertCard(downEvent, { mode: "direct" });
+    const card = buildInboxAlertCard(downEvent, {
+      mode: "triage",
+      summaryOverride:
+        "TEST is DOWN (Dev) — success signal missed; grace time passed. Period: 1 day. Total pings: 0; last ping: Never. Other checks are up.",
+    });
     const validated = parseCardArtifact(JSON.stringify(card));
     expect(validated.ok).toBe(true);
+    // Crisp headline from event.summary (never bloated by verbose triage summary) and zero duplicate header block.
     expect(card.title).toBe("🔴 TEST is DOWN");
     expect(card.subtitle).toBe("healthchecks");
-    expect(card.badge).toBe("Direct · High");
+    expect(card.badge).toBe("High");
     expect(card.tone).toBe("error");
+    expect(card.blocks.some((b) => b.type === "header")).toBe(false);
 
     const fieldsBlock = card.blocks.find((b) => b.type === "fields");
     expect(fieldsBlock?.type).toBe("fields");
     if (fieldsBlock?.type === "fields") {
       expect(fieldsBlock.items).toEqual([
         { label: "Reason", value: "success signal did not arrive on time, grace time passed." },
-        { label: "Project", value: "Homelab" },
+        { label: "Project", value: "Dev" },
         { label: "Period", value: "1 day" },
         { label: "Total Pings", value: "0" },
         { label: "Last Ping", value: "Never" },
@@ -1871,6 +1877,9 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       });
       expect(actionsBlock.items[1]?.action).toBe("send_message");
     }
+
+    const directCard = buildInboxAlertCard(downEvent, { mode: "direct" });
+    expect(directCard.badge).toBe("Direct · High");
 
     const plainText = formatFailOpenAlert(downEvent, "triage_provider_error");
     expect(plainText).not.toContain("triage_provider_error");
