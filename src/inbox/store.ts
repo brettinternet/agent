@@ -426,7 +426,7 @@ export function formatInboxDigestPrompt(
 
 function hasDetailsProjectField(details: string | null | undefined): boolean {
   if (!details) return false;
-  return /(?:^|\n)\s*Project:\s+\S/i.test(details);
+  return /(?:^|\n)\s*(?:\*\*|__)?Project(?:\*\*|__)?:(?:\*\*|__)?\s+\S/i.test(details);
 }
 
 function shouldShowProject(event: InboxEventRecord): boolean {
@@ -471,8 +471,17 @@ export function formatFailOpenAlert(event: InboxEventRecord, _reason: string): s
   return lines.join("\n");
 }
 
-const KEY_VALUE_LINE_RE = /^([A-Z][A-Za-z0-9 _-]{0,28}):\s+(.+)$/;
+const KEY_VALUE_LINE_RE =
+  /^(?:\*\*|__)?([A-Z][A-Za-z0-9 _-]{0,28})(?:\*\*|__)?:(?:\*\*|__)?\s+(.+)$/;
 const RECOVERY_SUMMARY_RE = /\b(?:is up|recovered|resolved)\b|\[up\]/i;
+
+function stripInlineMarkdown(input: string): string {
+  return input
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .trim();
+}
 
 function resolveAlertCardTone(
   event: InboxEventRecord,
@@ -510,9 +519,10 @@ export function buildInboxAlertCard(
 ): CardArtifact {
   const safeClient = redactInboxText(event.client);
   const urgency = options.urgencyOverride ?? event.urgency;
-  let title = redactInboxText(options.summaryOverride ?? event.summary)
-    .trim()
-    .slice(0, 300);
+  let title = redactInboxText(event.summary).trim().slice(0, 300);
+  if (!title && options.summaryOverride) {
+    title = redactInboxText(options.summaryOverride).trim().slice(0, 300);
+  }
   if (!title) title = `Alert from ${safeClient}`;
 
   const fields: CardFieldItem[] = [];
@@ -534,7 +544,7 @@ export function buildInboxAlertCard(
       const kv = KEY_VALUE_LINE_RE.exec(line);
       if (kv?.[1] && kv[2]) {
         const key = kv[1].trim();
-        const val = kv[2].trim();
+        const val = stripInlineMarkdown(kv[2]);
         const lowerKey = key.toLowerCase();
 
         if (lowerKey === "click" || lowerKey === "url") {
@@ -569,7 +579,7 @@ export function buildInboxAlertCard(
         continue;
       }
 
-      proseLines.push(line);
+      proseLines.push(stripInlineMarkdown(line));
     }
   }
 
@@ -602,21 +612,19 @@ export function buildInboxAlertCard(
     badge = "High";
   }
 
-  const blocks: CardBlock[] = [
-    {
-      type: "header",
-      title,
-      subtitle,
-      ...(badge ? { badge } : {}),
-      tone,
-    },
-  ];
+  const blocks: CardBlock[] = [];
 
   if (fields.length > 0) {
     blocks.push({ type: "fields", items: fields.slice(0, 16) });
   }
 
-  const prose = proseLines.join("\n").trim();
+  let prose = proseLines.join("\n").trim();
+  if (!prose && fields.length === 0 && options.summaryOverride) {
+    const triageSummary = stripInlineMarkdown(redactInboxText(options.summaryOverride));
+    if (triageSummary && triageSummary.toLowerCase() !== title.toLowerCase()) {
+      prose = triageSummary;
+    }
+  }
   if (prose) {
     const boundedProse = prose.length > 800 ? `${prose.slice(0, 799).trimEnd()}…` : prose;
     if (boundedProse.length > 400) {
