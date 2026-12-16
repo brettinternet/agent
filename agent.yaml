@@ -164,6 +164,9 @@ channels:
     static_dir: ""
     when_busy: steer
     max_attachment_mb: 10
+    # Advertise and accept thumbs up/down (+ optional note) on proactive assistant messages (usp/1 message_feedback).
+    # Ratings are stored locally and calibrate Layer-1 inbox triage and digests; false returns 501 capability_unsupported.
+    message_feedback: true
 
 notes:
   # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
@@ -293,6 +296,8 @@ inbox:
     timeout_ms: 15000
     max_recent_events: 5
     max_prefs_chars: 4000
+    # Recent user-rated proactive messages (0..20) injected into triage prompts as untrusted calibration data; 0 disables.
+    max_feedback_examples: 5
 
 system:
   # Read-only redacted host diagnostics (`system_info`: pressure, battery, memory, thermal, disk, top processes, network, ports, service health).

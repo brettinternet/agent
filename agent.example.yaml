@@ -88,6 +88,8 @@ channels:
     # port: 4174
     # public_origin: https://agent.example.ts.net
     # static_dir: ../unharness/apps/web/dist
+    # Accept thumbs up/down feedback on proactive messages (usp/1 message_feedback); false returns 501.
+    # message_feedback: true
 
 notes:
   # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).
@@ -311,6 +313,8 @@ inbox:
   #   timeout_ms: 15000
   #   max_recent_events: 5
   #   max_prefs_chars: 4000
+  #   # Recent user-rated proactive messages injected into triage prompts (0..20; 0 disables).
+  #   max_feedback_examples: 5
 
 system:
   enabled: true

@@ -14,6 +14,7 @@ import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
+import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
 import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
@@ -177,6 +178,7 @@ async function main() {
     watchPuller.start();
   }
 
+  const feedbackStore = new ProactiveFeedbackStore(service.store.appDb);
   let inboxStore: InboxStore | null = null;
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
@@ -191,12 +193,14 @@ async function main() {
           thinkingLevel: triage.thinkingLevel,
           store: inboxStore,
           config: config.inbox.triage,
+          feedbackStore,
           loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
         })
       : null;
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
+      feedbackStore,
       resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
       triageEvent: triageRunner ? (event) => triageRunner.evaluate(event) : undefined,
       submitAndWait: async (requestId, prompt, sourceHost) => {
@@ -386,6 +390,8 @@ async function main() {
       allowedOrigins: uhCfg.allowed_origins,
       vapidSubject: uhCfg.vapid_subject || undefined,
       staticDir,
+      messageFeedback: uhCfg.message_feedback,
+      feedbackStore,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice
         : undefined,

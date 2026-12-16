@@ -12,6 +12,8 @@ import {
   type DevicePresenceResponse,
   HistoryQuerySchema,
   type InfoResponse,
+  MessageFeedbackRequestSchema,
+  type MessageFeedbackResponse,
   type MessagePart,
   PushSubscriptionRequestSchema,
   type PushSubscriptionResponse,
@@ -57,6 +59,7 @@ import {
 } from "@unharness/protocol/server";
 import { formatHttpEtag } from "../artifacts/store.ts";
 import { DEFAULT_SESSION_ID, type SessionEvent } from "../events/types.ts";
+import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { AgentService } from "../service.ts";
 import { handleSlashCommand } from "./commands.ts";
@@ -536,6 +539,15 @@ interface QueuedFollowUp {
   content: UserInput;
 }
 
+const MAX_TRACKED_MESSAGE_META = 2_000;
+const MAX_FEEDBACK_BODY_BYTES = 4 * 1024;
+
+interface AssistantMessageMeta {
+  readonly origin: string;
+  readonly source?: string;
+  readonly excerpt: string;
+}
+
 export interface UnharnessChannelOptions {
   service: AgentService;
   bind?: string;
@@ -566,6 +578,10 @@ export interface UnharnessChannelOptions {
   vapidKeys?: { publicKey: string; privateKey: string };
   /** Pluggable Web Push transport (defaults to pure-WebCrypto RFC 8291/8292 transport). */
   pushTransport?: PushTransport;
+  /** Advertise and accept `PUT .../feedback` thumbs up/down on assistant messages (default: true). */
+  messageFeedback?: boolean;
+  /** Durable feedback store (defaults to one backed by the service `appDb`). */
+  feedbackStore?: ProactiveFeedbackStore;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
   now?: () => number;
@@ -702,6 +718,9 @@ export class UnharnessChannel {
   private readonly voiceDeps?: VoiceTranscriberDeps;
   private readonly transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
   private readonly now: () => number;
+  private readonly messageFeedbackEnabled: boolean;
+  private readonly feedbackStore: ProactiveFeedbackStore;
+  private readonly assistantMessageMeta = new Map<string, AssistantMessageMeta>();
 
   private readonly deviceStore: SqliteDeviceStore;
   private readonly pairingStore: SqlitePairingCodeStore;
@@ -755,8 +774,10 @@ export class UnharnessChannel {
     this.voiceDeps = options.voiceDeps;
     this.transcribeBuffer = options.transcribeBuffer;
     this.now = options.now ?? Date.now;
+    this.messageFeedbackEnabled = options.messageFeedback ?? true;
 
     const db = this.service.store.appDb;
+    this.feedbackStore = options.feedbackStore ?? new ProactiveFeedbackStore(db, { now: this.now });
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
     this.pairingStore = new SqlitePairingCodeStore(db);
@@ -869,6 +890,45 @@ export class UnharnessChannel {
       });
   }
 
+  private previewText(parts: readonly MessagePart[]): string {
+    return extractMessagePreviewText(parts, (artifactId) => {
+      const rec = this.service.artifacts.get(artifactId);
+      if (!rec) return null;
+      if (rec.kind === "card" && rec.inlinePreview) {
+        try {
+          const parsed = JSON.parse(rec.inlinePreview) as {
+            title?: unknown;
+            subtitle?: unknown;
+          };
+          const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+          const subtitle = typeof parsed.subtitle === "string" ? parsed.subtitle.trim() : "";
+          if (title && subtitle) return `${title} · ${subtitle}`;
+          if (title) return title;
+        } catch {
+          // Fall through to artifact record title.
+        }
+      }
+      return rec.title.trim() || null;
+    });
+  }
+
+  private trackAssistantMessage(
+    messageId: string,
+    origin: string,
+    source: string | undefined,
+    parts: readonly MessagePart[],
+  ): void {
+    if (this.assistantMessageMeta.size >= MAX_TRACKED_MESSAGE_META) {
+      const oldest = this.assistantMessageMeta.keys().next().value;
+      if (oldest !== undefined) this.assistantMessageMeta.delete(oldest);
+    }
+    this.assistantMessageMeta.set(messageId, {
+      origin,
+      ...(source ? { source } : {}),
+      excerpt: this.previewText(parts),
+    });
+  }
+
   private dispatchMessagePush(
     messageId: string,
     origin: "proactive" | "schedule",
@@ -877,26 +937,7 @@ export class UnharnessChannel {
   ): void {
     if (!this.hydrated || !this.pushDispatcher) return;
     const badge = this.getAttentionBadgeCount();
-    const previewBody =
-      extractMessagePreviewText(parts, (artifactId) => {
-        const rec = this.service.artifacts.get(artifactId);
-        if (!rec) return null;
-        if (rec.kind === "card" && rec.inlinePreview) {
-          try {
-            const parsed = JSON.parse(rec.inlinePreview) as {
-              title?: unknown;
-              subtitle?: unknown;
-            };
-            const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
-            const subtitle = typeof parsed.subtitle === "string" ? parsed.subtitle.trim() : "";
-            if (title && subtitle) return `${title} · ${subtitle}`;
-            if (title) return title;
-          } catch {
-            // Fall through to artifact record title.
-          }
-        }
-        return rec.title.trim() || null;
-      }) || "New message";
+    const previewBody = this.previewText(parts) || "New message";
     const urgency = options?.urgency ?? (origin === "proactive" ? "high" : "normal");
     const rawTag = options?.tag?.trim();
     const tag =
@@ -1091,6 +1132,14 @@ export class UnharnessChannel {
           },
           durableOpts,
         );
+        if (event.data.role === "assistant") {
+          this.trackAssistantMessage(
+            event.data.messageId,
+            event.data.origin,
+            event.data.source,
+            parts,
+          );
+        }
         if (
           (event.data.role === "assistant" || event.data.role === "system") &&
           (event.data.origin === "proactive" || event.data.origin === "schedule")
@@ -1108,6 +1157,19 @@ export class UnharnessChannel {
           {
             message_id: event.data.messageId,
             status: event.data.status,
+          },
+          durableOpts,
+        );
+        break;
+      }
+      case "message.feedback": {
+        this.mainSession.appendDurable(
+          "message.feedback",
+          {
+            message_id: event.data.messageId,
+            rating: event.data.rating,
+            ...(event.data.note ? { note: event.data.note } : {}),
+            ...(event.data.updatedBy ? { updated_by: event.data.updatedBy } : {}),
           },
           durableOpts,
         );
@@ -1509,6 +1571,21 @@ export class UnharnessChannel {
       });
     }
 
+    const messageFeedbackMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)\/feedback$/.exec(subPath);
+    if (method === "PUT" && messageFeedbackMatch?.[1] && messageFeedbackMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleMessageFeedback(
+        request,
+        auth.device.device_id,
+        decodeURIComponent(messageFeedbackMatch[1]),
+        decodeURIComponent(messageFeedbackMatch[2]),
+      );
+    }
+
     const messageDeleteMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && messageDeleteMatch?.[1] && messageDeleteMatch[2]) {
       const auth = await this.devices.authenticateRequest(request, {
@@ -1698,6 +1775,7 @@ export class UnharnessChannel {
         approvals: true,
         batch_approvals: true,
         questions: false,
+        message_feedback: this.messageFeedbackEnabled,
         artifacts: true,
         voice_stt: this.isVoiceSttEnabled(),
         push:
@@ -1966,6 +2044,67 @@ export class UnharnessChannel {
       });
     }
     return jsonResponse(execution.value, 202);
+  }
+
+  private async handleMessageFeedback(
+    request: Request,
+    deviceId: string,
+    sessionId: string,
+    messageId: string,
+  ): Promise<Response> {
+    if (!this.messageFeedbackEnabled) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "This backend does not accept message feedback",
+      });
+    }
+    if (sessionId !== DEFAULT_SESSION_ID) {
+      return problemResponse(404, "not_found", { detail: `Session "${sessionId}" not found` });
+    }
+    const bodyResult = await this.readJsonBody(request, MAX_FEEDBACK_BODY_BYTES);
+    if (!bodyResult.ok) return bodyResult.response;
+    const parsed = MessageFeedbackRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", { detail: parsed.error.message });
+    }
+
+    if (this.mainSession.isMessageDeleted(messageId) || !this.mainSession.hasMessage(messageId)) {
+      return problemResponse(404, "not_found", { detail: `Message "${messageId}" not found` });
+    }
+    if (this.mainSession.getMessageRole(messageId) !== "assistant") {
+      return problemResponse(409, "invalid_request", {
+        detail: "Feedback is only accepted on assistant messages",
+      });
+    }
+
+    const { rating } = parsed.data;
+    const note = rating === null ? "" : (parsed.data.note?.trim() ?? "");
+    const meta = this.assistantMessageMeta.get(messageId);
+    const stored = this.feedbackStore.setFeedback({
+      messageId,
+      sessionId: DEFAULT_SESSION_ID,
+      rating,
+      note,
+      ...(meta ? { origin: meta.origin, source: meta.source, messageExcerpt: meta.excerpt } : {}),
+      updatedBy: deviceId,
+    });
+    const updatedAt = stored?.updatedAt ?? this.now();
+    this.service.events.emitDurable(
+      {
+        type: "message.feedback",
+        messageId,
+        rating,
+        ...(rating !== null && note ? { note } : {}),
+        updatedBy: deviceId,
+      },
+      DEFAULT_SESSION_ID,
+    );
+    const response: MessageFeedbackResponse = {
+      message_id: messageId,
+      rating,
+      ...(rating !== null && note ? { note } : {}),
+      updated_at: new Date(updatedAt).toISOString(),
+    };
+    return jsonResponse(response, 200);
   }
 
   private handleDeleteMessage(messageId: string): Response {

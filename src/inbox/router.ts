@@ -7,6 +7,7 @@ import {
   parseInboxDigestSchedule,
   type TrustProfile,
 } from "../config.ts";
+import type { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
 import {
   buildInboxAlertCard,
@@ -20,6 +21,7 @@ import {
   type InboxEventRecord,
   type InboxStore,
   isNoReply,
+  MAX_DIGEST_FEEDBACK_ITEMS,
 } from "./store.ts";
 import {
   formatTriageDecisionNote,
@@ -35,6 +37,7 @@ const URGENCY_RANK: Record<InboxSourceUrgency, number> = {
 };
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const DIGEST_FEEDBACK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_SOURCE_CONFIG: InboxSourceConfig = {
   mode: "immediate",
@@ -156,6 +159,7 @@ export interface InboxRouterOptions {
     prompt: string,
     sourceHost?: string,
   ) => Promise<InboxSubmitReply | null>;
+  readonly feedbackStore?: ProactiveFeedbackStore;
   readonly triageEvent?: (event: InboxEventRecord) => Promise<TriageOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
   readonly emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
@@ -176,6 +180,7 @@ export class InboxRouter {
     "sources" | "budget" | "digest" | "herdr_focus_base_url"
   >;
   private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
+  private readonly feedbackStore?: ProactiveFeedbackStore;
   private readonly triageEvent?: InboxRouterOptions["triageEvent"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
@@ -197,6 +202,7 @@ export class InboxRouter {
     this.store = options.store;
     this.config = options.config;
     this.submitAndWait = options.submitAndWait;
+    this.feedbackStore = options.feedbackStore;
     this.triageEvent = options.triageEvent;
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
@@ -683,7 +689,13 @@ export class InboxRouter {
 
       const digestId = randomBytes(4).toString("hex");
       const requestId = `inbox:digest:${digestId}`;
-      const prompt = formatInboxDigestPrompt(queued, selfResolved);
+      const negativeFeedback = this.feedbackStore
+        ? this.feedbackStore.listRecentNegative(
+            MAX_DIGEST_FEEDBACK_ITEMS,
+            this.now() - DIGEST_FEEDBACK_WINDOW_MS,
+          )
+        : [];
+      const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback);
 
       // If all queued events come from a single source, propagate sourceHost for trust policy;
       // for multi-source digests (or events referencing a restricted Herdr machine), pick any

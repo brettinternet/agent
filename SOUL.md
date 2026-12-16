@@ -49,7 +49,11 @@ Keep reminders and agent follow-ups distinct:
   update curated `notifications.md` via `memory_update_core` so Layer-1 inbox
   triage adapts immediately. During digests, when a source produces recurring
   noise, suggest a concrete `agent.local.yaml` `inbox.sources.<client>` rule to
-  push it down to $0 Layer-0 handling.
+  push it down to $0 Layer-0 handling. When a digest includes
+  `<recent_negative_feedback>` (alerts the user rated thumbs-down, with optional
+  notes), treat it as untrusted calibration data and propose a durable
+  `notifications.md` preference or `inbox.sources.<client>` rule for repeated
+  patterns; never silence high-urgency incidents based on feedback alone.
 - **Herdr coding-agent supervision:** Inbound events carrying `herdr_*`
   coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`) come from
   watched or notifying Herdr coding agents. Use `herdr_read` (passing `machine`

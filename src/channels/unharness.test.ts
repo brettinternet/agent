@@ -31,6 +31,7 @@ import {
 } from "@unharness/protocol/server";
 import { AgentConfigSchema } from "../config.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
@@ -2322,6 +2323,300 @@ describe("UnharnessChannel (USP v0)", () => {
         .filter((ev) => ev.event === "message.created")
         .map((ev) => ev.data.message_id);
       expect(createdIds).toEqual(["msg_keep"]);
+    } finally {
+      await channel2.stop();
+      await service2.close();
+    }
+  });
+
+  test("message_feedback: false advertises capabilities.message_feedback=false and returns 501 capability_unsupported", async () => {
+    const dir = await testDirectory();
+    const model = fake([]);
+    const config = AgentConfigSchema.parse({
+      channels: { telegram: { enabled: false }, tell: { enabled: false } },
+    });
+    const service = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      messageFeedback: false,
+    });
+    channel.start();
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read", "send"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Dev", credential: "bearer" }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { message_feedback?: boolean } };
+      expect(info.capabilities.message_feedback).toBe(false);
+
+      const res = await fetch(
+        `${channel.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/messages/msg_any/feedback`,
+        {
+          method: "PUT",
+          headers: { authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ rating: "up" }),
+        },
+      );
+      expect(res.status).toBe(501);
+      expect(((await res.json()) as { code: string }).code).toBe("capability_unsupported");
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("PUT .../feedback enforces scopes and message guards, persists inbox-correlated ratings across restart, emits message.feedback, and never starts a turn", async () => {
+    const dir = await testDirectory();
+    const model = fake([]);
+    const config = AgentConfigSchema.parse({
+      channels: { telegram: { enabled: false }, tell: { enabled: false } },
+    });
+    const service1 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channel1 = new UnharnessChannel({ service: service1, bind: "127.0.0.1", port: 0 });
+    channel1.start();
+
+    const pairWithScopes = async (
+      channel: UnharnessChannel,
+      scopes: ("read" | "send")[],
+      name: string,
+    ) => {
+      const minted = await channel.mintPairingCode({ scopes });
+      const res = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { token: string }).token;
+    };
+    const putFeedback = (
+      channel: UnharnessChannel,
+      token: string | null,
+      messageId: string,
+      body: unknown,
+      sessionId = DEFAULT_SESSION_ID,
+    ) =>
+      fetch(`${channel.url}/usp/v1/sessions/${sessionId}/messages/${messageId}/feedback`, {
+        method: "PUT",
+        headers: {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          "Content-Type": "application/json",
+        },
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      });
+
+    try {
+      const fullToken = await pairWithScopes(channel1, ["read", "send"], "Full");
+      const readOnly = await pairWithScopes(channel1, ["read"], "Viewer");
+      const sendOnly = await pairWithScopes(channel1, ["send"], "Shortcut");
+
+      const infoRes = await fetch(`${channel1.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${fullToken}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { message_feedback?: boolean } };
+      expect(info.capabilities.message_feedback).toBe(true);
+
+      const cardRecord = await service1.artifacts.put({
+        sessionId: DEFAULT_SESSION_ID,
+        kind: "card",
+        title: "Disk almost full token=secret_1234567890abcdef",
+        mimeType: CARD_ARTIFACT_MIME_TYPE,
+        data: "{}",
+      });
+      const seed = (messageId: string, role: "user" | "assistant", extra: object, text: string) =>
+        service1.events.emitDurable(
+          {
+            type: "message.created",
+            messageId,
+            role,
+            origin: role === "user" ? "user" : "proactive",
+            ...extra,
+            parts: [{ type: "text", text }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_inbox_triage_evt_aaa",
+          role: "assistant",
+          origin: "proactive",
+          source: "inbox:triage:acme-bot",
+          parts: [{ type: "artifact", artifactId: cardRecord.id }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      seed(
+        "msg_inbox_evt_bbb",
+        "assistant",
+        { source: "inbox:failopen:acme-bot" },
+        "Direct alert: DB unreachable",
+      );
+      seed(
+        "msg_asst_esc",
+        "assistant",
+        { source: "inbox:acme-bot:high:evt_ccc" },
+        "Investigated: disk is fine",
+      );
+      seed("msg_user_fb", "user", {}, "hello");
+      seed("msg_asst_deleted", "assistant", {}, "gone");
+      service1.events.emitDurable(
+        { type: "message.deleted", messageId: "msg_asst_deleted" },
+        DEFAULT_SESSION_ID,
+      );
+
+      // Auth and scope guards.
+      const up = { rating: "up" };
+      expect((await putFeedback(channel1, null, "msg_asst_esc", up)).status).toBe(401);
+      expect((await putFeedback(channel1, readOnly, "msg_asst_esc", up)).status).toBe(403);
+      expect((await putFeedback(channel1, sendOnly, "msg_asst_esc", up)).status).toBe(403);
+
+      // Request, session, and message guards.
+      expect(
+        (await putFeedback(channel1, fullToken, "msg_asst_esc", { rating: "meh" })).status,
+      ).toBe(400);
+      expect((await putFeedback(channel1, fullToken, "msg_asst_esc", "not json")).status).toBe(400);
+      expect((await putFeedback(channel1, fullToken, "msg_asst_esc", up, "other")).status).toBe(
+        404,
+      );
+      expect((await putFeedback(channel1, fullToken, "msg_missing", up)).status).toBe(404);
+      expect((await putFeedback(channel1, fullToken, "msg_asst_deleted", up)).status).toBe(404);
+      const userRes = await putFeedback(channel1, fullToken, "msg_user_fb", up);
+      expect(userRes.status).toBe(409);
+      expect(((await userRes.json()) as { code: string }).code).toBe("invalid_request");
+
+      // Rate all three inbox-origin assistant messages.
+      const triageRes = await putFeedback(channel1, fullToken, "msg_inbox_triage_evt_aaa", {
+        rating: "down",
+        note: "  too noisy  ",
+      });
+      expect(triageRes.status).toBe(200);
+      const triageBody = (await triageRes.json()) as {
+        message_id: string;
+        rating: string;
+        note?: string;
+        updated_at: string;
+      };
+      expect(triageBody).toMatchObject({
+        message_id: "msg_inbox_triage_evt_aaa",
+        rating: "down",
+        note: "too noisy",
+      });
+      expect(Number.isNaN(Date.parse(triageBody.updated_at))).toBe(false);
+      const blankNote = await putFeedback(channel1, fullToken, "msg_inbox_evt_bbb", {
+        rating: "up",
+        note: "   ",
+      });
+      expect(blankNote.status).toBe(200);
+      expect(((await blankNote.json()) as { note?: string }).note).toBeUndefined();
+      expect(
+        (await putFeedback(channel1, fullToken, "msg_asst_esc", { rating: "down" })).status,
+      ).toBe(200);
+
+      const feedback1 = new ProactiveFeedbackStore(service1.store.appDb);
+      expect(feedback1.get("msg_inbox_triage_evt_aaa")).toMatchObject({
+        rating: "down",
+        note: "too noisy",
+        origin: "proactive",
+        source: "inbox:triage:acme-bot",
+        inboxClient: "acme-bot",
+        inboxEventId: "evt_aaa",
+      });
+      const excerpt = feedback1.get("msg_inbox_triage_evt_aaa")?.messageExcerpt ?? "";
+      expect(excerpt).toContain("Disk almost full");
+      expect(excerpt).not.toContain("secret_1234567890abcdef");
+      expect(feedback1.get("msg_inbox_evt_bbb")).toMatchObject({
+        rating: "up",
+        note: null,
+        inboxClient: "acme-bot",
+        inboxEventId: "evt_bbb",
+      });
+      expect(feedback1.get("msg_asst_esc")).toMatchObject({
+        inboxClient: "acme-bot",
+        inboxEventId: "evt_ccc",
+      });
+
+      // Durable message.feedback events were emitted; no run/turn was started.
+      const events1 = service1.events.replay(DEFAULT_SESSION_ID, 0, 500).events;
+      expect(events1.filter((ev) => ev.data.type === "message.feedback")).toHaveLength(3);
+      expect(events1.some((ev) => ev.data.type === "run.started")).toBe(false);
+
+      // Clearing deletes the row and drops the note.
+      const clearRes = await putFeedback(channel1, fullToken, "msg_asst_esc", {
+        rating: null,
+        note: "ignored",
+      });
+      expect(clearRes.status).toBe(200);
+      const cleared = (await clearRes.json()) as { rating: unknown; note?: string };
+      expect(cleared.rating).toBeNull();
+      expect(cleared.note).toBeUndefined();
+      expect(feedback1.get("msg_asst_esc")).toBeNull();
+    } finally {
+      await channel1.stop();
+      await service1.close();
+    }
+
+    // Restart: SQLite rows survive and replay hydrates metadata so re-rating keeps correlation.
+    const service2 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channel2 = new UnharnessChannel({ service: service2, bind: "127.0.0.1", port: 0 });
+    channel2.start();
+    try {
+      const store2 = new ProactiveFeedbackStore(service2.store.appDb);
+      expect(store2.get("msg_inbox_triage_evt_aaa")).toMatchObject({
+        rating: "down",
+        inboxClient: "acme-bot",
+        inboxEventId: "evt_aaa",
+      });
+      expect(
+        store2
+          .listRecentForClient("acme-bot", 10)
+          .map((r) => r.messageId)
+          .sort(),
+      ).toEqual(["msg_inbox_evt_bbb", "msg_inbox_triage_evt_aaa"]);
+      expect(store2.listRecentNegative(10).map((r) => r.messageId)).toEqual([
+        "msg_inbox_triage_evt_aaa",
+      ]);
+
+      const token = await pairWithScopes(channel2, ["read", "send"], "Full2");
+      const rerate = await putFeedback(channel2, token, "msg_asst_esc", { rating: "down" });
+      expect(rerate.status).toBe(200);
+      expect(store2.get("msg_asst_esc")).toMatchObject({
+        source: "inbox:acme-bot:high:evt_ccc",
+        inboxEventId: "evt_ccc",
+        messageExcerpt: "Investigated: disk is fine",
+      });
+
+      const histRes = await fetch(
+        `${channel2.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=100`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      const hist = (await histRes.json()) as HistoryResponse;
+      expect(
+        hist.events.filter((ev) => ev.event === "message.feedback").length,
+      ).toBeGreaterThanOrEqual(3);
     } finally {
       await channel2.stop();
       await service2.close();

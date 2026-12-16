@@ -63,6 +63,13 @@ export type DurableEventPayload =
       status: "started" | "canceled";
     }
   | {
+      type: "message.feedback";
+      messageId: string;
+      rating: "up" | "down" | null;
+      note?: string;
+      updatedBy?: string;
+    }
+  | {
       type: "message.deleted";
       messageId: string;
     }

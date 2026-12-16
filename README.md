@@ -81,9 +81,12 @@ herdr:
   Tier-2 approval cards, RFC 8291/8292 Web Push doorbells + sealed previews,
   device presence push suppression (`POST /usp/v1/presence`), message deletion
   (`DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted`), voice
-  transcription (`POST /usp/v1/transcribe`), and native alert/tool cards
-  (`application/vnd.unharness.card+json`). Pair devices with `task pair` (or
-  `agent pair` in containers).
+  transcription (`POST /usp/v1/transcribe`), thumbs up/down feedback on
+  assistant messages (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` +
+  `message.feedback`, capability `message_feedback`, toggle with
+  `channels.unharness.message_feedback`; never starts a turn), and native
+  alert/tool cards (`application/vnd.unharness.card+json`). Pair devices with
+  `task pair` (or `agent pair` in containers).
 - **Telegram:** Text, media/PDF/Office attachments, voice STT (local
   `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
   `[Approve] [Deny]` / `[Approve All]` buttons, and schedule controls.
@@ -211,6 +214,14 @@ POST /mcp | /v1/events | /gotify/message | /ntfy/:topic | /pushover/1/messages.j
               ├─▶ notify_now      ──▶ native Unharness alert card + Web Push & Telegram (no main-session wake)
               └─▶ escalate_to_main ──▶ wakes main Pi Durable session
 ```
+
+Ratings on `notify_now`, fail-open, escalated, and batch alerts are stored in
+`app.sqlite` (`proactive_message_feedback`, secret-redacted) and correlated to
+the originating inbox client/event. Layer-1 triage receives the newest
+`inbox.triage.max_feedback_examples` (default 5, `0` disables) ratings and notes
+for the source as untrusted calibration data, and scheduled digests list recent
+thumbs-down alerts so the assistant can propose `notifications.md` or
+`inbox.sources.<client>` rules.
 
 Enable protocol-compatible webhook adapters in `agent.local.yaml` (all disabled
 by default; timing-safe SHA-256 token auth, per-client rate limits, 16 KiB body

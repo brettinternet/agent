@@ -591,6 +591,7 @@ describe("config loading and merging", () => {
         timeout_ms: 15_000,
         max_recent_events: 5,
         max_prefs_chars: 4_000,
+        max_feedback_examples: 5,
       });
       expect(defaults.memory.core_files).toContain("notifications.md");
       expect(defaults.model.triage).toBeUndefined();
@@ -618,6 +619,7 @@ describe("config loading and merging", () => {
           "    timeout_ms: 8000",
           "    max_recent_events: 3",
           "    max_prefs_chars: 2000",
+          "    max_feedback_examples: 2",
         ].join("\n"),
       );
       const configured = loadConfig(dir, {});
@@ -626,6 +628,7 @@ describe("config loading and merging", () => {
         timeout_ms: 8_000,
         max_recent_events: 3,
         max_prefs_chars: 2_000,
+        max_feedback_examples: 2,
       });
       expect(resolveTriageModelSelection({}, primary, configured.model.triage)).toEqual({
         model: { provider: "openrouter", modelId: "google/gemini-2.5-flash" },
@@ -655,6 +658,19 @@ describe("config loading and merging", () => {
       expect(() =>
         resolveTriageModelSelection({ AGENT_TRIAGE_THINKING: "turbo" }, primary),
       ).toThrow(/Invalid triage thinking level/);
+
+      // Feedback toggles: defaults, overrides, and range validation.
+      expect(defaults.channels.unharness.message_feedback).toBe(true);
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "channels:\n  unharness:\n    message_feedback: false\n",
+      );
+      expect(loadConfig(dir, {}).channels.unharness.message_feedback).toBe(false);
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "inbox:\n  triage:\n    max_feedback_examples: 21\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

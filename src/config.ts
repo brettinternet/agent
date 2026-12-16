@@ -444,6 +444,7 @@ export const InboxTriageConfigSchema = z
     timeout_ms: z.number().int().min(1_000).max(120_000).default(15_000),
     max_recent_events: z.number().int().min(0).max(50).default(5),
     max_prefs_chars: z.number().int().min(200).max(32_000).default(4_000),
+    max_feedback_examples: z.number().int().min(0).max(20).default(5),
   })
   .strict();
 
@@ -512,6 +513,7 @@ export const InboxConfigSchema = z.object({
     timeout_ms: 15_000,
     max_recent_events: 5,
     max_prefs_chars: 4_000,
+    max_feedback_examples: 5,
   }),
 });
 
@@ -629,6 +631,7 @@ export const UnharnessChannelConfigSchema = z.object({
   static_dir: z.string().max(512).default(""),
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
   max_attachment_mb: z.number().int().min(1).max(20).default(10),
+  message_feedback: z.boolean().default(true),
 });
 
 export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
@@ -858,6 +861,7 @@ export const AgentConfigSchema = z
           static_dir: "",
           when_busy: "steer",
           max_attachment_mb: 10,
+          message_feedback: true,
         }),
       })
       .default({
@@ -901,6 +905,7 @@ export const AgentConfigSchema = z
           static_dir: "",
           when_busy: "steer",
           max_attachment_mb: 10,
+          message_feedback: true,
         },
       }),
     notes: z
@@ -1037,6 +1042,7 @@ export const AgentConfigSchema = z
         timeout_ms: 15_000,
         max_recent_events: 5,
         max_prefs_chars: 4_000,
+        max_feedback_examples: 5,
       },
     }),
     system: SystemConfigSchema.default({
