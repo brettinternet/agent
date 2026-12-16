@@ -68,6 +68,11 @@ services:
       - "${MEMBER_A_CONFIG_DIR:-./deploy/member-a}/SOUL.local.md:/app/SOUL.local.md:ro"
       # Shared read-only Unharness PWA bundle served same-origin:
       - "${UNHARNESS_WEB_DIST_DIR:-../unharness/apps/web/dist}:/srv/unharness-web:ro"
+      # Optional read-only outbound PQ SSH client config (Mac Host MCP Bridge / Watch pulls):
+      # Keep private keys 0600 owned by UID 1000 (`bun`). See docs/containers.md for templates.
+      # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/config:/home/bun/.ssh/config:ro"
+      # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/known_hosts:/home/bun/.ssh/known_hosts:ro"
+      # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/id_ed25519:/home/bun/.ssh/id_ed25519:ro"
     networks:
       - edge
     labels:

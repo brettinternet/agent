@@ -19,6 +19,16 @@ RUN bun install --frozen-lockfile --production
 FROM oven/bun:1.4.5-slim AS runtime
 WORKDIR /app
 
+# Install minimal OpenSSH client (no server) for outbound post-quantum SSH
+# (Mac Host MCP Bridge and Watch pulls) and pre-create owner-only ~/.ssh for
+# read-only volume mounts under read_only rootfs + cap_drop ALL.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /home/bun/.ssh \
+    && chown bun:bun /home/bun/.ssh \
+    && chmod 0700 /home/bun/.ssh
+
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json agent.yaml SOUL.md ./
 COPY src ./src

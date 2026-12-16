@@ -550,21 +550,25 @@ describe("Watch multi-host ingest and consolidation", () => {
 
   it("builds SSH watch-pull args preferring relay exports and renewing remote consumer leases", () => {
     const inboxArgs = buildRemoteReadArgs("work-a", "~/dev/watch", "inbox");
-    expect(inboxArgs.slice(0, 6)).toEqual([
+    expect(inboxArgs.slice(0, 10)).toEqual([
       "ssh",
       "-o",
       "BatchMode=yes",
       "-o",
+      "StrictHostKeyChecking=yes",
+      "-o",
       "ConnectTimeout=8",
+      "-o",
+      "KexAlgorithms=mlkem768x25519-sha256",
       "--",
     ]);
-    expect(inboxArgs[6]).toBe("work-a");
-    expect(inboxArgs[7]).toContain('"$HOME/dev/watch/.state/relay-inbox.json"');
-    expect(inboxArgs[7]).toContain('"$HOME/dev/watch/.state/inbox.json"');
+    expect(inboxArgs[10]).toBe("work-a");
+    expect(inboxArgs[11]).toContain('"$HOME/dev/watch/.state/relay-inbox.json"');
+    expect(inboxArgs[11]).toContain('"$HOME/dev/watch/.state/inbox.json"');
 
     const followupsArgs = buildRemoteReadArgs("work-a", "/opt/watch", "followups");
-    expect(followupsArgs[7]).toContain('"/opt/watch/.state/relay-followups.json"');
-    expect(followupsArgs[7]).toContain('"/opt/watch/.state/followups.json"');
+    expect(followupsArgs[11]).toContain('"/opt/watch/.state/relay-followups.json"');
+    expect(followupsArgs[11]).toContain('"/opt/watch/.state/followups.json"');
 
     // Lease disabled when lease_ttl_seconds === 0.
     expect(
@@ -584,30 +588,35 @@ describe("Watch multi-host ingest and consolidation", () => {
       passthrough_priority: "emergency",
     });
     expect(autoArgs).not.toBeNull();
-    expect(autoArgs?.[6]).toBe("work-a");
-    expect(autoArgs?.[7]).toContain("$HOME/.local/share/mise/shims/bun");
-    expect(autoArgs?.[7]).toContain("$HOME/.bun/bin/bun");
-    expect(autoArgs?.[7]).toContain("/opt/homebrew/bin/bun");
-    expect(autoArgs?.[7]).toContain(
+    expect(autoArgs?.slice(0, 10)).toEqual(inboxArgs.slice(0, 10));
+    expect(autoArgs?.[10]).toBe("work-a");
+    expect(autoArgs?.[11]).toContain("$HOME/.local/share/mise/shims/bun");
+    expect(autoArgs?.[11]).toContain("$HOME/.bun/bin/bun");
+    expect(autoArgs?.[11]).toContain("/opt/homebrew/bin/bun");
+    expect(autoArgs?.[11]).toContain(
       'cd "$HOME/dev/watch" && "$BUN" src/lease.ts renew --ttl 900s --passthrough emergency --consumer agent',
     );
 
-    // Explicit bun_bin override.
+    // Explicit bun_bin + kex_algorithms override.
     const explicitArgs = buildLeaseRenewArgs({
       ssh: "work-a",
       path: "/Users/example/watch",
       lease_ttl_seconds: 600,
       passthrough_priority: "high",
       bun_bin: "/opt/homebrew/bin/bun",
+      kex_algorithms: "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
     });
-    expect(explicitArgs?.[7]).toContain('BUN="/opt/homebrew/bin/bun"');
-    expect(explicitArgs?.[7]).toContain(
+    expect(explicitArgs?.[8]).toBe(
+      "KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
+    );
+    expect(explicitArgs?.[11]).toContain('BUN="/opt/homebrew/bin/bun"');
+    expect(explicitArgs?.[11]).toContain(
       'cd "/Users/example/watch" && "$BUN" src/lease.ts renew --ttl 600s --passthrough high --consumer agent',
     );
 
     // Every generated SSH shell command must parse cleanly under POSIX sh (and zsh when installed).
     const shells = ["/bin/sh", ...(Bun.which("zsh") ? [Bun.which("zsh") as string] : [])];
-    for (const cmd of [inboxArgs[7], followupsArgs[7], autoArgs?.[7], explicitArgs?.[7]]) {
+    for (const cmd of [inboxArgs[11], followupsArgs[11], autoArgs?.[11], explicitArgs?.[11]]) {
       expect(cmd).toBeDefined();
       for (const sh of shells) {
         const res = Bun.spawnSync([sh, "-n", "-c", cmd as string]);
@@ -624,9 +633,9 @@ describe("Watch multi-host ingest and consolidation", () => {
       "inbox",
       "restricted",
     );
-    expect(restrictedInboxArgs[7]).toContain('"$HOME/dev/watch/.state/relay-inbox.json"');
-    expect(restrictedInboxArgs[7]).not.toContain("/.state/inbox.json");
-    expect(restrictedInboxArgs[7]).toContain("exit 66");
+    expect(restrictedInboxArgs[11]).toContain('"$HOME/dev/watch/.state/relay-inbox.json"');
+    expect(restrictedInboxArgs[11]).not.toContain("/.state/inbox.json");
+    expect(restrictedInboxArgs[11]).toContain("exit 66");
 
     // Restricted host followups pull reads only .state/relay-followups.json and never falls back to .state/followups.json.
     const restrictedFollowupsArgs = buildRemoteReadArgs(
@@ -635,8 +644,8 @@ describe("Watch multi-host ingest and consolidation", () => {
       "followups",
       "restricted",
     );
-    expect(restrictedFollowupsArgs[7]).toContain('"/opt/watch/.state/relay-followups.json"');
-    expect(restrictedFollowupsArgs[7]).not.toContain("/.state/followups.json");
+    expect(restrictedFollowupsArgs[11]).toContain('"/opt/watch/.state/relay-followups.json"');
+    expect(restrictedFollowupsArgs[11]).not.toContain("/.state/followups.json");
 
     // WatchStore strips signals[].text and applies restrictedRetentionDays for restricted hosts.
     const db = new Database(":memory:");

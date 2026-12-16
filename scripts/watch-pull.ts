@@ -1,154 +1,63 @@
 #!/usr/bin/env bun
 /**
  * Pulls triaged `.state/{relay-inbox,relay-followups}.json` (falling back to
- * `.state/{inbox,followups}.json`) snapshots over SSH from configured
- * `watch.pull_sources` (in gitignored `agent.local.yaml`) and posts them to
- * this host's local authenticated Watch ingest endpoint.
+ * `.state/{inbox,followups}.json` on standard hosts) snapshots over post-quantum
+ * SSH from configured `watch.pull_sources` (in gitignored `agent.local.yaml`)
+ * and posts them to this host's local authenticated Watch ingest endpoint.
+ *
+ * Enforces `BatchMode=yes`, `StrictHostKeyChecking=yes`, and post-quantum
+ * `KexAlgorithms=mlkem768x25519-sha256` (configurable per source via
+ * `kex_algorithms`). For `restricted` hosts, fails closed by reading only
+ * `.state/relay-inbox.json` and `.state/relay-followups.json`.
  *
  * When `lease_ttl_seconds > 0` is configured on a pull source, renews the
  * remote host's consumer lease over SSH after a successful ingest so remote
  * Watch instances defer routine notifications to this agent while remaining
  * standalone fail-open whenever the lease expires.
  *
- * Keeps `WATCH_INGEST_TOKEN` exclusively on this host and `ingest_bind` on
- * `127.0.0.1`; remote hosts learn zero hub URLs, tokens, or peer info.
- *
  * Exits 78 (noon noop) when Watch ingest or pull_sources are not configured.
  */
+import { loadConfig, resolveHostTrustProfile } from "../src/config.ts";
 import {
-  loadConfig,
-  resolveHostTrustProfile,
-  type TrustProfile,
-  type WatchPullSourceConfig,
-} from "../src/config.ts";
-import { buildWatchSnapshot } from "../src/watch/store.ts";
+  buildLeaseRenewArgs,
+  buildRemoteReadArgs,
+  buildSshBaseArgs,
+  DEFAULT_PQ_KEX_ALGORITHMS,
+  runWatchPullCycle,
+} from "../src/watch/pull.ts";
+
+export { buildLeaseRenewArgs, buildRemoteReadArgs, buildSshBaseArgs, DEFAULT_PQ_KEX_ALGORITHMS };
 
 const NOOP_EXIT_CODE = 78;
-const MAX_REMOTE_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB safety bound
 
-function remoteDirExpr(repoPath: string): string {
-  const clean = repoPath.replace(/\/+$/, "");
-  if (clean.startsWith("~/")) {
-    return `"$HOME/${clean.slice(2)}"`;
-  }
-  return `"${clean}"`;
-}
-
-function remoteStateFilePath(repoPath: string, filename: string): string {
-  const clean = repoPath.replace(/\/+$/, "");
-  if (clean.startsWith("~/")) {
-    return `"$HOME/${clean.slice(2)}/.state/${filename}"`;
-  }
-  return `"${clean}/.state/${filename}"`;
-}
-
-export function buildRemoteReadArgs(
-  sshTarget: string,
-  repoPath: string,
-  kind: "inbox" | "followups",
-  trustProfile: TrustProfile = "standard",
-): string[] {
-  const relayFile = kind === "inbox" ? "relay-inbox.json" : "relay-followups.json";
-  const relayPath = remoteStateFilePath(repoPath, relayFile);
-  if (trustProfile === "restricted") {
-    const remoteCmd =
-      kind === "inbox"
-        ? `if [ -f ${relayPath} ]; then cat ${relayPath}; else echo "restricted host missing required .state/relay-inbox.json" >&2; exit 66; fi`
-        : `if [ -f ${relayPath} ]; then cat ${relayPath}; fi`;
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", sshTarget, remoteCmd];
-  }
-  const fallbackFile = kind === "inbox" ? "inbox.json" : "followups.json";
-  const fallbackPath = remoteStateFilePath(repoPath, fallbackFile);
-  return [
-    "ssh",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=8",
-    "--",
-    sshTarget,
-    `if [ -f ${relayPath} ]; then cat ${relayPath}; elif [ -f ${fallbackPath} ]; then cat ${fallbackPath}; fi`,
-  ];
-}
-
-export function buildLeaseRenewArgs(
-  source: Pick<
-    WatchPullSourceConfig,
-    "ssh" | "path" | "lease_ttl_seconds" | "passthrough_priority" | "bun_bin"
-  >,
-): string[] | null {
-  if (!source.lease_ttl_seconds || source.lease_ttl_seconds <= 0) {
-    return null;
-  }
-
-  const repoDir = remoteDirExpr(source.path);
-  let resolveBun: string;
-  if (source.bun_bin) {
-    const cleanBin = source.bun_bin.replace(/\/+$/, "");
-    const binExpr = cleanBin.startsWith("~/") ? `"$HOME/${cleanBin.slice(2)}"` : `"${cleanBin}"`;
-    resolveBun = `BUN=${binExpr}`;
-  } else {
-    resolveBun = [
-      "BUN=$(command -v bun 2>/dev/null || true)",
-      'for c in "$HOME/.local/share/mise/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun"; do if [ -z "$BUN" ] && [ -x "$c" ]; then BUN="$c"; fi; done',
-      'if [ -z "$BUN" ]; then echo "bun not found on remote host" >&2; exit 127; fi',
-    ].join("; ");
-  }
-
-  const leaseCmd = `cd ${repoDir} && "$BUN" src/lease.ts renew --ttl ${source.lease_ttl_seconds}s --passthrough ${source.passthrough_priority} --consumer agent`;
-  const remoteCmd = `${resolveBun}; ${leaseCmd}`;
-
-  return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", source.ssh, remoteCmd];
-}
-
-async function readRemoteFile(
-  sshTarget: string,
-  repoPath: string,
-  kind: "inbox" | "followups",
-  trustProfile: TrustProfile = "standard",
-): Promise<string | null> {
-  const argv = buildRemoteReadArgs(sshTarget, repoPath, kind, trustProfile);
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
-
-  const [stdoutBuf, stderrText, exitCode] = await Promise.all([
-    new Response(proc.stdout).arrayBuffer(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-
-  if (exitCode !== 0) {
-    throw new Error(
-      `ssh ${sshTarget} failed (exit ${exitCode}): ${stderrText.trim() || "unknown"}`,
-    );
-  }
-  if (stdoutBuf.byteLength > MAX_REMOTE_FILE_BYTES) {
-    throw new Error(`remote ${kind}.json exceeds ${MAX_REMOTE_FILE_BYTES} bytes`);
-  }
-  if (stdoutBuf.byteLength === 0) return null;
-  return new TextDecoder().decode(stdoutBuf);
-}
-
-async function renewRemoteLease(source: WatchPullSourceConfig): Promise<boolean> {
-  const argv = buildLeaseRenewArgs(source);
-  if (!argv) return false;
-
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
-  const [stderrText, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-  if (exitCode !== 0) {
-    throw new Error(
-      `lease renew on ${source.ssh} failed (exit ${exitCode}): ${stderrText.trim() || "unknown"}`,
-    );
-  }
-  return true;
+function printHelp(): void {
+  process.stdout.write(
+    [
+      "Usage: agent watch-pull [--dry-run] [--best-effort] [--help]",
+      "",
+      "Pull Watch snapshots read-only over post-quantum SSH from watch.pull_sources",
+      "and post them to the local authenticated Watch ingest endpoint.",
+      "",
+      "Options:",
+      "  --dry-run       Fetch and validate remote snapshots without posting or renewing leases",
+      "  --best-effort   Exit 0 even if all configured pull sources fail",
+      "  -h, --help      Show this help message",
+      "",
+    ].join("\n"),
+  );
 }
 
 async function main() {
   const args = new Set(process.argv.slice(2));
+  if (args.has("--help") || args.has("-h")) {
+    printHelp();
+    return;
+  }
   const dryRun = args.has("--dry-run");
   const bestEffort = args.has("--best-effort");
 
   const config = loadConfig(process.cwd(), process.env);
-  if (!config.watch.ingest_enabled || config.watch.pull_sources.length === 0) {
+  if (config.watch.pull_sources.length === 0 || (!dryRun && !config.watch.ingest_enabled)) {
     process.exit(NOOP_EXIT_CODE);
   }
 
@@ -158,23 +67,12 @@ async function main() {
   }
 
   const ingestUrl = `http://${config.watch.ingest_bind}:${config.watch.ingest_port}/v1/watch/snapshot`;
-  let succeeded = 0;
-  let failed = 0;
 
-  for (const source of config.watch.pull_sources) {
-    try {
-      const trustProfile = resolveHostTrustProfile(config, source.host);
-      const [inboxJson, followupsJson] = await Promise.all([
-        readRemoteFile(source.ssh, source.path, "inbox", trustProfile),
-        readRemoteFile(source.ssh, source.path, "followups", trustProfile),
-      ]);
-      if (trustProfile === "restricted" && inboxJson === null) {
-        throw new Error(
-          `restricted host "${source.host}" returned empty .state/relay-inbox.json (fail-closed)`,
-        );
-      }
-      const snapshot = buildWatchSnapshot(source.host, inboxJson, followupsJson);
-
+  const cycle = await runWatchPullCycle({
+    sources: config.watch.pull_sources,
+    resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+    skipLeaseRenewal: dryRun,
+    deliverSnapshot: async (snapshot, source) => {
       if (dryRun) {
         process.stdout.write(
           `${JSON.stringify({
@@ -186,8 +84,7 @@ async function main() {
             lease_ttl_seconds: source.lease_ttl_seconds,
           })}\n`,
         );
-        succeeded += 1;
-        continue;
+        return;
       }
 
       const response = await fetch(ingestUrl, {
@@ -203,38 +100,32 @@ async function main() {
       if (!response.ok) {
         throw new Error(`ingest returned HTTP ${response.status}`);
       }
+    },
+    onLeaseError: (host, error) => {
+      process.stderr.write(`watch-pull [${host}]: ${error.message}\n`);
+    },
+    onSourceError: (host, error) => {
+      process.stderr.write(`watch-pull [${host}]: ${error.message}\n`);
+    },
+  });
 
-      let leaseRenewed = false;
-      if (source.lease_ttl_seconds > 0) {
-        try {
-          leaseRenewed = await renewRemoteLease(source);
-        } catch (leaseError) {
-          process.stderr.write(
-            `watch-pull [${source.host}]: ${leaseError instanceof Error ? leaseError.message : String(leaseError)}\n`,
-          );
-        }
-      }
-
+  if (!dryRun) {
+    for (const item of cycle.results) {
+      if (!item.ok) continue;
       process.stdout.write(
         `${JSON.stringify({
-          host: snapshot.host,
+          host: item.host,
           ok: true,
-          sources: snapshot.sources.length,
-          items: snapshot.items.length,
-          followups: snapshot.followups.length,
-          ...(source.lease_ttl_seconds > 0 ? { lease_renewed: leaseRenewed } : {}),
+          sources: item.sources,
+          items: item.items,
+          followups: item.followups,
+          ...(item.leaseRenewed !== undefined ? { lease_renewed: item.leaseRenewed } : {}),
         })}\n`,
-      );
-      succeeded += 1;
-    } catch (error) {
-      failed += 1;
-      process.stderr.write(
-        `watch-pull [${source.host}]: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
   }
 
-  if (failed > 0 && !bestEffort && succeeded === 0) {
+  if (cycle.failed > 0 && !bestEffort && cycle.succeeded === 0) {
     process.exitCode = 1;
   }
 }

@@ -41,6 +41,8 @@ watch:
   # Opt in to wake the assistant proactively when new/escalated Watch deltas arrive:
   # proactive_triage: true
   # proactive_min_priority: normal
+  # Opt in to built-in overlap-safe periodic SSH Watch pulls inside the daemon (0 = disabled):
+  # pull_interval_seconds: 300
   # Optional SSH pull sources (keeps ingest_bind on 127.0.0.1 and tokens on this host):
   # pull_sources:
   #   - host: work-laptop
@@ -50,6 +52,7 @@ watch:
   #     lease_ttl_seconds: 900
   #     passthrough_priority: emergency
   #     # bun_bin: /opt/homebrew/bin/bun
+  #     # kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com # default: mlkem768x25519-sha256
   # restricted_retention_days: 2
 
 channels:

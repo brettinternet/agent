@@ -10,7 +10,7 @@ import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
-import { loadConfig, resolveLocalPath } from "./config.ts";
+import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
 import { createHerdrAlertHandler } from "./herdr/watcher.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { formatInboxEventPrompt, InboxStore, isNoReply } from "./inbox/store.ts";
@@ -22,6 +22,8 @@ import {
   startWatchIngestServer,
   type WatchIngestServer,
 } from "./watch/ingest.ts";
+import { WatchPullScheduler } from "./watch/pull.ts";
+import { hasWatchDelta } from "./watch/store.ts";
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
@@ -82,10 +84,10 @@ async function main() {
 
   const report = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
-  let watchServer: WatchIngestServer | null = null;
-  if (config.watch.ingest_enabled) {
-    const credentials = resolveWatchIngestCredentials(process.env);
-    const onWatchDelta = config.watch.proactive_triage
+  const periodicWatchPullEnabled =
+    config.watch.pull_interval_seconds > 0 && config.watch.pull_sources.length > 0;
+  const onWatchDelta =
+    config.watch.proactive_triage && (config.watch.ingest_enabled || periodicWatchPullEnabled)
       ? createProactiveWatchDeltaHandler({
           minPriority: config.watch.proactive_min_priority,
           submitAndWait: async (requestId, prompt, sourceHost) => {
@@ -112,6 +114,9 @@ async function main() {
         })
       : undefined;
 
+  let watchServer: WatchIngestServer | null = null;
+  if (config.watch.ingest_enabled) {
+    const credentials = resolveWatchIngestCredentials(process.env);
     watchServer = startWatchIngestServer({
       bind: config.watch.ingest_bind,
       port: config.watch.ingest_port,
@@ -119,6 +124,35 @@ async function main() {
       store: service.watch,
       onDelta: onWatchDelta,
     });
+  }
+
+  let watchPuller: WatchPullScheduler | null = null;
+  if (periodicWatchPullEnabled) {
+    watchPuller = new WatchPullScheduler({
+      sources: config.watch.pull_sources,
+      intervalSeconds: config.watch.pull_interval_seconds,
+      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+      deliverSnapshot: (snapshot) => {
+        const stored = service.watch.ingest(snapshot);
+        if (onWatchDelta && hasWatchDelta(stored)) {
+          Promise.resolve(
+            onWatchDelta({
+              host: stored.host,
+              newItems: stored.newItems,
+              escalatedItems: stored.escalatedItems,
+              newFollowups: stored.newFollowups,
+            }),
+          ).catch(() => {});
+        }
+      },
+      onSourceError: (host, error) => {
+        process.stderr.write(`watch-pull [${host}]: ${error.message}\n`);
+      },
+      onLeaseError: (host, error) => {
+        process.stderr.write(`watch-pull [${host}]: ${error.message}\n`);
+      },
+    });
+    watchPuller.start();
   }
 
   let inboxServer: InboxServer | null = null;
@@ -297,6 +331,7 @@ async function main() {
       // Phase 1: Stop accepting new ingress and flush already-received messages.
       if (telegram) await telegram.stopPolling();
       if (unharness) await unharness.stop();
+      if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
       if (inboxServer) await inboxServer.stop();
 
@@ -342,13 +377,14 @@ async function main() {
     telegram: Boolean(telegram),
     unharness: unharness ? unharness.url : false,
     watchIngest: watchServer ? watchServer.url : false,
+    watchPullIntervalSeconds: watchPuller ? config.watch.pull_interval_seconds : 0,
     inbox: inboxServer ? inboxServer.mcpUrl : false,
     herdr: Boolean(service.herdr),
   });
 
   // Headless NDJSON stdin control loop (also keeps daemon alive when running under Hum/launchd).
   const keepAliveForServices = Boolean(
-    telegram || unharness || watchServer || inboxServer || service.herdr,
+    telegram || unharness || watchServer || watchPuller || inboxServer || service.herdr,
   );
   try {
     let pending = "";

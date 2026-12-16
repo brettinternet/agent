@@ -446,12 +446,15 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           : s.host,
       )
       .join(", ");
+    const periodic = config.watch.pull_interval_seconds > 0;
+    const active = config.watch.ingest_enabled || periodic;
+    const scheduleNote = periodic ? ` (every ${config.watch.pull_interval_seconds}s)` : "";
     checks.push({
       name: "watch:pull",
-      status: config.watch.ingest_enabled ? "pass" : "warn",
-      detail: config.watch.ingest_enabled
-        ? `${config.watch.pull_sources.length} SSH pull source(s): ${labels}`
-        : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false`,
+      status: active ? "pass" : "warn",
+      detail: active
+        ? `${config.watch.pull_sources.length} SSH pull source(s)${scheduleNote}: ${labels}`
+        : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false and pull_interval_seconds=0`,
     });
   }
 

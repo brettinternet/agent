@@ -360,6 +360,12 @@ export const WatchPullSourceSchema = z.object({
     .regex(/^(?:~\/|\/)?[a-zA-Z0-9][a-zA-Z0-9/._-]*$/, "invalid bun_bin path")
     .refine((p) => !p.includes(".."), "bun_bin must not contain '..'")
     .optional(),
+  kex_algorithms: z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._@+,-]{0,255}$/, "invalid SSH KexAlgorithms value")
+    .optional(),
   trust_profile: TrustProfileSchema.optional(),
 });
 
@@ -497,6 +503,7 @@ export const AgentConfigSchema = z
         proactive_min_priority: z
           .enum(["none", "low", "normal", "high", "emergency"])
           .default("normal"),
+        pull_interval_seconds: z.number().int().min(0).max(86_400).default(0),
         pull_sources: z.array(WatchPullSourceSchema).default([]),
       })
       .default({
@@ -508,6 +515,7 @@ export const AgentConfigSchema = z
         restricted_retention_days: 2,
         proactive_triage: false,
         proactive_min_priority: "normal",
+        pull_interval_seconds: 0,
         pull_sources: [],
       }),
     channels: z
