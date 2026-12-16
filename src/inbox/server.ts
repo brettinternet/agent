@@ -471,7 +471,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         );
       }
 
-      // Opt-in ntfy adapter: POST /ntfy/:topic and PUT /ntfy/:topic
+      // Opt-in ntfy adapter: POST/PUT /ntfy/:topic and root JSON publish POST/PUT /ntfy
       if (url.pathname === "/ntfy" || url.pathname.startsWith("/ntfy/")) {
         if (!adapters.ntfy) {
           return jsonResponse({ error: "not_found" }, 404);
@@ -496,7 +496,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         const rawTopic = url.pathname.startsWith("/ntfy/")
           ? url.pathname.slice("/ntfy/".length)
           : "";
-        if (!rawTopic || rawTopic.includes("/") || !isValidTopicSlug(rawTopic)) {
+        if (rawTopic.length > 0 && (rawTopic.includes("/") || !isValidTopicSlug(rawTopic))) {
           return jsonResponse(
             { error: "invalid_topic", message: "Topic must match ^[a-zA-Z0-9._-]{1,64}$" },
             400,
@@ -513,7 +513,13 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           request.headers,
         );
         if (!parsed.ok) {
-          return jsonResponse({ error: "invalid_event", message: parsed.error }, 400);
+          return jsonResponse(
+            {
+              error: parsed.error === "invalid_topic" ? "invalid_topic" : "invalid_event",
+              message: parsed.error,
+            },
+            400,
+          );
         }
         const outcome = ingestEvent(client, parsed.value.input);
         if (!outcome.ok) {

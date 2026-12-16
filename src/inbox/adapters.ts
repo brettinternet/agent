@@ -338,14 +338,18 @@ export function parseGotifyPayload(
   };
 }
 
-/** Parses and normalizes an ntfy `POST`/`PUT /ntfy/:topic` payload (plain text + headers or JSON). */
+/**
+ * Parses and normalizes an ntfy payload from `POST`/`PUT /ntfy/:topic` (plain text + headers
+ * or JSON) or root `POST`/`PUT /ntfy` (JSON body with `topic` field, used by Uptime Kuma
+ * and Healthchecks).
+ */
 export function parseNtfyPayload(
   topic: string,
   rawBody: string,
   contentType: string | null,
   headers: Headers,
 ): AdapterParseResult<NtfyNormalizedPayload> {
-  if (!isValidTopicSlug(topic)) {
+  if (topic.length > 0 && !isValidTopicSlug(topic)) {
     return { ok: false, error: "invalid_topic" };
   }
 
@@ -353,13 +357,18 @@ export function parseNtfyPayload(
   if (!idem.ok) return idem;
 
   const mediaType = getMediaType(contentType);
+  const isJsonBody =
+    mediaType === "application/json" ||
+    mediaType.endsWith("+json") ||
+    (topic.length === 0 && rawBody.trimStart().startsWith("{"));
+  let resolvedTopic = topic;
   let title = "";
   let message = "";
   let rawPriority: string | number | undefined;
   let tags: string[] = [];
   let rawClick: unknown;
 
-  if (mediaType === "application/json" || mediaType.endsWith("+json")) {
+  if (isJsonBody) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawBody);
@@ -373,9 +382,12 @@ export function parseNtfyPayload(
       if (typeof parsed.topic !== "string" || !isValidTopicSlug(parsed.topic)) {
         return { ok: false, error: "invalid_topic" };
       }
-      if (parsed.topic !== topic) {
+      if (topic.length > 0 && parsed.topic !== topic) {
         return { ok: false, error: "topic in payload does not match URL topic" };
       }
+      resolvedTopic = parsed.topic;
+    } else if (topic.length === 0) {
+      return { ok: false, error: "invalid_topic" };
     }
     if (parsed.title !== undefined && parsed.title !== null && typeof parsed.title !== "string") {
       return { ok: false, error: "title must be a string" };
@@ -427,6 +439,9 @@ export function parseNtfyPayload(
 
     rawClick = parsed.click;
   } else {
+    if (topic.length === 0) {
+      return { ok: false, error: "invalid_topic" };
+    }
     message = rawBody.trim();
     title = (headers.get("title") ?? headers.get("x-title") ?? "").trim();
     rawPriority = headers.get("priority") ?? headers.get("x-priority") ?? undefined;
@@ -469,11 +484,11 @@ export function parseNtfyPayload(
   return {
     ok: true,
     value: {
-      topic,
+      topic: resolvedTopic,
       input: {
         kind: mapped.kind,
         urgency: mapped.urgency,
-        project: topic,
+        project: resolvedTopic,
         summary,
         ...(details ? { details } : {}),
         ...(idem.value ? { idempotency_key: idem.value } : {}),

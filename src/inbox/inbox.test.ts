@@ -1355,6 +1355,56 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
           })
         ).status,
       ).toBe(400);
+
+      // Root JSON publish: POST /ntfy with topic in JSON body (Uptime Kuma / Healthchecks)
+      const rootJsonRes = await fetch(`${server.url}/ntfy`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_B}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          topic: "healthchecks",
+          title: "Backup check is DOWN",
+          message: "Nightly backup missed its window",
+          priority: 4,
+          tags: ["rotating_light"],
+        }),
+      });
+      expect(rootJsonRes.status).toBe(200);
+      expect(await rootJsonRes.json()).toMatchObject({
+        topic: "healthchecks",
+        event: "message",
+      });
+      expect(received[3]).toMatchObject({
+        client: "apprise",
+        project: "healthchecks",
+        kind: "alert",
+        urgency: "high",
+        summary: "Backup check is DOWN",
+      });
+
+      // Root POST /ntfy without topic or non-JSON -> 400 invalid_topic
+      const missingTopicRes = await fetch(`${server.url}/ntfy`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_B}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ title: "No topic", message: "Missing topic field" }),
+      });
+      expect(missingTopicRes.status).toBe(400);
+      expect(await missingTopicRes.json()).toMatchObject({ error: "invalid_topic" });
+
+      expect(
+        (
+          await fetch(`${server.url}/ntfy`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${TOKEN_B}` },
+            body: "plain text without topic",
+          })
+        ).status,
+      ).toBe(400);
     } finally {
       await server.stop();
     }
