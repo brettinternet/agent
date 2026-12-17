@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { DeskPresenceTracker } from "../inbox/presence.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import type { CommandExecOptions, CommandResult, CommandRunner } from "../macos/runner.ts";
@@ -13,6 +14,7 @@ import {
   createHostMcpBridge,
   parseHostBridgeCliArgs,
   parseHostBridgeGroups,
+  probeMacosDeskPresence,
   startHostMcpBridgeSocket,
 } from "./host-bridge.ts";
 
@@ -1391,6 +1393,80 @@ describe("Host MCP Bridge", () => {
       await inboxServer.stop();
       inboxDb.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("probes macOS HIDIdleTime/IOConsoleLocked and heartbeats POST /v1/presence on start", async () => {
+    const activeRunner = new StubRunner((argv) => {
+      if (argv.includes("HIDIdleTime")) {
+        return { exitCode: 0, stdout: '  "HIDIdleTime" = 42000000000\n', stderr: "" };
+      }
+      return { exitCode: 0, stdout: '  "IOConsoleLocked" = No\n', stderr: "" };
+    });
+    expect(await probeMacosDeskPresence(activeRunner, 300)).toEqual({
+      state: "active",
+      idle_seconds: 42,
+      locked: false,
+    });
+
+    const lockedRunner = new StubRunner((argv) => {
+      if (argv.includes("HIDIdleTime")) {
+        return { exitCode: 0, stdout: '  "HIDIdleTime" = 5000000000\n', stderr: "" };
+      }
+      return { exitCode: 0, stdout: '  "IOConsoleLocked" = Yes\n', stderr: "" };
+    });
+    expect(await probeMacosDeskPresence(lockedRunner, 300)).toEqual({
+      state: "away",
+      idle_seconds: 5,
+      locked: true,
+    });
+
+    const failingRunner = new StubRunner(() => ({ exitCode: 1, stdout: "", stderr: "no ioreg" }));
+    expect(await probeMacosDeskPresence(failingRunner, 300)).toEqual({
+      state: "away",
+      idle_seconds: 300,
+      locked: false,
+    });
+
+    // End-to-end heartbeat from host-mcp-bridge -> InboxServer /v1/presence.
+    const inboxDb = new Database(":memory:");
+    const presence = new DeskPresenceTracker({ autoScheduleTimers: false });
+    const inboxServer = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens("mac-bridge:synthetic-bridge-token-0123456789"),
+      store: new InboxStore(inboxDb),
+      presence,
+    });
+
+    const bridge = createHostMcpBridge({
+      groups: ["herdr"],
+      platform: "darwin",
+      runner: activeRunner,
+      config: AgentConfigSchema.parse({}),
+      herdrInbox: {
+        url: inboxServer.url,
+        token: "synthetic-bridge-token-0123456789",
+      },
+      startHerdrWatcher: false,
+      presenceIntervalMs: 60_000,
+      presenceIdleSeconds: 300,
+    });
+
+    try {
+      await bridge.start();
+      expect(presence.getState()).toBe("active");
+      expect(presence.getSnapshot().reporters[0]).toMatchObject({
+        client: "mac-bridge",
+        state: "active",
+        idleSeconds: 42,
+        locked: false,
+      });
+    } finally {
+      bridge.close();
+      presence.stop();
+      await inboxServer.stop();
+      inboxDb.close();
     }
   });
 });

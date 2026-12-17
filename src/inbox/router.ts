@@ -9,10 +9,12 @@ import {
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
+import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
   buildInboxAlertCard,
   classifyFlapTransition,
   computeFlapGroupKey,
+  computeHerdrGroupKey,
   computeSummaryHash,
   formatFailOpenAlert,
   formatInboxBatchPrompt,
@@ -44,6 +46,8 @@ const DEFAULT_SOURCE_CONFIG: InboxSourceConfig = {
   min_urgency: "low",
   cooldown_seconds: 0,
   flap_debounce_seconds: 0,
+  desk_dwell_seconds: 0,
+  desk_suppress_kinds: [],
   batch_window_seconds: 60,
 };
 
@@ -151,9 +155,18 @@ export interface BatchFlushResult {
   readonly error?: string;
 }
 
+export type InboxRouterSourceInput = Omit<
+  InboxSourceConfig,
+  "desk_dwell_seconds" | "desk_suppress_kinds"
+> &
+  Partial<Pick<InboxSourceConfig, "desk_dwell_seconds" | "desk_suppress_kinds">>;
+
 export interface InboxRouterOptions {
   readonly store: InboxStore;
-  readonly config: Pick<InboxConfig, "sources" | "budget" | "digest" | "herdr_focus_base_url">;
+  readonly config: Pick<InboxConfig, "budget" | "digest" | "herdr_focus_base_url"> & {
+    readonly sources: Record<string, InboxRouterSourceInput>;
+  };
+  readonly presence?: Pick<DeskPresenceTracker, "getState">;
   readonly submitAndWait: (
     requestId: string,
     prompt: string,
@@ -175,10 +188,8 @@ export interface InboxRouterOptions {
  */
 export class InboxRouter {
   private readonly store: InboxStore;
-  private readonly config: Pick<
-    InboxConfig,
-    "sources" | "budget" | "digest" | "herdr_focus_base_url"
-  >;
+  private readonly config: InboxRouterOptions["config"];
+  private readonly presence?: Pick<DeskPresenceTracker, "getState">;
   private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
   private readonly feedbackStore?: ProactiveFeedbackStore;
   private readonly triageEvent?: InboxRouterOptions["triageEvent"];
@@ -201,6 +212,7 @@ export class InboxRouter {
   constructor(options: InboxRouterOptions) {
     this.store = options.store;
     this.config = options.config;
+    this.presence = options.presence;
     this.submitAndWait = options.submitAndWait;
     this.feedbackStore = options.feedbackStore;
     this.triageEvent = options.triageEvent;
@@ -234,7 +246,24 @@ export class InboxRouter {
   }
 
   getSourceConfig(client: string): InboxSourceConfig {
-    return this.config.sources[client] ?? DEFAULT_SOURCE_CONFIG;
+    const raw = this.config.sources[client];
+    if (!raw) return DEFAULT_SOURCE_CONFIG;
+    return {
+      ...DEFAULT_SOURCE_CONFIG,
+      ...raw,
+      desk_dwell_seconds: raw.desk_dwell_seconds ?? 0,
+      desk_suppress_kinds: raw.desk_suppress_kinds ?? [],
+    };
+  }
+
+  private getDeskPresence(): PresenceState {
+    return this.presence?.getState() ?? "away";
+  }
+
+  private getDebouncedDueAt(event: InboxEventRecord, src: InboxSourceConfig): number {
+    const windowSec =
+      event.decisionNote === "desk_dwell" ? src.desk_dwell_seconds : src.flap_debounce_seconds;
+    return event.createdAt + windowSec * 1000;
   }
 
   /** Starts background debounce recovery and optional scheduled digest flushing. */
@@ -282,6 +311,35 @@ export class InboxRouter {
       return { action: "suppressed", reason: "mode_drop" };
     }
 
+    // 1b. Lightweight Herdr cancellation (`kind: "resolved"`) cancels pending desk-dwell events at $0.
+    if (event.kind === "resolved") {
+      const herdrKey = computeHerdrGroupKey(event.herdr);
+      if (herdrKey) {
+        const pending = this.store.findActiveDebouncedEvent(event.client, herdrKey, 0, event.id);
+        if (pending) {
+          const pendingTimer = this.debounceTimers.get(pending.id);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this.debounceTimers.delete(pending.id);
+          }
+          this.store.updateDisposition(event.id, "self_resolved", {
+            groupKey: herdrKey,
+            decisionNote: "herdr_resolved",
+          });
+          this.store.resolveFlapPair(pending.id, event.id, "desk_dwell_resolved");
+          // Desk-handled Herdr panes should not clutter scheduled digests as outages/flaps.
+          this.store.markDigested([pending.id, event.id], { markTriaged: false });
+          return { action: "self_resolved", resolvedEventId: pending.id };
+        }
+      }
+      this.store.updateDisposition(event.id, "suppressed", {
+        ...(herdrKey ? { groupKey: herdrKey } : {}),
+        decisionNote: "herdr_resolved_noop",
+        triaged: true,
+      });
+      return { action: "suppressed", reason: "herdr_resolved_noop" };
+    }
+
     // 2. Cooldown deduplication on (client, normalized_summary_hash) ($0).
     if (src.cooldown_seconds > 0) {
       const summaryHash =
@@ -293,6 +351,28 @@ export class InboxRouter {
           triaged: true,
         });
         return { action: "suppressed", reason: "cooldown" };
+      }
+    }
+
+    // 2b. Desk-presence suppression and Herdr blocked desk-dwell ($0 while user is active at desk).
+    if (this.getDeskPresence() === "active") {
+      if (src.desk_suppress_kinds.includes(event.kind)) {
+        this.store.updateDisposition(event.id, "suppressed", {
+          decisionNote: "desk_suppressed",
+          triaged: true,
+        });
+        return { action: "suppressed", reason: "desk_suppressed" };
+      }
+      if (src.desk_dwell_seconds > 0 && event.kind === "blocked" && event.herdr) {
+        const herdrKey = computeHerdrGroupKey(event.herdr);
+        if (herdrKey) {
+          this.store.updateDisposition(event.id, "debounced", {
+            groupKey: herdrKey,
+            decisionNote: "desk_dwell",
+          });
+          this.armDebounceTimer(event.id, event.createdAt + src.desk_dwell_seconds * 1000);
+          return { action: "debounced", groupKey: herdrKey };
+        }
       }
     }
 
@@ -534,8 +614,8 @@ export class InboxRouter {
   }
 
   /**
-   * Promotes any `debounced` events whose `flap_debounce_seconds` window has elapsed.
-   * Called automatically by debounce timers and on startup recovery across restarts.
+   * Promotes any `debounced` events whose `flap_debounce_seconds` or `desk_dwell_seconds`
+   * window has elapsed. Called automatically by debounce timers and on startup recovery.
    */
   async flushExpiredDebounced(): Promise<number> {
     const debounced = this.store.listDebounced();
@@ -544,7 +624,7 @@ export class InboxRouter {
 
     for (const event of debounced) {
       const src = this.getSourceConfig(event.client);
-      const dueAt = event.createdAt + src.flap_debounce_seconds * 1000;
+      const dueAt = this.getDebouncedDueAt(event, src);
       if (dueAt > nowMs) continue;
 
       const latest = this.store.get(event.id);
@@ -559,7 +639,54 @@ export class InboxRouter {
       this.promotingDebounced.add(event.id);
       try {
         promoted += 1;
-        await this.routeAfterFlapCheck(latest, src);
+        const promotedEvent =
+          latest.decisionNote === "desk_dwell"
+            ? {
+                ...latest,
+                decisionNote:
+                  this.getDeskPresence() === "active" ? "desk_dwell_elapsed" : "desk_away_promoted",
+              }
+            : latest;
+        await this.routeAfterFlapCheck(promotedEvent, src);
+      } finally {
+        this.promotingDebounced.delete(event.id);
+      }
+    }
+
+    return promoted;
+  }
+
+  /**
+   * Immediately promotes any pending `desk_dwell` events when the user transitions from
+   * `active` to `away` so forgotten background blockers alert promptly on mobile.
+   */
+  async promoteDeskDwellForAway(): Promise<number> {
+    const debounced = this.store.listDebounced();
+    let promoted = 0;
+
+    for (const event of debounced) {
+      if (event.decisionNote !== "desk_dwell") continue;
+
+      const latest = this.store.get(event.id);
+      if (
+        latest?.status !== "debounced" ||
+        latest.decisionNote !== "desk_dwell" ||
+        this.promotingDebounced.has(event.id)
+      ) {
+        continue;
+      }
+
+      const timer = this.debounceTimers.get(event.id);
+      if (timer) {
+        clearTimeout(timer);
+        this.debounceTimers.delete(event.id);
+      }
+
+      const src = this.getSourceConfig(latest.client);
+      this.promotingDebounced.add(event.id);
+      try {
+        promoted += 1;
+        await this.routeAfterFlapCheck({ ...latest, decisionNote: "desk_away_promoted" }, src);
       } finally {
         this.promotingDebounced.delete(event.id);
       }
@@ -784,7 +911,7 @@ export class InboxRouter {
     let hasExpired = false;
     for (const evt of debounced) {
       const src = this.getSourceConfig(evt.client);
-      const dueAt = evt.createdAt + src.flap_debounce_seconds * 1000;
+      const dueAt = this.getDebouncedDueAt(evt, src);
       if (dueAt <= nowMs) {
         hasExpired = true;
       } else {

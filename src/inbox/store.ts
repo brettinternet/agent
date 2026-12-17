@@ -13,7 +13,14 @@ import type { ProactiveFeedbackRecord } from "../feedback/store.ts";
 import { redactLogText } from "../logs.ts";
 import { splitNtfyTags } from "./adapters.ts";
 
-export const InboxEventKindSchema = z.enum(["update", "completed", "blocked", "question", "alert"]);
+export const InboxEventKindSchema = z.enum([
+  "update",
+  "completed",
+  "blocked",
+  "question",
+  "alert",
+  "resolved",
+]);
 export type InboxEventKind = z.infer<typeof InboxEventKindSchema>;
 
 export const InboxEventUrgencySchema = z.enum(["low", "normal", "high"]);
@@ -243,6 +250,14 @@ function mapRow(row: RawInboxRow): InboxEventRecord {
     resolvedByEventId: row.resolved_by_event_id,
     digestedAt: row.digested_at,
   };
+}
+
+export function computeHerdrGroupKey(herdr: InboxHerdrContext | null | undefined): string | null {
+  if (!herdr) return null;
+  const target = (herdr.pane_id ?? herdr.agent ?? "").trim().toLowerCase();
+  if (!target) return null;
+  const machine = (herdr.machine ?? "local").trim().toLowerCase() || "local";
+  return `herdr:${machine}:${target}`;
 }
 
 export const MAX_DIGEST_FEEDBACK_ITEMS = 5;

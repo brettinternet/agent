@@ -211,9 +211,20 @@ export function isRemoteCwdAllowed(
 
 export type HerdrClientConfig = Omit<
   AgentConfig["herdr"],
-  "machine_trust_profiles" | "restricted_read_roots"
+  | "machine_trust_profiles"
+  | "restricted_read_roots"
+  | "auto_watch_blocked"
+  | "auto_watch_dwell_seconds"
 > &
-  Partial<Pick<AgentConfig["herdr"], "machine_trust_profiles" | "restricted_read_roots">>;
+  Partial<
+    Pick<
+      AgentConfig["herdr"],
+      | "machine_trust_profiles"
+      | "restricted_read_roots"
+      | "auto_watch_blocked"
+      | "auto_watch_dwell_seconds"
+    >
+  >;
 
 export interface HerdrClientOptions {
   hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
