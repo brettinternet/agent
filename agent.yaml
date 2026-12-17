@@ -363,11 +363,16 @@ homelab:
     max_log_lines: 200
     max_log_chars: 10000
   healthchecks:
-    # Healthchecks.io-compatible read-only API (/api/v3/checks/). Key goes in gitignored .env.local.
+    # Healthchecks.io-compatible read-only API (/api/v3/checks/). Keys go in gitignored .env.local.
     enabled: false
     base_url: ""
     allow_insecure_local: false
     api_key_env: HEALTHCHECKS_API_KEY
+    # Optional multi-project list (Healthchecks keys are per-project); overrides api_key_env when non-empty.
+    # projects:
+    #   - name: infra
+    #     api_key_env: HEALTHCHECKS_INFRA_API_KEY
+    projects: []
   scrutiny:
     # Scrutiny SMART drive status web API (/api/summary).
     enabled: false

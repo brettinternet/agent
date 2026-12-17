@@ -775,6 +775,102 @@ describe("healthchecks", () => {
     expect(text).not.toContain("abcdefghijklmnop");
     expect(urls.some((u) => u.endsWith(`/api/v3/checks/${HC_UUID}/pings/8/body`))).toBe(true);
   });
+
+  test("probes multiple Healthchecks projects in parallel and routes detail lookups by project key", async () => {
+    const KEY_A = "hc-secret-alpha-key-111111";
+    const KEY_B = "hc-secret-beta-key-222222";
+    const UUID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const UUID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    const multiCfg = HomelabConfigSchema.parse({
+      enabled: true,
+      healthchecks: {
+        enabled: true,
+        base_url: "https://hc.example.ts.net",
+        projects: [
+          { name: "infra", api_key_env: "HEALTHCHECKS_INFRA_API_KEY" },
+          { name: "apps", api_key_env: "HEALTHCHECKS_APPS_API_KEY" },
+        ],
+      },
+    });
+
+    const fetchImpl = async (input: string, init?: RequestInit): Promise<Response> => {
+      const apiKey = new Headers(init?.headers).get("x-api-key");
+      if (input.endsWith("/api/v3/checks/")) {
+        if (apiKey === KEY_A) {
+          return new Response(
+            JSON.stringify({ checks: [{ name: "Nightly Backup", status: "up", uuid: UUID_A }] }),
+            { status: 200 },
+          );
+        }
+        if (apiKey === KEY_B) {
+          return new Response(
+            JSON.stringify({ checks: [{ name: "Nightly Backup", status: "down", uuid: UUID_B }] }),
+            { status: 200 },
+          );
+        }
+      }
+      if (input.endsWith(`/api/v3/checks/${UUID_B}/flips/`) && apiKey === KEY_B) {
+        return new Response(JSON.stringify([{ timestamp: "2026-06-15T01:00:00+00:00", up: 0 }]), {
+          status: 200,
+        });
+      }
+      if (input.endsWith(`/api/v3/checks/${UUID_B}/pings/`) && apiKey === KEY_B) {
+        return new Response(
+          JSON.stringify({ pings: [{ n: 3, type: "fail", date: "2026-06-15T01:00:00+00:00" }] }),
+          { status: 200 },
+        );
+      }
+      if (input.endsWith(`/api/v3/checks/${UUID_B}/pings/3/body`) && apiKey === KEY_B) {
+        return new Response(`job failed with ${KEY_A} and ${KEY_B}`, { status: 200 });
+      }
+      return new Response("unauthorized", { status: 401 });
+    };
+
+    const env = {
+      HEALTHCHECKS_INFRA_API_KEY: KEY_A,
+      HEALTHCHECKS_APPS_API_KEY: KEY_B,
+    };
+
+    const healthText = await runHomelabHealthProbe(
+      { config: multiCfg, env, fetchImpl, resolveDns: privateDns },
+      { subsystems: ["healthchecks"] },
+    );
+    const health = parseFramedPayload(healthText) as {
+      subsystems: {
+        healthchecks: {
+          status: string;
+          summary: { total: number; up: number; down: number };
+          checks: Array<{ project?: string; name: string; status: string }>;
+        };
+      };
+    };
+    expect(health.subsystems.healthchecks.status).toBe("degraded");
+    expect(health.subsystems.healthchecks.summary).toMatchObject({ total: 2, up: 1, down: 1 });
+    expect(health.subsystems.healthchecks.checks.map((c) => `${c.project}:${c.status}`)).toEqual([
+      "apps:down",
+      "infra:up",
+    ]);
+
+    const tools = createHomelabTools({ config: multiCfg, env, fetchImpl, resolveDns: privateDns });
+    const detail = tools.find((t) => t.name === "homelab_healthcheck_detail");
+    const detailRes = await detail?.execute(
+      { check: "Nightly Backup", project: "apps" } as never,
+      {} as never,
+      {} as never,
+    );
+    const detailText = (detailRes as { content: { text: string }[] }).content[0]?.text ?? "";
+    const detailPayload = parseFramedPayload(detailText) as {
+      check: { project?: string; id: string };
+      flips: unknown[];
+      latest_ping_body: { n: number; text: string };
+    };
+    expect(detailPayload.check).toMatchObject({ project: "apps", id: UUID_B });
+    expect(detailPayload.flips).toHaveLength(1);
+    expect(detailPayload.latest_ping_body.n).toBe(3);
+    expect(detailText).not.toContain(KEY_A);
+    expect(detailText).not.toContain(KEY_B);
+  });
 });
 
 describe("homelab_docker_logs", () => {
