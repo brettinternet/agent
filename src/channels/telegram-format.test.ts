@@ -75,6 +75,17 @@ describe("markdownToTelegramHtml", () => {
       '<a href="https://example.com/*v1*"><b>Docs</b></a>',
     );
   });
+
+  it("preserves tappable phone numbers for tel:/sms: links and strips USSD codes", () => {
+    expect(markdownToTelegramHtml("Call [Oakridge Dental](tel:+1-555-0199)")).toBe(
+      "Call Oakridge Dental (+1-555-0199)",
+    );
+    expect(markdownToTelegramHtml("Call [+1-555-0199](tel:+1-555-0199)")).toBe("Call +1-555-0199");
+    expect(markdownToTelegramHtml("[Text Alex](sms:+15550199?body=Hi)")).toBe(
+      "Text Alex (+15550199)",
+    );
+    expect(markdownToTelegramHtml("[Bad](tel:*#06#)")).toBe("Bad");
+  });
 });
 
 describe("splitTelegramMessages and stripCopyTags", () => {

@@ -100,6 +100,15 @@ function isSafeLinkUrl(url: string): boolean {
   return /^(https?:\/\/|mailto:)/i.test(url.trim());
 }
 
+function extractSafePhoneTarget(url: string): string | null {
+  const match = /^(?:tel|sms):(\+?[0-9][0-9().-]*)(?:;ext=[0-9]+|\?body=[^#\s]*)?$/i.exec(
+    url.trim(),
+  );
+  if (!match?.[1]) return null;
+  const digits = match[1].replace(/\D/g, "");
+  return digits.length >= 3 && digits.length <= 15 ? match[1] : null;
+}
+
 interface EmphasisRun {
   remaining: number;
   canOpen: boolean;
@@ -197,8 +206,14 @@ function formatInline(escapedText: string): string {
   // Markdown links: [label](url)
   out = out.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_m, label: string, rawUrl: string) => {
     const unescapedUrl = rawUrl.replaceAll("&amp;", "&");
-    if (!isSafeLinkUrl(unescapedUrl)) return label;
-    return `<a href="${escapeAttr(unescapedUrl)}">${label}</a>`;
+    if (isSafeLinkUrl(unescapedUrl)) {
+      return `<a href="${escapeAttr(unescapedUrl)}">${label}</a>`;
+    }
+    const phone = extractSafePhoneTarget(unescapedUrl);
+    if (phone) {
+      return label.includes(phone) ? label : `${label} (${escapeHtml(phone)})`;
+    }
+    return label;
   });
 
   // Telegram spoilers: ||hidden||
