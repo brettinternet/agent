@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { assertSafeStaticSvg, renderVisualToPng } from "./visuals.ts";
+import { assertSafeStaticSvg, renderTimelineSvg, renderVisualToPng } from "./visuals.ts";
 
 const PNG_MAGIC = "89504e470d0a1a0a";
 
@@ -61,6 +61,66 @@ describe("Telegram PNG visuals renderer", () => {
       expect(png.byteLength).toBeGreaterThan(2000);
       expect(Buffer.from(png.slice(0, 8)).toString("hex")).toBe(PNG_MAGIC);
     }
+  });
+
+  it("lays out overlapping multi-calendar timeline events in side-by-side lanes", () => {
+    const spec = {
+      type: "timeline" as const,
+      title: "Today",
+      subtitle: "All calendars",
+      legend: [
+        { label: "work-a", accent: "blue" as const },
+        { label: "personal", accent: "green" as const },
+      ],
+      all_day: [{ title: "Offsite", accent: "amber" as const }],
+      now_time: "10:15",
+      events: [
+        {
+          start: "09:00",
+          end: "11:00",
+          title: "Planning",
+          source: "work-a",
+          accent: "blue" as const,
+        },
+        {
+          start: "10:00",
+          end: "11:30",
+          title: "Dentist",
+          source: "personal",
+          accent: "green" as const,
+        },
+        {
+          start: "10:30",
+          end: "11:00",
+          title: "Sync",
+          source: "work-b",
+          accent: "violet" as const,
+        },
+        { start: "13:00", end: "14:00", title: "Solo" },
+      ],
+    };
+    const { svg } = renderTimelineSvg(spec);
+    const cards = [
+      ...svg.matchAll(
+        /<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="10"/g,
+      ),
+    ].map((m) => ({ x: Number(m[1]), y: Number(m[2]), w: Number(m[3]), h: Number(m[4]) }));
+    expect(cards).toHaveLength(4);
+    for (let i = 0; i < cards.length; i++) {
+      for (let j = i + 1; j < cards.length; j++) {
+        const a = cards[i];
+        const b = cards[j];
+        if (!a || !b) continue;
+        const xOverlap = a.x < b.x + b.w && b.x < a.x + a.w;
+        const yOverlap = a.y < b.y + b.h && b.y < a.y + a.h;
+        expect(xOverlap && yOverlap).toBe(false);
+      }
+    }
+    // Non-overlapping event keeps full width; now indicator is drawn.
+    expect(cards[3]?.w).toBe(632);
+    expect(svg).toContain('stroke="#fb7185" stroke-width="2"');
+    const png = renderVisualToPng(spec);
+    expect(Buffer.from(png.slice(0, 8)).toString("hex")).toBe(PNG_MAGIC);
   });
 
   it("blocks scripts, event handlers, foreignObject, and external URLs in raw SVG", () => {

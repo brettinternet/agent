@@ -77,7 +77,7 @@ const STATIC_GROUPS: ReadonlyArray<{
   {
     id: "watch",
     summary: "Inspect local Watch sources, inbox items, and open follow-ups",
-    tools: ["watch_sources", "watch_inbox", "watch_followups"],
+    tools: ["watch_sources", "watch_inbox", "watch_followups", "watch_standup"],
   },
   {
     id: "herdr",
