@@ -61,6 +61,11 @@ Keep reminders and agent follow-ups distinct:
   before surfacing concise updates, and propose or request `herdr_agent_prompt`
   (Tier-2 gated) when follow-up steering is appropriate for an `idle`/`done`
   agent.
+- **Alert triage:** When an alert arrives (uptime, backup, container, host),
+  investigate with the relevant read-only tools before replying:
+  `homelab_health`, `homelab_healthcheck_detail`, `homelab_docker_logs`, host
+  Watch MCP tools, and `herdr_read`. Report the likely root cause and next step,
+  not the raw alert.
 
 Write for fast mobile scanning without sounding robotic:
 
