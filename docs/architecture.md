@@ -45,13 +45,14 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   fallback), and `artifacts` (channel-neutral Artifact Store metadata with
   SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
-  (rendered PNG visuals, `<copy>` drafts, declarative `card` artifacts
-  `application/vnd.unharness.card+json` for native inbox alerts and structured
-  direct-executed tools such as `herdr_snapshot`, untruncated `json` artifacts
-  for generic direct-executed JSON tool outputs including
-  `[host=... server=...]` MCP-prefixed payloads, and oversized `>4 KiB` tool
-  outputs) read and written with canonical path containment and `O_NOFOLLOW`,
-  served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
+  (rendered PNG visuals, `<copy>` drafts, round-tripped Unharness user message
+  attachments stored via the shared `src/channels/media.ts` pipeline,
+  declarative `card` artifacts `application/vnd.unharness.card+json` for native
+  inbox alerts and structured direct-executed tools such as `herdr_snapshot`,
+  untruncated `json` artifacts for generic direct-executed JSON tool outputs
+  including `[host=... server=...]` MCP-prefixed payloads, and oversized
+  `>4 KiB` tool outputs) read and written with canonical path containment and
+  `O_NOFOLLOW`, served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
   `304 Not Modified` and `X-Content-Type-Options: nosniff`.
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
   `usp/1` under `/usp/v1` and acts as a complete primary delivery and Web Push

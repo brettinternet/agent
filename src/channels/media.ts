@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
+import { isAcceptedAttachmentType } from "@unharness/protocol";
+import { safeJsonForXmlEnvelope, wrapExternalDataEnvelope } from "../integrations/output.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 
 export const SUPPORTED_VISION_MIMES = new Set<string>([
@@ -11,6 +13,25 @@ export const SUPPORTED_VISION_MIMES = new Set<string>([
   "image/gif",
   "image/webp",
 ]);
+
+/** MIME patterns advertised by `GET /usp/v1/info` and accepted by the shared attachment pipeline. */
+export const ACCEPTED_ATTACHMENT_TYPES: readonly string[] = [
+  "image/*",
+  "text/*",
+  "application/json",
+  "application/ld+json",
+  "application/xml",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/javascript",
+  "application/typescript",
+  "application/x-javascript",
+  "application/sql",
+  "application/x-sh",
+  "application/x-shellscript",
+  "application/pdf",
+];
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGES_PER_MESSAGE = 8;
@@ -264,9 +285,16 @@ function isRichOfficeDocument(filename?: string, mimeType?: string): boolean {
   return RICH_DOC_EXTENSIONS.has(ext);
 }
 
+function isJsonDocument(filename?: string, mimeType?: string): boolean {
+  const mime = mimeType?.toLowerCase().split(";")[0]?.trim() ?? "";
+  if (mime === "application/json" || mime.endsWith("+json")) return true;
+  const ext = filename ? extname(filename).toLowerCase() : "";
+  return ext === ".json";
+}
+
 function isTextDocument(filename?: string, mimeType?: string): boolean {
   const mime = mimeType?.toLowerCase().split(";")[0]?.trim() ?? "";
-  if (mime.startsWith("text/") || TEXT_MIMES.has(mime)) return true;
+  if (mime.startsWith("text/") || mime.endsWith("+json") || TEXT_MIMES.has(mime)) return true;
   const ext = filename ? extname(filename).toLowerCase() : "";
   return TEXT_EXTENSIONS.has(ext);
 }
@@ -387,7 +415,7 @@ export async function prepareImageAttachment(
 export interface ExtractedDocument {
   text: string;
   truncated: boolean;
-  format: "text" | "pdf" | "rich_doc";
+  format: "text" | "json" | "pdf" | "rich_doc";
   pageCount?: number;
 }
 
@@ -483,10 +511,225 @@ export async function extractDocumentText(
     if (hasBinaryNullByte(bytes)) return null;
     const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
     const bounded = boundExtractedText(decoded, maxChars);
-    return { ...bounded, format: "text" };
+    return {
+      ...bounded,
+      format: isJsonDocument(options.filename, options.mimeType) ? "json" : "text",
+    };
   }
 
   return null;
+}
+
+export type AttachmentErrorCode = "too_large" | "unsupported_media_type" | "empty" | "invalid";
+
+export class AttachmentError extends Error {
+  readonly code: AttachmentErrorCode;
+
+  constructor(code: AttachmentErrorCode, message: string) {
+    super(message);
+    this.name = "AttachmentError";
+    this.code = code;
+  }
+}
+
+export type PreparedAttachment =
+  | {
+      readonly kind: "image";
+      readonly filename: string;
+      readonly mimeType: string;
+      readonly image: ImageContent;
+    }
+  | {
+      readonly kind: "text";
+      readonly filename: string;
+      readonly mimeType: string;
+      readonly extracted: ExtractedDocument;
+    };
+
+/**
+ * Shared attachment preparation pipeline for Unharness and Telegram.
+ * Validates size, MIME acceptance, non-empty content, and prepares images via
+ * `prepareImageAttachment` or extracts bounded text from text/JSON/PDF/Office docs.
+ */
+export async function prepareAttachment(
+  bytes: Uint8Array,
+  options: {
+    filename?: string;
+    mimeType?: string;
+    maxBytes?: number;
+    maxChars?: number;
+    acceptedTypes?: readonly string[];
+  } = {},
+  deps: MediaProcessorDeps = {},
+): Promise<PreparedAttachment> {
+  const filename = options.filename?.trim() || "attachment";
+  const mimeType = options.mimeType?.trim() || "application/octet-stream";
+  const maxBytes = options.maxBytes ?? MAX_DOWNLOAD_BYTES;
+
+  if (bytes.byteLength > maxBytes) {
+    throw new AttachmentError("too_large", `Attachment "${filename}" exceeds ${maxBytes} bytes`);
+  }
+  if (
+    options.acceptedTypes !== undefined &&
+    !isAcceptedAttachmentType(mimeType, options.acceptedTypes)
+  ) {
+    throw new AttachmentError(
+      "unsupported_media_type",
+      `Attachment "${filename}" (${mimeType}) is not an accepted attachment type`,
+    );
+  }
+  if (bytes.byteLength === 0) {
+    throw new AttachmentError("empty", `Attachment "${filename}" is empty`);
+  }
+
+  if (isImageDocument(filename, mimeType)) {
+    try {
+      const image = await prepareImageAttachment(
+        bytes,
+        { filename, mimeType, maxBytes: Math.min(maxBytes, MAX_IMAGE_BYTES) },
+        deps,
+      );
+      return { kind: "image", filename, mimeType: image.mimeType, image };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/size limit/i.test(msg)) {
+        throw new AttachmentError("too_large", `Attachment "${filename}": ${msg}`);
+      }
+      if (/unrecognized image format|unsupported format/i.test(msg)) {
+        throw new AttachmentError("unsupported_media_type", `Attachment "${filename}": ${msg}`);
+      }
+      throw new AttachmentError("invalid", `Attachment "${filename}": ${msg}`);
+    }
+  }
+
+  let extracted: ExtractedDocument | null;
+  try {
+    extracted = await extractDocumentText(
+      bytes,
+      { filename, mimeType, maxChars: options.maxChars },
+      deps,
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new AttachmentError("invalid", `Could not read "${filename}": ${msg}`);
+  }
+
+  if (!extracted) {
+    throw new AttachmentError(
+      "unsupported_media_type",
+      `Unsupported file type for "${filename}" (${mimeType})`,
+    );
+  }
+  if (!extracted.text) {
+    throw new AttachmentError("empty", `Attachment "${filename}" contains no extractable text`);
+  }
+
+  return { kind: "text", filename, mimeType, extracted };
+}
+
+/**
+ * Formats an extracted text/JSON/PDF attachment inside the standard untrusted
+ * `<external_data>` XML+JSON envelope, escaping `<`/`>` and guaranteeing the
+ * full envelope fits within `maxChars`.
+ */
+export function formatUntrustedAttachment(
+  attachment: Extract<PreparedAttachment, { kind: "text" }>,
+  options: { maxChars?: number } = {},
+): string {
+  const maxChars = Math.max(320, options.maxChars ?? MAX_EXTRACTED_TEXT_CHARS);
+  const safeFilename =
+    attachment.filename.length > 128
+      ? `${attachment.filename.slice(0, 127)}…`
+      : attachment.filename;
+  const wrap = (content: string, truncated: boolean): string => {
+    const payload = {
+      filename: safeFilename,
+      mime_type: attachment.mimeType,
+      format: attachment.extracted.format,
+      ...(attachment.extracted.pageCount !== undefined
+        ? { page_count: attachment.extracted.pageCount }
+        : {}),
+      truncated,
+      content,
+    };
+    return wrapExternalDataEnvelope(
+      "attachment",
+      attachment.extracted.format,
+      safeJsonForXmlEnvelope(payload),
+      "an attached file",
+    );
+  };
+
+  const direct = wrap(attachment.extracted.text, attachment.extracted.truncated);
+  if (direct.length <= maxChars) return direct;
+
+  let lo = 0;
+  let hi = attachment.extracted.text.length;
+  let best = "";
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = wrap(attachment.extracted.text.slice(0, mid), true);
+    if (candidate.length <= maxChars) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best) return best;
+
+  return wrap("", true).slice(0, maxChars);
+}
+
+/**
+ * Combines user text and prepared attachments into a validated `UserInput`
+ * while staying within `MAX_USER_TEXT_CHARS` and `MAX_IMAGES_PER_MESSAGE`.
+ */
+export function composeAttachmentUserInput(
+  userText: string,
+  attachments: readonly PreparedAttachment[],
+  limits: { maxTextChars?: number; maxImages?: number } = {},
+): UserInput {
+  const maxTextChars = limits.maxTextChars ?? MAX_USER_TEXT_CHARS;
+  const maxImages = limits.maxImages ?? MAX_IMAGES_PER_MESSAGE;
+
+  const images: ImageContent[] = [];
+  const textAttachments: Array<Extract<PreparedAttachment, { kind: "text" }>> = [];
+  for (const att of attachments) {
+    if (att.kind === "image") images.push(att.image);
+    else textAttachments.push(att);
+  }
+
+  if (images.length > maxImages) {
+    throw new AttachmentError("too_large", `Too many image attachments (max ${maxImages})`);
+  }
+  if (userText.length > maxTextChars) {
+    throw new AttachmentError("too_large", `Message text exceeds ${maxTextChars} characters`);
+  }
+
+  if (textAttachments.length > 0) {
+    const separatorOverhead =
+      (userText.length > 0 ? 2 : 0) + Math.max(0, textAttachments.length - 1) * 2;
+    const remaining = maxTextChars - userText.length - separatorOverhead;
+    if (remaining < textAttachments.length * 320) {
+      throw new AttachmentError(
+        "too_large",
+        "Combined message and text attachments exceed the maximum text budget",
+      );
+    }
+    const perAttachmentBudget = Math.min(
+      MAX_EXTRACTED_TEXT_CHARS,
+      Math.floor(remaining / textAttachments.length),
+    );
+    const blocks = textAttachments.map((att) =>
+      formatUntrustedAttachment(att, { maxChars: perAttachmentBudget }),
+    );
+    const combinedText = [...(userText.length > 0 ? [userText] : []), ...blocks].join("\n\n");
+    return buildUserInput(combinedText, images.length > 0 ? images : undefined);
+  }
+
+  const fallbackText = userText || (images.length > 0 ? "[Image]" : "[Attachment]");
+  return buildUserInput(fallbackText, images.length > 0 ? images : undefined);
 }
 
 /** Extracts a single representative JPEG frame from a video/animation via `ffmpeg`. */
