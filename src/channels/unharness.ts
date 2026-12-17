@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { ImageContent } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
 import {
   type ApprovalOption,
   type ApprovalRequest,
   type ApprovalResolutionItem,
   type ApprovalResolutionResult,
+  attachmentMimeToArtifactKind,
   type BusyMode,
   type CommandInfo,
   DevicePresenceRequestSchema,
@@ -59,12 +59,23 @@ import {
   validateVapidSubject,
 } from "@unharness/protocol/server";
 import { formatHttpEtag } from "../artifacts/store.ts";
-import { DEFAULT_SESSION_ID, type SessionEvent } from "../events/types.ts";
+import {
+  type MessagePart as BusMessagePart,
+  DEFAULT_SESSION_ID,
+  type SessionEvent,
+} from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { AgentService } from "../service.ts";
 import { handleSlashCommand } from "./commands.ts";
-import { buildUserInput, prepareImageAttachment } from "./media.ts";
+import {
+  ACCEPTED_ATTACHMENT_TYPES,
+  AttachmentError,
+  composeAttachmentUserInput,
+  type MediaProcessorDeps,
+  type PreparedAttachment,
+  prepareAttachment,
+} from "./media.ts";
 import {
   type AudioBufferInput,
   DEFAULT_MAX_AUDIO_BYTES,
@@ -575,6 +586,8 @@ export interface UnharnessChannelOptions {
   voiceDeps?: VoiceTranscriberDeps;
   /** Optional direct buffer transcriber override (tests). */
   transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
+  /** Optional dependency overrides for shared attachment processing (tests). */
+  mediaDeps?: MediaProcessorDeps;
   /** Explicit VAPID subject (`https://` origin or `mailto:`); defaults to `publicUrl` when HTTPS. */
   vapidSubject?: string;
   /** Explicit VAPID P-256 keypair (otherwise loaded from env or persisted in `.state/usp-vapid.json`). */
@@ -752,6 +765,7 @@ export class UnharnessChannel {
   private readonly voiceConfig?: VoiceConfig;
   private readonly voiceDeps?: VoiceTranscriberDeps;
   private readonly transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
+  private readonly mediaDeps?: MediaProcessorDeps;
   private readonly now: () => number;
   private readonly messageFeedbackEnabled: boolean;
   private readonly feedbackStore: ProactiveFeedbackStore;
@@ -809,6 +823,7 @@ export class UnharnessChannel {
     this.voiceConfig = options.voiceConfig;
     this.voiceDeps = options.voiceDeps;
     this.transcribeBuffer = options.transcribeBuffer;
+    this.mediaDeps = options.mediaDeps;
     this.now = options.now ?? Date.now;
     this.messageFeedbackEnabled = options.messageFeedback ?? true;
 
@@ -1660,6 +1675,21 @@ export class UnharnessChannel {
       return this.handleDeleteMessage(decodeURIComponent(messageDeleteMatch[2]));
     }
 
+    const sessionOptionsMatch = /^\/sessions\/([^/]+)\/options(?:\/([^/]+))?$/.exec(subPath);
+    if (sessionOptionsMatch?.[1]) {
+      const hasOptionId = Boolean(sessionOptionsMatch[2]);
+      if ((method === "GET" && !hasOptionId) || (method === "PUT" && hasOptionId)) {
+        const auth = await this.devices.authenticateRequest(request, {
+          requiredScope: method === "GET" ? "read" : "send",
+          allowedOrigins,
+        });
+        if (!auth.ok) return auth.response();
+        return problemResponse(501, "capability_unsupported", {
+          detail: "This backend does not support session options",
+        });
+      }
+    }
+
     const sessionMatch = /^\/sessions\/([^/]+)\/(events|history|messages|read|stop)$/.exec(subPath);
     if (sessionMatch?.[1] && sessionMatch[2]) {
       const sessionId = decodeURIComponent(sessionMatch[1]);
@@ -1854,6 +1884,7 @@ export class UnharnessChannel {
       display_name: this.displayName,
       default_busy_mode: this.defaultBusyMode,
       max_attachment_bytes: this.maxAttachmentBytes,
+      accepted_attachment_types: [...ACCEPTED_ATTACHMENT_TYPES],
       scopes: [...scopes],
       commands: UNHARNESS_COMMANDS.map((cmd) => ({ ...cmd })),
       capabilities: {
@@ -2008,22 +2039,68 @@ export class UnharnessChannel {
     }
 
     const req = parsed.data;
-    const images: ImageContent[] = [];
+    const rawText = req.text ?? "";
+    const slash = rawText ? parseSlashCommandText(rawText) : null;
+
+    interface DecodedAttachment {
+      readonly name: string;
+      readonly mimeType: string;
+      readonly bytes: Uint8Array;
+      readonly prepared: PreparedAttachment;
+    }
+
+    const decodedAttachments: DecodedAttachment[] = [];
     if (req.attachments && req.attachments.length > 0) {
       for (const attachment of req.attachments) {
-        const decoded = Buffer.from(attachment.data, "base64");
-        if (decoded.byteLength > this.maxAttachmentBytes) {
-          return problemResponse(413, "payload_too_large", {
-            detail: `Attachment "${attachment.name}" exceeds ${this.maxAttachmentBytes} bytes`,
-          });
-        }
-        if (attachment.mime_type.toLowerCase().startsWith("image/")) {
-          const prepared = await prepareImageAttachment(decoded, {
-            filename: attachment.name,
+        const decoded = new Uint8Array(Buffer.from(attachment.data, "base64"));
+        try {
+          const prepared = await prepareAttachment(
+            decoded,
+            {
+              filename: attachment.name,
+              mimeType: attachment.mime_type,
+              maxBytes: this.maxAttachmentBytes,
+              acceptedTypes: ACCEPTED_ATTACHMENT_TYPES,
+            },
+            this.mediaDeps,
+          );
+          decodedAttachments.push({
+            name: attachment.name,
             mimeType: attachment.mime_type,
+            bytes: decoded,
+            prepared,
           });
-          if (prepared) images.push(prepared);
+        } catch (error) {
+          if (error instanceof AttachmentError) {
+            if (error.code === "too_large") {
+              return problemResponse(413, "payload_too_large", { detail: error.message });
+            }
+            if (error.code === "unsupported_media_type") {
+              return problemResponse(415, "unsupported_media_type", { detail: error.message });
+            }
+            return problemResponse(400, "invalid_request", { detail: error.message });
+          }
+          return problemResponse(400, "invalid_request", {
+            detail: error instanceof Error ? error.message : String(error),
+          });
         }
+      }
+    }
+
+    let preparedContent: UserInput | null = null;
+    if (!slash) {
+      try {
+        preparedContent = composeAttachmentUserInput(
+          rawText,
+          decodedAttachments.map((item) => item.prepared),
+        );
+      } catch (error) {
+        if (error instanceof AttachmentError && error.code === "too_large") {
+          return problemResponse(413, "payload_too_large", { detail: error.message });
+        }
+        return problemResponse(400, "invalid_request", {
+          detail: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -2035,12 +2112,50 @@ export class UnharnessChannel {
       },
       req,
       async () => {
-        const rawText = req.text ?? "";
         const messageId = `msg_u_${randomBase64Url(8)}`;
-        const busUserParts = [{ type: "text" as const, text: rawText || "[Attachment]" }];
+        const attachmentParts: Array<{ type: "artifact"; artifactId: string }> = [];
+
+        for (const item of decodedAttachments) {
+          const kind = attachmentMimeToArtifactKind(item.mimeType);
+          const inlinePreview =
+            item.prepared.kind === "text" && item.prepared.extracted.format !== "pdf"
+              ? item.prepared.extracted.text
+              : null;
+          const record = await this.service.artifacts.put({
+            sessionId: DEFAULT_SESSION_ID,
+            kind,
+            title: item.name,
+            mimeType: item.mimeType,
+            data: item.bytes,
+            inlinePreview,
+          });
+          this.service.events.emitDurable(
+            {
+              type: "artifact.created",
+              artifactId: record.id,
+              messageId,
+              kind: record.kind,
+              title: record.title,
+              mimeType: record.mimeType,
+              byteSize: record.sizeBytes,
+              etag: record.etag,
+              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+            },
+            DEFAULT_SESSION_ID,
+          );
+          attachmentParts.push({ type: "artifact", artifactId: record.id });
+        }
+
+        const busUserParts: BusMessagePart[] = [];
+        if (rawText.length > 0) {
+          busUserParts.push({ type: "text", text: rawText });
+        }
+        busUserParts.push(...attachmentParts);
+        if (busUserParts.length === 0) {
+          busUserParts.push({ type: "text", text: "[Attachment]" });
+        }
 
         // Host slash commands (excluding /approve, /deny, /approvals) run without a model turn.
-        const slash = rawText ? parseSlashCommandText(rawText) : null;
         if (slash) {
           this.service.events.emitDurable(
             {
@@ -2069,10 +2184,7 @@ export class UnharnessChannel {
         }
 
         const requestId = `usp:${messageId}`;
-        const content = buildUserInput(
-          rawText || (images.length > 0 ? "[Image]" : "[Attachment]"),
-          images.length > 0 ? images : undefined,
-        );
+        const content = preparedContent ?? rawText;
 
         const busy = this.isSessionBusy();
         const mode: BusyMode = req.mode ?? this.defaultBusyMode;

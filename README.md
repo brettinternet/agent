@@ -84,9 +84,13 @@ herdr:
   transcription (`POST /usp/v1/transcribe`), thumbs up/down feedback on
   assistant messages (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` +
   `message.feedback`, capability `message_feedback`, toggle with
-  `channels.unharness.message_feedback`; never starts a turn), and native
-  alert/tool cards (`application/vnd.unharness.card+json`). Pair devices with
-  `task pair` (or `agent pair` in containers).
+  `channels.unharness.message_feedback`; never starts a turn), attachment
+  round-tripping (images, text, JSON, and PDFs stored in `ArtifactStore`, echoed
+  as `artifact` parts on user messages, advertised via
+  `accepted_attachment_types` in `GET /usp/v1/info`, and framed as bounded
+  untrusted data alongside Telegram media), and native alert/tool cards
+  (`application/vnd.unharness.card+json`). Pair devices with `task pair` (or
+  `agent pair` in containers).
 - **Telegram:** Text, media/PDF/Office attachments, voice STT (local
   `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
   `[Approve] [Deny]` / `[Approve All]` buttons, and schedule controls.

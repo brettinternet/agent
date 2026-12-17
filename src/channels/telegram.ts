@@ -6,13 +6,14 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import {
-  extractDocumentText,
+  AttachmentError,
   extractVideoFrame,
+  formatUntrustedAttachment,
   isAudioDocument,
-  isImageDocument,
   MAX_DOWNLOAD_BYTES,
   MAX_IMAGES_PER_MESSAGE,
   type MediaProcessorDeps,
+  prepareAttachment,
   prepareImageAttachment,
 } from "./media.ts";
 import { markdownToTelegramHtml, splitTelegramMessages } from "./telegram-format.ts";
@@ -1395,45 +1396,44 @@ export class TelegramChannel implements Channel {
         return null;
       }
 
-      if (isImageDocument(fileName, mimeType)) {
-        try {
-          const image = await this.withTyping(chatId, async () => {
-            const { bytes } = await this.downloadTelegramFile(doc.file_id);
-            return prepareImageAttachment(bytes, { filename: fileName, mimeType }, this.mediaDeps);
-          });
-          const label = `[Image: ${fileName}]`;
-          return { text: caption ? `${label}\n${caption}` : label, images: [image] };
-        } catch (error) {
-          await this.sendText(
-            chatId,
-            `Could not process image "${fileName}": ${error instanceof Error ? error.message : String(error)}`,
-          );
-          return null;
-        }
-      }
-
       try {
-        const extracted = await this.withTyping(chatId, async () => {
+        const prepared = await this.withTyping(chatId, async () => {
           const { bytes } = await this.downloadTelegramFile(doc.file_id);
-          return extractDocumentText(bytes, { filename: fileName, mimeType }, this.mediaDeps);
-        });
-        if (!extracted) {
-          if (caption) {
-            const meta = mimeType ? `${fileName} (${mimeType})` : fileName;
-            return { text: `[Unsupported binary attachment: ${meta}]\n${caption}`, images: [] };
-          }
-          await this.sendText(
-            chatId,
-            `Unsupported file type for "${fileName}". Supported media: photos, images, text/code files, PDFs, Office/RTF docs, voice/audio, videos, and stickers.`,
+          return prepareAttachment(
+            bytes,
+            { filename: fileName, mimeType, maxBytes: this.maxDownloadBytes },
+            this.mediaDeps,
           );
-          return null;
+        });
+        if (prepared.kind === "image") {
+          const label = `[Image: ${fileName}]`;
+          return { text: caption ? `${label}\n${caption}` : label, images: [prepared.image] };
         }
-        const pageSuffix = extracted.pageCount ? `, ${extracted.pageCount} pages` : "";
+        const pageSuffix = prepared.extracted.pageCount
+          ? `, ${prepared.extracted.pageCount} pages`
+          : "";
         const header = `[Attached file: ${fileName}${pageSuffix}]`;
-        const body = extracted.text || "(no extractable text)";
+        const body = formatUntrustedAttachment(prepared);
         const text = caption ? `${header}\n${body}\n\n[Caption] ${caption}` : `${header}\n${body}`;
         return { text, images: [] };
       } catch (error) {
+        if (error instanceof AttachmentError) {
+          if (error.code === "unsupported_media_type") {
+            if (caption) {
+              const meta = mimeType ? `${fileName} (${mimeType})` : fileName;
+              return { text: `[Unsupported binary attachment: ${meta}]\n${caption}`, images: [] };
+            }
+            await this.sendText(
+              chatId,
+              `Unsupported file type for "${fileName}". Supported media: photos, images, text/code files, PDFs, Office/RTF docs, voice/audio, videos, and stickers.`,
+            );
+            return null;
+          }
+          if (error.code === "too_large") {
+            await this.sendText(chatId, `File "${fileName}" exceeds the ${maxMb} MiB limit.`);
+            return null;
+          }
+        }
         await this.sendText(
           chatId,
           `Could not read "${fileName}": ${error instanceof Error ? error.message : String(error)}`,

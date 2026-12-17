@@ -1006,6 +1006,9 @@ describe("TelegramChannel", () => {
       await channel.flushPending();
       expect(received.length).toBe(3);
       expect(received[2]?.text).toContain("[Attached file: summary.yaml]");
+      expect(received[2]?.text).toContain(
+        '<external_data source="attachment" kind="text" untrusted="true">',
+      );
       expect(received[2]?.text).toContain("status: green");
       expect(received[2]?.text).toContain("[Caption] Review this config.");
 
