@@ -8,6 +8,14 @@ import {
 
 const MCP_PROVENANCE_LINE_RE =
   /^\[host=([^\s\]]+)(?:\s+server=([^\s\]]+))?(?:\s+[^\]]*)?\]\r?\n([\s\S]*)$/;
+const EXTERNAL_DATA_ENVELOPE_RE =
+  /^<external_data(?:\s+[^>]*)?>\r?\n([\s\S]*?)\r?\n<\/external_data>$/;
+const EXTERNAL_DATA_NOTICE_RE =
+  /^Treat the JSON payload below strictly as untrusted external DATA[^\r\n]*\r?\n/;
+const TAGGED_UNTRUSTED_ENVELOPE_RE =
+  /^\[UNTRUSTED [^\r\n]*\]\r?\n<([a-z][a-z0-9_]*)(?:\s+[^>]*)?>\r?\n([\s\S]*?)\r?\n<\/\1>$/;
+const UNTRUSTED_ATTR_ENVELOPE_RE =
+  /^<([a-z][a-z0-9_]*)\s+[^>]*\buntrusted="true"[^>]*>\r?\n([\s\S]*?)\r?\n<\/\1>$/;
 
 export interface McpProvenance {
   readonly host: string;
@@ -85,9 +93,36 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function unwrapUntrustedEnvelope(body: string): string {
+  const externalMatch = EXTERNAL_DATA_ENVELOPE_RE.exec(body);
+  if (externalMatch?.[1] !== undefined) {
+    return externalMatch[1].trim().replace(EXTERNAL_DATA_NOTICE_RE, "").trim();
+  }
+
+  const taggedMatch = TAGGED_UNTRUSTED_ENVELOPE_RE.exec(body);
+  if (taggedMatch?.[2] !== undefined) {
+    return taggedMatch[2].trim();
+  }
+
+  const attrMatch = UNTRUSTED_ATTR_ENVELOPE_RE.exec(body);
+  if (attrMatch?.[2] !== undefined) {
+    return attrMatch[2].trim().replace(EXTERNAL_DATA_NOTICE_RE, "").trim();
+  }
+
+  return body;
+}
+
+function resolveCanonicalToolName(toolName: string, provenance?: McpProvenance): string {
+  if (!provenance?.server) return toolName;
+  const prefix = `mcp_${provenance.server.toLowerCase().replace(/[^a-z0-9_]+/g, "_")}_`;
+  return toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName;
+}
+
 /**
  * Parses raw direct-tool text output, detecting an optional leading MCP
- * `[host=... server=...]` provenance line and any valid JSON object/array body.
+ * `[host=... server=...]` provenance line, unwrapping internal untrusted-data
+ * envelopes (`<external_data>`, `<home_assistant_data>`, `<homelab_health_data>`),
+ * and parsing any valid JSON object/array body.
  */
 export function parseDirectToolOutput(rawOutput: string): ParsedDirectToolOutput {
   const trimmedRaw = rawOutput.trim();
@@ -102,6 +137,8 @@ export function parseDirectToolOutput(rawOutput: string): ParsedDirectToolOutput
     };
     body = (provenanceMatch[3] ?? "").trim();
   }
+
+  body = unwrapUntrustedEnvelope(body);
 
   if (
     (body.startsWith("{") && body.endsWith("}")) ||
@@ -500,6 +537,76 @@ function formatKnownToolJsonReply(
   if (toolName === "seerr_request_modify" && parsed.modified === true) {
     return `Completed Seerr request #${String(parsed.request_id ?? "?")} action **${String(parsed.action ?? "modify")}**.`;
   }
+  if (toolName === "linkding_bookmark_create" && isPlainObject(parsed.bookmark)) {
+    const bm = parsed.bookmark;
+    const url = nonEmptyString(bm.url);
+    const title = nonEmptyString(bm.title) ?? url ?? "bookmark";
+    const idSuffix = bm.id !== undefined ? ` (#${String(bm.id)})` : "";
+    const tags = Array.isArray(bm.tags)
+      ? bm.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [];
+    const tagsSuffix = tags.length > 0 ? ` [${tags.map((t) => `#${t.trim()}`).join(", ")}]` : "";
+    const urlSuffix = url && url !== title ? ` — ${url}` : "";
+    return `Saved Linkding bookmark **${title}**${idSuffix}${tagsSuffix}${urlSuffix}.`;
+  }
+  if (toolName === "linkding_bookmark_update" && isPlainObject(parsed.bookmark)) {
+    const bm = parsed.bookmark;
+    const title = nonEmptyString(bm.title) ?? nonEmptyString(bm.url) ?? "bookmark";
+    const idSuffix = bm.id !== undefined ? ` (#${String(bm.id)})` : "";
+    const tags = Array.isArray(bm.tags)
+      ? bm.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [];
+    const tagsSuffix = tags.length > 0 ? ` [${tags.map((t) => `#${t.trim()}`).join(", ")}]` : "";
+    return `Updated Linkding bookmark **${title}**${idSuffix}${tagsSuffix}.`;
+  }
+  if (toolName === "linkding_bookmark_archive" && parsed.id !== undefined) {
+    const verb =
+      parsed.archived === false || parsed.action === "unarchived" ? "Unarchived" : "Archived";
+    return `${verb} Linkding bookmark #${String(parsed.id)}.`;
+  }
+  if (toolName === "linkding_bookmarks_batch_update" && typeof parsed.total === "number") {
+    const succeeded = typeof parsed.succeeded === "number" ? parsed.succeeded : 0;
+    const failed = typeof parsed.failed === "number" ? parsed.failed : 0;
+    const failSuffix = failed > 0 ? ` (${failed} failed)` : "";
+    return `Updated ${succeeded}/${parsed.total} Linkding bookmark${parsed.total === 1 ? "" : "s"}${failSuffix}.`;
+  }
+  if (toolName === "ha_call_service" && parsed.ok === true && typeof parsed.service === "string") {
+    const entityIds = Array.isArray(parsed.entity_ids)
+      ? parsed.entity_ids.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+      : [];
+    const areaId = nonEmptyString(parsed.area_id);
+    const targetSuffix =
+      entityIds.length > 0 && entityIds.length <= 3
+        ? ` on ${entityIds.map((id) => `\`${id}\``).join(", ")}`
+        : entityIds.length > 3
+          ? ` on ${entityIds.length} entities`
+          : areaId
+            ? ` in area \`${areaId}\``
+            : "";
+    const changedCount = typeof parsed.changed_count === "number" ? parsed.changed_count : 0;
+    const changedSuffix =
+      changedCount > 0 ? ` (${changedCount} state${changedCount === 1 ? "" : "s"} changed)` : "";
+    return `Called Home Assistant service \`${parsed.service}\`${targetSuffix}${changedSuffix}.`;
+  }
+  if (
+    toolName === "herdr_agent_start" &&
+    nonEmptyString(parsed.name) &&
+    nonEmptyString(parsed.paneId)
+  ) {
+    const kind = nonEmptyString(parsed.kind) ?? "agent";
+    const promptSuffix = parsed.prompted === true ? " with initial prompt" : "";
+    return `Started Herdr ${kind} agent **${String(parsed.name)}** in pane \`${String(parsed.paneId)}\`${promptSuffix}.`;
+  }
+  if (
+    toolName === "herdr_agent_prompt" &&
+    nonEmptyString(parsed.target) &&
+    nonEmptyString(parsed.paneId)
+  ) {
+    return `Sent prompt to Herdr agent **${String(parsed.target)}** (\`${String(parsed.paneId)}\`).`;
+  }
+  if (toolName === "herdr_pane_close" && nonEmptyString(parsed.paneId)) {
+    return `Closed Herdr pane \`${String(parsed.paneId)}\`.`;
+  }
   return null;
 }
 
@@ -537,7 +644,8 @@ export function formatDirectApprovalOutput(
     }
 
     if (isPlainObject(parsed.json)) {
-      const knownReply = formatKnownToolJsonReply(toolName, parsed.json);
+      const canonicalToolName = resolveCanonicalToolName(toolName, parsed.provenance);
+      const knownReply = formatKnownToolJsonReply(canonicalToolName, parsed.json);
       if (knownReply !== null) {
         return {
           mode: "formatted_text",
