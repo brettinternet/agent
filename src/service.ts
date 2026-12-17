@@ -1265,7 +1265,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   type: "marker.created",
                   markerId: `mk_${randomUUID().slice(0, 8)}`,
                   kind: "context_reset",
-                  label: "Idle rollover",
                 },
                 DEFAULT_SESSION_ID,
               );
