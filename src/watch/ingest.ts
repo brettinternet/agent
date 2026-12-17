@@ -1,13 +1,17 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { isNoReply } from "../inbox/store.ts";
+import type { McpServerConfig } from "../config.ts";
+import type { InboxRouter } from "../inbox/router.ts";
+import { type InboxEventInput, type InboxStore, isNoReply } from "../inbox/store.ts";
+import { normalizeMcpToolName } from "../mcp/bridge.ts";
 import {
   filterQualifyingDelta,
+  formatWatchDeltaBody,
   formatWatchDeltaPrompt,
   hasWatchDelta,
   highestDeltaPriority,
+  parseIncomingWatchSnapshot,
   type WatchIngestDelta,
   type WatchPriority,
-  WatchSnapshotSchema,
   type WatchStore,
 } from "./store.ts";
 
@@ -190,7 +194,7 @@ export function startWatchIngestServer(options: WatchIngestServerOptions): Watch
         } catch {
           return new Response(JSON.stringify({ error: "invalid_json" }), { status: 400, headers });
         }
-        const parsed = WatchSnapshotSchema.safeParse(parsedJson);
+        const parsed = parseIncomingWatchSnapshot(parsedJson);
         if (!parsed.success) {
           return new Response(
             JSON.stringify({ error: "invalid_snapshot", issues: parsed.error.issues.length }),
@@ -333,5 +337,132 @@ export function createProactiveWatchDeltaHandler(
       escalated,
       highestPriority: highest,
     };
+  };
+}
+
+export interface WatchInboxRouterHandlerOptions {
+  minPriority: WatchPriority;
+  store: InboxStore;
+  router: Pick<InboxRouter, "handleEvent">;
+  mcpServers?: Readonly<Record<string, Pick<McpServerConfig, "enabled" | "host">>>;
+  onEscalatableAlert?: ProactiveWatchTriageOptions["onEscalatableAlert"];
+  onError?: (message: string) => void;
+}
+
+function safeWatchHost(host: string): string {
+  return host.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "host";
+}
+
+/** Maps a qualifying Watch delta to an Agent Inbox event under client `watch:<host>`. */
+export function mapWatchDeltaToInboxEvent(
+  delta: WatchIngestDelta,
+  mcpServers: WatchInboxRouterHandlerOptions["mcpServers"] = {},
+): { client: string; input: InboxEventInput; highest: WatchPriority } {
+  const safeHost = safeWatchHost(delta.host);
+  const highest = highestDeltaPriority(delta);
+  const urgency =
+    highest === "high" || highest === "emergency" ? "high" : highest === "low" ? "low" : "normal";
+  const hasIncident = [...delta.newItems, ...delta.escalatedItems.map((e) => e.item)].some(
+    (item) => item.category.toLowerCase() === "incident",
+  );
+  const first =
+    delta.escalatedItems[0]?.item.reason ??
+    delta.newItems[0]?.reason ??
+    delta.newFollowups[0]?.ask ??
+    "";
+  const total = delta.newItems.length + delta.escalatedItems.length + delta.newFollowups.length;
+  const summary =
+    `[${delta.host}] ${total} Watch update${total === 1 ? "" : "s"}: ${first.replace(/\s+/g, " ")}`.slice(
+      0,
+      300,
+    );
+
+  const serverName = Object.entries(mcpServers).find(
+    ([name, srv]) => srv.enabled && (srv.host ?? name).toLowerCase() === delta.host.toLowerCase(),
+  )?.[0];
+  const hint = serverName
+    ? `\n\nInspect full context via ${normalizeMcpToolName(serverName, "inbox_get")} / ${normalizeMcpToolName(serverName, "slack_thread")}`
+    : "";
+  const details = formatWatchDeltaBody(delta).slice(0, 4096 - hint.length) + hint;
+
+  const fingerprint = createHash("sha256")
+    .update(
+      JSON.stringify([
+        delta.host,
+        delta.newItems.map((i) => [i.key, i.priority]),
+        delta.escalatedItems.map((e) => [e.item.key, e.item.priority]),
+        delta.newFollowups.map((f) => [f.id, f.priority]),
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 32);
+
+  return {
+    client: `watch:${safeHost}`.slice(0, 64),
+    highest,
+    input: {
+      kind: hasIncident ? "alert" : "update",
+      summary,
+      details,
+      urgency,
+      project: `watch:${safeHost}`,
+      idempotency_key: `watch:${safeHost}:${fingerprint}`,
+    },
+  };
+}
+
+/**
+ * Routes qualifying Watch deltas through the unified Agent Inbox (`InboxStore` + `InboxRouter`)
+ * so they inherit Layer-0 routing, Layer-1 triage, and Unharness/Telegram delivery. Schedules
+ * Tell escalation for high/emergency alerts the router actually delivered.
+ */
+export function createWatchInboxRouterHandler(
+  options: WatchInboxRouterHandlerOptions,
+): (delta: WatchIngestDelta) => Promise<ProactiveTriageResult> {
+  const onError =
+    options.onError ?? ((msg: string) => process.stderr.write(`[watch-inbox] ${msg}\n`));
+  return async (delta) => {
+    const qualifying = filterQualifyingDelta(delta, options.minPriority);
+    if (!hasWatchDelta(qualifying)) {
+      return { submitted: false, suppressed: false, delivered: false, escalated: false };
+    }
+    try {
+      const { client, input, highest } = mapWatchDeltaToInboxEvent(qualifying, options.mcpServers);
+      const { event, deduplicated } = options.store.record(client, input);
+      if (deduplicated) {
+        return { submitted: false, suppressed: true, delivered: false, escalated: false };
+      }
+      const outcome = await options.router.handleEvent(event);
+      const delivered = outcome.action === "triaged" && outcome.delivered && !outcome.noReply;
+      let escalated = false;
+      if (
+        delivered &&
+        options.onEscalatableAlert &&
+        (highest === "high" || highest === "emergency")
+      ) {
+        await options.onEscalatableAlert({
+          host: delta.host,
+          priority: highest,
+          title:
+            highest === "emergency"
+              ? `Emergency Watch alert (${delta.host})`
+              : `High-priority Watch alert (${delta.host})`,
+          body: input.summary,
+        });
+        escalated = true;
+      }
+      return {
+        submitted: true,
+        suppressed: outcome.action === "suppressed",
+        delivered,
+        escalated,
+        highestPriority: highest,
+      };
+    } catch (error) {
+      onError(
+        `Failed to route Watch delta through InboxRouter: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { submitted: false, suppressed: false, delivered: false, escalated: false };
+    }
   };
 }
