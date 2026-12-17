@@ -5,6 +5,7 @@ import { extname, join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import type { QuestionRecord } from "../questions/store.ts";
 import {
   AttachmentError,
   extractVideoFrame,
@@ -1007,6 +1008,31 @@ export class TelegramChannel implements Channel {
     }
   }
 
+  async sendQuestionPrompt(question: QuestionRecord, chatId?: string): Promise<void> {
+    const targetChat = chatId ?? this.getLastChatId();
+    if (!targetChat) return;
+
+    const lines = [question.prompt];
+    const inlineKeyboard: InlineKeyboardButton[][] = question.options.map((opt, idx) => [
+      { text: opt.label, callback_data: `q:${question.id}:${idx}` },
+    ]);
+
+    if (inlineKeyboard.length > 0) {
+      lines.push(
+        "",
+        question.allowText
+          ? "Tap an option or reply with your answer."
+          : "Tap one of the options below.",
+      );
+    }
+
+    await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+      chat_id: targetChat,
+      text: lines.join("\n"),
+      ...(inlineKeyboard.length > 0 ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
+    });
+  }
+
   /** Processes one Telegram update (exported for direct deterministic testing). */
   handleUpdate(update: TelegramUpdate, handlers: ChannelHandlers): Promise<void> {
     this.beginUpdate(update.update_id);
@@ -1111,6 +1137,34 @@ export class TelegramChannel implements Channel {
           outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
         }
         await this.sendText(chatId, outcome);
+        return;
+      }
+
+      const questionMatch = /^q:([a-zA-Z0-9_-]+):(\d+)$/.exec(data);
+      if (questionMatch) {
+        const questionId = questionMatch[1] ?? "";
+        const optionIndex = Number(questionMatch[2]);
+        const chatId = cb.message ? String(cb.message.chat.id) : (this.getLastChatId() ?? actorId);
+        await this.apiCall("answerCallbackQuery", {
+          callback_query_id: cb.id,
+          text: "Recording answer…",
+        }).catch(() => {});
+        const baseText = cb.message?.text ?? questionId;
+        let outcome: string;
+        try {
+          outcome = handlers.onQuestionAnswer
+            ? await handlers.onQuestionAnswer({ questionId, optionIndex, actorId, chatId })
+            : "Question answering is not configured.";
+        } catch (error) {
+          outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (cb.message) {
+          await this.apiCall("editMessageText", {
+            chat_id: cb.message.chat.id,
+            message_id: cb.message.message_id,
+            text: `${baseText}\n\n✓ ${outcome}`,
+          }).catch(() => {});
+        }
         return;
       }
 

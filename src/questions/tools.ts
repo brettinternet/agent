@@ -1,0 +1,111 @@
+import { Type } from "@earendil-works/pi-ai";
+import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import {
+  MAX_QUESTION_OPTION_ID_CHARS,
+  MAX_QUESTION_OPTION_LABEL_CHARS,
+  MAX_QUESTION_OPTIONS,
+  MAX_QUESTION_PROMPT_CHARS,
+  type QuestionOption,
+  type QuestionRecord,
+} from "./store.ts";
+
+export const MIN_QUESTION_EXPIRY_SECONDS = 60;
+export const MAX_QUESTION_EXPIRY_SECONDS = 7 * 24 * 60 * 60;
+
+export interface AskQuestionParams {
+  readonly prompt: string;
+  readonly options?: readonly QuestionOption[];
+  readonly allowText?: boolean;
+  readonly expiresAt?: number | null;
+}
+
+export type AskQuestionFn = (input: AskQuestionParams) => Promise<QuestionRecord> | QuestionRecord;
+
+export function createQuestionTools(
+  askQuestion: AskQuestionFn,
+  options: { now?: () => number } = {},
+): ToolRegistration[] {
+  const nowFn = options.now ?? Date.now;
+
+  const askUser = defineTool({
+    name: "ask_user",
+    description:
+      "Ask the user a structured clarifying question with optional quick-reply choices. " +
+      "Persists the question and returns immediately without blocking — end your turn right after calling this tool so the user's answer starts the next turn. " +
+      "Never use ask_user as a substitute for a Tier-2 policy-gate approval.",
+    parameters: Type.Object({
+      prompt: Type.String({
+        minLength: 1,
+        maxLength: MAX_QUESTION_PROMPT_CHARS,
+        description: "Clear, concise question to display to the user.",
+      }),
+      options: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.String({
+              minLength: 1,
+              maxLength: MAX_QUESTION_OPTION_ID_CHARS,
+              description: "Short stable identifier for this option (e.g. 'move_pat').",
+            }),
+            label: Type.String({
+              minLength: 1,
+              maxLength: MAX_QUESTION_OPTION_LABEL_CHARS,
+              description: "Button label shown to the user.",
+            }),
+          }),
+          {
+            maxItems: MAX_QUESTION_OPTIONS,
+            description: `Optional quick-reply buttons (up to ${MAX_QUESTION_OPTIONS}).`,
+          },
+        ),
+      ),
+      allow_text: Type.Optional(
+        Type.Boolean({
+          description:
+            "Whether the user may type a free-form answer (default: true). Must be true when no options are provided.",
+        }),
+      ),
+      expires_in_seconds: Type.Optional(
+        Type.Number({
+          minimum: MIN_QUESTION_EXPIRY_SECONDS,
+          maximum: MAX_QUESTION_EXPIRY_SECONDS,
+          description: "Optional expiry window in seconds (60s to 7 days). Omit for no expiry.",
+        }),
+      ),
+    }),
+    execute: async (params) => {
+      const expiresAt =
+        params.expires_in_seconds !== undefined
+          ? nowFn() + Math.floor(params.expires_in_seconds * 1_000)
+          : null;
+      const record = await askQuestion({
+        prompt: params.prompt,
+        options: params.options,
+        allowText: params.allow_text,
+        expiresAt,
+      });
+
+      const expiryNote = record.expiresAt
+        ? ` Expires at ${new Date(record.expiresAt).toISOString()}.`
+        : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Question sent (${record.id}).${expiryNote} End your turn now without calling more tools; the user's answer will arrive as the next message.`,
+          },
+        ],
+        details: {
+          question_id: record.id,
+          allow_text: record.allowText,
+          options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+          ...(record.expiresAt !== null
+            ? { expires_at: new Date(record.expiresAt).toISOString() }
+            : {}),
+        },
+      };
+    },
+  });
+
+  return [askUser];
+}

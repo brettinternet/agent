@@ -18,6 +18,7 @@ const CORE_TOOL_NAMES = new Set([
   "web_fetch",
   "skill_read",
   "enable_tools",
+  "ask_user",
   "send_visual",
   "run_deep_task",
   "deep_task_status",

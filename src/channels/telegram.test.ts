@@ -1203,4 +1203,117 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("sendQuestionPrompt renders inline quick-reply buttons or plain prompt and handles q: callback taps", async () => {
+    const db = new Database(":memory:");
+    const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = (async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      const method = url.slice(url.lastIndexOf("/") + 1);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      apiCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 200 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const channel = new TelegramChannel({
+      token: "test-token",
+      allowedUsers: ["1001"],
+      db,
+      fetchImpl: fetchMock,
+    });
+
+    try {
+      await channel.sendQuestionPrompt(
+        {
+          id: "q_tg_1",
+          sessionId: "main",
+          prompt: "Which calendar slot?",
+          options: [
+            { id: "am", label: "10:00 AM" },
+            { id: "pm", label: "3:00 PM" },
+          ],
+          allowText: true,
+          runId: null,
+          state: "open",
+          createdAt: 1_700_000_000_000,
+          expiresAt: null,
+          answerMessageId: null,
+          answerOptionId: null,
+          answerText: null,
+          resolvedBy: null,
+          resolvedAt: null,
+        },
+        "1001",
+      );
+
+      expect(apiCalls).toHaveLength(1);
+      expect(apiCalls[0]?.method).toBe("sendMessage");
+      expect(String(apiCalls[0]?.body.text)).toContain("Which calendar slot?");
+      expect(apiCalls[0]?.body.reply_markup).toEqual({
+        inline_keyboard: [
+          [{ text: "10:00 AM", callback_data: "q:q_tg_1:0" }],
+          [{ text: "3:00 PM", callback_data: "q:q_tg_1:1" }],
+        ],
+      });
+
+      // Text-only question omits reply_markup.
+      await channel.sendQuestionPrompt(
+        {
+          id: "q_tg_2",
+          sessionId: "main",
+          prompt: "What should the subject line be?",
+          options: [],
+          allowText: true,
+          runId: null,
+          state: "open",
+          createdAt: 1_700_000_000_000,
+          expiresAt: null,
+          answerMessageId: null,
+          answerOptionId: null,
+          answerText: null,
+          resolvedBy: null,
+          resolvedAt: null,
+        },
+        "1001",
+      );
+      expect(apiCalls[1]?.body.reply_markup).toBeUndefined();
+
+      // Tapping an inline button invokes onQuestionAnswer and edits the message.
+      apiCalls.length = 0;
+      const answered: Array<{ questionId: string; optionIndex: number }> = [];
+      await channel.handleUpdate(
+        {
+          update_id: 901,
+          callback_query: {
+            id: "cb-q-1",
+            from: { id: 1001 },
+            message: {
+              message_id: 200,
+              chat: { id: 1001, type: "private" },
+              date: 1_700_000_020,
+              text: "Which calendar slot?",
+            },
+            data: "q:q_tg_1:1",
+          },
+        },
+        {
+          onMessage: async () => null,
+          onApprovalDecision: async () => "n/a",
+          onQuestionAnswer: async (event) => {
+            answered.push({ questionId: event.questionId, optionIndex: event.optionIndex });
+            return "Answered: 3:00 PM";
+          },
+        },
+      );
+      expect(answered).toEqual([{ questionId: "q_tg_1", optionIndex: 1 }]);
+      expect(apiCalls.map((c) => c.method)).toEqual(["answerCallbackQuery", "editMessageText"]);
+      expect(String(apiCalls[1]?.body.text)).toContain("✓ Answered: 3:00 PM");
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });

@@ -78,12 +78,15 @@ herdr:
 
 - **Unharness (`usp/1` at `/usp/v1`):** Complete primary channel (works with
   Telegram disabled). Serves the PWA same-origin with resumable SSE, inline
-  Tier-2 approval cards, RFC 8291/8292 Web Push doorbells + sealed previews,
-  device presence push suppression (`POST /usp/v1/presence`), message deletion
-  (`DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted`), voice
-  transcription (`POST /usp/v1/transcribe`), thumbs up/down feedback on
-  assistant messages (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` +
-  `message.feedback`, capability `message_feedback`, toggle with
+  Tier-2 approval cards, non-blocking clarifying questions (`ask_user` /
+  `questions: true` with quick replies, cross-device atomic resolution, expiry,
+  and `question` push doorbells), RFC 8291/8292 Web Push doorbells + sealed
+  previews, device presence push suppression (`POST /usp/v1/presence`), message
+  deletion (`DELETE /usp/v1/sessions/:id/messages/:messageId` +
+  `message.deleted`), voice transcription (`POST /usp/v1/transcribe`), thumbs
+  up/down feedback on assistant messages
+  (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` + `message.feedback`,
+  capability `message_feedback`, toggle with
   `channels.unharness.message_feedback`; never starts a turn), attachment
   round-tripping (images, text, JSON, and PDFs stored in `ArtifactStore`, echoed
   as `artifact` parts on user messages, advertised via
@@ -93,7 +96,8 @@ herdr:
   `agent pair` in containers).
 - **Telegram:** Text, media/PDF/Office attachments, voice STT (local
   `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
-  `[Approve] [Deny]` / `[Approve All]` buttons, and schedule controls.
+  `[Approve] [Deny]` / `[Approve All]` buttons, `ask_user` inline quick-reply
+  question prompts, and schedule controls.
 
 Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 `/deny` are Telegram text equivalents to Unharness approval cards):
@@ -117,19 +121,19 @@ No generic `bash` tool exists. Every tool call passes through `PolicyGate`
 host code. With `tools.lazy_loading: true` (default), core tools load up front
 and domain groups activate on demand via `enable_tools`:
 
-| Group            | Tier 1 — Auto                                                                                                                                                                                                                     | Tier 2 — Approve                                                        |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `enable_tools`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`                                     |
-| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`                                                                                                                                                          | —                                                                       |
-| `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                                | `reminders_complete`†                                                   |
-| `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                       | `schedule_update`                                                       |
-| `calendar`       | `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`                                                                                                                                                      | `calendar_create`†, `calendar_update`†, `calendar_delete`               |
-| `notes`          | `notes_search`, `notes_read_vault`                                                                                                                                                                                                | `notes_append`†                                                         |
-| `comms`          | `contacts_search`, `mail_list`, `mail_read`, `imessage_recent`                                                                                                                                                                    | `imessage_send`                                                         |
-| `watch`          | `watch_sources`, `watch_inbox`, `watch_followups`                                                                                                                                                                                 | —                                                                       |
-| `herdr`          | `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                                                       | `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`           |
-| `repos`/`system` | `git_inspect`, `host_time`, `system_info`, `tell_notify`, `tell_cancel_alert`, `agent_logs`                                                                                                                                       | `system_action`                                                         |
-| `mcp_<server>`   | Allowlisted read-only tools                                                                                                                                                                                                       | Mutating / unclassified tools (per `delegation` rung & `approve_tools`) |
+| Group            | Tier 1 — Auto                                                                                                                                                                                                                                 | Tier 2 — Approve                                                        |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `enable_tools`, `ask_user`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`                                     |
+| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`                                                                                                                                                                      | —                                                                       |
+| `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                                            | `reminders_complete`†                                                   |
+| `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                                   | `schedule_update`                                                       |
+| `calendar`       | `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`                                                                                                                                                                  | `calendar_create`†, `calendar_update`†, `calendar_delete`               |
+| `notes`          | `notes_search`, `notes_read_vault`                                                                                                                                                                                                            | `notes_append`†                                                         |
+| `comms`          | `contacts_search`, `mail_list`, `mail_read`, `imessage_recent`                                                                                                                                                                                | `imessage_send`                                                         |
+| `watch`          | `watch_sources`, `watch_inbox`, `watch_followups`                                                                                                                                                                                             | —                                                                       |
+| `herdr`          | `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                                                                   | `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`           |
+| `repos`/`system` | `git_inspect`, `host_time`, `system_info`, `tell_notify`, `tell_cancel_alert`, `agent_logs`                                                                                                                                                   | `system_action`                                                         |
+| `mcp_<server>`   | Allowlisted read-only tools                                                                                                                                                                                                                   | Mutating / unclassified tools (per `delegation` rung & `approve_tools`) |
 
 - `†` Auto-allowed when targeting configured `policy.allow_reminder_lists`,
   `policy.allow_note_folders`, or `policy.allow_calendars` (applies to native

@@ -357,6 +357,10 @@ async function main() {
       });
     });
 
+    service.setQuestionRequestHandler(async (question) => {
+      await telegram?.sendQuestionPrompt(question);
+    });
+
     await telegram.start({
       onMessage: async (msg) => {
         await service.acknowledgeEscalations("all", "reply").catch(() => {});
@@ -383,6 +387,82 @@ async function main() {
           await telegram?.sendText(event.chatId, res.reply);
         }
         return res.message;
+      },
+      onQuestionAnswer: async (event) => {
+        const question = service.questions.get(event.questionId);
+        if (!question) return "Question not found.";
+        const option = question.options[event.optionIndex];
+        if (!option) return "Invalid option.";
+        const messageId = `msg_tg_q_${Date.now().toString(36)}`;
+        const answerResult = service.questions.answer(event.questionId, {
+          sessionId: DEFAULT_SESSION_ID,
+          optionId: option.id,
+          answerMessageId: messageId,
+          resolvedBy: `telegram:${event.actorId}`,
+        });
+        if (!answerResult.ok) {
+          if (answerResult.error === "expired") {
+            service.events.emitDurable(
+              {
+                type: "question.resolved",
+                sessionId: answerResult.question.sessionId,
+                questionId: event.questionId,
+                status: "expired",
+              },
+              answerResult.question.sessionId,
+            );
+            return "Question expired.";
+          }
+          if (answerResult.error === "already_closed") {
+            return `Question already ${answerResult.state}.`;
+          }
+          return "Could not answer question.";
+        }
+
+        const requestId = `tg:q:${messageId}`;
+        service.events.emitDurable(
+          {
+            type: "message.created",
+            messageId,
+            role: "user",
+            origin: "user",
+            channel: "telegram",
+            disposition: "started",
+            replyTo: event.questionId,
+            optionId: option.id,
+            parts: [{ type: "text", text: answerResult.answerText }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+        service.events.emitDurable(
+          {
+            type: "question.resolved",
+            sessionId: DEFAULT_SESSION_ID,
+            questionId: event.questionId,
+            status: "answered",
+            answerMessageId: messageId,
+            resolvedBy: `telegram:${event.actorId}`,
+          },
+          DEFAULT_SESSION_ID,
+        );
+
+        const llmText = `[Answer to question ${event.questionId} (option: ${option.id})]: ${answerResult.answerText}`;
+        const submission = await service.submit(
+          requestId,
+          llmText,
+          config.channels.telegram.when_busy,
+          { conversational: true },
+        );
+        void service
+          .waitForReply(submission)
+          .then(async (reply) => {
+            if (reply?.text) {
+              await telegram?.sendText(event.chatId, reply.text, { entryId: reply.answerId });
+            }
+          })
+          .catch(() => {});
+
+        return `Answered: ${answerResult.answerText}`;
       },
       onScheduleAction: (event) => executeScheduleAction(service, event.action, event.scheduleId),
       onSlashCommand: async (command, args) => {

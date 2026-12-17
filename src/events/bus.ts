@@ -421,6 +421,7 @@ export class SessionEventBus {
       minRetainedSeq: minRow?.min_seq ?? null,
       events: rows.map((row) => rowToDurableEvent(sessionId, meta.epoch, row)),
       pendingApprovals: state?.pendingApprovals ?? [],
+      openQuestions: state?.openQuestions ?? [],
       activeRuns: state?.activeRuns ?? [],
       activeSubagents: state?.activeSubagents ?? [],
     };

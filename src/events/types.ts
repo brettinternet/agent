@@ -1,4 +1,5 @@
 import type { ApprovalRecord } from "../policy/gate.ts";
+import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
 
 export const DEFAULT_SESSION_ID = "main";
 
@@ -52,6 +53,8 @@ export type DurableEventPayload =
       requestId?: string;
       idempotencyKey?: string;
       disposition?: "started" | "steered" | "queued" | "handled";
+      replyTo?: string;
+      optionId?: string;
       source?: string;
       pushUrgency?: "low" | "normal" | "high";
       notificationTag?: string;
@@ -148,6 +151,24 @@ export type DurableEventPayload =
       resolvedAt: number;
     }
   | {
+      type: "question.requested";
+      sessionId: string;
+      questionId: string;
+      prompt: string;
+      options: QuestionOption[];
+      allowText: boolean;
+      expiresAt?: number;
+      runId?: string;
+    }
+  | {
+      type: "question.resolved";
+      sessionId: string;
+      questionId: string;
+      status: "answered" | "expired" | "withdrawn";
+      answerMessageId?: string;
+      resolvedBy?: string;
+    }
+  | {
       type: "marker.created";
       markerId: string;
       kind: "context_reset" | "context_compacted";
@@ -233,6 +254,7 @@ export interface ActiveSubagentSummary {
 
 export interface SessionSnapshotState {
   readonly pendingApprovals?: readonly ApprovalRecord[];
+  readonly openQuestions?: readonly QuestionRecord[];
   readonly activeRuns?: readonly ActiveRunSummary[];
   readonly activeSubagents?: readonly ActiveSubagentSummary[];
 }
@@ -244,6 +266,7 @@ export interface SessionSnapshot {
   readonly minRetainedSeq: number | null;
   readonly events: readonly DurableSessionEvent[];
   readonly pendingApprovals: readonly ApprovalRecord[];
+  readonly openQuestions: readonly QuestionRecord[];
   readonly activeRuns: readonly ActiveRunSummary[];
   readonly activeSubagents: readonly ActiveSubagentSummary[];
 }
