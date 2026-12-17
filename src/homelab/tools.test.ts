@@ -7,6 +7,7 @@ import { AgentConfigSchema, HomelabConfigSchema } from "../config.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import {
   createHomelabTools,
+  demuxDockerLogs,
   frameUntrustedHomelabOutput,
   redactHomelabText,
   runHomelabHealthProbe,
@@ -656,5 +657,237 @@ describe("homelab_health read-only probes", () => {
     const db = new Database(":memory:");
     const gate = new PolicyGate(db, parsed.policy);
     expect(gate.evaluate("homelab_health", {})).toEqual({ tier: "allow" });
+  });
+});
+
+const HC_KEY = "hc-key-0123456789abcdef";
+const HC_UUID = "11111111-2222-3333-4444-555555555555";
+
+function healthchecksConfig() {
+  return HomelabConfigSchema.parse({
+    enabled: true,
+    healthchecks: { enabled: true, base_url: "https://hc.example.ts.net" },
+  });
+}
+
+describe("healthchecks", () => {
+  test("probe sorts down/grace first, authenticates via X-Api-Key, and registers detail tool", async () => {
+    const seen: Array<{ url: string; key?: string }> = [];
+    const fetchImpl = async (input: string, init?: RequestInit): Promise<Response> => {
+      seen.push({
+        url: input,
+        key: (init?.headers as Record<string, string> | undefined)?.["X-Api-Key"],
+      });
+      return new Response(
+        JSON.stringify({
+          checks: [
+            { name: "alpha", status: "up", uuid: HC_UUID },
+            { name: "zeta", status: "down", uuid: "u2" },
+            { name: "mid", status: "grace", uuid: "u3" },
+            { name: "idle", status: "paused", uuid: "u4" },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const out = await runHomelabHealthProbe(
+      {
+        config: healthchecksConfig(),
+        env: { HEALTHCHECKS_API_KEY: HC_KEY },
+        fetchImpl,
+        resolveDns: privateDns,
+      },
+      { subsystems: ["healthchecks"] },
+    );
+    const hc = (parseFramedPayload(out).subsystems as Record<string, unknown>).healthchecks as {
+      status: string;
+      summary: Record<string, number>;
+      checks: { name: string }[];
+    };
+    expect(seen).toEqual([{ url: "https://hc.example.ts.net/api/v3/checks/", key: HC_KEY }]);
+    expect(hc.status).toBe("degraded");
+    expect(hc.summary).toMatchObject({ total: 4, up: 1, grace: 1, down: 1, paused: 1, new: 0 });
+    expect(hc.checks.map((c) => c.name)).toEqual(["zeta", "mid", "alpha", "idle"]);
+
+    const tools = createHomelabTools({ config: healthchecksConfig() });
+    expect(tools.map((t) => t.name)).toEqual(["homelab_health", "homelab_healthcheck_detail"]);
+  });
+
+  test("detail resolves by name substring, fetches flips/pings/fail body, and redacts", async () => {
+    const urls: string[] = [];
+    const fetchImpl = async (input: string): Promise<Response> => {
+      urls.push(input);
+      if (input.endsWith("/api/v3/checks/")) {
+        return new Response(
+          JSON.stringify({ checks: [{ name: "Nightly Backup", status: "down", uuid: HC_UUID }] }),
+          { status: 200 },
+        );
+      }
+      if (input.endsWith("/flips/")) {
+        return new Response(
+          JSON.stringify([
+            { timestamp: "2026-06-15T01:00:00+00:00", up: 0 },
+            { timestamp: "2026-06-14T01:00:00+00:00", up: 1 },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (input.endsWith("/pings/")) {
+        return new Response(
+          JSON.stringify({
+            pings: [
+              { n: 9, type: "success", date: "2026-06-15T02:00:00+00:00" },
+              { n: 8, type: "fail", date: "2026-06-15T01:00:00+00:00" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (input.endsWith("/pings/8/body")) {
+        return new Response(`backup failed using ${HC_KEY} Bearer abcdefghijklmnop`, {
+          status: 200,
+        });
+      }
+      return new Response("nope", { status: 404 });
+    };
+    const tools = createHomelabTools({
+      config: healthchecksConfig(),
+      env: { HEALTHCHECKS_API_KEY: HC_KEY },
+      fetchImpl,
+      resolveDns: privateDns,
+    });
+    const detail = tools.find((t) => t.name === "homelab_healthcheck_detail");
+    const result = await detail?.execute(
+      { check: "nightly", max_flips: 1 } as never,
+      {} as never,
+      {} as never,
+    );
+    const text = (result as { content: { text: string }[] }).content[0]?.text ?? "";
+    const payload = parseFramedPayload(text) as {
+      flips: unknown[];
+      pings: unknown[];
+      latest_ping_body: { n: number; type: string; text: string };
+    };
+    expect(payload.flips).toHaveLength(1);
+    expect(payload.pings).toHaveLength(2);
+    expect(payload.latest_ping_body).toMatchObject({ n: 8, type: "fail" });
+    expect(text).not.toContain(HC_KEY);
+    expect(text).not.toContain("abcdefghijklmnop");
+    expect(urls.some((u) => u.endsWith(`/api/v3/checks/${HC_UUID}/pings/8/body`))).toBe(true);
+  });
+});
+
+describe("homelab_docker_logs", () => {
+  function frame(stream: number, text: string): Buffer {
+    const payload = Buffer.from(text, "utf8");
+    const header = Buffer.alloc(8);
+    header[0] = stream;
+    header.writeUInt32BE(payload.length, 4);
+    return Buffer.concat([header, payload]);
+  }
+
+  function logsConfig(overrides: Record<string, unknown> = {}) {
+    return HomelabConfigSchema.parse({
+      enabled: true,
+      docker: {
+        enabled: true,
+        base_url: "https://docker.example.ts.net",
+        allow_logs: true,
+        allowed_containers: ["*"],
+        max_log_lines: 100,
+        ...overrides,
+      },
+    });
+  }
+
+  async function run(
+    config: ReturnType<typeof logsConfig>,
+    logBody: Buffer,
+    args: Record<string, unknown>,
+    requested: string[] = [],
+  ): Promise<string> {
+    const fetchImpl = async (input: string): Promise<Response> => {
+      requested.push(input);
+      if (input.endsWith("/containers/json?all=true")) {
+        return new Response(
+          JSON.stringify([
+            { Id: "a".repeat(64), Names: ["/web"] },
+            { Id: "b".repeat(64), Names: ["/Vaultwarden"] },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response(new Uint8Array(logBody), { status: 200 });
+    };
+    const tools = createHomelabTools({
+      config,
+      fetchImpl,
+      resolveDns: privateDns,
+      now: () => 1_800_000_000_000,
+    });
+    const tool = tools.find((t) => t.name === "homelab_docker_logs");
+    if (!tool) throw new Error("tool not registered");
+    const result = await tool.execute(args as never, {} as never, {} as never);
+    return (result as { content: { text: string }[] }).content[0]?.text ?? "";
+  }
+
+  test("registers only when allow_logs is on", () => {
+    expect(
+      createHomelabTools({ config: logsConfig({ allow_logs: false }) }).map((t) => t.name),
+    ).toEqual(["homelab_health"]);
+    expect(createHomelabTools({ config: logsConfig() }).map((t) => t.name)).toEqual([
+      "homelab_health",
+      "homelab_docker_logs",
+    ]);
+  });
+
+  test("demuxes frames, strips ANSI, redacts secrets, caps tail and bounds output", async () => {
+    const body = Buffer.concat([
+      frame(1, "2026-06-15T00:00:00Z \u001b[31mred\u001b[0m line\n"),
+      frame(2, "auth Bearer abcdefghijklmnop ok\n"),
+    ]);
+    const requested: string[] = [];
+    const out = await run(
+      logsConfig(),
+      body,
+      { container: "WEB", tail: 9999, since_minutes: 5 },
+      requested,
+    );
+    expect(out).toContain("<homelab_docker_logs>");
+    expect(out).toContain("red line");
+    expect(out).not.toContain("\u001b");
+    expect(out).not.toContain("abcdefghijklmnop");
+    const logUrl = requested.find((u) => u.includes("/logs?")) ?? "";
+    expect(logUrl).toContain(
+      `/containers/${"a".repeat(64)}/logs?stdout=1&stderr=1&timestamps=1&tail=100`,
+    );
+    expect(logUrl).toContain(`since=${1_800_000_000 - 300}`);
+
+    const big = frame(1, `${"x".repeat(100)}\n`.repeat(100));
+    const small = await run(logsConfig({ max_log_chars: 500 }), big, { container: "web" });
+    expect(small.length).toBeLessThan(500 * 2 + 1100);
+    expect(small).toContain('"truncated":true');
+  });
+
+  test("falls back to plain UTF-8 for TTY streams", () => {
+    expect(demuxDockerLogs(Buffer.from("plain tty output\n"))).toBe("plain tty output\n");
+    expect(demuxDockerLogs(Buffer.concat([frame(1, "a\n"), frame(2, "b\n")]))).toBe("a\nb\n");
+  });
+
+  test("deny list wins over allow list; empty allow list fails closed; ids cannot bypass", async () => {
+    const body = frame(1, "x");
+    await expect(run(logsConfig(), body, { container: "vaultwarden" })).rejects.toThrow(
+      /not permitted/,
+    );
+    await expect(run(logsConfig(), body, { container: "b".repeat(12) })).rejects.toThrow(
+      /not permitted/,
+    );
+    await expect(
+      run(logsConfig({ allowed_containers: [] }), body, { container: "web" }),
+    ).rejects.toThrow(/not permitted/);
+    await expect(
+      run(logsConfig({ allowed_containers: ["other"] }), body, { container: "web" }),
+    ).rejects.toThrow(/not permitted/);
+    await expect(run(logsConfig(), body, { container: "missing" })).rejects.toThrow(/not found/);
   });
 });

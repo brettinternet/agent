@@ -16,6 +16,8 @@ import {
   HomelabAdguardConfigSchema,
   type HomelabConfig,
   HomelabConfigSchema,
+  HomelabDockerConfigSchema,
+  HomelabHealthchecksConfigSchema,
   HomelabResticConfigSchema,
 } from "./homelab/integration.ts";
 import {
@@ -55,6 +57,8 @@ export {
   HomelabAdguardConfigSchema,
   type HomelabConfig,
   HomelabConfigSchema,
+  HomelabDockerConfigSchema,
+  HomelabHealthchecksConfigSchema,
   HomelabResticConfigSchema,
   type LinkdingConfig,
   LinkdingConfigSchema,

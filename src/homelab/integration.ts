@@ -12,6 +12,26 @@ const HomelabHttpEndpointSchema = z.object({
   token_env: OptionalEnvNameSchema,
 });
 
+const DockerContainerPatternSchema = z.string().trim().min(1).max(128);
+
+export const HomelabDockerConfigSchema = HomelabHttpEndpointSchema.extend({
+  allow_logs: z.boolean().default(false),
+  allowed_containers: z.array(DockerContainerPatternSchema).max(100).default([]),
+  deny_containers: z
+    .array(DockerContainerPatternSchema)
+    .max(100)
+    .default(["agent", "vaultwarden", "vaultwarden-backup"]),
+  max_log_lines: z.number().int().min(1).max(500).default(200),
+  max_log_chars: z.number().int().min(500).max(32_000).default(10_000),
+});
+
+export const HomelabHealthchecksConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  base_url: z.string().max(2048).default(""),
+  allow_insecure_local: z.boolean().default(false),
+  api_key_env: OptionalEnvNameSchema.default("HEALTHCHECKS_API_KEY"),
+});
+
 export const HomelabResticConfigSchema = z.object({
   enabled: z.boolean().default(false),
   base_url: z.string().max(2048).default(""),
@@ -35,11 +55,22 @@ export const HomelabConfigSchema = z
     enabled: z.boolean().default(false),
     timeout_ms: z.number().int().min(1000).max(60_000).default(8_000),
     max_output_chars: z.number().int().min(500).max(32_000).default(8_000),
-    docker: HomelabHttpEndpointSchema.default({
+    docker: HomelabDockerConfigSchema.default({
       enabled: false,
       base_url: "",
       allow_insecure_local: false,
       token_env: "",
+      allow_logs: false,
+      allowed_containers: [],
+      deny_containers: ["agent", "vaultwarden", "vaultwarden-backup"],
+      max_log_lines: 200,
+      max_log_chars: 10_000,
+    }),
+    healthchecks: HomelabHealthchecksConfigSchema.default({
+      enabled: false,
+      base_url: "",
+      allow_insecure_local: false,
+      api_key_env: "HEALTHCHECKS_API_KEY",
     }),
     scrutiny: HomelabHttpEndpointSchema.default({
       enabled: false,
@@ -65,7 +96,7 @@ export const HomelabConfigSchema = z
     }),
   })
   .superRefine((val, ctx) => {
-    for (const key of ["docker", "scrutiny", "adguard"] as const) {
+    for (const key of ["docker", "scrutiny", "adguard", "healthchecks"] as const) {
       const sub = val[key];
       const trimmedUrl = sub.base_url.trim();
       if (sub.enabled && !trimmedUrl) {
@@ -130,8 +161,8 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
     {
       id: "homelab",
       summary:
-        "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary)",
-      tools: ["homelab_health"],
+        "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary, Healthchecks; `homelab_healthcheck_detail` for check flips/pings, opt-in `homelab_docker_logs` for allowlisted container logs)",
+      tools: ["homelab_health", "homelab_healthcheck_detail", "homelab_docker_logs"],
     },
   ],
   createTools({ config }) {
@@ -146,8 +177,10 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
       const cfg = config[sub];
       if (!cfg.enabled) continue;
       enabledSubs.push(sub);
-      if (cfg.token_env && !env[cfg.token_env]?.trim()) {
-        warnings.push(`${sub}: ${cfg.token_env} not set`);
+      const credentialEnv =
+        sub === "healthchecks" ? config[sub].api_key_env : config[sub].token_env;
+      if (credentialEnv && !env[credentialEnv]?.trim()) {
+        warnings.push(`${sub}: ${credentialEnv} not set`);
       }
     }
     if (config.adguard.enabled && !config.adguard.token_env) {
@@ -165,12 +198,19 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
       }
     }
 
+    if (config.docker.enabled && config.docker.allow_logs) {
+      if (config.docker.allowed_containers.length === 0) {
+        warnings.push("docker: allow_logs is on but allowed_containers is empty (fail-closed)");
+      }
+    }
+
     if (enabledSubs.length === 0) {
       return [
         {
           name: "homelab",
           status: "warn",
-          detail: "enabled but no subsystems (docker, scrutiny, restic, adguard) are enabled",
+          detail:
+            "enabled but no subsystems (docker, scrutiny, restic, adguard, healthchecks) are enabled",
         },
       ];
     }

@@ -355,6 +355,19 @@ homelab:
     base_url: ""
     allow_insecure_local: false
     token_env: ""
+    # Opt-in read-only container logs (`homelab_docker_logs`). Fail-closed: requires a non-empty
+    # allowed_containers (exact name or "*"); deny_containers always wins.
+    allow_logs: false
+    allowed_containers: []
+    deny_containers: [agent, vaultwarden, vaultwarden-backup]
+    max_log_lines: 200
+    max_log_chars: 10000
+  healthchecks:
+    # Healthchecks.io-compatible read-only API (/api/v3/checks/). Key goes in gitignored .env.local.
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    api_key_env: HEALTHCHECKS_API_KEY
   scrutiny:
     # Scrutiny SMART drive status web API (/api/summary).
     enabled: false
