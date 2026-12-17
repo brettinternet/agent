@@ -987,3 +987,111 @@ describe("homelab_docker_logs", () => {
     await expect(run(logsConfig(), body, { container: "missing" })).rejects.toThrow(/not found/);
   });
 });
+
+describe("homelab_host_logs", () => {
+  test("fails closed when disabled or empty sources, rejects unsafe paths and duplicates", () => {
+    expect(
+      createHomelabTools({
+        config: HomelabConfigSchema.parse({ enabled: true, host_logs: { enabled: true } }),
+      }).map((t) => t.name),
+    ).toEqual(["homelab_health"]);
+
+    expect(() =>
+      HomelabConfigSchema.parse({
+        enabled: true,
+        host_logs: {
+          enabled: true,
+          sources: [{ name: "bad", path: "/etc/shadow", kind: "file" }],
+        },
+      }),
+    ).toThrow(/sensitive system path/);
+
+    expect(() =>
+      HomelabConfigSchema.parse({
+        enabled: true,
+        host_logs: {
+          enabled: true,
+          sources: [
+            { name: "dup", path: "/tmp/a.log", kind: "file" },
+            { name: "dup", path: "/tmp/b.log", kind: "file" },
+          ],
+        },
+      }),
+    ).toThrow(/duplicate host_logs source name/);
+  });
+
+  test("filters directory logs by default_match/match, sorts reverse-lexicographically, tails file sources, and redacts secrets", async () => {
+    const dir = makeTempDir();
+    const snapDir = join(dir, "snapraid");
+    const pacmanPath = join(dir, "pacman.log");
+    const secretFile = join(dir, "outside.txt");
+    mkdtempSync(join(dir, "sub-"));
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(snapDir);
+
+    writeFileSync(join(snapDir, "20261217-160000-probe.log"), "probe noise\n");
+    writeFileSync(join(snapDir, "20261216-030000-sync.log"), "old sync ok\n");
+    writeFileSync(
+      join(snapDir, "20261217-030000-sync.log"),
+      "line1\nERROR: deleted files exceeded threshold Bearer secret_token_1234567890\n",
+    );
+    writeFileSync(join(snapDir, "20261217-040000-scrub.log"), "scrub 6% complete: 0 errors\n");
+    writeFileSync(join(snapDir, ".hidden.log"), "hidden\n");
+    writeFileSync(secretFile, "OUTSIDE_SECRET\n");
+    symlinkSync(secretFile, join(snapDir, "20261218-000000-sync-link.log"));
+    writeFileSync(pacmanPath, "line-a\nline-b\n[ALPM] upgraded linux (6.12 -> 6.13)\n");
+
+    const config = HomelabConfigSchema.parse({
+      enabled: true,
+      host_logs: {
+        enabled: true,
+        sources: [
+          { name: "snapraid", path: snapDir, kind: "dir", default_match: "sync" },
+          { name: "pacman", path: pacmanPath, kind: "file" },
+        ],
+        max_lines: 50,
+        max_chars: 4000,
+      },
+    });
+
+    const tools = createHomelabTools({ config });
+    const tool = tools.find((t) => t.name === "homelab_host_logs");
+    if (!tool) throw new Error("expected homelab_host_logs tool");
+
+    const execHostLogs = async (args: Record<string, unknown>): Promise<string> => {
+      const res = await tool.execute(args as never, {} as never, {} as never);
+      const first = res?.content?.[0];
+      return first?.type === "text" ? first.text : "";
+    };
+
+    // 1. Default match ("sync") skips newer probe.log and symlink, picks latest real sync.log and redacts Bearer token.
+    const syncText = await execHostLogs({ source: "snapraid" });
+    expect(syncText).toContain("<homelab_host_logs>");
+    expect(syncText).toContain("20261217-030000-sync.log");
+    expect(syncText).toContain("deleted files exceeded threshold");
+    expect(syncText).not.toContain("secret_token_1234567890");
+    expect(syncText).not.toContain("OUTSIDE_SECRET");
+
+    // 2. Explicit match="scrub" and mode="list".
+    const scrubListText = await execHostLogs({ source: "snapraid", mode: "list", match: "scrub" });
+    expect(scrubListText).toContain("20261217-040000-scrub.log");
+    expect(scrubListText).not.toContain("probe.log");
+
+    // 3. File source tails bounded last lines.
+    const pacText = await execHostLogs({ source: "pacman", lines: 2 });
+    expect(pacText).toContain("upgraded linux");
+    expect(pacText).not.toContain("line-a");
+
+    // 4. Rejects unknown source, path traversal, dotfiles, and symlinks when explicitly requested.
+    await expect(execHostLogs({ source: "journal" })).rejects.toThrow(/Unknown host_logs source/);
+    await expect(execHostLogs({ source: "snapraid", file: "../outside.txt" })).rejects.toThrow(
+      /Invalid host log filename/,
+    );
+    await expect(execHostLogs({ source: "snapraid", file: ".hidden.log" })).rejects.toThrow(
+      /Invalid host log filename/,
+    );
+    await expect(
+      execHostLogs({ source: "snapraid", file: "20261218-000000-sync-link.log" }),
+    ).rejects.toThrow(/non-symlink/);
+  });
+});

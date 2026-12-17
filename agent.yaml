@@ -400,6 +400,14 @@ homelab:
     token_env: ""
     username_env: ADGUARD_USERNAME
     password_env: ADGUARD_PASSWORD
+  host_logs:
+    # Opt-in strictly allowlisted read-only host log files or directories (`homelab_host_logs`).
+    # Mount specific log files/directories read-only (:ro) into the container; never mount /var/log/journal.
+    enabled: false
+    sources: []
+    max_lines: 200
+    max_chars: 12000
+    max_list_files: 20
 
 miniflux:
   # Opt-in strictly read-only Miniflux RSS integration (`miniflux_entries`, `miniflux_feeds`).

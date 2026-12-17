@@ -64,6 +64,30 @@ export const HomelabAdguardConfigSchema = z.object({
   password_env: OptionalEnvNameSchema.default("ADGUARD_PASSWORD"),
 });
 
+export const HomelabHostLogSourceSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .regex(/^[a-z][a-z0-9_-]{0,31}$/, "host_logs source name must match ^[a-z][a-z0-9_-]{0,31}$"),
+    path: z.string().trim().min(1).max(512),
+    kind: z.enum(["file", "dir"]).default("file"),
+    default_match: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
+
+export const HomelabHostLogsConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    sources: z.array(HomelabHostLogSourceSchema).max(20).default([]),
+    max_lines: z.number().int().min(1).max(500).default(200),
+    max_chars: z.number().int().min(500).max(32_000).default(12_000),
+    max_list_files: z.number().int().min(1).max(50).default(20),
+  })
+  .strict();
+
 export const HomelabConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -108,6 +132,13 @@ export const HomelabConfigSchema = z
       token_env: "",
       username_env: "ADGUARD_USERNAME",
       password_env: "ADGUARD_PASSWORD",
+    }),
+    host_logs: HomelabHostLogsConfigSchema.default({
+      enabled: false,
+      sources: [],
+      max_lines: 200,
+      max_chars: 12_000,
+      max_list_files: 20,
     }),
   })
   .superRefine((val, ctx) => {
@@ -179,6 +210,32 @@ export const HomelabConfigSchema = z
       }
       seenHcProjects.add(lower);
     }
+
+    const seenHostLogSources = new Set<string>();
+    for (let i = 0; i < val.host_logs.sources.length; i++) {
+      const src = val.host_logs.sources[i];
+      if (!src) continue;
+      const lower = src.name.toLowerCase();
+      if (seenHostLogSources.has(lower)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["host_logs", "sources", i, "name"],
+          message: `duplicate host_logs source name: "${src.name}"`,
+        });
+      }
+      seenHostLogSources.add(lower);
+      const pathErr = validateHomelabStatusFilePath(src.path);
+      if (pathErr) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["host_logs", "sources", i, "path"],
+          message: pathErr.replace(
+            "homelab.restic.status_file",
+            `homelab.host_logs.sources[${i}].path`,
+          ),
+        });
+      }
+    }
   });
 
 export type HomelabConfig = z.infer<typeof HomelabConfigSchema>;
@@ -191,8 +248,13 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
     {
       id: "homelab",
       summary:
-        "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary, Healthchecks; `homelab_healthcheck_detail` for check flips/pings, opt-in `homelab_docker_logs` for allowlisted container logs)",
-      tools: ["homelab_health", "homelab_healthcheck_detail", "homelab_docker_logs"],
+        "Strictly read-only homelab infrastructure health probes (`homelab_health`: Docker socket proxy containers/restarts, Scrutiny SMART drives, Restic backup freshness, AdGuard DNS summary, Healthchecks; `homelab_healthcheck_detail` for check flips/pings, opt-in `homelab_docker_logs` for allowlisted container logs, opt-in `homelab_host_logs` for allowlisted read-only host log files/directories)",
+      tools: [
+        "homelab_health",
+        "homelab_healthcheck_detail",
+        "homelab_docker_logs",
+        "homelab_host_logs",
+      ],
     },
   ],
   createTools({ config }) {
@@ -245,6 +307,18 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
     if (config.docker.enabled && config.docker.allow_logs) {
       if (config.docker.allowed_containers.length === 0) {
         warnings.push("docker: allow_logs is on but allowed_containers is empty (fail-closed)");
+      }
+    }
+
+    if (config.host_logs.enabled) {
+      if (config.host_logs.sources.length === 0) {
+        warnings.push("host_logs: enabled but sources is empty (fail-closed)");
+      } else {
+        for (const src of config.host_logs.sources) {
+          if (!existsSync(src.path)) {
+            warnings.push(`host_logs(${src.name}): path does not exist`);
+          }
+        }
       }
     }
 
