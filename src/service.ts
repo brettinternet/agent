@@ -902,8 +902,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       activeSubagents.delete(completion.id);
       const rawSummary =
         completion.status === "completed"
-          ? (completion.text ?? "(No output returned.)")
-          : `Failed: ${completion.error ?? "unknown error"}`;
+          ? `Completed: ${completion.label}`
+          : `Failed: ${completion.label} — ${completion.error ?? "unknown error"}`;
       events.emitDurable(
         {
           type: "subagent.completed",
@@ -936,7 +936,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           subagentId: aborted.id,
           label: aborted.label,
           status: "canceled",
-          summary: "Aborted",
+          summary: `Aborted: ${aborted.label}`,
         },
         DEFAULT_SESSION_ID,
       );

@@ -468,7 +468,7 @@ describe("AgentService live event bus integration", () => {
         label: "Quarterly synthesis",
         goal: "Summarize quarterly metrics",
       });
-      await waitFor(() =>
+      const completedSubagent = await waitFor(() =>
         observed.find(
           (ev) =>
             ev.kind === "durable" &&
@@ -476,6 +476,11 @@ describe("AgentService live event bus integration", () => {
             ev.data.subagentId === deepJob.id,
         ),
       );
+      expect(
+        completedSubagent?.kind === "durable" && completedSubagent.type === "subagent.completed"
+          ? completedSubagent.data.summary
+          : undefined,
+      ).toBe("Completed: Quarterly synthesis");
       expect(
         observed.some(
           (ev) =>
