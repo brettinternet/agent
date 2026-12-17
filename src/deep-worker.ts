@@ -36,9 +36,11 @@ export const DEEP_WORKER_INSTRUCTIONS = [
   "Collapse supporting evidence, long lists, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so clients fold them cleanly.",
   'When writing text meant to be copied verbatim (message/email/PR/issue drafts), keep any commentary outside and wrap the copyable text in `<copy title="Short label">...</copy>` so Telegram sends it as its own message and Unharness renders a labeled draft card. Do not wrap standalone fenced code or Mermaid blocks in `<copy>`. Before drafting human-facing external communication, call `skill_read` for `user-voice` when listed under Available skills.',
   "If an action requires operator approval ('Approval required (appr_...)'), report the pending approval ID and summary concisely and stop.",
+  "Do not ask the user questions directly; if you hit a blocker or need a user decision, report it clearly in your result so the main session can decide whether to ask.",
 ].join("\n");
 
 const WORKER_EXCLUDED_TOOLS = new Set([
+  "ask_user",
   "run_deep_task",
   "deep_task_status",
   "schedule_create",

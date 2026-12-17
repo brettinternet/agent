@@ -91,6 +91,13 @@ import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
 import {
+  type CreateQuestionInput,
+  type QuestionRecord,
+  type QuestionRequestHandler,
+  QuestionStore,
+} from "./questions/store.ts";
+import { createQuestionTools } from "./questions/tools.ts";
+import {
   createReminderTask,
   createReminderTools,
   type ReminderNotifyFn,
@@ -242,6 +249,7 @@ export interface OpenServiceOptions {
   platform?: NodeJS.Platform;
   chatDbPath?: string;
   onApprovalRequested?: ApprovalRequestHandler;
+  onQuestionRequested?: QuestionRequestHandler;
   onReminderFired?: ReminderNotifyFn;
   onScheduleRun?: ScheduleRunHandler;
   onDeepJobComplete?: DeepJobCompleteHandler;
@@ -312,6 +320,7 @@ export interface AgentService {
   readonly transcriptIndex: TranscriptIndex;
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
+  readonly questions: QuestionStore;
   readonly tell: TellNotifier;
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
   readonly model: ModelRef;
@@ -345,6 +354,10 @@ export interface AgentService {
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
   executeApproved(approval: ApprovalRecord): Promise<ResolveApprovalResult>;
   resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
+  setQuestionRequestHandler(handler?: QuestionRequestHandler): void;
+  askQuestion(input: CreateQuestionInput): Promise<QuestionRecord>;
+  expireQuestions(nowMs?: number): QuestionRecord[];
+  withdrawOpenQuestions(sessionId?: string): QuestionRecord[];
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
   scheduleEscalation(input: ScheduleEscalationInput): Promise<EscalationRecord>;
   listEscalations(includeInactive?: boolean): Promise<EscalationRecord[]>;
@@ -384,6 +397,71 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     now: nowFn,
     ...options.artifactRetention,
   });
+  const questions = new QuestionStore(store.appDb, { now: nowFn });
+  let questionRequestHandler: QuestionRequestHandler | undefined = options.onQuestionRequested;
+  const setQuestionRequestHandler = (handler?: QuestionRequestHandler): void => {
+    questionRequestHandler = handler;
+  };
+  const askQuestion = async (input: CreateQuestionInput): Promise<QuestionRecord> => {
+    const runId = input.runId ?? piBridgeRef?.getCurrentRunId() ?? null;
+    const record = questions.create({
+      ...input,
+      sessionId: input.sessionId ?? DEFAULT_SESSION_ID,
+      runId,
+      now: input.now ?? nowFn(),
+    });
+    events.emitDurable(
+      {
+        type: "question.requested",
+        sessionId: record.sessionId,
+        questionId: record.id,
+        prompt: record.prompt,
+        options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+        allowText: record.allowText,
+        ...(record.expiresAt !== null ? { expiresAt: record.expiresAt } : {}),
+        ...(record.runId ? { runId: record.runId } : {}),
+      },
+      record.sessionId,
+    );
+    if (questionRequestHandler) {
+      try {
+        await questionRequestHandler(record);
+      } catch {
+        // Channel fallback delivery errors must never fail question persistence.
+      }
+    }
+    return record;
+  };
+  const expireQuestions = (nowMs = nowFn()): QuestionRecord[] => {
+    const expired = questions.expireDue(undefined, nowMs);
+    for (const q of expired) {
+      events.emitDurable(
+        {
+          type: "question.resolved",
+          sessionId: q.sessionId,
+          questionId: q.id,
+          status: "expired",
+        },
+        q.sessionId,
+      );
+    }
+    return expired;
+  };
+  const withdrawOpenQuestions = (sessionId = DEFAULT_SESSION_ID): QuestionRecord[] => {
+    const withdrawn = questions.withdrawOpen(sessionId, nowFn());
+    for (const q of withdrawn) {
+      events.emitDurable(
+        {
+          type: "question.resolved",
+          sessionId: q.sessionId,
+          questionId: q.id,
+          status: "withdrawn",
+        },
+        q.sessionId,
+      );
+    }
+    return withdrawn;
+  };
   const activeSubagents = new Map<string, ActiveSubagentSummary>();
   let piBridgeRef: PiEventBridge | null = null;
   const memory = new MemoryStore(store.appDb, store.memoryDir, {
@@ -707,6 +785,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
     ...createSkillTools(skills),
+    ...createQuestionTools(askQuestion, { now: nowFn }),
     ...createWebTools(config.web),
     ...createIntegrationTools({ config }),
     ...mcpBridge.tools,
@@ -1139,6 +1218,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     piBridgeRef = piBridge;
     events.setSnapshotStateProvider(() => ({
       pendingApprovals: policy.listPending(),
+      openQuestions: questions.listOpen(DEFAULT_SESSION_ID, nowFn()),
       activeRuns: piBridge.getActiveRuns(),
       activeSubagents: [...activeSubagents.values()],
     }));
@@ -1155,6 +1235,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
     async function resetContext(handoff?: string): Promise<void> {
       const note = handoff?.trim();
+      withdrawOpenQuestions(DEFAULT_SESSION_ID);
       await root.reset(note || undefined, context);
       if (config.tools.lazy_loading) {
         await root.configure({ tools: rootTools }, context);
@@ -1264,7 +1345,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             idleMs > 0 &&
             stats.lastUserTimestamp !== null &&
             nowMs - stats.lastUserTimestamp >= idleMs &&
-            policy.listPending().length === 0
+            policy.listPending().length === 0 &&
+            questions.listOpen(DEFAULT_SESSION_ID, nowMs).length === 0
           ) {
             const live = await harness.snapshot(LiveDoc, root.id, context);
             if (live?.run === undefined) {
@@ -1739,6 +1821,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       transcriptIndex,
       watch,
       policy,
+      questions,
       tell,
       herdr,
       model: options.model,
@@ -1767,6 +1850,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resolveApproval,
       executeApproved,
       resolveAllApprovals,
+      setQuestionRequestHandler,
+      askQuestion,
+      expireQuestions,
+      withdrawOpenQuestions,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
       scheduleEscalation: (input) =>
         scheduleEscalation(root, escalationTask, config.channels.tell.escalation, input, nowFn),

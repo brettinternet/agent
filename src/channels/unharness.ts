@@ -10,6 +10,7 @@ import {
   type CommandInfo,
   DevicePresenceRequestSchema,
   type DevicePresenceResponse,
+  type ErrorCode,
   HistoryQuerySchema,
   type InfoResponse,
   MessageFeedbackRequestSchema,
@@ -17,6 +18,7 @@ import {
   type MessagePart,
   PushSubscriptionRequestSchema,
   type PushSubscriptionResponse,
+  type QuestionRequest,
   ReadCursorRequestSchema,
   ResolveApprovalsRequestSchema,
   type Scope,
@@ -66,6 +68,7 @@ import {
 } from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import type { QuestionRecord } from "../questions/store.ts";
 import type { AgentService } from "../service.ts";
 import { handleSlashCommand } from "./commands.ts";
 import {
@@ -86,6 +89,28 @@ import {
   VoiceTranscriptionError,
 } from "./voice.ts";
 import { createWebPushTransport, loadOrCreateVapidKeys } from "./web-push.ts";
+
+class UspProblemError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: ErrorCode,
+    readonly detail: string,
+  ) {
+    super(detail);
+  }
+}
+
+function questionRecordToUspRequest(record: QuestionRecord): QuestionRequest {
+  return {
+    session_id: record.sessionId,
+    question_id: record.id,
+    prompt: record.prompt,
+    options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+    allow_text: record.allowText,
+    ...(record.expiresAt !== null ? { expires_at: new Date(record.expiresAt).toISOString() } : {}),
+    ...(record.runId ? { run_id: record.runId } : {}),
+  };
+}
 
 /**
  * Host slash commands exposed in `GET /usp/v1/info`.
@@ -791,6 +816,7 @@ export class UnharnessChannel {
   private readonly emittedUspRequestIds = new Set<string>();
   private readonly locallyResolvedApprovals = new Set<string>();
   private readonly knownApprovalIds = new Set<string>();
+  private readonly knownQuestionIds = new Set<string>();
   private pendingRunStart = false;
   private hydrated = false;
 
@@ -941,6 +967,27 @@ export class UnharnessChannel {
       });
   }
 
+  private dispatchQuestionPush(request: QuestionRequest): void {
+    if (!this.hydrated || !this.pushDispatcher) return;
+    const badge = this.getAttentionBadgeCount();
+    void this.pushDispatcher
+      .sendDoorbell({
+        kind: "question",
+        session_id: DEFAULT_SESSION_ID,
+        target_id: request.question_id,
+        urgency: "high",
+        ...(request.expires_at !== undefined ? { expires_at: request.expires_at } : {}),
+        badge,
+        preview: {
+          title: `Question · ${this.displayName}`,
+          body: request.prompt,
+        },
+      })
+      .catch((error) => {
+        console.error("[unharness] question push dispatch failed:", error);
+      });
+  }
+
   private previewText(parts: readonly MessagePart[]): string {
     return extractMessagePreviewText(parts, (artifactId) => {
       const rec = this.service.artifacts.get(artifactId);
@@ -1053,6 +1100,7 @@ export class UnharnessChannel {
       this.handleBusEvent(ev);
     }
     this.syncPendingApprovals();
+    this.syncOpenQuestions();
     const persistedReadSeq = this.loadPersistedReadSeq(this.mainSession.getEpoch());
     if (persistedReadSeq > 0) {
       this.mainSession.advanceReadCursor(persistedReadSeq);
@@ -1075,6 +1123,28 @@ export class UnharnessChannel {
       });
       this.dispatchApprovalPush(req);
     }
+  }
+
+  /**
+   * Ensures any open `QuestionStore` questions (including those persisted before
+   * startup or created directly via `service.questions.create`) are present in the
+   * USP session log and `GET /attention`.
+   */
+  syncOpenQuestions(): void {
+    const open = this.service.questions.listOpen(DEFAULT_SESSION_ID, this.now());
+    for (const record of open) {
+      if (this.knownQuestionIds.has(record.id)) continue;
+      this.knownQuestionIds.add(record.id);
+      const req = questionRecordToUspRequest(record);
+      this.mainSession.appendDurable("question.requested", req, {
+        ts: new Date(record.createdAt).toISOString(),
+      });
+      this.dispatchQuestionPush(req);
+    }
+  }
+
+  private syncExpiredQuestions(): void {
+    this.service.expireQuestions(this.now());
   }
 
   private syncExpiredApprovals(): void {
@@ -1179,6 +1249,8 @@ export class UnharnessChannel {
             ...(event.data.channel ? { channel: event.data.channel } : {}),
             ...(event.data.idempotencyKey ? { idempotency_key: event.data.idempotencyKey } : {}),
             ...(event.data.disposition ? { disposition: event.data.disposition } : {}),
+            ...(event.data.replyTo ? { reply_to: event.data.replyTo } : {}),
+            ...(event.data.optionId ? { option_id: event.data.optionId } : {}),
             parts,
           },
           durableOpts,
@@ -1356,6 +1428,40 @@ export class UnharnessChannel {
               ? { option_id: event.data.decision === "approved" ? "approve" : "deny" }
               : {}),
             resolved_at: new Date(event.data.resolvedAt).toISOString(),
+          },
+          durableOpts,
+        );
+        break;
+      }
+      case "question.requested": {
+        if (this.knownQuestionIds.has(event.data.questionId)) break;
+        this.knownQuestionIds.add(event.data.questionId);
+        const request: QuestionRequest = {
+          session_id: event.data.sessionId,
+          question_id: event.data.questionId,
+          prompt: event.data.prompt,
+          options: event.data.options.map((opt) => ({ id: opt.id, label: opt.label })),
+          allow_text: event.data.allowText,
+          ...(event.data.expiresAt !== undefined
+            ? { expires_at: new Date(event.data.expiresAt).toISOString() }
+            : {}),
+          ...(event.data.runId ? { run_id: event.data.runId } : {}),
+        };
+        this.mainSession.appendDurable("question.requested", request, durableOpts);
+        this.dispatchQuestionPush(request);
+        break;
+      }
+      case "question.resolved": {
+        this.mainSession.appendDurable(
+          "question.resolved",
+          {
+            session_id: event.data.sessionId,
+            question_id: event.data.questionId,
+            status: event.data.status,
+            ...(event.data.answerMessageId
+              ? { answer_message_id: event.data.answerMessageId }
+              : {}),
+            ...(event.data.resolvedBy ? { resolved_by: event.data.resolvedBy } : {}),
           },
           durableOpts,
         );
@@ -1603,6 +1709,8 @@ export class UnharnessChannel {
       if (!auth.ok) return auth.response();
       this.syncPendingApprovals();
       this.syncExpiredApprovals();
+      this.syncOpenQuestions();
+      this.syncExpiredQuestions();
       return jsonResponse({ sessions: this.hub.listSessions() });
     }
 
@@ -1625,6 +1733,8 @@ export class UnharnessChannel {
       if (!auth.ok) return auth.response();
       this.syncPendingApprovals();
       this.syncExpiredApprovals();
+      this.syncOpenQuestions();
+      this.syncExpiredQuestions();
       return jsonResponse(this.hub.getAttention());
     }
 
@@ -1636,6 +1746,8 @@ export class UnharnessChannel {
       if (!auth.ok) return auth.response();
       this.syncPendingApprovals();
       this.syncExpiredApprovals();
+      this.syncOpenQuestions();
+      this.syncExpiredQuestions();
       return this.hub.openBackendStream({
         keepaliveIntervalMs: this.keepaliveIntervalMs,
         signal: request.signal,
@@ -1712,6 +1824,8 @@ export class UnharnessChannel {
       if (method === "GET" && action === "events") {
         this.syncPendingApprovals();
         this.syncExpiredApprovals();
+        this.syncOpenQuestions();
+        this.syncExpiredQuestions();
         const streamRes = this.hub.openSessionStream(sessionId, request, {
           keepaliveIntervalMs: this.keepaliveIntervalMs,
         });
@@ -1895,7 +2009,7 @@ export class UnharnessChannel {
         stop: true,
         approvals: true,
         batch_approvals: true,
-        questions: false,
+        questions: true,
         message_feedback: this.messageFeedbackEnabled,
         artifacts: true,
         voice_stt: this.isVoiceSttEnabled(),
@@ -2039,8 +2153,15 @@ export class UnharnessChannel {
     }
 
     const req = parsed.data;
+    if (req.option_id !== undefined && req.reply_to === undefined) {
+      return problemResponse(400, "invalid_request", {
+        detail: "reply_to is required when option_id is provided",
+      });
+    }
+
+    const isQuestionAnswer = req.reply_to !== undefined;
     const rawText = req.text ?? "";
-    const slash = rawText ? parseSlashCommandText(rawText) : null;
+    const slash = !isQuestionAnswer && rawText ? parseSlashCommandText(rawText) : null;
 
     interface DecodedAttachment {
       readonly name: string;
@@ -2088,7 +2209,7 @@ export class UnharnessChannel {
     }
 
     let preparedContent: UserInput | null = null;
-    if (!slash) {
+    if (!isQuestionAnswer && !slash) {
       try {
         preparedContent = composeAttachmentUserInput(
           rawText,
@@ -2104,140 +2225,281 @@ export class UnharnessChannel {
       }
     }
 
-    const execution = await this.idempotency.execute<SendMessageResponse>(
-      {
-        deviceId,
-        route: `POST /sessions/${DEFAULT_SESSION_ID}/messages`,
-        idempotencyKey: req.idempotency_key,
-      },
-      req,
-      async () => {
-        const messageId = `msg_u_${randomBase64Url(8)}`;
-        const attachmentParts: Array<{ type: "artifact"; artifactId: string }> = [];
-
-        for (const item of decodedAttachments) {
-          const kind = attachmentMimeToArtifactKind(item.mimeType);
-          const inlinePreview =
-            item.prepared.kind === "text" && item.prepared.extracted.format !== "pdf"
-              ? item.prepared.extracted.text
-              : null;
-          const record = await this.service.artifacts.put({
-            sessionId: DEFAULT_SESSION_ID,
-            kind,
-            title: item.name,
-            mimeType: item.mimeType,
-            data: item.bytes,
-            inlinePreview,
-          });
-          this.service.events.emitDurable(
-            {
-              type: "artifact.created",
-              artifactId: record.id,
-              messageId,
-              kind: record.kind,
-              title: record.title,
-              mimeType: record.mimeType,
-              byteSize: record.sizeBytes,
-              etag: record.etag,
-              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-            },
-            DEFAULT_SESSION_ID,
-          );
-          attachmentParts.push({ type: "artifact", artifactId: record.id });
-        }
-
-        const busUserParts: BusMessagePart[] = [];
-        if (rawText.length > 0) {
-          busUserParts.push({ type: "text", text: rawText });
-        }
-        busUserParts.push(...attachmentParts);
-        if (busUserParts.length === 0) {
-          busUserParts.push({ type: "text", text: "[Attachment]" });
-        }
-
-        // Host slash commands (excluding /approve, /deny, /approvals) run without a model turn.
-        if (slash) {
-          this.service.events.emitDurable(
-            {
-              type: "message.created",
-              messageId,
-              role: "user",
-              origin: "user",
-              idempotencyKey: req.idempotency_key,
-              disposition: "handled",
-              parts: busUserParts,
-            },
-            DEFAULT_SESSION_ID,
-          );
-          const reply = await handleSlashCommand(this.service, slash.name, slash.args);
-          this.service.events.emitDurable(
-            {
-              type: "message.created",
-              messageId: `msg_sys_${randomBase64Url(8)}`,
-              role: "system",
-              origin: "user",
-              parts: [{ type: "text", text: reply ?? "Done." }],
-            },
-            DEFAULT_SESSION_ID,
-          );
-          return { message_id: messageId, disposition: "handled" };
-        }
-
-        const requestId = `usp:${messageId}`;
-        const content = preparedContent ?? rawText;
-
-        const busy = this.isSessionBusy();
-        const mode: BusyMode = req.mode ?? this.defaultBusyMode;
-
-        if (busy && mode === "follow_up") {
-          this.queuedMessages.push({ messageId, requestId, content });
-          this.service.events.emitDurable(
-            {
-              type: "message.created",
-              messageId,
-              role: "user",
-              origin: "user",
-              idempotencyKey: req.idempotency_key,
-              disposition: "queued",
-              parts: busUserParts,
-            },
-            DEFAULT_SESSION_ID,
-          );
-          return { message_id: messageId, disposition: "queued" };
-        }
-
-        const disposition = busy ? "steered" : "started";
-        if (!busy) {
-          this.pendingRunStart = true;
-        }
+    const storeAttachmentArtifacts = async (
+      messageId: string,
+    ): Promise<Array<{ type: "artifact"; artifactId: string }>> => {
+      const parts: Array<{ type: "artifact"; artifactId: string }> = [];
+      for (const item of decodedAttachments) {
+        const kind = attachmentMimeToArtifactKind(item.mimeType);
+        const inlinePreview =
+          item.prepared.kind === "text" && item.prepared.extracted.format !== "pdf"
+            ? item.prepared.extracted.text
+            : null;
+        const record = await this.service.artifacts.put({
+          sessionId: DEFAULT_SESSION_ID,
+          kind,
+          title: item.name,
+          mimeType: item.mimeType,
+          data: item.bytes,
+          inlinePreview,
+        });
         this.service.events.emitDurable(
           {
-            type: "message.created",
+            type: "artifact.created",
+            artifactId: record.id,
             messageId,
-            role: "user",
-            origin: "user",
-            idempotencyKey: req.idempotency_key,
-            disposition,
-            parts: busUserParts,
+            kind: record.kind,
+            title: record.title,
+            mimeType: record.mimeType,
+            byteSize: record.sizeBytes,
+            etag: record.etag,
+            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
           },
           DEFAULT_SESSION_ID,
         );
+        parts.push({ type: "artifact", artifactId: record.id });
+      }
+      return parts;
+    };
 
-        // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
-        // a send-only automation token must never silence escalations.
-        const submission = await this.service.submit(
-          requestId,
-          content,
-          mode === "steer" ? "steer" : "followUp",
-          { conversational: true },
-        );
-        void this.service.waitForReply(submission).catch(() => {
-          this.pendingRunStart = false;
-        });
+    let execution: Awaited<ReturnType<IdempotencyStore["execute"]>>;
+    try {
+      execution = await this.idempotency.execute<SendMessageResponse>(
+        {
+          deviceId,
+          route: `POST /sessions/${DEFAULT_SESSION_ID}/messages`,
+          idempotencyKey: req.idempotency_key,
+        },
+        req,
+        async () => {
+          if (req.reply_to !== undefined) {
+            const questionId = req.reply_to;
+            const messageId = `msg_u_${randomBase64Url(8)}`;
+            const answerResult = this.service.questions.answer(questionId, {
+              sessionId: DEFAULT_SESSION_ID,
+              optionId: req.option_id,
+              text: req.text,
+              hasAttachments: decodedAttachments.length > 0,
+              answerMessageId: messageId,
+              resolvedBy: deviceId,
+              now: this.now(),
+            });
 
-        return { message_id: messageId, disposition };
-      },
-    );
+            if (!answerResult.ok) {
+              switch (answerResult.error) {
+                case "not_found":
+                  throw new UspProblemError(
+                    404,
+                    "not_found",
+                    `Question "${questionId}" was not found in session "${DEFAULT_SESSION_ID}"`,
+                  );
+                case "already_closed":
+                  throw new UspProblemError(
+                    409,
+                    "question_closed",
+                    `Question "${questionId}" is already ${answerResult.state}`,
+                  );
+                case "expired":
+                  this.service.events.emitDurable(
+                    {
+                      type: "question.resolved",
+                      sessionId: answerResult.question.sessionId,
+                      questionId,
+                      status: "expired",
+                    },
+                    answerResult.question.sessionId,
+                  );
+                  throw new UspProblemError(
+                    409,
+                    "question_closed",
+                    `Question "${questionId}" has expired`,
+                  );
+                case "invalid_option":
+                  throw new UspProblemError(
+                    400,
+                    "invalid_request",
+                    `Option "${req.option_id ?? ""}" is not valid for question "${questionId}"`,
+                  );
+                case "option_required":
+                  throw new UspProblemError(
+                    400,
+                    "invalid_request",
+                    `Question "${questionId}" requires selecting a valid option_id`,
+                  );
+                case "empty_answer":
+                  throw new UspProblemError(
+                    400,
+                    "invalid_request",
+                    "Question answer must include text, a valid option_id, or an attachment",
+                  );
+              }
+            }
+
+            const answerText = answerResult.answerText;
+            const matchedOption = answerResult.matchedOption;
+            const attachmentParts = await storeAttachmentArtifacts(messageId);
+            const busUserParts: Array<
+              { type: "text"; text: string } | { type: "artifact"; artifactId: string }
+            > = [
+              ...(answerText ? [{ type: "text" as const, text: answerText }] : []),
+              ...attachmentParts,
+            ];
+            if (busUserParts.length === 0) {
+              busUserParts.push({ type: "text", text: "[Attachment]" });
+            }
+            const requestId = `usp:${messageId}`;
+            const llmText = `[Answer to question ${questionId}${matchedOption ? ` (option: ${matchedOption.id})` : ""}]: ${answerText || "[Attachment]"}`;
+            const content = composeAttachmentUserInput(
+              llmText,
+              decodedAttachments.map((item) => item.prepared),
+            );
+            const busy = this.isSessionBusy();
+            const disposition = busy ? "queued" : "started";
+
+            if (busy) {
+              this.queuedMessages.push({ messageId, requestId, content });
+            } else {
+              this.pendingRunStart = true;
+            }
+
+            this.service.events.emitDurable(
+              {
+                type: "message.created",
+                messageId,
+                role: "user",
+                origin: "user",
+                idempotencyKey: req.idempotency_key,
+                disposition,
+                replyTo: questionId,
+                ...(matchedOption ? { optionId: matchedOption.id } : {}),
+                parts: busUserParts,
+              },
+              DEFAULT_SESSION_ID,
+            );
+
+            this.service.events.emitDurable(
+              {
+                type: "question.resolved",
+                sessionId: DEFAULT_SESSION_ID,
+                questionId,
+                status: "answered",
+                answerMessageId: messageId,
+                resolvedBy: deviceId,
+              },
+              DEFAULT_SESSION_ID,
+            );
+
+            if (!busy) {
+              const submission = await this.service.submit(requestId, content, "followUp", {
+                conversational: true,
+              });
+              void this.service.waitForReply(submission).catch(() => {
+                this.pendingRunStart = false;
+              });
+            }
+
+            return { message_id: messageId, disposition };
+          }
+
+          const messageId = `msg_u_${randomBase64Url(8)}`;
+          const attachmentParts = await storeAttachmentArtifacts(messageId);
+          const busUserParts: BusMessagePart[] = [
+            ...(rawText ? [{ type: "text" as const, text: rawText }] : []),
+            ...attachmentParts,
+          ];
+          if (busUserParts.length === 0) {
+            busUserParts.push({ type: "text", text: "[Attachment]" });
+          }
+
+          // Host slash commands (excluding /approve, /deny, /approvals) run without a model turn.
+          if (slash) {
+            this.service.events.emitDurable(
+              {
+                type: "message.created",
+                messageId,
+                role: "user",
+                origin: "user",
+                idempotencyKey: req.idempotency_key,
+                disposition: "handled",
+                parts: busUserParts,
+              },
+              DEFAULT_SESSION_ID,
+            );
+            const reply = await handleSlashCommand(this.service, slash.name, slash.args);
+            this.service.events.emitDurable(
+              {
+                type: "message.created",
+                messageId: `msg_sys_${randomBase64Url(8)}`,
+                role: "system",
+                origin: "user",
+                parts: [{ type: "text", text: reply ?? "Done." }],
+              },
+              DEFAULT_SESSION_ID,
+            );
+            return { message_id: messageId, disposition: "handled" };
+          }
+
+          const requestId = `usp:${messageId}`;
+          const content = preparedContent ?? rawText;
+
+          const busy = this.isSessionBusy();
+          const mode: BusyMode = req.mode ?? this.defaultBusyMode;
+
+          if (busy && mode === "follow_up") {
+            this.queuedMessages.push({ messageId, requestId, content });
+            this.service.events.emitDurable(
+              {
+                type: "message.created",
+                messageId,
+                role: "user",
+                origin: "user",
+                idempotencyKey: req.idempotency_key,
+                disposition: "queued",
+                parts: busUserParts,
+              },
+              DEFAULT_SESSION_ID,
+            );
+            return { message_id: messageId, disposition: "queued" };
+          }
+
+          const disposition = busy ? "steered" : "started";
+          if (!busy) {
+            this.pendingRunStart = true;
+          }
+          this.service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId,
+              role: "user",
+              origin: "user",
+              idempotencyKey: req.idempotency_key,
+              disposition,
+              parts: busUserParts,
+            },
+            DEFAULT_SESSION_ID,
+          );
+
+          // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
+          // a send-only automation token must never silence escalations.
+          const submission = await this.service.submit(
+            requestId,
+            content,
+            mode === "steer" ? "steer" : "followUp",
+            { conversational: true },
+          );
+          void this.service.waitForReply(submission).catch(() => {
+            this.pendingRunStart = false;
+          });
+
+          return { message_id: messageId, disposition };
+        },
+      );
+    } catch (error) {
+      if (error instanceof UspProblemError) {
+        return problemResponse(error.status, error.code, { detail: error.detail });
+      }
+      throw error;
+    }
 
     if (execution.status === "conflict") {
       return problemResponse(409, "invalid_request", {

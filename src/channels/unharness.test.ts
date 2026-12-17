@@ -401,7 +401,7 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(cmdNames).not.toContain("approve");
       expect(cmdNames).not.toContain("deny");
       expect(cmdNames).not.toContain("approvals");
-      expect(info.capabilities.questions).toBe(false);
+      expect(info.capabilities.questions).toBe(true);
 
       const statusRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
         method: "POST",
@@ -3008,6 +3008,408 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel.stop();
       await service.close();
+    }
+  });
+
+  test("ask_user emits durable question.requested, surfaces in /attention, /events, open_questions, rings question doorbell, resolves atomically across devices, survives restart, expires, and withdraws on /new", async () => {
+    const dir = await testDirectory();
+    let nowMs = 1_750_000_000_000;
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+      macos: { calendar: false, reminders: false, contacts: false, notes: false },
+    });
+    const pushedDoorbells: PushSendInput[] = [];
+    const mockPushTransport = async (input: PushSendInput) => {
+      pushedDoorbells.push(input);
+      return { ok: true, status: 201 };
+    };
+
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "How should I handle the 14:00 conflict?",
+          options: [
+            { id: "move_pat", label: "Move Pat's 1:1 to 15:30" },
+            { id: "skip_sync", label: "Skip Team Sync" },
+          ],
+          allow_text: false,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxText("I sent a question card.")),
+      fauxAssistantMessage(fauxText("Great, moving Pat's 1:1 to 15:30.")),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config,
+      now: () => nowMs,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "acme-personal",
+      displayName: "Personal Assistant",
+      publicUrl: "https://agent.example.com",
+      pushTransport: mockPushTransport,
+      now: () => nowMs,
+    });
+    channel.start();
+
+    const pairDevice = async (
+      ch: UnharnessChannel,
+      scopes: Array<"read" | "send" | "approve">,
+      deviceName: string,
+    ): Promise<string> => {
+      const minted = await ch.mintPairingCode({ scopes });
+      const res = await fetch(`${ch.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: deviceName, credential: "bearer" }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { token: string }).token;
+    };
+
+    let survivedQuestionId = "";
+    try {
+      const tokenA = await pairDevice(channel, ["read", "send", "approve"], "Phone A");
+      const tokenB = await pairDevice(channel, ["read", "send", "approve"], "Phone B");
+
+      // Register a push subscription on Phone A so we verify the `question` doorbell.
+      const subRes = await fetch(`${channel.url}/usp/v1/push/subscriptions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          endpoint: "https://push.example.test/sub-q",
+          keys: { p256dh: "p256dh-test-key", auth: "auth-test-key" },
+        }),
+      });
+      expect(subRes.status).toBe(200);
+
+      // Open backend SSE stream (`GET /events`) before asking.
+      const backendController = new AbortController();
+      const backendRes = await fetch(`${channel.url}/usp/v1/events`, {
+        headers: { authorization: `Bearer ${tokenB}` },
+        signal: backendController.signal,
+      });
+      expect(backendRes.status).toBe(200);
+      if (!backendRes.body) throw new Error("Expected SSE response body");
+      const backendReader = backendRes.body.getReader();
+      const decoder = new TextDecoder();
+      let backendBuf = "";
+      const readBackendEventsUntil = async (
+        predicate: (events: Array<{ event: string; data: Record<string, unknown> }>) => boolean,
+        events: Array<{ event: string; data: Record<string, unknown> }> = [],
+      ) => {
+        const deadline = Date.now() + 3_000;
+        while (!predicate(events) && Date.now() < deadline) {
+          const { value, done } = await backendReader.read();
+          if (done) break;
+          backendBuf += decoder.decode(value, { stream: true });
+          for (;;) {
+            const sep = backendBuf.indexOf("\n\n");
+            if (sep === -1) break;
+            const rawFrame = backendBuf.slice(0, sep);
+            backendBuf = backendBuf.slice(sep + 2);
+            let evName = "";
+            let evData = "";
+            for (const line of rawFrame.split("\n")) {
+              if (line.startsWith("event:")) evName = line.slice(6).trim();
+              if (line.startsWith("data:")) evData += line.slice(5).trim();
+            }
+            if (evName && evData) {
+              events.push({ event: evName, data: JSON.parse(evData) as Record<string, unknown> });
+            }
+          }
+        }
+        return events;
+      };
+
+      const initialBackend = await readBackendEventsUntil((evs) =>
+        evs.some((e) => e.event === "sessions.snapshot"),
+      );
+      expect(initialBackend[0]?.event).toBe("sessions.snapshot");
+
+      // Trigger a turn that calls `ask_user` and ends immediately without blocking.
+      const askReply = await service.ask("cli:conflict", "Check my 14:00 conflict");
+      expect(askReply).toContain("question card");
+
+      // Backend stream receives `question.requested` and `session.updated` with `open_questions: 1`.
+      const afterAskEvents = await readBackendEventsUntil(
+        (evs) =>
+          evs.some((e) => e.event === "question.requested") &&
+          evs.some(
+            (e) =>
+              e.event === "session.updated" &&
+              (e.data as { open_questions?: number }).open_questions === 1,
+          ),
+      );
+      const qRequested = afterAskEvents.find((e) => e.event === "question.requested");
+      expect(qRequested).toBeDefined();
+      const questionId = String(qRequested?.data.question_id ?? "");
+      expect(questionId).toMatch(/^q_/);
+
+      // `GET /attention` and `GET /sessions` expose the open question and count.
+      const attnRes = await fetch(`${channel.url}/usp/v1/attention`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      const attn = (await attnRes.json()) as {
+        open_questions: Array<{ question_id: string; prompt: string; allow_text: boolean }>;
+      };
+      expect(attn.open_questions).toHaveLength(1);
+      expect(attn.open_questions[0]?.question_id).toBe(questionId);
+      expect(attn.open_questions[0]?.allow_text).toBe(false);
+
+      const sessionsRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      const sessionsBody = (await sessionsRes.json()) as {
+        sessions: Array<{ id: string; open_questions: number }>;
+      };
+      expect(sessionsBody.sessions[0]?.open_questions).toBe(1);
+
+      // `question` push doorbell was dispatched with badge=1.
+      const questionPush = pushedDoorbells.find(
+        (d) => d.message.notification.data.kind === "question",
+      );
+      expect(questionPush).toBeDefined();
+      expect(questionPush?.message.notification.data.target_id).toBe(questionId);
+      expect(questionPush?.message.notification.data.badge).toBe(1);
+
+      // `allow_text: false`: text without option_id -> 400 invalid_request (question stays open).
+      const badTextRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: questionId,
+          text: "Something else",
+        }),
+      });
+      expect(badTextRes.status).toBe(400);
+      expect(((await badTextRes.json()) as { code: string }).code).toBe("invalid_request");
+
+      // Unknown option_id -> 400 invalid_request (question stays open).
+      const badOptRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: questionId,
+          option_id: "nonexistent",
+        }),
+      });
+      expect(badOptRes.status).toBe(400);
+      expect(((await badOptRes.json()) as { code: string }).code).toBe("invalid_request");
+
+      // Quick-reply answer with `reply_to` + `option_id` (text omitted) resolves atomically and starts next turn.
+      const answerKey = generateUuidV7();
+      const answerRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: answerKey,
+          reply_to: questionId,
+          option_id: "move_pat",
+        }),
+      });
+      expect(answerRes.status).toBe(202);
+      const answerBody = (await answerRes.json()) as { message_id: string; disposition: string };
+      expect(answerBody.disposition).toBe("started");
+
+      // Idempotent retry from same device replays original 202 response.
+      const retryRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: answerKey,
+          reply_to: questionId,
+          option_id: "move_pat",
+        }),
+      });
+      expect(retryRes.status).toBe(202);
+      expect(await retryRes.json()).toEqual(answerBody);
+
+      // Second device answering the same question gets 409 question_closed.
+      const lateRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenB}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: questionId,
+          option_id: "skip_sync",
+        }),
+      });
+      expect(lateRes.status).toBe(409);
+      expect(((await lateRes.json()) as { code: string }).code).toBe("question_closed");
+
+      // Backend stream receives `question.resolved` and `open_questions: 0`.
+      const afterResolve = await readBackendEventsUntil(
+        (evs) =>
+          evs.some(
+            (e) =>
+              e.event === "question.resolved" &&
+              e.data.question_id === questionId &&
+              e.data.status === "answered",
+          ) &&
+          evs.some(
+            (e) =>
+              e.event === "session.updated" &&
+              (e.data as { open_questions?: number }).open_questions === 0,
+          ),
+      );
+      expect(afterResolve.some((e) => e.event === "question.resolved")).toBe(true);
+
+      // Wait for the follow-up turn triggered by the answer to finish, and verify history has reply_to + option_id + assistant reply.
+      await waitFor(() =>
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0, 200)
+          .events.find(
+            (ev) =>
+              ev.type === "message.created" &&
+              ev.data.type === "message.created" &&
+              ev.data.role === "assistant" &&
+              ev.data.parts.some(
+                (p) => p.type === "text" && p.text.includes("moving Pat's 1:1 to 15:30"),
+              ),
+          ),
+      );
+      const histRes = await fetch(`${channel.url}/usp/v1/sessions/main/history?limit=50`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      const hist = (await histRes.json()) as HistoryResponse;
+      const answerMsg = hist.events.find(
+        (ev) =>
+          ev.event === "message.created" &&
+          (ev.data as { message_id?: string }).message_id === answerBody.message_id,
+      );
+      expect(answerMsg?.data).toMatchObject({
+        reply_to: questionId,
+        option_id: "move_pat",
+        parts: [{ type: "text", text: "Move Pat's 1:1 to 15:30" }],
+      });
+      expect(
+        hist.events.some(
+          (ev) =>
+            ev.event === "message.created" &&
+            (ev.data as { role?: string; parts?: Array<{ text?: string }> }).role === "assistant" &&
+            (ev.data as { parts?: Array<{ text?: string }> }).parts?.[0]?.text?.includes(
+              "moving Pat's 1:1 to 15:30",
+            ),
+        ),
+      ).toBe(true);
+
+      // Create an expiring question and verify expiry -> 409 question_closed + question.resolved(expired).
+      const expQ = await service.askQuestion({
+        prompt: "Expiring check",
+        options: [{ id: "ok", label: "OK" }],
+        allowText: true,
+        expiresAt: nowMs + 10_000,
+      });
+      nowMs += 15_000;
+      const expAnswerRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokenA}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: expQ.id,
+          option_id: "ok",
+        }),
+      });
+      expect(expAnswerRes.status).toBe(409);
+      expect(((await expAnswerRes.json()) as { code: string }).code).toBe("question_closed");
+
+      // Create an open question that must survive restart.
+      const persistedQ = await service.askQuestion({
+        prompt: "Keep this open across restart?",
+        options: [{ id: "yes", label: "Yes" }],
+        allowText: true,
+      });
+      survivedQuestionId = persistedQ.id;
+
+      backendController.abort();
+      await backendReader.cancel().catch(() => {});
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+
+    // Restart: open question survives in GET /attention & GET /sessions, and `/new` withdraws it.
+    const { models: models2, model: model2 } = fake([
+      fauxAssistantMessage(fauxText("Fresh turn.")),
+    ]);
+    const service2 = await openService({
+      directory: dir,
+      buildModels: () => models2,
+      model: model2,
+      config,
+      now: () => nowMs,
+    });
+    const channel2 = new UnharnessChannel({
+      service: service2,
+      bind: "127.0.0.1",
+      port: 0,
+      now: () => nowMs,
+    });
+    channel2.start();
+    try {
+      const token = await pairDevice(channel2, ["read", "send"], "RestartDevice");
+      const attnRes = await fetch(`${channel2.url}/usp/v1/attention`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const attn = (await attnRes.json()) as {
+        open_questions: Array<{ question_id: string }>;
+      };
+      expect(attn.open_questions.map((q) => q.question_id)).toEqual([survivedQuestionId]);
+
+      // Context reset via `/new` withdraws the surviving open question.
+      const resetRes = await fetch(`${channel2.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          text: "/new",
+        }),
+      });
+      expect(resetRes.status).toBe(202);
+
+      const attnAfterRes = await fetch(`${channel2.url}/usp/v1/attention`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const attnAfter = (await attnAfterRes.json()) as { open_questions: unknown[] };
+      expect(attnAfter.open_questions).toHaveLength(0);
+      expect(service2.questions.get(survivedQuestionId)?.state).toBe("withdrawn");
+    } finally {
+      await channel2.stop();
+      await service2.close();
     }
   });
 });

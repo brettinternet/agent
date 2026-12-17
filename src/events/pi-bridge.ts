@@ -662,9 +662,9 @@ export async function attachPiEventBridge(
             requestIdByEntry.get(event.entry.id) ??
             pendingUserRequestIds.shift() ??
             activeRun?.requestIds[0];
-          // USP user messages are persisted directly by UnharnessChannel via `service.events.emitDurable`
-          // with their exact idempotency_key, disposition, and clean text.
-          if (requestId?.startsWith("usp:")) break;
+          // USP user messages and Telegram question quick-replies are persisted directly via
+          // `service.events.emitDurable` with their exact reply_to, option_id, and clean text.
+          if (requestId?.startsWith("usp:") || requestId?.startsWith("tg:q:")) break;
           const classified = requestId ? classifyRequestIds([requestId]) : undefined;
           const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
           if (origin !== "user") break;

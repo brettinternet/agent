@@ -1,5 +1,6 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ApprovalRecord } from "../policy/gate.ts";
+import type { QuestionRecord } from "../questions/store.ts";
 
 export interface IncomingMessage {
   channel: string;
@@ -21,6 +22,13 @@ export interface ApprovalDecisionEvent {
 export interface ScheduleActionEvent {
   scheduleId: string;
   action: "pause" | "resume" | "run" | "delete";
+  actorId: string;
+  chatId: string;
+}
+
+export interface QuestionAnswerEvent {
+  questionId: string;
+  optionIndex: number;
   actorId: string;
   chatId: string;
 }
@@ -48,6 +56,7 @@ export interface SubmittedMessage {
 export interface ChannelHandlers {
   onMessage(message: IncomingMessage): Promise<string | SubmittedMessage | null>;
   onApprovalDecision(event: ApprovalDecisionEvent): Promise<string>;
+  onQuestionAnswer?(event: QuestionAnswerEvent): Promise<string>;
   onScheduleAction?(event: ScheduleActionEvent): Promise<string>;
   onSlashCommand?(
     command: string,
@@ -66,4 +75,5 @@ export interface Channel {
     chatId?: string,
     options?: { pendingCount?: number },
   ): Promise<void>;
+  sendQuestionPrompt?(question: QuestionRecord, chatId?: string): Promise<void>;
 }
