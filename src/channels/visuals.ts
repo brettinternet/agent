@@ -48,7 +48,15 @@ export interface TimelineVisualInput {
     title: string;
     location?: string;
     accent?: VisualAccent;
+    /** Optional short source tag (e.g. calendar name) shown in the subtitle when space permits. */
+    source?: string;
   }>;
+  /** Compact colored pill strip rendered above the hourly grid. */
+  all_day?: Array<{ title: string; accent?: VisualAccent }>;
+  /** Colored dots + labels rendered in the header. */
+  legend?: Array<{ label: string; accent: VisualAccent }>;
+  /** Current time (`HH:MM`); draws an indicator line when inside the visible hour range. */
+  now_time?: string;
 }
 
 export interface DiagramVisualInput {
@@ -247,6 +255,40 @@ export function renderLineSvg(spec: LineVisualInput): { svg: string; width: numb
   return { svg: renderCardShell(width, height, spec.title, spec.subtitle, body), width };
 }
 
+/** Assigns each event a side-by-side column within its connected overlap cluster. */
+function layoutOverlapLanes<T extends { startMin: number; endMin: number }>(
+  events: readonly T[],
+): Array<T & { col: number; cols: number }> {
+  const sorted = [...events].sort(
+    (a, b) => a.startMin - b.startMin || b.endMin - b.startMin - (a.endMin - a.startMin),
+  );
+  const out: Array<T & { col: number; cols: number }> = [];
+  let cluster: Array<T & { col: number; cols: number }> = [];
+  let colEnds: number[] = [];
+  let clusterEnd = -1;
+  const flush = () => {
+    for (const ev of cluster) ev.cols = colEnds.length;
+    out.push(...cluster);
+    cluster = [];
+    colEnds = [];
+  };
+  for (const ev of sorted) {
+    if (cluster.length > 0 && ev.startMin >= clusterEnd) flush();
+    let col = colEnds.findIndex((end) => end <= ev.startMin);
+    if (col === -1) col = colEnds.length;
+    colEnds[col] = ev.endMin;
+    clusterEnd = cluster.length === 0 ? ev.endMin : Math.max(clusterEnd, ev.endMin);
+    cluster.push({ ...ev, col, cols: 1 });
+  }
+  flush();
+  return out;
+}
+
+/** Fits text to a pixel width using an average glyph width estimate, capped at `cap` chars. */
+function fitText(value: string, widthPx: number, glyphPx: number, cap: number): string {
+  return truncate(value, Math.max(4, Math.min(cap, Math.floor(widthPx / glyphPx))));
+}
+
 export function renderTimelineSvg(spec: TimelineVisualInput): { svg: string; width: number } {
   const parsed = spec.events.slice(0, 16).map((ev, idx) => {
     const startMin = parseClockMinutes(ev.start);
@@ -272,11 +314,50 @@ export function renderTimelineSvg(spec: TimelineVisualInput): { svg: string; wid
       : 18;
 
   const width = 760;
-  const top = spec.subtitle ? 102 : 82;
-  const hourH = 56;
   const left = 84;
   const right = width - 36;
+  const hourH = 56;
+  const baseTop = spec.subtitle ? 102 : 82;
+
+  const legend = (spec.legend ?? []).slice(0, 8);
+  const allDay = (spec.all_day ?? []).slice(0, 12);
+  const legendY = baseTop - 6;
+  const allDayY = baseTop + (legend.length > 0 ? 22 : 0) - 8;
+  const top = baseTop + (legend.length > 0 ? 22 : 0) + (allDay.length > 0 ? 34 : 0);
   const height = top + (maxHour - minHour) * hourH + 34;
+
+  const headerParts: string[] = [];
+  let lx = 36;
+  for (const item of legend) {
+    const label = truncate(item.label, 24);
+    const w = 18 + label.length * 6.6 + 16;
+    if (lx + w > right) break;
+    headerParts.push(
+      `<circle cx="${lx + 5}" cy="${legendY - 4}" r="5" fill="${ACCENT_HEX[item.accent]}"/>
+  <text x="${lx + 16}" y="${legendY}" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">${esc(label)}</text>`,
+    );
+    lx += w;
+  }
+
+  let px = 36;
+  for (const [idx, pill] of allDay.entries()) {
+    const color =
+      ACCENT_HEX[pill.accent ?? DEFAULT_ACCENTS[idx % DEFAULT_ACCENTS.length] ?? "blue"];
+    const label = truncate(pill.title, 28);
+    const w = Math.round(label.length * 6.6 + 24);
+    if (px + w > right) {
+      const more = allDay.length - idx;
+      headerParts.push(
+        `<text x="${px}" y="${allDayY + 16}" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">+${more}</text>`,
+      );
+      break;
+    }
+    headerParts.push(
+      `<rect x="${px}" y="${allDayY}" width="${w}" height="22" rx="11" fill="${CARD_COLOR}" stroke="${color}" stroke-width="1.2"/>
+  <text x="${px + 12}" y="${allDayY + 15}" fill="${TEXT_PRIMARY}" font-family="${FONT_FAMILY}" font-size="12" font-weight="600">${esc(label)}</text>`,
+    );
+    px += w + 8;
+  }
 
   const hourGrid: string[] = [];
   for (let h = minHour; h <= maxHour; h++) {
@@ -287,19 +368,36 @@ export function renderTimelineSvg(spec: TimelineVisualInput): { svg: string; wid
     );
   }
 
-  const eventBlocks = parsed
+  const laneGap = 6;
+  const areaX = left + 8;
+  const areaW = right - areaX;
+  const eventBlocks = layoutOverlapLanes(parsed)
     .map((ev) => {
       const y = top + ((ev.startMin - minHour * 60) / 60) * hourH + 2;
       const h = Math.max(26, ((ev.endMin - ev.startMin) / 60) * hourH - 4);
-      const timeRange = `${ev.start}–${ev.end}`;
-      const sub = ev.location ? `${timeRange} · ${ev.location}` : timeRange;
+      const colW = (areaW - laneGap * (ev.cols - 1)) / ev.cols;
+      const x = areaX + ev.col * (colW + laneGap);
+      const textW = colW - 26 - 8;
       const showSub = h >= 44;
-      return `<rect x="${left + 8}" y="${y.toFixed(1)}" width="${right - left - 8}" height="${h.toFixed(1)}" rx="10" fill="${CARD_COLOR}" stroke="${ev.color}" stroke-width="1.5"/>
-  <rect x="${left + 8}" y="${y.toFixed(1)}" width="6" height="${h.toFixed(1)}" rx="3" fill="${ev.color}"/>
-  <text x="${left + 26}" y="${(y + (showSub ? 20 : 18)).toFixed(1)}" fill="${TEXT_PRIMARY}" font-family="${FONT_FAMILY}" font-size="14" font-weight="600">${esc(truncate(ev.title, 54))}</text>
-  ${showSub ? `<text x="${left + 26}" y="${(y + 38).toFixed(1)}" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">${esc(truncate(sub, 64))}</text>` : ""}`;
+      let sub = ev.location ? `${ev.start}–${ev.end} · ${ev.location}` : `${ev.start}–${ev.end}`;
+      const subMax = Math.max(4, Math.min(64, Math.floor(textW / 6.3)));
+      if (ev.source && `${sub} · ${ev.source}`.length <= subMax) sub = `${sub} · ${ev.source}`;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${colW.toFixed(1)}" height="${h.toFixed(1)}" rx="10" fill="${CARD_COLOR}" stroke="${ev.color}" stroke-width="1.5"/>
+  <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="6" height="${h.toFixed(1)}" rx="3" fill="${ev.color}"/>
+  <text x="${(x + 18).toFixed(1)}" y="${(y + (showSub ? 20 : 18)).toFixed(1)}" fill="${TEXT_PRIMARY}" font-family="${FONT_FAMILY}" font-size="14" font-weight="600">${esc(fitText(ev.title, textW, 7.7, 54))}</text>
+  ${showSub ? `<text x="${(x + 18).toFixed(1)}" y="${(y + 38).toFixed(1)}" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">${esc(fitText(sub, textW, 6.3, 64))}</text>` : ""}`;
     })
     .join("\n  ");
+
+  let nowLine = "";
+  if (spec.now_time) {
+    const nowMin = parseClockMinutes(spec.now_time);
+    if (nowMin >= minHour * 60 && nowMin <= maxHour * 60) {
+      const y = (top + ((nowMin - minHour * 60) / 60) * hourH).toFixed(1);
+      nowLine = `<line x1="${left - 4}" y1="${y}" x2="${right}" y2="${y}" stroke="${ACCENT_HEX.rose}" stroke-width="2"/>
+  <circle cx="${left - 4}" cy="${y}" r="5" fill="${ACCENT_HEX.rose}"/>`;
+    }
+  }
 
   const emptyNote =
     parsed.length === 0
@@ -312,7 +410,7 @@ export function renderTimelineSvg(spec: TimelineVisualInput): { svg: string; wid
       height,
       spec.title,
       spec.subtitle,
-      `${hourGrid.join("\n  ")}\n  ${eventBlocks}\n  ${emptyNote}`,
+      `${headerParts.join("\n  ")}\n  ${hourGrid.join("\n  ")}\n  ${eventBlocks}\n  ${nowLine}\n  ${emptyNote}`,
     ),
     width,
   };
@@ -508,10 +606,30 @@ export function createVisualTools(
               title: Type.String({ minLength: 1, maxLength: 80 }),
               location: Type.Optional(Type.String({ maxLength: 60 })),
               accent: Type.Optional(AccentSchema),
+              source: Type.Optional(Type.String({ maxLength: 24 })),
             }),
             { maxItems: 16 },
           ),
         ),
+        all_day: Type.Optional(
+          Type.Array(
+            Type.Object({
+              title: Type.String({ minLength: 1, maxLength: 60 }),
+              accent: Type.Optional(AccentSchema),
+            }),
+            { maxItems: 12 },
+          ),
+        ),
+        legend: Type.Optional(
+          Type.Array(
+            Type.Object({
+              label: Type.String({ minLength: 1, maxLength: 24 }),
+              accent: AccentSchema,
+            }),
+            { maxItems: 8 },
+          ),
+        ),
+        now_time: Type.Optional(Type.String({ pattern: "^\\d{1,2}:\\d{2}$" })),
         nodes: Type.Optional(
           Type.Array(
             Type.Object({
@@ -575,6 +693,9 @@ export function createVisualTools(
             title: args.title,
             subtitle: args.subtitle,
             events: args.events,
+            all_day: args.all_day,
+            legend: args.legend,
+            now_time: args.now_time,
           };
           break;
         case "diagram":

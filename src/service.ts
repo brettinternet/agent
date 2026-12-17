@@ -116,6 +116,7 @@ import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
+import { createStandupTool, resolveStandupSources } from "./watch/standup.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
 import { createWebTools } from "./web/tools.ts";
@@ -636,6 +637,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           mcpBridge,
         );
 
+  const standupSources = resolveStandupSources(
+    config.mcp.servers,
+    config.policy.deny,
+    hostTrustProfiles,
+    mcpBridge,
+  );
+
   const baseTools = [
     ...createMemoryTools(memory, { restrictedHosts, transcriptIndex }),
     ...createReminderTools(reminderTask, {
@@ -645,6 +653,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
     }),
     ...createWatchTools(watch),
+    ...createStandupTool(standupSources),
     ...createCalendarAgendaTool({
       macosCalendarEnabled: isDarwin && config.macos.calendar,
       bridgedAppleCalendar,
