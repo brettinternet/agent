@@ -46,7 +46,7 @@ describe("config loading and merging", () => {
           "  mail: true",
         ].join("\n"),
       );
-      const cfg = loadConfig(dir, {});
+      const cfg = loadConfig(dir, {}, { platform: "darwin" });
       expect(cfg.model.provider).toBe("anthropic");
       expect(cfg.model.thinking).toBe("off");
       expect(cfg.policy.approve).toEqual(["imessage_send", "calendar_create"]);

@@ -184,6 +184,7 @@ describe("Durable Pi escalation timers", () => {
       model: f.model,
       config,
       runner: recorded.runner,
+      platform: "darwin",
     });
 
     try {

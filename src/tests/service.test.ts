@@ -121,6 +121,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       model: f.model,
       config,
       runner: mockRunner,
+      platform: "darwin",
     });
     try {
       const reply1 = await service.ask("send-1", "Text +15550199 that I will see them soon");
@@ -214,6 +215,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       model: f.model,
       config,
       runner: mockRunner,
+      platform: "darwin",
     });
     try {
       await service.ask("bulk-1", "Add two events to Shared");
@@ -749,6 +751,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       model: f.model,
       config,
       now: () => clock,
+      platform: "darwin",
     });
     try {
       // Pure helper check: same-day <15m gap returns null; day change or >=15m returns header.
@@ -848,9 +851,9 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(resetMsg).toContain("Focus on trip");
       expect((await service.contextStats()).turns).toBe(0);
 
-      // Exceed max_tokens (6000) to trigger proactive background compaction automatically.
+      // Exceed max_tokens (12_000) to trigger proactive background compaction automatically.
       for (let i = 0; i < 6; i += 1) {
-        await service.ask(`big-${i}`, `Turn ${i}: ${"context filler words ".repeat(220)}`);
+        await service.ask(`big-${i}`, `Turn ${i}: ${"context filler words ".repeat(450)}`);
       }
       await service.root.waitForIdle(context);
       await service.harness.waitForIdle(context);
@@ -919,6 +922,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       model: f.model,
       config,
       runner: mockRunner,
+      platform: "darwin",
     });
     try {
       const initialTools = (await service.root.agent(context)).tools.map((t) => t.name);

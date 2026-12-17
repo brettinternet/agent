@@ -361,6 +361,7 @@ describe("AgentService live event bus integration", () => {
       buildModels: () => models,
       model,
       config,
+      platform: "darwin",
       runner: {
         async exec(argv) {
           const cmd = argv[0];

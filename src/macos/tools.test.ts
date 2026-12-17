@@ -35,6 +35,7 @@ describe("macOS host tools safety and boundaries", () => {
       },
       allowReminderLists: ["Inbox", "Agent"],
       runner: mockRunner,
+      platform: "darwin",
     });
     expect(minimal.map((t) => t.name).sort()).toEqual([
       "host_time",
@@ -193,6 +194,7 @@ describe("macOS host tools safety and boundaries", () => {
       },
       allowCalendars: ["Personal"],
       runner: mockRunner,
+      platform: "darwin",
     });
     const createTool = tools.find((t) => t.name === "calendar_create");
     expect(createTool).toBeDefined();
@@ -409,6 +411,7 @@ describe("macOS host tools safety and boundaries", () => {
       },
       allowCalendars: ["Personal"],
       runner,
+      platform: "darwin",
     });
     const getTool = (name: string) => {
       const found = tools.find((t) => t.name === name);

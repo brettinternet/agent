@@ -436,6 +436,7 @@ describe("UnharnessChannel (USP v0)", () => {
         macos: { calendar: false, reminders: true, contacts: false, notes: false },
       }),
       runner: fakeRunner,
+      platform: "darwin",
     });
     const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
     channel.start();
