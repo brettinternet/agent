@@ -43,6 +43,10 @@ jobs:
           install_args:
             backlog betterleaks biome bun prettier shellcheck task varlock
 
+      - name: Install unharness dependencies
+        working-directory: unharness
+        run: bun install --frozen-lockfile
+
       - name: Install agent dependencies
         working-directory: agent
         run: bun install --frozen-lockfile

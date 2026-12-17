@@ -859,21 +859,20 @@ describe("Watch relay compatibility and Inbox routing", () => {
         escalations.push(alert.priority);
       },
     });
+    const highItem: WatchIngestDelta["newItems"][number] = {
+      key: "k1",
+      at: "2025-01-01T00:00:00.000Z",
+      priority: "high",
+      category: "incident",
+      reason: "Pager fired",
+      notified: false,
+      actions: [],
+      signals: [],
+      research: { findings: "Deploy 42 caused it", next_action: "", links: [] },
+    };
     const delta: WatchIngestDelta = {
       host: "work-a",
-      newItems: [
-        {
-          key: "k1",
-          at: "2025-01-01T00:00:00.000Z",
-          priority: "high",
-          category: "incident",
-          reason: "Pager fired",
-          notified: false,
-          actions: [],
-          signals: [],
-          research: { findings: "Deploy 42 caused it", next_action: "", links: [] },
-        },
-      ],
+      newItems: [highItem],
       escalatedItems: [],
       newFollowups: [],
     };
@@ -899,7 +898,7 @@ describe("Watch relay compatibility and Inbox routing", () => {
       // Below minPriority never reaches the router.
       const low = await handler({
         ...delta,
-        newItems: [{ ...delta.newItems[0]!, key: "k2", priority: "low" }],
+        newItems: [{ ...highItem, key: "k2", priority: "low" }],
       });
       expect(low.submitted).toBe(false);
     } finally {
