@@ -89,6 +89,7 @@ export type ScheduleRecord = {
   modelTier: ScheduleModelTier;
   thinkingLevel?: ModelThinkingLevel;
   quietIfNothing: boolean;
+  surfaceSession?: boolean;
   maxRuns?: number;
   endsAt?: number;
   status: ScheduleStatus;
@@ -118,6 +119,7 @@ export interface ScheduleRunEvent {
   readonly error?: string;
   readonly autoPaused: boolean;
   readonly nextRunAt: number | null;
+  readonly surfaceSession?: boolean;
 }
 
 export type ScheduleRunHandler = (
@@ -271,6 +273,21 @@ export interface CreateScheduleTaskOptions {
     readonly extension: Extension;
     readonly tools: readonly ToolRegistration[];
   };
+  readonly onRunStart?: (info: {
+    scheduleId: string;
+    label: string;
+    runSeq: number;
+    childConversationId: ConversationId;
+    surfaceSession: boolean;
+  }) => Promise<void> | void;
+  readonly onRunFinish?: (info: {
+    scheduleId: string;
+    runSeq: number;
+    childConversationId: ConversationId;
+    surfaceSession: boolean;
+    status: "completed" | "failed";
+    error?: string;
+  }) => Promise<void> | void;
   readonly onRunComplete?: ScheduleRunHandler;
   readonly recordPassiveResult?: (input: {
     scheduleId: string;
@@ -280,6 +297,7 @@ export interface CreateScheduleTaskOptions {
     autoPaused: boolean;
     summary: string;
     timestamp: number;
+    surfaceSession: boolean;
   }) => Promise<void>;
 }
 
@@ -486,6 +504,20 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
           ? `schedule-manual:${task.input.manualRunId ?? String(runtime.taskId)}`
           : `schedule:${item.id}:${runSeq}`;
 
+        if (options.onRunStart) {
+          try {
+            await options.onRunStart({
+              scheduleId: item.id,
+              label: item.label,
+              runSeq,
+              childConversationId,
+              surfaceSession: Boolean(item.surfaceSession),
+            });
+          } catch {
+            // Hook error must not block durable scheduled execution.
+          }
+        }
+
         try {
           const submission = await childConv.submit(
             {
@@ -519,6 +551,21 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
           if (runtime.signal.aborted) throw err;
           status = "failed";
           errorMsg = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (options.onRunFinish) {
+            try {
+              await options.onRunFinish({
+                scheduleId: item.id,
+                runSeq,
+                childConversationId,
+                surfaceSession: Boolean(item.surfaceSession),
+                status,
+                ...(errorMsg ? { error: errorMsg } : {}),
+              });
+            } catch {
+              // Hook error must not block durable checkpoint progression.
+            }
+          }
         }
 
         await runtime.commit(
@@ -616,6 +663,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
               ...(error ? { error } : {}),
               autoPaused,
               nextRunAt: computedNextRunAt,
+              surfaceSession: Boolean(preItem.surfaceSession),
             });
           } catch {
             // Notification delivery error must not block durable schedule progression.
@@ -638,6 +686,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
               autoPaused,
               summary: summaryBody,
               timestamp: now,
+              surfaceSession: Boolean(preItem.surfaceSession),
             });
           } catch {
             // Passive transcript write failure must not block durable state transition.
@@ -748,6 +797,7 @@ export interface CreateScheduleInput {
   modelTier?: ScheduleModelTier;
   thinkingLevel?: ModelThinkingLevel;
   quietIfNothing?: boolean;
+  surfaceSession?: boolean;
   maxRuns?: number;
   endsAt?: number;
   id?: string;
@@ -761,6 +811,7 @@ export interface UpdateScheduleInput {
   modelTier?: ScheduleModelTier;
   thinkingLevel?: ModelThinkingLevel | null;
   quietIfNothing?: boolean;
+  surfaceSession?: boolean;
   maxRuns?: number | null;
   endsAt?: number | null;
 }
@@ -848,6 +899,7 @@ export async function createSchedule(
       modelTier,
       ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
       quietIfNothing,
+      ...(input.surfaceSession ? { surfaceSession: true } : {}),
       ...(input.maxRuns !== undefined ? { maxRuns: input.maxRuns } : {}),
       ...(input.endsAt !== undefined ? { endsAt: input.endsAt } : {}),
       status: "active",
@@ -916,6 +968,7 @@ export async function updateSchedule(
       item.thinkingLevel = patch.thinkingLevel;
     }
     if (patch.quietIfNothing !== undefined) item.quietIfNothing = patch.quietIfNothing;
+    if (patch.surfaceSession !== undefined) item.surfaceSession = patch.surfaceSession;
     if (patch.maxRuns === null) {
       item.maxRuns = undefined;
     } else if (patch.maxRuns !== undefined) {
@@ -1120,6 +1173,7 @@ function serializeScheduleForTool(record: ScheduleRecord) {
     model: record.modelTier,
     ...(record.thinkingLevel ? { thinking: record.thinkingLevel } : {}),
     quiet_if_nothing: record.quietIfNothing,
+    surface_session: Boolean(record.surfaceSession),
     next_run_iso: record.nextRunAt !== null ? new Date(record.nextRunAt).toISOString() : null,
     run_count: record.runCount,
     ...(record.maxRuns !== undefined ? { max_runs: record.maxRuns } : {}),
@@ -1215,6 +1269,12 @@ export function createScheduleTools(
               "When true (default), replying NO_REPLY suppresses Telegram delivery and root transcript noise.",
           }),
         ),
+        surface_session: Type.Optional(
+          Type.Boolean({
+            description:
+              "When true, surfaces runs in an inspectable secondary session instead of cluttering the main thread.",
+          }),
+        ),
         max_runs: Type.Optional(
           Type.Integer({
             minimum: 1,
@@ -1259,6 +1319,7 @@ export function createScheduleTools(
           modelTier: args.model === "deep" ? "deep" : "primary",
           thinkingLevel,
           quietIfNothing: args.quiet_if_nothing ?? true,
+          surfaceSession: args.surface_session ?? false,
           maxRuns: args.max_runs,
           endsAt,
         },
@@ -1299,6 +1360,7 @@ export function createScheduleTools(
           StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const),
         ),
         quiet_if_nothing: Type.Optional(Type.Boolean()),
+        surface_session: Type.Optional(Type.Boolean()),
         max_runs: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 })),
         ends_at_iso: Type.Optional(Type.String({ minLength: 10, maxLength: 64 })),
       },
@@ -1352,6 +1414,7 @@ export function createScheduleTools(
             ? { thinkingLevel: args.thinking }
             : {}),
           ...(args.quiet_if_nothing !== undefined ? { quietIfNothing: args.quiet_if_nothing } : {}),
+          ...(args.surface_session !== undefined ? { surfaceSession: args.surface_session } : {}),
           ...(args.max_runs !== undefined ? { maxRuns: args.max_runs } : {}),
           ...(endsAt !== undefined ? { endsAt } : {}),
         },

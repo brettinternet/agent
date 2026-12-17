@@ -34,6 +34,12 @@ export type TurnSourceHostsResolver = (
   context: Context,
 ) => Promise<readonly string[]> | readonly string[];
 
+export type TurnSessionIdResolver = (
+  // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
+  runtime: any,
+  context: Context,
+) => Promise<string> | string;
+
 export interface ApprovalPresentation {
   title: string;
   hostBadge: string | null;
@@ -43,6 +49,7 @@ export interface ApprovalPresentation {
 
 export interface ApprovalRecord {
   id: string;
+  sessionId: string;
   toolName: string;
   argsJson: string;
   argsHash: string;
@@ -52,7 +59,7 @@ export interface ApprovalRecord {
   hostBadge: string | null;
   warnings: string[];
   previewJson: string;
-  status: "pending" | "approved" | "denied" | "consumed" | "expired";
+  status: "pending" | "approved" | "denied" | "consumed" | "expired" | "withdrawn";
   createdAt: number;
   expiresAt: number;
   resolvedAt: number | null;
@@ -802,6 +809,7 @@ function buildApprovalPresentation(
 
 interface ApprovalRow {
   id: string;
+  session_id?: string | null;
   tool_name: string;
   args_json: string;
   args_hash: string;
@@ -830,6 +838,7 @@ function parseWarningsJson(raw: string | null | undefined): string[] {
 function rowToApproval(row: ApprovalRow): ApprovalRecord {
   return {
     id: row.id,
+    sessionId: row.session_id?.trim() || "main",
     toolName: row.tool_name,
     argsJson: row.args_json,
     argsHash: row.args_hash,
@@ -945,6 +954,7 @@ export class PolicyGate {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS approvals (
         id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL DEFAULT 'main',
         tool_name TEXT NOT NULL,
         args_json TEXT NOT NULL,
         args_hash TEXT NOT NULL,
@@ -969,6 +979,9 @@ export class PolicyGate {
         }>
       ).map((col) => col.name),
     );
+    if (!columns.has("session_id")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN session_id TEXT NOT NULL DEFAULT 'main'");
+    }
     if (!columns.has("title")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
     }
@@ -981,6 +994,9 @@ export class PolicyGate {
     if (!columns.has("preview_json")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'");
     }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS approvals_session_status_idx ON approvals (session_id, status)",
+    );
   }
 
   evaluate(
@@ -1157,16 +1173,27 @@ export class PolicyGate {
     toolName: string,
     args: Record<string, unknown>,
     now = Date.now(),
+    sessionId?: string,
   ): ApprovalRecord | null {
     this.expireStale(now);
     const argsHash = hashToolInvocation(toolName, args);
-    const row = this.db
-      .prepare(
-        `SELECT * FROM approvals
-         WHERE tool_name = ? AND args_hash = ? AND status = 'approved' AND expires_at > ?
-         ORDER BY created_at ASC LIMIT 1`,
-      )
-      .get(toolName, argsHash, now) as ApprovalRow | null;
+    const row = (
+      sessionId !== undefined
+        ? this.db
+            .prepare(
+              `SELECT * FROM approvals
+               WHERE session_id = ? AND tool_name = ? AND args_hash = ? AND status = 'approved' AND expires_at > ?
+               ORDER BY created_at ASC LIMIT 1`,
+            )
+            .get(sessionId, toolName, argsHash, now)
+        : this.db
+            .prepare(
+              `SELECT * FROM approvals
+               WHERE tool_name = ? AND args_hash = ? AND status = 'approved' AND expires_at > ?
+               ORDER BY created_at ASC LIMIT 1`,
+            )
+            .get(toolName, argsHash, now)
+    ) as ApprovalRow | null;
     if (!row) return null;
     const updated = this.db
       .prepare(
@@ -1183,9 +1210,14 @@ export class PolicyGate {
     args: Record<string, unknown>,
     summary: string,
     now = Date.now(),
-    options: { evalContext?: PolicyEvalContext; presentation?: Partial<ApprovalPresentation> } = {},
+    options: {
+      sessionId?: string;
+      evalContext?: PolicyEvalContext;
+      presentation?: Partial<ApprovalPresentation>;
+    } = {},
   ): ApprovalRecord {
     this.expireStale(now);
+    const sessionId = options.sessionId?.trim() || "main";
     const argsHash = hashToolInvocation(toolName, args);
     const mcpMeta = this.mcpToolPolicies.get(toolName);
     const derived = buildApprovalPresentation(
@@ -1209,10 +1241,10 @@ export class PolicyGate {
     const existing = this.db
       .prepare(
         `SELECT * FROM approvals
-         WHERE tool_name = ? AND args_hash = ? AND status = 'pending' AND expires_at > ?
+         WHERE session_id = ? AND tool_name = ? AND args_hash = ? AND status = 'pending' AND expires_at > ?
          ORDER BY created_at DESC LIMIT 1`,
       )
-      .get(toolName, argsHash, now) as ApprovalRow | null;
+      .get(sessionId, toolName, argsHash, now) as ApprovalRow | null;
     if (existing) {
       const existingRecord = rowToApproval(existing);
       const upgradeSummary =
@@ -1232,6 +1264,7 @@ export class PolicyGate {
 
     const record: ApprovalRecord = {
       id: `appr_${randomUUID().slice(0, 10)}`,
+      sessionId,
       toolName,
       argsJson: canonicalJson(args),
       argsHash,
@@ -1249,14 +1282,15 @@ export class PolicyGate {
     this.db
       .prepare(
         `INSERT INTO approvals (
-           id, tool_name, args_json, args_hash, summary,
+           id, session_id, tool_name, args_json, args_hash, summary,
            title, host_badge, warnings_json, preview_json,
            status, created_at, expires_at, resolved_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.id,
+        record.sessionId,
         record.toolName,
         record.argsJson,
         record.argsHash,
@@ -1347,28 +1381,58 @@ export class PolicyGate {
     return row ? rowToApproval(row) : null;
   }
 
-  listPending(now = Date.now()): ApprovalRecord[] {
+  listPending(now = Date.now(), sessionId?: string): ApprovalRecord[] {
     this.expireStale(now);
-    const rows = this.db
-      .prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
-      .all() as ApprovalRow[];
+    const rows = (
+      sessionId !== undefined
+        ? this.db
+            .prepare(
+              "SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC",
+            )
+            .all(sessionId)
+        : this.db
+            .prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
+            .all()
+    ) as ApprovalRow[];
     return rows.map(rowToApproval);
+  }
+
+  /** Atomically withdraws all pending approvals belonging to a session (e.g. on archive). */
+  withdrawPendingForSession(sessionId: string, now = Date.now()): ApprovalRecord[] {
+    const run = this.db.transaction((): ApprovalRecord[] => {
+      this.expireStale(now);
+      const rows = this.db
+        .prepare(
+          "SELECT * FROM approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC",
+        )
+        .all(sessionId) as ApprovalRow[];
+      if (rows.length === 0) return [];
+      this.db
+        .prepare(
+          "UPDATE approvals SET status = 'withdrawn', resolved_at = ? WHERE session_id = ? AND status = 'pending'",
+        )
+        .run(now, sessionId);
+      return rows.map((row) => ({ ...rowToApproval(row), status: "withdrawn", resolvedAt: now }));
+    });
+    return run();
   }
 
   /** Evaluates a tool call for the beforeTool hook (enforcing deny/approve/consume). */
   async checkToolCall(
     call: ToolCall,
     evalContext?: PolicyEvalContext,
+    sessionId = "main",
   ): Promise<{ readonly block?: string } | undefined> {
     const args = (call.arguments ?? {}) as Record<string, unknown>;
     const decision = this.evaluate(call.name, args, evalContext);
     if (decision.tier === "allow") return undefined;
     if (decision.tier === "deny") return { block: decision.reason };
 
-    const granted = this.consumeApproved(call.name, args);
+    const granted = this.consumeApproved(call.name, args, Date.now(), sessionId);
     if (granted) return undefined;
 
     const pending = this.requestApproval(call.name, args, decision.summary, Date.now(), {
+      sessionId,
       evalContext,
     });
     for (const listener of this.approvalListeners) {
@@ -1391,7 +1455,12 @@ export class PolicyGate {
   }
 
   /** Creates the Pi Durable `ToolTask.beforeTool` hook enforcing the 3-tier policy. */
-  createHook(options: { resolveSourceHosts?: TurnSourceHostsResolver } = {}) {
+  createHook(
+    options: {
+      resolveSourceHosts?: TurnSourceHostsResolver;
+      resolveSessionId?: TurnSessionIdResolver;
+    } = {},
+  ) {
     return hook(ToolTask, {
       beforeTool: async (call: ToolCall, runtime, context) => {
         let sourceHosts: readonly string[] | undefined;
@@ -1402,7 +1471,19 @@ export class PolicyGate {
             sourceHosts = undefined;
           }
         }
-        return this.checkToolCall(call, sourceHosts?.length ? { sourceHosts } : undefined);
+        let sessionId = "main";
+        if (options.resolveSessionId) {
+          try {
+            sessionId = (await options.resolveSessionId(runtime, context)) || "main";
+          } catch {
+            sessionId = "main";
+          }
+        }
+        return this.checkToolCall(
+          call,
+          sourceHosts?.length ? { sourceHosts } : undefined,
+          sessionId,
+        );
       },
     });
   }

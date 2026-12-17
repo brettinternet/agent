@@ -1204,4 +1204,128 @@ describe("AgentService core durability, security, and approval gates", () => {
       await service.close();
     }
   });
+
+  it("isolates multi-session contexts, runs concurrently, shares curated memory, and scopes deep workers per session", async () => {
+    const dir = await testDirectory();
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const bothStarted = Promise.withResolvers<void>();
+    const releaseRuns = Promise.withResolvers<void>();
+    const seenPrompts: string[] = [];
+
+    const f = fake([
+      async (ctx) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        seenPrompts.push(JSON.stringify(ctx.messages));
+        if (inFlight === 2) bothStarted.resolve();
+        await releaseRuns.promise;
+        inFlight -= 1;
+        return fauxAssistantMessage("Concurrent reply 1");
+      },
+      async (ctx) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        seenPrompts.push(JSON.stringify(ctx.messages));
+        if (inFlight === 2) bothStarted.resolve();
+        await releaseRuns.promise;
+        inFlight -= 1;
+        return fauxAssistantMessage("Concurrent reply 2");
+      },
+      async (ctx) => {
+        // Verify secondary session does NOT see main's conversation messages.
+        const serialized = JSON.stringify(ctx.messages);
+        expect(serialized).not.toContain("MAIN_ONLY_SECRET_TOKEN");
+        expect(serialized).toContain("SECONDARY_TOPIC_ALPHA");
+        return fauxAssistantMessage("Secondary isolated reply");
+      },
+      // Deep worker response for secondary session
+      fauxAssistantMessage("Deep synthesis for secondary session"),
+    ]);
+
+    const deepCompletions: Array<{ id: string; status: string }> = [];
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+      onDeepJobComplete: (completion) => {
+        deepCompletions.push({ id: completion.id, status: completion.status });
+      },
+    });
+    try {
+      // Main is pinned as default and cannot be archived.
+      expect(service.getSession("main")?.isDefault).toBe(true);
+      await expect(service.archiveSession("main")).rejects.toThrow(/cannot be archived/);
+
+      const secondary = await service.createSession({ title: "Project Alpha" });
+      expect(secondary.isDefault).toBe(false);
+      expect(secondary.title).toBe("Project Alpha");
+
+      // Shared curated memory is visible across sessions.
+      await service.memory.save({
+        kind: "preference",
+        title: "Summary style",
+        body: "Shared curated preference: prefers concise summaries",
+        provenance: "user_stated",
+      });
+      expect(service.memory.search("prefers concise summaries").length).toBe(1);
+
+      // Run main and secondary concurrently.
+      const mainPromise = service.ask("ms-main-1", "MAIN_ONLY_SECRET_TOKEN", "followUp", {
+        sessionId: "main",
+      });
+      const secPromise = service.ask("ms-sec-1", "SECONDARY_TOPIC_ALPHA", "followUp", {
+        sessionId: secondary.id,
+      });
+
+      await bothStarted.promise;
+      expect(maxConcurrent).toBe(2);
+      releaseRuns.resolve();
+
+      const [r1, r2] = await Promise.all([mainPromise, secPromise]);
+      expect([r1, r2].sort()).toEqual(["Concurrent reply 1", "Concurrent reply 2"]);
+
+      // Follow-up in secondary session does not see main's transcript.
+      const secFollowUp = await service.ask("ms-sec-2", "Check isolation", "followUp", {
+        sessionId: secondary.id,
+      });
+      expect(secFollowUp).toBe("Secondary isolated reply");
+
+      // /new reset is per-session: resetting secondary leaves main's turns intact.
+      expect((await service.contextStats("main")).turns).toBe(1);
+      expect((await service.contextStats(secondary.id)).turns).toBe(2);
+      await service.resetContext("Fresh alpha", secondary.id);
+      expect((await service.contextStats("main")).turns).toBe(1);
+      expect((await service.contextStats(secondary.id)).turns).toBe(0);
+
+      // Deep worker started in secondary session emits events ONLY to secondary session, not main.
+      const secEventsBefore = service.events.replay(secondary.id, 0, 500).events.length;
+      const mainEventsBefore = service.events.replay("main", 0, 500).events.length;
+      const job = await service.startDeepTask(
+        { label: "Alpha research", goal: "Research alpha topic" },
+        secondary.id,
+      );
+      await service.harness.waitForTask(job.taskId, context);
+
+      expect(deepCompletions.length).toBe(1);
+      const secEventsAfter = service.events.replay(secondary.id, 0, 500).events;
+      const mainEventsAfter = service.events.replay("main", 0, 500).events;
+      expect(secEventsAfter.length).toBeGreaterThan(secEventsBefore);
+      expect(secEventsAfter.some((ev) => ev.type === "subagent.started")).toBe(true);
+      expect(secEventsAfter.some((ev) => ev.type === "subagent.completed")).toBe(true);
+      expect(
+        secEventsAfter.some(
+          (ev) =>
+            ev.type === "message.created" &&
+            ev.data.parts.some(
+              (p) => p.type === "text" && p.text.includes("Deep synthesis for secondary session"),
+            ),
+        ),
+      ).toBe(true);
+      expect(mainEventsAfter.length).toBe(mainEventsBefore);
+    } finally {
+      await service.close();
+    }
+  });
 });

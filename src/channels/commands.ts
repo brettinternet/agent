@@ -343,11 +343,12 @@ export async function handleSlashCommand(
   service: AgentService,
   command: string,
   args: string,
+  sessionId?: string,
 ): Promise<string | null> {
   switch (command) {
     case "status": {
       const [jobs, schedules] = await Promise.all([
-        service.listDeepJobs(),
+        service.listDeepJobs(sessionId),
         service.listSchedules(),
       ]);
       const activeDeepJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
@@ -363,8 +364,8 @@ export async function handleSlashCommand(
         lazyToolsEnabled: service.lazyToolsEnabled,
         activeDeepJobs,
         activeSchedules,
-        context: await service.contextStats(),
-        pendingApprovals: service.policy.listPending().length,
+        context: await service.contextStats(sessionId),
+        pendingApprovals: service.policy.listPending(undefined, sessionId).length,
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
       });
@@ -392,7 +393,7 @@ export async function handleSlashCommand(
         return "Usage: `/deep <request>` — spawns a background deep-reasoning worker and sends the result when ready.";
       }
       try {
-        const job = await service.startDeepTask({ goal });
+        const job = await service.startDeepTask({ goal }, sessionId);
         return `Started deep task \`${job.id}\` (**${job.label}**) on \`${job.model.provider}/${job.model.modelId}\` (thinking \`${job.thinkingLevel}\`). I'll send the result when it finishes.`;
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
@@ -417,32 +418,32 @@ export async function handleSlashCommand(
       return formatUsageCommand(await service.usage());
     case "new": {
       const note = args.trim();
-      await service.resetContext(note || undefined);
+      await service.resetContext(note || undefined, sessionId);
       return note
         ? `Started a fresh thread with note: ${note}`
         : "Started a fresh thread. Earlier messages stay searchable via history recall and durable memory.";
     }
     case "compact": {
-      const res = await service.compactContext(args.trim() || undefined);
+      const res = await service.compactContext(args.trim() || undefined, sessionId);
       if (res.compacted) {
         return `Compacted context: \`${formatCompactNumber(res.beforeTokens)}\` → \`${formatCompactNumber(res.afterTokens)}\` tokens.`;
       }
-      const stats = await service.contextStats();
+      const stats = await service.contextStats(sessionId);
       return `Context is already small (~\`${formatCompactNumber(res.beforeTokens)}\` tokens, below the \`${formatCompactNumber(stats.keepRecentTokens)}\` keep-recent window). Use \`/new\` to start a fresh thread.`;
     }
     case "stop": {
       const all = args === "all";
-      await service.stop(all);
+      await service.stop(all, sessionId);
       return all ? "Stopped active and background runs." : "Stopped active run.";
     }
     case "approvals":
-      return formatApprovalsCommand(service.policy.listPending());
+      return formatApprovalsCommand(service.policy.listPending(undefined, sessionId));
     case "approve": {
       const target = args.trim();
       if (!target) return "Usage: `/approve <id|all>`";
       const res =
         target.toLowerCase() === "all"
-          ? await service.resolveAllApprovals("approved")
+          ? await service.resolveAllApprovals("approved", sessionId)
           : await service.resolveApproval(target, "approved");
       return res.reply ? `${res.message}\n\n${res.reply}` : res.message;
     }
@@ -451,13 +452,13 @@ export async function handleSlashCommand(
       if (!target) return "Usage: `/deny <id|all>`";
       const res =
         target.toLowerCase() === "all"
-          ? await service.resolveAllApprovals("denied")
+          ? await service.resolveAllApprovals("denied", sessionId)
           : await service.resolveApproval(target, "denied");
       return res.message;
     }
     case "ack": {
       const target = args.trim() || "all";
-      const res = await service.acknowledgeEscalations(target, "command");
+      const res = await service.acknowledgeEscalations(target, "command", sessionId);
       if (res.acknowledged.length === 0) {
         return target.toLowerCase() === "all"
           ? "No active escalations to acknowledge."

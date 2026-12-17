@@ -147,7 +147,7 @@ export type DurableEventPayload =
       type: "approval.resolved";
       sessionId: string;
       approvalId: string;
-      decision: "approved" | "denied" | "expired";
+      decision: "approved" | "denied" | "expired" | "withdrawn";
       resolvedAt: number;
     }
   | {

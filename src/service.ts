@@ -12,6 +12,7 @@ import {
   AgentDoc,
   AssistantEntry,
   type Conversation,
+  type ConversationId,
   createRegistry,
   defineExtension,
   Harness,
@@ -119,6 +120,7 @@ import {
   type UpdateScheduleInput,
   updateSchedule,
 } from "./schedules/schedules.ts";
+import { type AgentSessionRecord, deriveAutoTitle, SessionRegistry } from "./sessions.ts";
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
@@ -268,12 +270,33 @@ export interface ReplyResult {
 }
 
 export interface SubmitOptions {
+  /** Target session ID (defaults to `main`). */
+  sessionId?: string;
   /** Apply idle rollover check and local time-gap header for interactive chat turns. */
   conversational?: boolean;
   /** Override wall-clock timestamp (ms) for this user message. */
   receivedAt?: number;
   /** External source host/tenant that triggered this turn (watch delta or inbox event). */
   sourceHost?: string;
+}
+
+export interface CreateAgentSessionInput {
+  id?: string;
+  title?: string;
+  kind?: "user" | "schedule";
+  scheduleId?: string;
+}
+
+export interface SessionChangeEvent {
+  readonly type: "created" | "updated";
+  readonly session: AgentSessionRecord;
+}
+
+export type SessionChangeListener = (event: SessionChangeEvent) => void;
+
+export interface ArchiveSessionResult {
+  readonly session: AgentSessionRecord;
+  readonly withdrawnApprovals: readonly ApprovalRecord[];
 }
 
 export interface CompactResult {
@@ -313,6 +336,7 @@ export interface AgentService {
   readonly harness: Harness;
   readonly models: Models;
   readonly root: Conversation;
+  readonly sessions: SessionRegistry;
   readonly store: OwnedStore;
   readonly events: SessionEventBus;
   readonly artifacts: ArtifactStore;
@@ -330,9 +354,16 @@ export interface AgentService {
   readonly compactionModel: ModelRef;
   readonly compactionThinkingLevel: ModelThinkingLevel;
   readonly lazyToolsEnabled: boolean;
+  listSessions(options?: { includeArchived?: boolean }): AgentSessionRecord[];
+  getSession(sessionId: string): AgentSessionRecord | null;
+  createSession(input?: CreateAgentSessionInput): Promise<AgentSessionRecord>;
+  renameSession(sessionId: string, title: string): AgentSessionRecord;
+  archiveSession(sessionId: string): Promise<ArchiveSessionResult>;
+  restoreSession(sessionId: string): AgentSessionRecord;
+  onSessionChange(listener: SessionChangeListener): () => void;
   setThinkingLevel(level: ModelThinkingLevel): Promise<void>;
-  startDeepTask(input: EnqueueDeepJobInput): Promise<DeepJobRecord>;
-  listDeepJobs(): Promise<DeepJobRecord[]>;
+  startDeepTask(input: EnqueueDeepJobInput, sessionId?: string): Promise<DeepJobRecord>;
+  listDeepJobs(sessionId?: string): Promise<DeepJobRecord[]>;
   submit(
     requestId: string,
     content: UserInput,
@@ -348,20 +379,27 @@ export interface AgentService {
     whenBusy?: "followUp" | "steer",
     options?: SubmitOptions,
   ): Promise<string | null>;
-  contextStats(): Promise<ContextStats>;
-  resetContext(handoff?: string): Promise<void>;
-  compactContext(instructions?: string): Promise<CompactResult>;
+  contextStats(sessionId?: string): Promise<ContextStats>;
+  resetContext(handoff?: string, sessionId?: string): Promise<void>;
+  compactContext(instructions?: string, sessionId?: string): Promise<CompactResult>;
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
   executeApproved(approval: ApprovalRecord): Promise<ResolveApprovalResult>;
-  resolveAllApprovals(decision: "approved" | "denied"): Promise<ResolveAllApprovalsResult>;
+  resolveAllApprovals(
+    decision: "approved" | "denied",
+    sessionId?: string,
+  ): Promise<ResolveAllApprovalsResult>;
   setQuestionRequestHandler(handler?: QuestionRequestHandler): void;
   askQuestion(input: CreateQuestionInput): Promise<QuestionRecord>;
   expireQuestions(nowMs?: number): QuestionRecord[];
   withdrawOpenQuestions(sessionId?: string): QuestionRecord[];
   remind(due: number, text: string, id?: string): ReturnType<typeof scheduleReminder>;
-  scheduleEscalation(input: ScheduleEscalationInput): Promise<EscalationRecord>;
-  listEscalations(includeInactive?: boolean): Promise<EscalationRecord[]>;
-  acknowledgeEscalations(target?: string, reason?: string): Promise<AcknowledgeEscalationsResult>;
+  scheduleEscalation(input: ScheduleEscalationInput, sessionId?: string): Promise<EscalationRecord>;
+  listEscalations(includeInactive?: boolean, sessionId?: string): Promise<EscalationRecord[]>;
+  acknowledgeEscalations(
+    target?: string,
+    reason?: string,
+    sessionId?: string,
+  ): Promise<AcknowledgeEscalationsResult>;
   createSchedule(input: CreateScheduleInput): Promise<ScheduleRecord>;
   updateSchedule(id: string, patch: UpdateScheduleInput): Promise<ScheduleRecord>;
   listSchedules(includeInactive?: boolean): Promise<ScheduleRecord[]>;
@@ -369,7 +407,7 @@ export interface AgentService {
   resumeSchedule(id: string): Promise<ScheduleRecord>;
   deleteSchedule(id: string): Promise<ScheduleRecord>;
   runScheduleNow(id: string): ReturnType<typeof runScheduleNow>;
-  stop(background?: boolean): Promise<void>;
+  stop(background?: boolean, sessionId?: string): Promise<void>;
   usage(): ReturnType<Harness["usage"]>;
   close(): Promise<void>;
 }
@@ -389,6 +427,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const skills = new SkillCatalog(rootDir, config.skills);
 
   const store = await openStore(options.directory);
+  const sessions = new SessionRegistry(store.appDb);
   const events = new SessionEventBus(store.appDb, {
     now: nowFn,
     ...options.eventRetention,
@@ -397,16 +436,56 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     now: nowFn,
     ...options.artifactRetention,
   });
+  const sessionConversations = new Map<string, Conversation>();
+  const conversationToSession = new Map<ConversationId, string>();
+  const transientConversationToSession = new Map<ConversationId, string>();
+  const sessionBridges = new Map<string, PiEventBridge>();
+  const activeSubagentsBySession = new Map<string, Map<string, ActiveSubagentSummary>>();
+  const submissionToSession = new Map<number, string>();
+  const sessionChangeListeners = new Set<SessionChangeListener>();
+  const activeScheduleRunIds = new Map<string, string>();
+
+  const emitSessionChange = (event: SessionChangeEvent): void => {
+    for (const listener of sessionChangeListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  };
+
+  const getActiveSubagentsMap = (sessionId: string): Map<string, ActiveSubagentSummary> => {
+    let map = activeSubagentsBySession.get(sessionId);
+    if (!map) {
+      map = new Map();
+      activeSubagentsBySession.set(sessionId, map);
+    }
+    return map;
+  };
+
+  const resolveSessionIdForConversation = (conversationId: ConversationId | undefined): string => {
+    if (!conversationId) return DEFAULT_SESSION_ID;
+    const transient = transientConversationToSession.get(conversationId);
+    if (transient) return transient;
+    const mapped = conversationToSession.get(conversationId);
+    if (mapped) return mapped;
+    const stored = sessions.getByConversationId(conversationId);
+    if (stored) return stored.id;
+    return DEFAULT_SESSION_ID;
+  };
+
   const questions = new QuestionStore(store.appDb, { now: nowFn });
   let questionRequestHandler: QuestionRequestHandler | undefined = options.onQuestionRequested;
   const setQuestionRequestHandler = (handler?: QuestionRequestHandler): void => {
     questionRequestHandler = handler;
   };
   const askQuestion = async (input: CreateQuestionInput): Promise<QuestionRecord> => {
-    const runId = input.runId ?? piBridgeRef?.getCurrentRunId() ?? null;
+    const targetSessionId = input.sessionId?.trim() || DEFAULT_SESSION_ID;
+    const runId = input.runId ?? sessionBridges.get(targetSessionId)?.getCurrentRunId() ?? null;
     const record = questions.create({
       ...input,
-      sessionId: input.sessionId ?? DEFAULT_SESSION_ID,
+      sessionId: targetSessionId,
       runId,
       now: input.now ?? nowFn(),
     });
@@ -462,8 +541,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
     return withdrawn;
   };
-  const activeSubagents = new Map<string, ActiveSubagentSummary>();
-  let piBridgeRef: PiEventBridge | null = null;
   const memory = new MemoryStore(store.appDb, store.memoryDir, {
     coreFiles: config.memory.core_files,
     maxCoreChars: config.memory.max_core_chars,
@@ -509,10 +586,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   );
   policy.addApprovalListener((approval) => {
+    const targetSessionId = approval.sessionId || DEFAULT_SESSION_ID;
+    const bridgeRunId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
     events.emitDurable(
       {
         type: "approval.requested",
-        sessionId: DEFAULT_SESSION_ID,
+        sessionId: targetSessionId,
         approvalId: approval.id,
         toolName: approval.toolName,
         argsJson: approval.argsJson,
@@ -525,9 +604,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         ...(approval.hostBadge ? { hostBadge: approval.hostBadge } : {}),
         ...(approval.warnings.length > 0 ? { warnings: approval.warnings } : {}),
         expiresAt: approval.expiresAt,
-        ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+        ...(bridgeRunId ? { runId: bridgeRunId } : {}),
       },
-      DEFAULT_SESSION_ID,
+      targetSessionId,
     );
   });
   const tell = new TellNotifier(config.channels.tell, options.runner);
@@ -769,7 +848,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               {
                 type: "artifact.created",
                 artifactId: record.id,
-                ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+                ...(sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
+                  ? { runId: sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
+                  : {}),
                 kind: record.kind,
                 title: record.title,
                 mimeType: record.mimeType,
@@ -785,7 +866,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
     ...createSkillTools(skills),
-    ...createQuestionTools(askQuestion, { now: nowFn }),
+    ...createQuestionTools(
+      (params) =>
+        askQuestion({
+          prompt: params.prompt,
+          options: params.options,
+          allowText: params.allowText,
+          expiresAt: params.expiresAt,
+          sessionId: resolveSessionIdForConversation(params.conversationId),
+        }),
+      { now: nowFn },
+    ),
     ...createWebTools(config.web),
     ...createIntegrationTools({ config }),
     ...mcpBridge.tools,
@@ -813,18 +904,24 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   );
   catalogRef = catalog;
 
+  let ensureScheduleSessionRef:
+    | ((scheduleId: string, label: string) => Promise<AgentSessionRecord>)
+    | null = null;
+
   const emitAssistantMessageWithDrafts = async (input: {
     messageId: string;
     origin: "proactive" | "schedule";
     source: string;
     text: string;
+    sessionId?: string;
   }) => {
+    const targetSessionId = input.sessionId ?? DEFAULT_SESSION_ID;
     const parts: MessagePart[] = [{ type: "text", text: input.text }];
     const draftRecords: ArtifactRecord[] = [];
     for (const draft of extractCopyDrafts(input.text)) {
       try {
         const record = await artifacts.put({
-          sessionId: DEFAULT_SESSION_ID,
+          sessionId: targetSessionId,
           kind: "draft",
           title: draft.title,
           mimeType: "text/plain; charset=utf-8",
@@ -846,7 +943,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         source: input.source,
         parts,
       },
-      DEFAULT_SESSION_ID,
+      targetSessionId,
     );
     for (const record of draftRecords) {
       events.emitDurable(
@@ -862,7 +959,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
           draft: { channel: "other" },
         },
-        DEFAULT_SESSION_ID,
+        targetSessionId,
       );
     }
   };
@@ -876,7 +973,51 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!extensionRef) throw new Error("Agent extension not initialized");
       return { extension: extensionRef, tools: allToolsRef };
     },
+    onRunStart: async ({ scheduleId, label, runSeq, childConversationId, surfaceSession }) => {
+      if (!surfaceSession || !ensureScheduleSessionRef) return;
+      const session = await ensureScheduleSessionRef(scheduleId, label);
+      transientConversationToSession.set(childConversationId, session.id);
+      const runId = `run_sched_${scheduleId}_${runSeq}_${randomUUID().slice(0, 6)}`;
+      activeScheduleRunIds.set(`${scheduleId}:${runSeq}`, runId);
+      events.emitDurable(
+        {
+          type: "run.started",
+          runId,
+          trigger: "schedule",
+          model: `${options.model.provider}/${options.model.modelId}`,
+        },
+        session.id,
+      );
+    },
+    onRunFinish: async ({
+      scheduleId,
+      runSeq,
+      childConversationId,
+      surfaceSession,
+      status,
+      error,
+    }) => {
+      transientConversationToSession.delete(childConversationId);
+      if (!surfaceSession) return;
+      const session = sessions.getByScheduleId(scheduleId);
+      const runId = activeScheduleRunIds.get(`${scheduleId}:${runSeq}`);
+      activeScheduleRunIds.delete(`${scheduleId}:${runSeq}`);
+      if (session && runId) {
+        events.emitDurable(
+          {
+            type: "run.finished",
+            runId,
+            status: status === "completed" ? "completed" : "failed",
+            ...(error ? { error } : {}),
+          },
+          session.id,
+        );
+      }
+    },
     onRunComplete: async (event) => {
+      const targetSessionId = event.surfaceSession
+        ? (sessions.getByScheduleId(event.id)?.id ?? DEFAULT_SESSION_ID)
+        : DEFAULT_SESSION_ID;
       if (event.outcome !== "suppressed") {
         const eventBody =
           event.outcome === "delivered" && event.reply
@@ -889,6 +1030,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           origin: "schedule",
           source: `schedule:${event.id}`,
           text: eventBody,
+          sessionId: targetSessionId,
         });
       }
       if (options.onScheduleRun) {
@@ -917,14 +1059,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       autoPaused,
       summary,
       timestamp,
+      surfaceSession,
     }) => {
-      if (!rootRef || closing) return;
+      if (closing) return;
+      const targetConv = surfaceSession
+        ? sessionConversations.get(sessions.getByScheduleId(scheduleId)?.id ?? "")
+        : rootRef;
+      if (!targetConv) return;
       const prefix = autoPaused
         ? `[Recurring schedule auto-paused: "${label}" (${scheduleId}) — alert already delivered to user]`
         : outcome === "delivered"
           ? `[Recurring schedule ran: "${label}" (${scheduleId}, run #${runSeq}) — result already delivered to user]`
           : `[Recurring schedule failed: "${label}" (${scheduleId}, run #${runSeq}) — error already delivered to user]`;
-      await rootRef.submit(
+      await targetConv.submit(
         {
           type: "write",
           requestId: `schedule-result:${scheduleId}:${runSeq}`,
@@ -968,14 +1115,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return { extension: extensionRef, tools: allToolsRef };
     },
     onStart: (started) => {
+      const parentSessionId = resolveSessionIdForConversation(started.parentConversationId);
+      transientConversationToSession.set(started.childConversationId, parentSessionId);
       const modelStr = `${started.model.provider}/${started.model.modelId}`;
-      activeSubagents.set(started.id, {
+      getActiveSubagentsMap(parentSessionId).set(started.id, {
         subagentId: started.id,
         label: started.label,
         tier: "deep",
         model: modelStr,
         startedAt: nowFn(),
       });
+      const currentRunId = sessionBridges.get(parentSessionId)?.getCurrentRunId();
       events.emitDurable(
         {
           type: "subagent.started",
@@ -984,13 +1134,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           goal: started.goal,
           tier: "deep",
           model: modelStr,
-          ...(piBridgeRef?.getCurrentRunId() ? { runId: piBridgeRef.getCurrentRunId() } : {}),
+          ...(currentRunId ? { runId: currentRunId } : {}),
         },
-        DEFAULT_SESSION_ID,
+        parentSessionId,
       );
     },
     onComplete: async (completion) => {
-      activeSubagents.delete(completion.id);
+      const parentSessionId = resolveSessionIdForConversation(completion.parentConversationId);
+      transientConversationToSession.delete(completion.childConversationId);
+      getActiveSubagentsMap(parentSessionId).delete(completion.id);
       const rawSummary =
         completion.status === "completed"
           ? `Completed: ${completion.label}`
@@ -1003,7 +1155,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           status: completion.status === "completed" ? "ok" : "error",
           summary: rawSummary.length > 600 ? `${rawSummary.slice(0, 599)}…` : rawSummary,
         },
-        DEFAULT_SESSION_ID,
+        parentSessionId,
       );
       const messageBody =
         completion.status === "completed"
@@ -1014,13 +1166,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         origin: "proactive",
         source: `deep:${completion.id}`,
         text: messageBody,
+        sessionId: parentSessionId,
       });
       if (options.onDeepJobComplete) {
         await options.onDeepJobComplete(completion);
       }
     },
     onAbort: (aborted) => {
-      activeSubagents.delete(aborted.id);
+      const parentSessionId = resolveSessionIdForConversation(aborted.parentConversationId);
+      if (aborted.childConversationId) {
+        transientConversationToSession.delete(aborted.childConversationId);
+      }
+      getActiveSubagentsMap(parentSessionId).delete(aborted.id);
       events.emitDurable(
         {
           type: "subagent.completed",
@@ -1029,16 +1186,26 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           status: "canceled",
           summary: `Aborted: ${aborted.label}`,
         },
-        DEFAULT_SESSION_ID,
+        parentSessionId,
       );
     },
-    recordPassiveResult: async ({ jobId, label, status, summary, timestamp }) => {
-      if (!rootRef || closing) return;
+    recordPassiveResult: async ({
+      jobId,
+      label,
+      status,
+      summary,
+      timestamp,
+      parentConversationId,
+    }) => {
+      if (closing) return;
+      const parentSessionId = resolveSessionIdForConversation(parentConversationId);
+      const targetConv = sessionConversations.get(parentSessionId) ?? rootRef;
+      if (!targetConv) return;
       const prefix =
         status === "completed"
           ? `[Background deep task completed: "${label}" (${jobId}) — result already delivered to user]`
           : `[Background deep task failed: "${label}" (${jobId}) — error already delivered to user]`;
-      await rootRef.submit(
+      await targetConv.submit(
         {
           type: "write",
           requestId: `deep-result:${jobId}`,
@@ -1124,7 +1291,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     name: "agent",
     tools: allTools,
     tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
-    hooks: [policy.createHook({ resolveSourceHosts: resolveTurnSourceHosts }), compactionHook],
+    hooks: [
+      policy.createHook({
+        resolveSourceHosts: resolveTurnSourceHosts,
+        resolveSessionId: (runtime) => resolveSessionIdForConversation(runtime.conversationId),
+      }),
+      compactionHook,
+    ],
     sections: [
       section("identity", () => soul),
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
@@ -1206,26 +1379,216 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       context,
     );
     rootRef = root;
-    const piBridge = await attachPiEventBridge({
-      harness,
-      conversationId: root.id,
-      bus: events,
-      artifacts,
-      getModelRef: () => options.model,
-      sessionId: DEFAULT_SESSION_ID,
-      now: nowFn,
-    });
-    piBridgeRef = piBridge;
-    events.setSnapshotStateProvider(() => ({
-      pendingApprovals: policy.listPending(),
-      openQuestions: questions.listOpen(DEFAULT_SESSION_ID, nowFn()),
-      activeRuns: piBridge.getActiveRuns(),
-      activeSubagents: [...activeSubagents.values()],
+    const defaultTitle = config.channels.unharness.display_name || "Personal Assistant";
+    sessions.ensureMain(root.id, defaultTitle, nowFn());
+    sessionConversations.set(DEFAULT_SESSION_ID, root);
+    conversationToSession.set(root.id, DEFAULT_SESSION_ID);
+
+    const attachSessionBridge = async (
+      sessionId: string,
+      conversationId: ConversationId,
+    ): Promise<PiEventBridge> => {
+      const existing = sessionBridges.get(sessionId);
+      if (existing) return existing;
+      const bridge = await attachPiEventBridge({
+        harness,
+        conversationId,
+        bus: events,
+        artifacts,
+        getModelRef: () => options.model,
+        sessionId,
+        now: nowFn,
+      });
+      sessionBridges.set(sessionId, bridge);
+      return bridge;
+    };
+
+    await attachSessionBridge(DEFAULT_SESSION_ID, root.id);
+
+    // Reopen all persisted secondary sessions and attach their durable PiEventBridges.
+    for (const rec of sessions.list({ includeArchived: true })) {
+      if (rec.id === DEFAULT_SESSION_ID) continue;
+      const conv = await harness.conversation(rec.conversationId, context);
+      if (!conv) continue;
+      if (!rec.archived) {
+        await conv.configure(
+          {
+            model: options.model,
+            thinkingLevel: currentThinkingLevel,
+            extensions: [extension],
+            tools: rootTools,
+          },
+          context,
+        );
+      }
+      sessionConversations.set(rec.id, conv);
+      conversationToSession.set(conv.id, rec.id);
+      await attachSessionBridge(rec.id, conv.id);
+    }
+
+    events.setSnapshotStateProvider((sessionId) => ({
+      pendingApprovals: policy.listPending(nowFn(), sessionId),
+      openQuestions: questions.listOpen(sessionId, nowFn()),
+      activeRuns: sessionBridges.get(sessionId)?.getActiveRuns() ?? [],
+      activeSubagents: [...(activeSubagentsBySession.get(sessionId)?.values() ?? [])],
     }));
+
+    function getSessionConversation(sessionId = DEFAULT_SESSION_ID): Conversation {
+      const conv = sessionConversations.get(sessionId);
+      if (!conv) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      return conv;
+    }
+
+    async function createSession(input: CreateAgentSessionInput = {}): Promise<AgentSessionRecord> {
+      const id = input.id?.trim() || `sess_${randomUUID().slice(0, 10)}`;
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+        throw new Error("Invalid session id");
+      }
+      if (sessions.get(id)) {
+        throw new Error(`Session "${id}" already exists`);
+      }
+      const rawTitle = input.title?.trim() ?? "";
+      if (rawTitle.length > 200) {
+        throw new Error("Session title must be at most 200 characters");
+      }
+      const title = rawTitle || "New session";
+      const titleSource = rawTitle ? "user" : "default";
+      const kind = input.kind ?? "user";
+
+      const conv = await harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model: options.model,
+            thinkingLevel: currentThinkingLevel,
+            extensions: [extension],
+            tools: rootTools,
+          },
+        },
+        context,
+      );
+      const record = sessions.create({
+        id,
+        conversationId: conv.id,
+        title,
+        titleSource,
+        kind,
+        scheduleId: input.scheduleId ?? null,
+        nowMs: nowFn(),
+      });
+      sessionConversations.set(record.id, conv);
+      conversationToSession.set(conv.id, record.id);
+      await attachSessionBridge(record.id, conv.id);
+      emitSessionChange({ type: "created", session: record });
+      return record;
+    }
+
+    ensureScheduleSessionRef = async (
+      scheduleId: string,
+      label: string,
+    ): Promise<AgentSessionRecord> => {
+      const existing = sessions.getByScheduleId(scheduleId);
+      if (existing) return existing;
+      const sessionId = scheduleId.startsWith("sched_") ? scheduleId : `sched_${scheduleId}`;
+      return createSession({
+        id: sessionId,
+        title: label,
+        kind: "schedule",
+        scheduleId,
+      });
+    };
+
+    function renameSession(sessionId: string, title: string): AgentSessionRecord {
+      const trimmed = title.trim();
+      if (trimmed.length < 1 || trimmed.length > 200) {
+        throw new Error("Session title must be between 1 and 200 characters");
+      }
+      const updated = sessions.rename(sessionId, trimmed, "user", nowFn());
+      if (!updated) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      emitSessionChange({ type: "updated", session: updated });
+      return updated;
+    }
+
+    async function stopSession(background = false, sessionId = DEFAULT_SESSION_ID): Promise<void> {
+      const conv = getSessionConversation(sessionId);
+      sessionBridges.get(sessionId)?.markCurrentRunStopped();
+      await conv.abort(context, { background });
+    }
+
+    async function archiveSession(sessionId: string): Promise<ArchiveSessionResult> {
+      const existing = sessions.get(sessionId);
+      if (!existing) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      if (existing.isDefault) {
+        throw new Error(`Default session "${sessionId}" cannot be archived`);
+      }
+      if (existing.archived) {
+        return { session: existing, withdrawnApprovals: [] };
+      }
+
+      await stopSession(false, sessionId).catch(() => {});
+      const nowMs = nowFn();
+      const withdrawnApprovals = policy.withdrawPendingForSession(sessionId, nowMs);
+      for (const approval of withdrawnApprovals) {
+        events.emitDurable(
+          {
+            type: "approval.resolved",
+            sessionId,
+            approvalId: approval.id,
+            decision: "withdrawn",
+            resolvedAt: approval.resolvedAt ?? nowMs,
+          },
+          sessionId,
+        );
+      }
+      withdrawOpenQuestions(sessionId);
+
+      const archived = sessions.archive(sessionId, nowMs);
+      if (!archived) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      emitSessionChange({ type: "updated", session: archived });
+      return { session: archived, withdrawnApprovals };
+    }
+
+    function restoreSession(sessionId: string): AgentSessionRecord {
+      const existing = sessions.get(sessionId);
+      if (!existing) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      if (!existing.archived) return existing;
+      const restored = sessions.restore(sessionId, nowFn());
+      if (!restored) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      const conv = sessionConversations.get(sessionId);
+      if (conv) {
+        void conv
+          .configure(
+            {
+              model: options.model,
+              thinkingLevel: currentThinkingLevel,
+              extensions: [extension],
+              tools: rootTools,
+            },
+            context,
+          )
+          .catch(() => {});
+      }
+      emitSessionChange({ type: "updated", session: restored });
+      return restored;
+    }
+
     harness.resume();
 
-    async function contextStats(): Promise<ContextStats> {
-      const view = await root.context(context);
+    async function contextStats(sessionId = DEFAULT_SESSION_ID): Promise<ContextStats> {
+      const conv = getSessionConversation(sessionId);
+      const view = await conv.context(context);
       return estimateContextStats(
         view,
         config.context.max_tokens,
@@ -1233,12 +1596,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       );
     }
 
-    async function resetContext(handoff?: string): Promise<void> {
+    async function resetContext(handoff?: string, sessionId = DEFAULT_SESSION_ID): Promise<void> {
+      const conv = getSessionConversation(sessionId);
       const note = handoff?.trim();
-      withdrawOpenQuestions(DEFAULT_SESSION_ID);
-      await root.reset(note || undefined, context);
+      withdrawOpenQuestions(sessionId);
+      await conv.reset(note || undefined, context);
       if (config.tools.lazy_loading) {
-        await root.configure({ tools: rootTools }, context);
+        await conv.configure({ tools: rootTools }, context);
       }
       events.emitDurable(
         {
@@ -1247,7 +1611,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           kind: "context_reset",
           ...(note ? { label: note } : {}),
         },
-        DEFAULT_SESSION_ID,
+        sessionId,
       );
     }
 
@@ -1259,14 +1623,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           `Thinking level "${level}" is not supported by ${options.model.provider}/${options.model.modelId} (supported: ${supported}).`,
         );
       }
-      await root.configure({ thinkingLevel: level }, context);
+      for (const [sid, conv] of sessionConversations.entries()) {
+        if (sessions.get(sid)?.archived) continue;
+        await conv.configure({ thinkingLevel: level }, context);
+      }
       currentThinkingLevel = level;
     }
 
-    async function compactContext(instructions?: string): Promise<CompactResult> {
-      const before = await contextStats();
+    async function compactContext(
+      instructions?: string,
+      sessionId = DEFAULT_SESSION_ID,
+    ): Promise<CompactResult> {
+      const conv = getSessionConversation(sessionId);
+      const before = await contextStats(sessionId);
       const note = instructions?.trim();
-      const taskId = await root.compact(note || undefined, context);
+      const taskId = await conv.compact(note || undefined, context);
       const completed = await harness.waitForTask(taskId, context);
       if (
         completed.state.outcome.status === "completed" &&
@@ -1275,9 +1646,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         const sub = await harness.submission(completed.state.outcome.result.submissionId, context);
         await sub?.wait(context);
         if (config.tools.lazy_loading) {
-          await root.configure({ tools: rootTools }, context);
+          await conv.configure({ tools: rootTools }, context);
         }
-        const after = await contextStats();
+        const after = await contextStats(sessionId);
         return {
           compacted: true,
           beforeTokens: before.estimatedTokens,
@@ -1291,17 +1662,30 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       };
     }
 
-    async function maybeAutoCompact(): Promise<void> {
+    async function maybeAutoCompact(sessionId = DEFAULT_SESSION_ID): Promise<void> {
       if (closing || config.context.max_tokens <= 0) return;
-      const live = await harness.snapshot(LiveDoc, root.id, context);
+      const conv = sessionConversations.get(sessionId);
+      if (!conv) return;
+      const live = await harness.snapshot(LiveDoc, conv.id, context);
       if (live?.compactions && live.compactions.length > 0) return;
-      const stats = await contextStats();
+      const stats = await contextStats(sessionId);
       if (
         stats.estimatedTokens > config.context.max_tokens &&
         stats.estimatedTokens > config.context.keep_recent_tokens
       ) {
-        await root.compact(undefined, context);
+        await conv.compact(undefined, context);
       }
+    }
+
+    function extractPlainTextFromUserInput(content: UserInput): string {
+      if (typeof content === "string") return content;
+      const parts: string[] = [];
+      for (const block of content) {
+        if (block.type === "text" && typeof block.text === "string") {
+          parts.push(block.text);
+        }
+      }
+      return parts.join("\n");
     }
 
     async function submit(
@@ -1322,6 +1706,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       }
       validateUserInput(content);
 
+      const sessionId = submitOptions?.sessionId ?? DEFAULT_SESSION_ID;
+      const sessionRec = sessions.get(sessionId);
+      if (!sessionRec) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      if (sessionRec.archived) {
+        throw new Error(`Session "${sessionId}" is archived`);
+      }
+      const conv = getSessionConversation(sessionId);
+      const bridge = sessionBridges.get(sessionId);
+
       const sourceHost = submitOptions?.sourceHost?.trim();
       if (sourceHost) {
         requestSourceHosts.set(requestId, sourceHost);
@@ -1331,28 +1726,38 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
+      if (!sessionRec.isDefault && sessionRec.titleSource === "default") {
+        const autoTitle = deriveAutoTitle(extractPlainTextFromUserInput(content));
+        if (autoTitle) {
+          const renamed = sessions.rename(sessionId, autoTitle, "auto", nowFn());
+          if (renamed) {
+            emitSessionChange({ type: "updated", session: renamed });
+          }
+        }
+      }
+
       let finalContent: UserInput = content;
       if (submitOptions?.conversational) {
-        const existing = await root.commit(
-          (tx) => tx.submissionByRequest(root.id, requestId),
+        const existing = await conv.commit(
+          (tx) => tx.submissionByRequest(conv.id, requestId),
           context,
         );
         if (existing === undefined) {
-          const stats = await contextStats();
+          const stats = await contextStats(sessionId);
           const nowMs = submitOptions.receivedAt ?? nowFn();
           const idleMs = config.context.idle_reset_hours * 3_600_000;
           if (
             idleMs > 0 &&
             stats.lastUserTimestamp !== null &&
             nowMs - stats.lastUserTimestamp >= idleMs &&
-            policy.listPending().length === 0 &&
-            questions.listOpen(DEFAULT_SESSION_ID, nowMs).length === 0
+            policy.listPending(nowMs, sessionId).length === 0 &&
+            questions.listOpen(sessionId, nowMs).length === 0
           ) {
-            const live = await harness.snapshot(LiveDoc, root.id, context);
+            const live = await harness.snapshot(LiveDoc, conv.id, context);
             if (live?.run === undefined) {
-              await root.reset(IDLE_ROLLOVER_HANDOFF, context);
+              await conv.reset(IDLE_ROLLOVER_HANDOFF, context);
               if (config.tools.lazy_loading) {
-                await root.configure({ tools: rootTools }, context);
+                await conv.configure({ tools: rootTools }, context);
               }
               events.emitDurable(
                 {
@@ -1360,7 +1765,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   markerId: `mk_${randomUUID().slice(0, 8)}`,
                   kind: "context_reset",
                 },
-                DEFAULT_SESSION_ID,
+                sessionId,
               );
             }
           }
@@ -1371,12 +1776,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
-      piBridge.recordPendingRequest(requestId);
-      const submission = await root.submit(
+      sessions.touch(sessionId, nowFn());
+      bridge?.recordPendingRequest(requestId);
+      const submission = await conv.submit(
         { type: "input", requestId, content: finalContent, whenBusy },
         context,
       );
-      piBridge.recordSubmissionRequest(submission.id, requestId);
+      bridge?.recordSubmissionRequest(submission.id, requestId);
+      submissionToSession.set(submission.id, sessionId);
+      if (submissionToSession.size > 1024) {
+        const oldest = submissionToSession.keys().next().value;
+        if (oldest !== undefined) submissionToSession.delete(oldest);
+      }
       return submission;
     }
 
@@ -1384,9 +1795,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       submission: Awaited<ReturnType<Conversation["submit"]>>,
     ): Promise<ReplyResult | null> {
       const settled = await submission.wait(context);
+      const sessionId = submissionToSession.get(submission.id) ?? DEFAULT_SESSION_ID;
+      submissionToSession.delete(submission.id);
       if (settled.status !== "done" || settled.type !== "input") return null;
-      const entry = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-      void maybeAutoCompact().catch(() => {});
+      const conv = sessionConversations.get(sessionId) ?? root;
+      const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+      void maybeAutoCompact(sessionId).catch(() => {});
       return {
         entryId: settled.entry,
         answerId: settled.answer,
@@ -1404,11 +1818,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return (await waitForReply(submission))?.text ?? null;
     }
 
-    async function acknowledgeEscalationsForRoot(
+    async function acknowledgeEscalationsForSession(
       target = "all",
       reason = "manual",
+      sessionId = DEFAULT_SESSION_ID,
     ): Promise<AcknowledgeEscalationsResult> {
-      return acknowledgeEscalations(root, target, reason, {
+      const conv = getSessionConversation(sessionId);
+      return acknowledgeEscalations(conv, target, reason, {
         tell,
         abortTask: (taskId, ctx) => harness.abortTask(taskId, ctx),
         now: nowFn,
@@ -1417,6 +1833,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
     async function executeApproved(resolved: ApprovalRecord): Promise<ResolveApprovalResult> {
       const id = resolved.id;
+      const targetSessionId = resolved.sessionId || DEFAULT_SESSION_ID;
+      const targetConv = sessionConversations.get(targetSessionId) ?? root;
       const tool = allToolsByName.get(resolved.toolName);
       if (!tool) {
         return {
@@ -1460,7 +1878,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           return { ok: false, message: `Validation failed for ${id}: ${msg}` };
         }
 
-        const consumed = policy.consumeApproved(resolved.toolName, parsedArgs);
+        const consumed = policy.consumeApproved(
+          resolved.toolName,
+          parsedArgs,
+          nowFn(),
+          targetSessionId,
+        );
         if (!consumed) {
           return {
             ok: false,
@@ -1480,7 +1903,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 : resolved.argsJson,
             approvalId: resolved.id,
           },
-          DEFAULT_SESSION_ID,
+          targetSessionId,
         );
         try {
           const result = await tool.execute(validatedArgs as never, undefined as never, context);
@@ -1502,7 +1925,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   ? formatted.cardJson
                   : null;
               const cardRecord = await artifacts.put({
-                sessionId: DEFAULT_SESSION_ID,
+                sessionId: targetSessionId,
                 kind: "card",
                 title: formatted.cardTitle,
                 mimeType: CARD_ARTIFACT_MIME_TYPE,
@@ -1525,7 +1948,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                     ? { inlinePreview: cardRecord.inlinePreview }
                     : {}),
                 },
-                DEFAULT_SESSION_ID,
+                targetSessionId,
               );
               messageParts.push({ type: "artifact", artifactId: cardRecord.id });
             } catch {
@@ -1538,7 +1961,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   ? `${resolved.toolName} raw output (${formatted.provenance.host})`
                   : `${resolved.toolName} raw output`;
                 const rawRecord = await artifacts.put({
-                  sessionId: DEFAULT_SESSION_ID,
+                  sessionId: targetSessionId,
                   kind: "json",
                   title: rawTitle,
                   mimeType: "application/json; charset=utf-8",
@@ -1560,7 +1983,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                       ? { inlinePreview: rawRecord.inlinePreview }
                       : {}),
                   },
-                  DEFAULT_SESSION_ID,
+                  targetSessionId,
                 );
               } catch {
                 // Do not block approved tool completion if artifact persistence fails.
@@ -1569,7 +1992,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           } else if (formatted.mode === "json_artifact") {
             try {
               const jsonRecord = await artifacts.put({
-                sessionId: DEFAULT_SESSION_ID,
+                sessionId: targetSessionId,
                 kind: "json",
                 title: formatted.artifactTitle,
                 mimeType: "application/json; charset=utf-8",
@@ -1592,7 +2015,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                     ? { inlinePreview: jsonRecord.inlinePreview }
                     : {}),
                 },
-                DEFAULT_SESSION_ID,
+                targetSessionId,
               );
               messageParts.push({ type: "artifact", artifactId: jsonRecord.id });
             } catch {
@@ -1604,7 +2027,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 formatted.mode === "formatted_text" && formatted.rawJsonText !== undefined;
               const data = isJson ? formatted.rawJsonText : rawOutput;
               const record = await artifacts.put({
-                sessionId: DEFAULT_SESSION_ID,
+                sessionId: targetSessionId,
                 kind: isJson ? "json" : "text",
                 title: formatted.provenance?.host
                   ? `${resolved.toolName} output (${formatted.provenance.host})`
@@ -1626,7 +2049,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   etag: record.etag,
                   ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
                 },
-                DEFAULT_SESSION_ID,
+                targetSessionId,
               );
             } catch {
               // Do not block approved tool completion if artifact persistence fails.
@@ -1642,7 +2065,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               approvalId: resolved.id,
               ...(artifactId ? { artifactId } : {}),
             },
-            DEFAULT_SESSION_ID,
+            targetSessionId,
           );
           events.emitDurable(
             {
@@ -1652,10 +2075,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               origin: "user",
               parts: messageParts,
             },
-            DEFAULT_SESSION_ID,
+            targetSessionId,
           );
           const passiveBody = rawOutput.length > 2000 ? `${rawOutput.slice(0, 1999)}…` : rawOutput;
-          await root.submit(
+          await targetConv.submit(
             {
               type: "write",
               requestId: `approval-result:${resolved.id}`,
@@ -1688,9 +2111,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               summary: truncateUtf8Bytes(errMsg, MAX_INLINE_PREVIEW_BYTES),
               approvalId: resolved.id,
             },
-            DEFAULT_SESSION_ID,
+            targetSessionId,
           );
-          await root
+          await targetConv
             .submit(
               {
                 type: "write",
@@ -1719,8 +2142,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
       // Fallback for tools requiring Harness ToolExecutionApi (e.g. reminder/deep/history tasks).
       if (config.tools.lazy_loading) {
-        await root.commit(async (tx) => {
-          const state = await tx.doc(AgentDoc, root.id);
+        await targetConv.commit(async (tx) => {
+          const state = await tx.doc(AgentDoc, targetConv.id);
           if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
             state.tools.push(resolved.toolName);
           }
@@ -1729,6 +2152,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const reply = await ask(
         `approval:${id}`,
         `Operator approved ${id}: ${resolved.toolName} with exact arguments ${resolved.argsJson}. Execute that exact tool call now and report the result briefly.`,
+        "followUp",
+        { sessionId: targetSessionId },
       );
       return {
         ok: true,
@@ -1745,17 +2170,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!resolved) {
         return { ok: false, message: `Approval ${id} is not pending or has expired.` };
       }
+      const targetSessionId = resolved.sessionId || DEFAULT_SESSION_ID;
       events.emitDurable(
         {
           type: "approval.resolved",
-          sessionId: DEFAULT_SESSION_ID,
+          sessionId: targetSessionId,
           approvalId: resolved.id,
           decision,
           resolvedAt: resolved.resolvedAt ?? nowFn(),
         },
-        DEFAULT_SESSION_ID,
+        targetSessionId,
       );
-      await acknowledgeEscalationsForRoot("all", "approval").catch(() => {});
+      await acknowledgeEscalationsForSession("all", "approval", targetSessionId).catch(() => {});
       if (decision === "denied") {
         return { ok: true, message: `Denied ${id} (${resolved.toolName}).` };
       }
@@ -1764,8 +2190,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
     async function resolveAllApprovals(
       decision: "approved" | "denied",
+      sessionId?: string,
     ): Promise<ResolveAllApprovalsResult> {
-      const pending = policy.listPending();
+      const pending = policy.listPending(nowFn(), sessionId);
       if (pending.length === 0) {
         return { ok: false, count: 0, message: "No pending approvals.", resolvedIds: [] };
       }
@@ -1814,6 +2241,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       harness,
       models,
       root,
+      sessions,
       store,
       events,
       artifacts,
@@ -1833,14 +2261,27 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       compactionModel,
       compactionThinkingLevel,
       lazyToolsEnabled: config.tools.lazy_loading,
+      listSessions: (opts) => sessions.list(opts),
+      getSession: (sessionId) => sessions.get(sessionId),
+      createSession,
+      renameSession,
+      archiveSession,
+      restoreSession,
+      onSessionChange: (listener) => {
+        sessionChangeListeners.add(listener);
+        return () => {
+          sessionChangeListeners.delete(listener);
+        };
+      },
       setThinkingLevel,
-      startDeepTask: (input) =>
-        enqueueDeepJob(root, deepWorkerTask, input, {
+      startDeepTask: (input, sessionId = DEFAULT_SESSION_ID) =>
+        enqueueDeepJob(getSessionConversation(sessionId), deepWorkerTask, input, {
           model: deepModel,
           thinkingLevel: deepThinkingLevel,
           now: nowFn,
         }),
-      listDeepJobs: () => listDeepJobs(root),
+      listDeepJobs: (sessionId = DEFAULT_SESSION_ID) =>
+        listDeepJobs(getSessionConversation(sessionId)),
       submit,
       waitForReply,
       ask,
@@ -1855,11 +2296,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       expireQuestions,
       withdrawOpenQuestions,
       remind: (due, text, id) => scheduleReminder(root, reminderTask, due, text, id),
-      scheduleEscalation: (input) =>
-        scheduleEscalation(root, escalationTask, config.channels.tell.escalation, input, nowFn),
-      listEscalations: (includeInactive = false) => listEscalations(root, includeInactive),
-      acknowledgeEscalations: (target = "all", reason = "manual") =>
-        acknowledgeEscalationsForRoot(target, reason),
+      scheduleEscalation: (input, sessionId = DEFAULT_SESSION_ID) =>
+        scheduleEscalation(
+          getSessionConversation(sessionId),
+          escalationTask,
+          config.channels.tell.escalation,
+          input,
+          nowFn,
+        ),
+      listEscalations: (includeInactive = false, sessionId = DEFAULT_SESSION_ID) =>
+        listEscalations(getSessionConversation(sessionId), includeInactive),
+      acknowledgeEscalations: (target = "all", reason = "manual", sessionId = DEFAULT_SESSION_ID) =>
+        acknowledgeEscalationsForSession(target, reason, sessionId),
       createSchedule: (input) => createSchedule(root, scheduleTask, input, scheduleMutationOptions),
       updateSchedule: (id, patch) =>
         updateSchedule(root, scheduleTask, id, patch, scheduleMutationOptions),
@@ -1868,16 +2316,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resumeSchedule: (id) => resumeSchedule(root, scheduleTask, id, scheduleMutationOptions),
       deleteSchedule: (id) => deleteSchedule(root, id, scheduleMutationOptions),
       runScheduleNow: (id) => runScheduleNow(root, scheduleTask, id),
-      stop: async (background = false) => {
-        piBridge.markCurrentRunStopped();
-        await root.abort(context, { background });
-      },
+      stop: (background = false, sessionId = DEFAULT_SESSION_ID) =>
+        stopSession(background, sessionId),
       usage: () => harness.usage(context),
       async close() {
         closing = true;
         systemTools.controller.dispose();
         herdr?.watcher.stop();
-        await piBridge.stop();
+        for (const bridge of sessionBridges.values()) {
+          await bridge.stop().catch(() => {});
+        }
+        sessionBridges.clear();
         await harness.close(context);
         await mcpBridge.close();
         await store.release();
@@ -1885,7 +2334,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     };
   } catch (error) {
     systemTools.controller.dispose();
-    await piBridgeRef?.stop().catch(() => {});
+    for (const bridge of sessionBridges.values()) {
+      await bridge.stop().catch(() => {});
+    }
+    sessionBridges.clear();
     await mcpBridge.close();
     await harness.close(context);
     await store.release();

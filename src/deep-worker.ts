@@ -98,6 +98,8 @@ export interface DeepJobStartEvent {
   goal: string;
   model: ModelRef;
   thinkingLevel: ModelThinkingLevel;
+  parentConversationId: ConversationId;
+  childConversationId: ConversationId;
 }
 
 export type DeepJobStartHandler = (started: DeepJobStartEvent) => Promise<void> | void;
@@ -111,10 +113,17 @@ export interface DeepJobCompletion {
   status: "completed" | "failed";
   text: string | null;
   error?: string;
+  parentConversationId: ConversationId;
+  childConversationId: ConversationId;
 }
 
 export type DeepJobCompleteHandler = (completion: DeepJobCompletion) => Promise<void> | void;
-export type DeepJobAbortHandler = (aborted: { id: string; label: string }) => Promise<void> | void;
+export type DeepJobAbortHandler = (aborted: {
+  id: string;
+  label: string;
+  parentConversationId: ConversationId;
+  childConversationId?: ConversationId;
+}) => Promise<void> | void;
 
 type DeepWorkerCheckpoint =
   | { phase: "start" }
@@ -215,6 +224,7 @@ export interface CreateDeepWorkerTaskOptions {
     status: "completed" | "failed";
     summary: string;
     timestamp: number;
+    parentConversationId: ConversationId;
   }) => Promise<void>;
 }
 
@@ -242,10 +252,12 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
         const { extension, tools: allRegisteredTools } = options.getAgentBindings();
         const workerTools = allRegisteredTools.filter((t) => workerToolNames.has(t.name));
 
+        let createdChildId: ConversationId | undefined;
         await runtime.commit(async (tx) => {
           const child = await tx.createConversation({
             ownership: { kind: "task", taskId: runtime.taskId },
           });
+          createdChildId = child.id;
           await configure(tx, child.id, {
             model: options.deepModel,
             thinkingLevel: effectiveThinking,
@@ -268,7 +280,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
           };
         }, taskContext);
 
-        if (options.onStart) {
+        if (options.onStart && createdChildId !== undefined) {
           try {
             await options.onStart({
               id: task.input.jobId,
@@ -276,6 +288,8 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
               goal: task.input.goal,
               model: options.deepModel,
               thinkingLevel: effectiveThinking,
+              parentConversationId: task.conversationId,
+              childConversationId: createdChildId,
             });
           } catch {
             // Start notification error must not block durable execution.
@@ -341,7 +355,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
         if (task.state.status !== "running" || task.state.checkpoint.phase !== "deliver") {
           throw new Error("Invalid deep worker checkpoint in deliver phase");
         }
-        const { status, text, error } = task.state.checkpoint;
+        const { childConversationId, status, text, error } = task.state.checkpoint;
         const now = runtime.now();
 
         const completion: DeepJobCompletion = {
@@ -353,6 +367,8 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
           status,
           text,
           ...(error ? { error } : {}),
+          parentConversationId: task.conversationId,
+          childConversationId,
         };
 
         if (options.onComplete) {
@@ -375,6 +391,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
               status,
               summary: summaryBody,
               timestamp: now,
+              parentConversationId: task.conversationId,
             });
           } catch {
             // Passive summary write failure must not block terminal state.
@@ -421,11 +438,17 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
         return { status: "terminal", outcome: { status: "aborted" } };
       }, taskContext);
 
+      const abortedChildId =
+        task.state.status === "running" && "childConversationId" in task.state.checkpoint
+          ? task.state.checkpoint.childConversationId
+          : undefined;
       if (options.onAbort) {
         try {
           await options.onAbort({
             id: task.input.jobId,
             label: task.input.label,
+            parentConversationId: task.conversationId,
+            ...(abortedChildId !== undefined ? { childConversationId: abortedChildId } : {}),
           });
         } catch {
           // Abort notification error must not block terminal state.

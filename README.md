@@ -77,16 +77,20 @@ herdr:
 ## Channels & commands
 
 - **Unharness (`usp/1` at `/usp/v1`):** Complete primary channel (works with
-  Telegram disabled). Serves the PWA same-origin with resumable SSE, inline
-  Tier-2 approval cards, non-blocking clarifying questions (`ask_user` /
-  `questions: true` with quick replies, cross-device atomic resolution, expiry,
-  and `question` push doorbells), RFC 8291/8292 Web Push doorbells + sealed
-  previews, device presence push suppression (`POST /usp/v1/presence`), message
-  deletion (`DELETE /usp/v1/sessions/:id/messages/:messageId` +
-  `message.deleted`), voice transcription (`POST /usp/v1/transcribe`), thumbs
-  up/down feedback on assistant messages
-  (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` + `message.feedback`,
-  capability `message_feedback`, toggle with
+  Telegram disabled). Serves the PWA same-origin with resumable SSE,
+  multi-session threads (`POST /usp/v1/sessions`, `PATCH /usp/v1/sessions/:id`,
+  `POST /usp/v1/sessions/:id/archive` & `/restore` with `main` pinned as the
+  default Chief-of-Staff thread, auto-generated concise titles, per-session
+  steering/stop/read-cursors/approvals/questions, shared curated memory, and
+  opt-in `surface_session` for isolated schedules), inline Tier-2 approval
+  cards, non-blocking clarifying questions (`ask_user` / `questions: true` with
+  quick replies, cross-device atomic resolution, expiry, and `question` push
+  doorbells), RFC 8291/8292 Web Push doorbells + sealed previews, device
+  presence push suppression (`POST /usp/v1/presence`), message deletion
+  (`DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted`), voice
+  transcription (`POST /usp/v1/transcribe`), thumbs up/down feedback on
+  assistant messages (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` +
+  `message.feedback`, capability `message_feedback`, toggle with
   `channels.unharness.message_feedback`; never starts a turn), attachment
   round-tripping (images, text, JSON, and PDFs stored in `ArtifactStore`, echoed
   as `artifact` parts on user messages, advertised via

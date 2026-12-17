@@ -1,5 +1,5 @@
 import { Type } from "@earendil-works/pi-ai";
-import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import { type ConversationId, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import {
   MAX_QUESTION_OPTION_ID_CHARS,
   MAX_QUESTION_OPTION_LABEL_CHARS,
@@ -17,6 +17,7 @@ export interface AskQuestionParams {
   readonly options?: readonly QuestionOption[];
   readonly allowText?: boolean;
   readonly expiresAt?: number | null;
+  readonly conversationId?: ConversationId;
 }
 
 export type AskQuestionFn = (input: AskQuestionParams) => Promise<QuestionRecord> | QuestionRecord;
@@ -73,7 +74,7 @@ export function createQuestionTools(
         }),
       ),
     }),
-    execute: async (params) => {
+    execute: async (params, api) => {
       const expiresAt =
         params.expires_in_seconds !== undefined
           ? nowFn() + Math.floor(params.expires_in_seconds * 1_000)
@@ -83,6 +84,7 @@ export function createQuestionTools(
         options: params.options,
         allowText: params.allow_text,
         expiresAt,
+        conversationId: api?.conversationId,
       });
 
       const expiryNote = record.expiresAt

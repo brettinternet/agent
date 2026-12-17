@@ -135,6 +135,7 @@ describe("Telegram slash command formatting", () => {
       [
         {
           id: "appr_abc123",
+          sessionId: "main",
           toolName: "imessage_send",
           argsJson: "{}",
           argsHash: "hash",
@@ -164,6 +165,7 @@ describe("Telegram slash command formatting", () => {
       [
         {
           id: "appr_1",
+          sessionId: "main",
           toolName: "calendar_create",
           argsJson: "{}",
           argsHash: "h1",
@@ -180,6 +182,7 @@ describe("Telegram slash command formatting", () => {
         },
         {
           id: "appr_2",
+          sessionId: "main",
           toolName: "calendar_create",
           argsJson: "{}",
           argsHash: "h2",
