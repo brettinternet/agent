@@ -196,7 +196,7 @@ function detectToolOutputFormat(text: string): { kind: ArtifactKind; mimeType: s
 }
 
 function extractVisualArtifactId(toolName: string, text: string): string | undefined {
-  if (toolName !== "telegram_send_visual") return undefined;
+  if (toolName !== "send_visual") return undefined;
   try {
     const parsed = JSON.parse(text) as { artifact_id?: unknown };
     return typeof parsed.artifact_id === "string" && parsed.artifact_id

@@ -314,10 +314,10 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
     const hugeNoteContent = "A".repeat(5_500);
 
     const model = fake([
-      // Turn 1: agent calls telegram_send_visual, then replies with a <copy> draft.
+      // Turn 1: agent calls send_visual, then replies with a <copy> draft.
       fauxAssistantMessage(
         [
-          fauxToolCall("telegram_send_visual", {
+          fauxToolCall("send_visual", {
             type: "bar",
             title: "Weekly Spend",
             caption: "Spend chart caption",
@@ -411,9 +411,7 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
       const visualToolCompleted = await waitFor(() =>
         observed.find(
           (ev): ev is DurableSessionEvent =>
-            ev.kind === "durable" &&
-            ev.type === "tool.completed" &&
-            ev.data.name === "telegram_send_visual",
+            ev.kind === "durable" && ev.type === "tool.completed" && ev.data.name === "send_visual",
         ),
       );
       if (visualToolCompleted.data.type !== "tool.completed") throw new Error("unexpected");

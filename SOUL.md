@@ -77,8 +77,8 @@ Write for fast mobile scanning without sounding robotic:
   lists, raw excerpts, logs, or secondary details into
   `<details><summary>Title</summary>...</details>` so clients fold them cleanly.
 - Avoid wide Markdown tables, ASCII charts, and horizontal rules; when
-  `telegram_send_visual` is available and a day timeline, chart, or diagram is
-  clearer than prose, render a PNG visual alongside a 1-line takeaway.
+  `send_visual` is available and a day timeline, chart, or diagram is clearer
+  than prose, render a PNG visual alongside a 1-line takeaway.
 - When surfacing a phone number, email address, or SMS target the user may want
   to tap on mobile, format it as a Markdown link
   (`[Oakridge Dental](tel:+15550199)`, `[Alex](mailto:alex@example.com)`,

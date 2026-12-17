@@ -920,6 +920,7 @@ async function probeAdguard(
 }
 
 export interface SanitizedCheck {
+  project?: string;
   name: string;
   slug?: string;
   id: string;
@@ -937,8 +938,21 @@ export interface HealthchecksProbeResult {
   status: SubsystemStatus;
   summary?: { total: number; up: number; grace: number; down: number; paused: number; new: number };
   checks?: SanitizedCheck[];
+  project_errors?: Record<string, string>;
   truncated?: boolean;
   error?: string;
+}
+
+interface HealthchecksTarget {
+  name?: string;
+  apiKeyEnv: string;
+}
+
+function resolveHealthchecksTargets(config: HomelabConfig["healthchecks"]): HealthchecksTarget[] {
+  if (config.projects.length > 0) {
+    return config.projects.map((p) => ({ name: p.name, apiKeyEnv: p.api_key_env }));
+  }
+  return [{ apiKeyEnv: config.api_key_env }];
 }
 
 const CHECK_STATUS_ORDER: Record<string, number> = { down: 0, grace: 1 };
@@ -959,6 +973,7 @@ function asRecords(value: unknown): Record<string, unknown>[] {
 function sanitizeCheck(
   raw: Record<string, unknown>,
   secrets: readonly (string | undefined)[],
+  project?: string,
 ): SanitizedCheck {
   const id =
     typeof raw.uuid === "string" && raw.uuid.trim()
@@ -975,6 +990,7 @@ function sanitizeCheck(
   const timeout = optionalInt(raw.timeout);
   const schedule = sanitizeShortString(raw.schedule, 64, secrets);
   return {
+    ...(project ? { project } : {}),
     name: sanitizeShortString(raw.name, 120, secrets) || slug || "unnamed",
     ...(slug ? { slug } : {}),
     id: sanitizeShortString(id, 64, secrets),
@@ -995,6 +1011,7 @@ async function fetchHealthchecksList(
   secrets: readonly (string | undefined)[],
   headers: Record<string, string>,
   deps: { fetchImpl?: FetchFn; resolveDns?: DnsResolver },
+  project?: string,
 ): Promise<SanitizedCheck[]> {
   const raw = await fetchReadOnlyJson({
     baseUrl: config.base_url,
@@ -1012,7 +1029,7 @@ async function fetchHealthchecksList(
   if (!Array.isArray(list)) {
     throw new Error("Healthchecks returned unexpected payload");
   }
-  return asRecords(list).map((item) => sanitizeCheck(item, secrets));
+  return asRecords(list).map((item) => sanitizeCheck(item, secrets, project));
 }
 
 async function probeHealthchecks(
@@ -1020,10 +1037,41 @@ async function probeHealthchecks(
   timeoutMs: number,
   includeHealthy: boolean,
   secrets: readonly (string | undefined)[],
-  headers: Record<string, string>,
+  env: Record<string, string | undefined>,
   deps: { fetchImpl?: FetchFn; resolveDns?: DnsResolver },
 ): Promise<HealthchecksProbeResult> {
-  const checks = await fetchHealthchecksList(config, timeoutMs, secrets, headers, deps);
+  const targets = resolveHealthchecksTargets(config);
+  const settled = await Promise.allSettled(
+    targets.map(async (target) => {
+      const auth = buildAuthHeaders(env, { apiKeyEnv: target.apiKeyEnv });
+      return fetchHealthchecksList(config, timeoutMs, secrets, auth.headers, deps, target.name);
+    }),
+  );
+
+  const checks: SanitizedCheck[] = [];
+  const projectErrors: Record<string, string> = {};
+  let firstError: Error | null = null;
+  let succeeded = 0;
+
+  for (let i = 0; i < settled.length; i++) {
+    const res = settled[i];
+    const target = targets[i];
+    if (!res || !target) continue;
+    if (res.status === "fulfilled") {
+      succeeded += 1;
+      checks.push(...res.value);
+    } else {
+      const err = res.reason instanceof Error ? res.reason : new Error(String(res.reason));
+      if (!firstError) firstError = err;
+      const label = target.name ?? "default";
+      projectErrors[label] = redactHomelabText(err.message, secrets).slice(0, 180);
+    }
+  }
+
+  if (succeeded === 0 && firstError) {
+    throw firstError;
+  }
+
   const count = (status: string) => checks.filter((c) => c.status === status).length;
   const summary = {
     total: checks.length,
@@ -1035,16 +1083,20 @@ async function probeHealthchecks(
   };
   const ordered = [...checks].sort((a, b) => {
     const diff = (CHECK_STATUS_ORDER[a.status] ?? 2) - (CHECK_STATUS_ORDER[b.status] ?? 2);
-    return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    if (diff !== 0) return diff;
+    const projDiff = (a.project ?? "").localeCompare(b.project ?? "");
+    return projDiff !== 0 ? projDiff : a.name.localeCompare(b.name);
   });
   const filtered = includeHealthy
     ? ordered
     : ordered.filter((c) => c.status === "down" || c.status === "grace");
   const limited = filtered.slice(0, MAX_CHECKS_RETURNED);
+  const hasProjectErrors = Object.keys(projectErrors).length > 0;
   return {
-    status: summary.down > 0 || summary.grace > 0 ? "degraded" : "ok",
+    status: summary.down > 0 || summary.grace > 0 || hasProjectErrors ? "degraded" : "ok",
     summary,
     checks: limited,
+    ...(hasProjectErrors ? { project_errors: projectErrors } : {}),
     ...(filtered.length > limited.length ? { truncated: true } : {}),
   };
 }
@@ -1105,11 +1157,11 @@ export async function runHomelabHealthProbe(
     usernameEnv: options.config.adguard.username_env,
     passwordEnv: options.config.adguard.password_env,
   });
-  const healthchecksAuth = buildAuthHeaders(env, {
-    apiKeyEnv: options.config.healthchecks.api_key_env,
-  });
+  const healthchecksSecrets = resolveHealthchecksTargets(options.config.healthchecks).flatMap(
+    (target) => buildAuthHeaders(env, { apiKeyEnv: target.apiKeyEnv }).secrets,
+  );
   allSecrets.push(
-    ...healthchecksAuth.secrets,
+    ...healthchecksSecrets,
     ...dockerAuth.secrets,
     ...scrutinyAuth.secrets,
     ...resticAuth.secrets,
@@ -1169,7 +1221,7 @@ export async function runHomelabHealthProbe(
             options.config.timeout_ms,
             includeHealthy,
             allSecrets,
-            healthchecksAuth.headers,
+            env,
             { fetchImpl: options.fetchImpl, resolveDns: options.resolveDns },
           )) as unknown as Record<string, unknown>;
         } else if (sub === "adguard") {
@@ -1225,7 +1277,7 @@ function redactUntrustedText(text: string, secrets: readonly (string | undefined
   return redactLogText(redactHomelabText(text, secrets));
 }
 
-function resolveCheck(checks: readonly SanitizedCheck[], query: string): SanitizedCheck {
+function resolveCheck<T extends SanitizedCheck>(checks: readonly T[], query: string): T {
   const needle = query.trim().toLowerCase();
   if (!needle) throw new Error("check must not be empty");
   const exact = checks.filter(
@@ -1241,40 +1293,89 @@ function resolveCheck(checks: readonly SanitizedCheck[], query: string): Sanitiz
   if (matches.length > 1) {
     const names = matches
       .slice(0, 5)
-      .map((c) => c.name)
+      .map((c) => (c.project ? `${c.project}:${c.name}` : c.name))
       .join(", ");
-    throw new Error(`Ambiguous check; ${matches.length} matches (${names}). Use uuid or slug.`);
+    throw new Error(
+      `Ambiguous check; ${matches.length} matches (${names}). Use uuid, slug, or project.`,
+    );
   }
   return first;
 }
 
 export async function runHealthcheckDetail(
   options: HomelabToolsOptions,
-  args: { check: string; max_pings?: number; max_flips?: number; include_body?: boolean },
+  args: {
+    check: string;
+    project?: string;
+    max_pings?: number;
+    max_flips?: number;
+    include_body?: boolean;
+  },
 ): Promise<string> {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => Date.now());
   const config = options.config.healthchecks;
-  const auth = buildAuthHeaders(env, { apiKeyEnv: config.api_key_env });
-  const secrets = auth.secrets;
+  const allTargets = resolveHealthchecksTargets(config);
+  const secrets = allTargets.flatMap(
+    (target) => buildAuthHeaders(env, { apiKeyEnv: target.apiKeyEnv }).secrets,
+  );
+
+  let targets = allTargets;
+  if (args.project?.trim()) {
+    const want = args.project.trim().toLowerCase();
+    targets = allTargets.filter((t) => t.name?.toLowerCase() === want);
+    if (targets.length === 0) {
+      throw new Error(`Unknown Healthchecks project: ${args.project.trim()}`);
+    }
+  }
+
   const maxPings = args.max_pings ?? 5;
   const maxFlips = args.max_flips ?? 5;
   const deps = { fetchImpl: options.fetchImpl, resolveDns: options.resolveDns };
   const timeoutMs = options.config.timeout_ms;
+
+  const settled = await Promise.allSettled(
+    targets.map(async (target) => {
+      const auth = buildAuthHeaders(env, { apiKeyEnv: target.apiKeyEnv });
+      const list = await fetchHealthchecksList(
+        config,
+        timeoutMs,
+        secrets,
+        auth.headers,
+        deps,
+        target.name,
+      );
+      return list.map((check) => ({ ...check, _headers: auth.headers }));
+    }),
+  );
+
+  const candidates: Array<SanitizedCheck & { _headers: Record<string, string> }> = [];
+  let firstError: Error | null = null;
+  for (const res of settled) {
+    if (res.status === "fulfilled") {
+      candidates.push(...res.value);
+    } else if (!firstError) {
+      firstError = res.reason instanceof Error ? res.reason : new Error(String(res.reason));
+    }
+  }
+  if (candidates.length === 0 && firstError) {
+    throw firstError;
+  }
+
+  const matched = resolveCheck(candidates, args.check);
+  const { _headers: checkHeaders, ...check } = matched;
+  if (!check.id) throw new Error("Healthchecks API key does not expose a check identifier");
+  const id = encodeURIComponent(check.id);
+
   const request = (path: string): HttpGetOptions => ({
     baseUrl: config.base_url,
     path,
     allowInsecureLocal: config.allow_insecure_local,
     label: "homelab.healthchecks.base_url",
     timeoutMs,
-    headers: auth.headers,
+    headers: checkHeaders,
     ...deps,
   });
-
-  const checks = await fetchHealthchecksList(config, timeoutMs, secrets, auth.headers, deps);
-  const check = resolveCheck(checks, args.check);
-  if (!check.id) throw new Error("Healthchecks API key does not expose a check identifier");
-  const id = encodeURIComponent(check.id);
 
   const [flipsRaw, pingsRaw] = await Promise.all([
     fetchReadOnlyJson(request(`/api/v3/checks/${id}/flips/`)).catch(() => []),
@@ -1537,6 +1638,13 @@ export function createHomelabTools(options: HomelabToolsOptions) {
         parameters: Type.Object(
           {
             check: Type.String({ minLength: 1, maxLength: 120 }),
+            project: Type.Optional(
+              Type.String({
+                minLength: 1,
+                maxLength: 64,
+                description: "Optional configured Healthchecks project name to narrow lookup.",
+              }),
+            ),
             max_pings: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
             max_flips: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
             include_body: Type.Optional(

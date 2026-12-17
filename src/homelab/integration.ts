@@ -25,11 +25,25 @@ export const HomelabDockerConfigSchema = HomelabHttpEndpointSchema.extend({
   max_log_chars: z.number().int().min(500).max(32_000).default(10_000),
 });
 
+export const HomelabHealthchecksProjectSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/, "healthchecks project name must match ^[a-zA-Z0-9._-]+$"),
+  api_key_env: OptionalEnvNameSchema.refine(
+    (value) => value.length > 0,
+    "healthchecks project api_key_env is required",
+  ),
+});
+
 export const HomelabHealthchecksConfigSchema = z.object({
   enabled: z.boolean().default(false),
   base_url: z.string().max(2048).default(""),
   allow_insecure_local: z.boolean().default(false),
   api_key_env: OptionalEnvNameSchema.default("HEALTHCHECKS_API_KEY"),
+  projects: z.array(HomelabHealthchecksProjectSchema).max(20).default([]),
 });
 
 export const HomelabResticConfigSchema = z.object({
@@ -71,6 +85,7 @@ export const HomelabConfigSchema = z
       base_url: "",
       allow_insecure_local: false,
       api_key_env: "HEALTHCHECKS_API_KEY",
+      projects: [],
     }),
     scrutiny: HomelabHttpEndpointSchema.default({
       enabled: false,
@@ -149,6 +164,21 @@ export const HomelabConfigSchema = z
         ctx.addIssue({ code: "custom", path: ["restic", "status_file"], message: err });
       }
     }
+
+    const seenHcProjects = new Set<string>();
+    for (let i = 0; i < val.healthchecks.projects.length; i++) {
+      const proj = val.healthchecks.projects[i];
+      if (!proj) continue;
+      const lower = proj.name.toLowerCase();
+      if (seenHcProjects.has(lower)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["healthchecks", "projects", i, "name"],
+          message: `duplicate healthchecks project name: "${proj.name}"`,
+        });
+      }
+      seenHcProjects.add(lower);
+    }
   });
 
 export type HomelabConfig = z.infer<typeof HomelabConfigSchema>;
@@ -177,8 +207,22 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
       const cfg = config[sub];
       if (!cfg.enabled) continue;
       enabledSubs.push(sub);
-      const credentialEnv =
-        sub === "healthchecks" ? config[sub].api_key_env : config[sub].token_env;
+      if (sub === "healthchecks") {
+        if (config.healthchecks.projects.length > 0) {
+          for (const proj of config.healthchecks.projects) {
+            if (!env[proj.api_key_env]?.trim()) {
+              warnings.push(`healthchecks(${proj.name}): ${proj.api_key_env} not set`);
+            }
+          }
+        } else if (
+          config.healthchecks.api_key_env &&
+          !env[config.healthchecks.api_key_env]?.trim()
+        ) {
+          warnings.push(`healthchecks: ${config.healthchecks.api_key_env} not set`);
+        }
+        continue;
+      }
+      const credentialEnv = config[sub].token_env;
       if (credentialEnv && !env[credentialEnv]?.trim()) {
         warnings.push(`${sub}: ${credentialEnv} not set`);
       }
