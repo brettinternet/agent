@@ -14,8 +14,10 @@ import {
   type ArtifactStore,
   extractCopyDrafts,
   MAX_INLINE_PREVIEW_BYTES,
+  truncateUtf8Bytes,
 } from "../artifacts/store.ts";
 import { isSyntheticHarnessPromptText } from "../context.ts";
+import { parseDirectToolOutput } from "../direct-tool-format.ts";
 import { isNoReply } from "../inbox/store.ts";
 import type { SessionEventBus } from "./bus.ts";
 import {
@@ -35,22 +37,81 @@ const PASSIVE_ENTRY_KINDS = new Set([
   "pi.reset",
 ]);
 
-const MAX_ARGS_PREVIEW_CHARS = 240;
-const MAX_TOOL_SUMMARY_CHARS = 320;
+const MAX_ARGS_PREVIEW_CHARS = 1_024;
+const MAX_OVERFLOW_SUMMARY_CHARS = 320;
 
-function truncate(text: string, maxChars: number): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
+function truncatePreservingLines(text: string, maxChars: number): string {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 function previewArgs(args: Record<string, unknown>): string {
   if (!args || Object.keys(args).length === 0) return "{}";
   try {
-    return truncate(JSON.stringify(args), MAX_ARGS_PREVIEW_CHARS);
+    const serialized = JSON.stringify(args);
+    if (serialized.length <= MAX_ARGS_PREVIEW_CHARS) return serialized;
+    return `${serialized.slice(0, MAX_ARGS_PREVIEW_CHARS - 1)}…`;
   } catch {
     return "{}";
   }
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function isUnifiedDiff(text: string): boolean {
+  return (
+    /(?:^|\n)@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text) &&
+    /(?:^|\n)(?:diff --git |--- .+\n\+\+\+ )/.test(text)
+  );
+}
+
+function buildOverflowToolSummary(
+  text: string,
+  parsedJson: unknown,
+  kind: ArtifactKind,
+  byteSize: number,
+  provenanceHeader?: string,
+): string {
+  const sizeLabel = formatByteSize(byteSize);
+  let bodySummary: string;
+  if (parsedJson !== undefined && parsedJson !== null && typeof parsedJson === "object") {
+    if (Array.isArray(parsedJson)) {
+      const count = parsedJson.length;
+      bodySummary = `JSON array (${count} ${count === 1 ? "item" : "items"}) · ${sizeLabel}`;
+    } else {
+      const keys = Object.keys(parsedJson as Record<string, unknown>);
+      const shown = keys.slice(0, 4).join(", ");
+      const keyPreview = keys.length > 4 ? `${shown}, …` : shown;
+      const keyCount = `${keys.length} ${keys.length === 1 ? "key" : "keys"}`;
+      bodySummary =
+        keys.length > 0
+          ? `JSON object (${keyCount}: ${keyPreview}) · ${sizeLabel}`
+          : `JSON object (0 keys) · ${sizeLabel}`;
+    }
+  } else if (kind === "diff") {
+    let added = 0;
+    let removed = 0;
+    let files = 0;
+    for (const line of text.split("\n")) {
+      if (line.startsWith("diff --git ")) {
+        files += 1;
+      } else if (line.startsWith("+") && !line.startsWith("+++")) {
+        added += 1;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        removed += 1;
+      }
+    }
+    const filePart = files > 0 ? `, ${files} ${files === 1 ? "file" : "files"} changed` : "";
+    bodySummary = `Diff (+${added} -${removed}${filePart}) · ${sizeLabel}`;
+  } else {
+    bodySummary = truncatePreservingLines(text, MAX_OVERFLOW_SUMMARY_CHARS);
+  }
+  return provenanceHeader ? `${provenanceHeader}\n${bodySummary}` : bodySummary;
 }
 
 function classifyRequestIds(requestIds: readonly string[]): {
@@ -179,7 +240,13 @@ function extractToolResultInfo(message: Message | undefined): {
   };
 }
 
-function detectToolOutputFormat(text: string): { kind: ArtifactKind; mimeType: string } {
+function detectToolOutputFormat(
+  text: string,
+  hasParsedJson = false,
+): { kind: ArtifactKind; mimeType: string } {
+  if (hasParsedJson) {
+    return { kind: "json", mimeType: "application/json; charset=utf-8" };
+  }
   const trimmed = text.trim();
   if (
     (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
@@ -189,10 +256,60 @@ function detectToolOutputFormat(text: string): { kind: ArtifactKind; mimeType: s
       JSON.parse(trimmed);
       return { kind: "json", mimeType: "application/json; charset=utf-8" };
     } catch {
-      // Fall through to plain text.
+      // Fall through to diff/text detection.
     }
   }
+  if (isUnifiedDiff(trimmed)) {
+    return { kind: "diff", mimeType: "text/x-diff; charset=utf-8" };
+  }
   return { kind: "text", mimeType: "text/plain; charset=utf-8" };
+}
+
+export interface PreparedToolOutput {
+  readonly kind: ArtifactKind;
+  readonly mimeType: string;
+  readonly artifactBody: string;
+  readonly artifactTitle: string;
+  readonly inlineSummary: string;
+  readonly overflowSummary: string;
+  readonly isOverflow: boolean;
+}
+
+export function prepareToolOutputForEvent(
+  toolName: string,
+  rawText: string,
+  status: "ok" | "error" | "denied" | "canceled",
+): PreparedToolOutput {
+  const parsedOutput = parseDirectToolOutput(rawText);
+  const provenanceHeader = parsedOutput.provenance
+    ? `[host=${parsedOutput.provenance.host}${parsedOutput.provenance.server ? ` server=${parsedOutput.provenance.server}` : ""}]`
+    : undefined;
+  const artifactBody = parsedOutput.jsonText ?? parsedOutput.body.replace(/\r\n/g, "\n").trim();
+  const inlineDisplay = provenanceHeader ? `${provenanceHeader}\n${artifactBody}` : artifactBody;
+  const { kind, mimeType } = detectToolOutputFormat(artifactBody, parsedOutput.json !== undefined);
+  const isOverflow = Buffer.byteLength(inlineDisplay, "utf8") > MAX_INLINE_PREVIEW_BYTES;
+  const artifactTitle = parsedOutput.provenance?.host
+    ? `${toolName} output (${parsedOutput.provenance.host})`
+    : `${toolName} output`;
+  const overflowSummary = buildOverflowToolSummary(
+    artifactBody,
+    parsedOutput.json,
+    kind,
+    Buffer.byteLength(artifactBody, "utf8"),
+    provenanceHeader,
+  );
+  const inlineSummary = isOverflow
+    ? truncateUtf8Bytes(inlineDisplay, MAX_INLINE_PREVIEW_BYTES)
+    : inlineDisplay || (status === "ok" ? "ok" : status);
+  return {
+    kind,
+    mimeType,
+    artifactBody,
+    artifactTitle,
+    inlineSummary,
+    overflowSummary,
+    isOverflow,
+  };
 }
 
 function extractVisualArtifactId(toolName: string, text: string): string | undefined {
@@ -637,23 +754,21 @@ export async function attachPiEventBridge(
         ) {
           activeRun.visualArtifactIds.push(visualArtifactId);
         }
+        const prepared = prepareToolOutputForEvent(event.toolName, info.text, status);
         let artifactId = visualArtifactId;
-        if (
-          !artifactId &&
-          options.artifacts &&
-          Buffer.byteLength(info.text, "utf8") > MAX_INLINE_PREVIEW_BYTES
-        ) {
+        let createdOverflowArtifact = false;
+        if (!artifactId && options.artifacts && prepared.isOverflow) {
           try {
-            const { kind, mimeType } = detectToolOutputFormat(info.text);
             const record = await options.artifacts.put({
               sessionId,
-              kind,
-              title: `${event.toolName} output`,
-              mimeType,
-              data: info.text,
-              inlinePreview: info.text,
+              kind: prepared.kind,
+              title: prepared.artifactTitle,
+              mimeType: prepared.mimeType,
+              data: prepared.artifactBody,
+              inlinePreview: prepared.artifactBody,
             });
             artifactId = record.id;
+            createdOverflowArtifact = true;
             options.bus.emitDurable(
               {
                 type: "artifact.created",
@@ -673,16 +788,14 @@ export async function attachPiEventBridge(
             // Do not block tool.completed emission if artifact persistence fails.
           }
         }
+        const summary = createdOverflowArtifact ? prepared.overflowSummary : prepared.inlineSummary;
         options.bus.emitDurable(
           {
             type: "tool.completed",
             toolCallId: event.toolCallId,
             name: event.toolName,
             status,
-            summary: truncate(
-              info.text || (status === "ok" ? "ok" : status),
-              MAX_TOOL_SUMMARY_CHARS,
-            ),
+            summary,
             ...(activeRun ? { runId: activeRun.runId } : {}),
             ...(artifactId ? { artifactId } : {}),
           },

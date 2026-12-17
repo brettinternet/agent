@@ -29,6 +29,7 @@ import {
   type ArtifactStoreOptions,
   extractCopyDrafts,
   MAX_INLINE_PREVIEW_BYTES,
+  truncateUtf8Bytes,
 } from "./artifacts/store.ts";
 import {
   type AcknowledgeEscalationsResult,
@@ -1553,7 +1554,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               toolCallId: resolved.id,
               name: resolved.toolName,
               status: "ok",
-              summary: reply.length > 320 ? `${reply.slice(0, 319)}…` : reply,
+              summary: truncateUtf8Bytes(reply, MAX_INLINE_PREVIEW_BYTES),
               approvalId: resolved.id,
               ...(artifactId ? { artifactId } : {}),
             },
@@ -1600,7 +1601,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               toolCallId: resolved.id,
               name: resolved.toolName,
               status: "error",
-              summary: errMsg.length > 320 ? `${errMsg.slice(0, 319)}…` : errMsg,
+              summary: truncateUtf8Bytes(errMsg, MAX_INLINE_PREVIEW_BYTES),
               approvalId: resolved.id,
             },
             DEFAULT_SESSION_ID,
