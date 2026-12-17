@@ -244,6 +244,7 @@ const MCP_READ_TOKENS = new Set([
   "query",
   "read",
   "recent",
+  "report",
   "search",
   "show",
   "snapshot",

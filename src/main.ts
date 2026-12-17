@@ -30,12 +30,13 @@ import {
 import { openService } from "./service.ts";
 import {
   createProactiveWatchDeltaHandler,
+  createWatchInboxRouterHandler,
   resolveWatchIngestCredentials,
   startWatchIngestServer,
   type WatchIngestServer,
 } from "./watch/ingest.ts";
 import { WatchPullScheduler } from "./watch/pull.ts";
-import { hasWatchDelta } from "./watch/store.ts";
+import { hasWatchDelta, type WatchIngestDelta } from "./watch/store.ts";
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
@@ -109,7 +110,25 @@ async function main() {
 
   const periodicWatchPullEnabled =
     config.watch.pull_interval_seconds > 0 && config.watch.pull_sources.length > 0;
-  const onWatchDelta =
+  let inboxStore: InboxStore | null = null;
+  let inboxServer: InboxServer | null = null;
+  let inboxRouter: InboxRouter | null = null;
+  const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
+    ? async (alert: {
+        host: string;
+        priority: "high" | "emergency";
+        title: string;
+        body: string;
+      }) => {
+        await service.scheduleEscalation({
+          priority: alert.priority,
+          title: alert.title,
+          body: alert.body,
+          source: `watch:${alert.host}`,
+        });
+      }
+    : undefined;
+  const directWatchDeltaHandler =
     config.watch.proactive_triage && (config.watch.ingest_enabled || periodicWatchPullEnabled)
       ? createProactiveWatchDeltaHandler({
           minPriority: config.watch.proactive_min_priority,
@@ -124,18 +143,26 @@ async function main() {
             return true;
           },
           isUnharnessEnabled: config.channels.unharness.enabled,
-          onEscalatableAlert: config.channels.tell.escalation.enabled
-            ? async (alert) => {
-                await service.scheduleEscalation({
-                  priority: alert.priority,
-                  title: alert.title,
-                  body: alert.body,
-                  source: `watch:${alert.host}`,
-                });
-              }
-            : undefined,
+          onEscalatableAlert: onEscalatableWatchAlert,
         })
       : undefined;
+  // With the Agent Inbox enabled, Watch deltas take the unified InboxRouter path.
+  let inboxWatchDeltaHandler: ReturnType<typeof createWatchInboxRouterHandler> | null = null;
+  const onWatchDelta = directWatchDeltaHandler
+    ? (delta: WatchIngestDelta) => {
+        if (config.inbox.enabled && inboxStore && inboxRouter) {
+          inboxWatchDeltaHandler ??= createWatchInboxRouterHandler({
+            minPriority: config.watch.proactive_min_priority,
+            store: inboxStore,
+            router: inboxRouter,
+            mcpServers: config.mcp.servers,
+            onEscalatableAlert: onEscalatableWatchAlert,
+          });
+          return inboxWatchDeltaHandler(delta);
+        }
+        return directWatchDeltaHandler(delta);
+      }
+    : undefined;
 
   let watchServer: WatchIngestServer | null = null;
   if (config.watch.ingest_enabled) {
@@ -179,9 +206,6 @@ async function main() {
   }
 
   const feedbackStore = new ProactiveFeedbackStore(service.store.appDb);
-  let inboxStore: InboxStore | null = null;
-  let inboxServer: InboxServer | null = null;
-  let inboxRouter: InboxRouter | null = null;
   if (config.inbox.enabled || service.herdr) {
     inboxStore = new InboxStore(service.store.appDb, {
       retentionDays: config.inbox.retention_days,

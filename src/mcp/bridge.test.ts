@@ -525,6 +525,7 @@ describe("MCP host bridge tool classification and policy", () => {
       "herdr_read",
       "calendar_events",
       "git_inspect",
+      "standup_report",
     ];
     for (const tool of readOnlyTools) {
       expect(classifyMcpTool(tool)).toBe("read");

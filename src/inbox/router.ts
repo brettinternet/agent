@@ -223,6 +223,10 @@ export class InboxRouter {
 
   private resolveEventSourceHost(event: InboxEventRecord): string {
     if (this.isRestrictedHost(event.client)) return event.client;
+    if (event.client.startsWith("watch:")) {
+      const watchHost = event.client.slice("watch:".length);
+      if (this.isRestrictedHost(watchHost)) return watchHost;
+    }
     if (event.herdr?.machine && this.isRestrictedHost(event.herdr.machine)) {
       return event.herdr.machine;
     }

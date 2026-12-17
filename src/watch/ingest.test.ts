@@ -1,13 +1,22 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { buildLeaseRenewArgs, buildRemoteReadArgs } from "../../scripts/watch-pull.ts";
+import { AgentConfigSchema } from "../config.ts";
+import { InboxRouter } from "../inbox/router.ts";
+import { InboxStore } from "../inbox/store.ts";
 import {
   createProactiveWatchDeltaHandler,
+  createWatchInboxRouterHandler,
   parseWatchIngestTokens,
   resolveWatchIngestCredentials,
   startWatchIngestServer,
 } from "./ingest.ts";
-import { formatWatchDeltaPrompt, type WatchIngestDelta, WatchStore } from "./store.ts";
+import {
+  buildWatchSnapshot,
+  formatWatchDeltaPrompt,
+  type WatchIngestDelta,
+  WatchStore,
+} from "./store.ts";
 
 describe("Watch multi-host ingest and consolidation", () => {
   it("authenticates snapshots, consolidates multiple LAN hosts, and queries across them", async () => {
@@ -744,6 +753,157 @@ describe("Watch multi-host ingest and consolidation", () => {
       expect(standardResult.itemsStored).toBe(1);
       expect(standardResult.newItems[0]?.signals[0]?.text).toBe("Standard preview preserved");
     } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Watch relay compatibility and Inbox routing", () => {
+  it("parses relay-followups.json open maps, preserving map keys as ids", () => {
+    const json = JSON.stringify({
+      version: 1,
+      host: "work-a",
+      at: "2025-01-01T00:00:00.000Z",
+      open: {
+        "loop-1": {
+          ask: "Reply to Dana",
+          priority: "high",
+          anchors: [{ kind: "slack", source: "acme" }],
+        },
+        "loop-2": { id: "explicit", ask: "Done thing", closed: "2025-01-02T00:00:00.000Z" },
+      },
+    });
+    const snap = buildWatchSnapshot("work-a", null, json);
+    expect(snap.followups.map((f) => [f.id, f.status, f.source])).toEqual([
+      ["loop-1", "open", "slack/acme"],
+      ["explicit", "closed", undefined],
+    ]);
+    expect(snap.sources).toEqual(["slack/acme"]);
+  });
+
+  it("ingests native RelaySnapshotPayload over HTTP and preserves research (stripped when restricted)", async () => {
+    const db = new Database(":memory:");
+    const store = new WatchStore(db, { restrictedHosts: ["work-phi"] });
+    const token = "synthetic-watch-token-0123456789abcdef";
+    const server = startWatchIngestServer({ bind: "127.0.0.1", port: 0, token, store });
+    const payload = (host: string) => ({
+      version: 1,
+      host,
+      at: new Date().toISOString(),
+      priority: "high",
+      title: "t",
+      summary: "s",
+      items: [
+        {
+          key: "k1",
+          priority: "high",
+          category: "incident",
+          reason: "Pager fired",
+          signals: [{ key: "s1", kind: "slack", source: "acme", text: "raw text" }],
+          research: { findings: "Deploy 42 caused it", next_action: "Roll back", links: [] },
+        },
+      ],
+      still: [],
+      followups: {
+        f1: {
+          ask: "Check rollback",
+          priority: "normal",
+          anchors: [{ kind: "slack", source: "acme" }],
+        },
+      },
+    });
+    try {
+      for (const host of ["work-a", "work-phi"]) {
+        const res = await fetch(`${server.url}/v1/watch/snapshot`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(payload(host)),
+        });
+        expect(res.status).toBe(200);
+      }
+      const std = store.queryItems({ host: "work-a" })[0];
+      expect(std?.research?.findings).toBe("Deploy 42 caused it");
+      expect(store.queryItems({ host: "work-phi" })[0]?.research).toBeUndefined();
+      expect(store.listHosts().find((h) => h.host === "work-a")?.sources).toEqual(["slack/acme"]);
+      expect(store.queryFollowups({ host: "work-a" })[0]?.id).toBe("f1");
+    } finally {
+      await server.stop();
+      db.close();
+    }
+  });
+
+  it("routes Watch deltas through InboxRouter as watch:<host> with a drill-down hint", async () => {
+    const db = new Database(":memory:");
+    const inbox = new InboxStore(db);
+    const submitted: string[] = [];
+    const router = new InboxRouter({
+      store: inbox,
+      config: AgentConfigSchema.parse({}).inbox,
+      autoScheduleTimers: false,
+      submitAndWait: async (_id, prompt) => {
+        submitted.push(prompt);
+        return { text: "Pager fired on work-a", answerId: 1 };
+      },
+      deliverToTelegram: async () => true,
+    });
+    const escalations: string[] = [];
+    const handler = createWatchInboxRouterHandler({
+      minPriority: "normal",
+      store: inbox,
+      router,
+      mcpServers: {
+        "work-a": { enabled: true, host: undefined },
+        off: { enabled: false, host: "work-b" },
+      },
+      onEscalatableAlert: (alert) => {
+        escalations.push(alert.priority);
+      },
+    });
+    const delta: WatchIngestDelta = {
+      host: "work-a",
+      newItems: [
+        {
+          key: "k1",
+          at: "2025-01-01T00:00:00.000Z",
+          priority: "high",
+          category: "incident",
+          reason: "Pager fired",
+          notified: false,
+          actions: [],
+          signals: [],
+          research: { findings: "Deploy 42 caused it", next_action: "", links: [] },
+        },
+      ],
+      escalatedItems: [],
+      newFollowups: [],
+    };
+    try {
+      const result = await handler(delta);
+      expect(result).toMatchObject({ submitted: true, delivered: true, escalated: true });
+      expect(escalations).toEqual(["high"]);
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]).toContain("Pager fired");
+      expect(submitted[0]).toContain("Deploy 42 caused it");
+      expect(submitted[0]).toContain("mcp_work_a_inbox_get");
+      expect(submitted[0]).toContain("watch:work-a");
+      const stored = inbox.listRecent(5);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ client: "watch:work-a", kind: "alert", urgency: "high" });
+
+      // Same delta again is deduplicated: no second wake, no duplicate escalation.
+      const again = await handler(delta);
+      expect(again.submitted).toBe(false);
+      expect(submitted).toHaveLength(1);
+      expect(escalations).toHaveLength(1);
+
+      // Below minPriority never reaches the router.
+      const low = await handler({
+        ...delta,
+        newItems: [{ ...delta.newItems[0]!, key: "k2", priority: "low" }],
+      });
+      expect(low.submitted).toBe(false);
+    } finally {
+      await router.stop();
       db.close();
     }
   });
