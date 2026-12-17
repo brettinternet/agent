@@ -388,6 +388,7 @@ async function main() {
       maxAttachmentBytes: uhCfg.max_attachment_mb * 1024 * 1024,
       publicOrigin: uhCfg.public_origin || undefined,
       allowedOrigins: uhCfg.allowed_origins,
+      trustCloudflareHeaders: uhCfg.trust_cloudflare_headers,
       vapidSubject: uhCfg.vapid_subject || undefined,
       staticDir,
       messageFeedback: uhCfg.message_feedback,

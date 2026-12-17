@@ -1384,22 +1384,49 @@ describe("UnharnessChannel (USP v0)", () => {
       port: 0,
       publicUrl: "https://agent.example.com",
       allowedOrigins: ["*", "https://agent.example.com"],
-      pairRateLimit: { windowMs: 60_000, maxPerIp: 2, maxGlobal: 4 },
+      trustCloudflareHeaders: true,
+      pairRateLimit: { windowMs: 60_000, maxPerIp: 2, maxGlobal: 5 },
       pushEnabled: false,
       now: () => nowMs,
     });
     channel.start();
 
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnLogs.push(args.map(String).join(" "));
+    };
+
     try {
       // Wildcards are stripped; only exact configured origins remain.
       expect(channel.getAllowedOrigins()).toEqual(["https://agent.example.com"]);
 
-      // Cookie issued over publicUrl https:// has Secure; HttpOnly; SameSite=Strict.
+      // Cookie POST /pair rejects cross-origin login CSRF and non-JSON Content-Type
+      // WITHOUT consuming the single-use pairing code.
       const minted = await channel.mintPairingCode();
+      const crossOriginPair = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example.com",
+          "Sec-Fetch-Site": "cross-site",
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "CSRF Attacker",
+          credential: "cookie",
+        }),
+      });
+      expect(crossOriginPair.status).toBe(403);
+
+      // Cookie issued over publicUrl https:// with exact Origin has Secure; HttpOnly; SameSite=Strict.
       const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Origin: "https://agent.example.com",
+          "Sec-Fetch-Site": "same-origin",
           "CF-Connecting-IP": "203.0.113.10",
         },
         body: JSON.stringify({
@@ -1475,14 +1502,19 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(rateBody.code).toBe("rate_limited");
       expect(rateBody.status).toBe(429);
 
-      // Different IP succeeds until global limit (maxGlobal = 4) is reached.
+      // Different IP succeeds until global limit (maxGlobal = 5) is reached,
+      // and forged leftmost X-Forwarded-For entries cannot bypass per-IP limiting.
       const ip2a = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Forwarded-For": "198.51.100.2, 10.0.0.1",
+          "X-Forwarded-For": "192.0.2.1, 198.51.100.2, 10.0.0.1",
         },
-        body: JSON.stringify({ code: "bad", device_name: "Other", credential: "bearer" }),
+        body: JSON.stringify({
+          code: "secret-bad-code",
+          device_name: "Other",
+          credential: "bearer",
+        }),
       });
       expect(ip2a.status).toBe(401);
 
@@ -1490,11 +1522,29 @@ describe("UnharnessChannel (USP v0)", () => {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Forwarded-For": "198.51.100.2, 10.0.0.1",
+          "X-Forwarded-For": "192.0.2.2, 198.51.100.2, 10.0.0.1",
         },
-        body: JSON.stringify({ code: "bad", device_name: "Other", credential: "bearer" }),
+        body: JSON.stringify({
+          code: "secret-bad-code",
+          device_name: "Other",
+          credential: "bearer",
+        }),
       });
       expect(ip2b.status).toBe(401);
+
+      const ip2SpoofAttempt = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "192.0.2.3, 198.51.100.2, 10.0.0.1",
+        },
+        body: JSON.stringify({
+          code: "secret-bad-code",
+          device_name: "Other",
+          credential: "bearer",
+        }),
+      });
+      expect(ip2SpoofAttempt.status).toBe(429);
 
       const ip3GlobalLimit = await fetch(`${channel.url}/usp/v1/pair`, {
         method: "POST",
@@ -1506,6 +1556,14 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(ip3GlobalLimit.status).toBe(429);
       expect(((await ip3GlobalLimit.json()) as { code: string }).code).toBe("rate_limited");
+
+      // Audit warnings logged for 403/401/429 without leaking submitted pairing codes.
+      expect(warnLogs.some((line) => line.includes("pairing forbidden"))).toBe(true);
+      expect(warnLogs.some((line) => line.includes("pairing rejected"))).toBe(true);
+      expect(warnLogs.some((line) => line.includes("pairing rate_limited"))).toBe(true);
+      expect(
+        warnLogs.every((line) => !line.includes("secret-bad-code") && !line.includes(minted.code)),
+      ).toBe(true);
 
       // Window expires after 60s and allows pairing again.
       nowMs += 61_000;
@@ -1519,7 +1577,46 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(afterWindow.status).toBe(401);
     } finally {
+      console.warn = origWarn;
       await channel.stop();
+    }
+
+    // 1b. Without trustCloudflareHeaders, forged CF-Connecting-IP cannot bypass per-IP limiting.
+    const nonCfChannel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://agent.example.com",
+      pairRateLimit: { windowMs: 60_000, maxPerIp: 1, maxGlobal: 10 },
+      pushEnabled: false,
+      now: () => nowMs,
+    });
+    nonCfChannel.start();
+    const origWarn2 = console.warn;
+    console.warn = () => {};
+    try {
+      const r1 = await fetch(`${nonCfChannel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.1",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Spoof1", credential: "bearer" }),
+      });
+      expect(r1.status).toBe(401);
+
+      const r2 = await fetch(`${nonCfChannel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.2",
+        },
+        body: JSON.stringify({ code: "bad", device_name: "Spoof2", credential: "bearer" }),
+      });
+      expect(r2.status).toBe(429);
+    } finally {
+      console.warn = origWarn2;
+      await nonCfChannel.stop();
     }
 
     // 2. Plain loopback http:// channel issues Secure cookie when X-Forwarded-Proto: https is set,
@@ -1535,7 +1632,11 @@ describe("UnharnessChannel (USP v0)", () => {
       const m1 = await devChannel.mintPairingCode();
       const plainRes = await fetch(`${devChannel.url}/usp/v1/pair`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Origin: devChannel.url,
+          "Sec-Fetch-Site": "same-origin",
+        },
         body: JSON.stringify({ code: m1.code, device_name: "Local Dev", credential: "cookie" }),
       });
       expect(plainRes.status).toBe(200);
@@ -1549,6 +1650,8 @@ describe("UnharnessChannel (USP v0)", () => {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Origin: devChannel.url,
+          "Sec-Fetch-Site": "same-origin",
           "X-Forwarded-Proto": "https",
         },
         body: JSON.stringify({ code: m2.code, device_name: "Proxied Dev", credential: "cookie" }),

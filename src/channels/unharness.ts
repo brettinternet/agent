@@ -55,6 +55,7 @@ import {
   type SessionEventLog,
   type StaticBundleHandler,
   UspSessionHub,
+  validateCookieOrigin,
   validateVapidSubject,
 } from "@unharness/protocol/server";
 import { formatHttpEtag } from "../artifacts/store.ts";
@@ -139,7 +140,7 @@ const MAX_JSON_OVERHEAD_BYTES = 128 * 1024;
 const DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_PAIR_RATE_LIMIT_PER_IP = 10;
-const DEFAULT_PAIR_RATE_LIMIT_GLOBAL = 30;
+const DEFAULT_PAIR_RATE_LIMIT_GLOBAL = 300;
 const MAX_TRACKED_RATE_LIMIT_IPS = 1_000;
 const ARTIFACT_CACHE_CONTROL = "private, max-age=3600, must-revalidate";
 
@@ -561,8 +562,10 @@ export interface UnharnessChannelOptions {
   /** Alias for `publicUrl`. */
   publicOrigin?: string;
   allowedOrigins?: readonly string[];
-  /** Trust `CF-Connecting-IP` / `X-Forwarded-For` headers (defaults to true when `publicUrl`/`publicOrigin` is set). */
+  /** Trust `X-Forwarded-For` from private/loopback reverse proxies (defaults to true when `publicUrl`/`publicOrigin` is set). */
   trustProxy?: boolean;
+  /** Opt in to trusting `CF-Connecting-IP` when deployed strictly behind Cloudflare Tunnel (default: false). */
+  trustCloudflareHeaders?: boolean;
   pairRateLimit?: PairRateLimitOptions;
   staticDir?: string | null;
   keepaliveIntervalMs?: number;
@@ -632,6 +635,37 @@ function approvalRecordToUspRequest(record: ApprovalRecord, runId?: string): App
     request.run_id = runId;
   }
   return request;
+}
+
+function isPrivateOrLoopbackIp(raw: string): boolean {
+  let ip = raw.trim().toLowerCase();
+  if (ip.startsWith("::ffff:")) {
+    ip = ip.slice(7);
+  }
+  if (ip === "::1" || ip === "localhost") return true;
+  if (
+    ip.startsWith("fc") ||
+    ip.startsWith("fd") ||
+    ip.startsWith("fe8") ||
+    ip.startsWith("fe9") ||
+    ip.startsWith("fea") ||
+    ip.startsWith("feb")
+  ) {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!v4) return false;
+  const a = Number(v4[1]);
+  const b = Number(v4[2]);
+  const c = Number(v4[3]);
+  const d = Number(v4[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127 || a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
 }
 
 function normalizeExactOrigin(raw: string): string | null {
@@ -713,6 +747,7 @@ export class UnharnessChannel {
   private readonly publicOrigin: string | null;
   private readonly configuredAllowedOrigins: readonly string[];
   private readonly trustProxy: boolean;
+  private readonly trustCloudflareHeaders: boolean;
   private readonly keepaliveIntervalMs?: number;
   private readonly voiceConfig?: VoiceConfig;
   private readonly voiceDeps?: VoiceTranscriberDeps;
@@ -769,6 +804,7 @@ export class UnharnessChannel {
     }
     this.configuredAllowedOrigins = allowed;
     this.trustProxy = options.trustProxy ?? Boolean(this.publicOrigin);
+    this.trustCloudflareHeaders = options.trustCloudflareHeaders ?? false;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs;
     this.voiceConfig = options.voiceConfig;
     this.voiceDeps = options.voiceDeps;
@@ -1379,16 +1415,36 @@ export class UnharnessChannel {
   }
 
   private extractClientIp(request: Request): string {
-    if (this.trustProxy) {
-      const cfIp = request.headers.get("cf-connecting-ip")?.trim();
-      if (cfIp) return cfIp;
+    const peerIp = this.server?.requestIP(request)?.address ?? "direct";
+    const peerIsTrustedProxy = peerIp === "direct" || isPrivateOrLoopbackIp(peerIp);
+
+    if (this.trustProxy && peerIsTrustedProxy) {
+      if (this.trustCloudflareHeaders) {
+        const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+        if (cfIp) return cfIp;
+      }
       const xff = request.headers.get("x-forwarded-for");
       if (xff) {
-        const first = (xff.split(",", 1)[0] ?? "").trim();
-        if (first) return first;
+        const hops = xff
+          .split(",")
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0);
+        if (hops.length > 0) {
+          // Walk right-to-left skipping private/loopback proxy hops so client-forged
+          // leftmost X-Forwarded-For entries cannot bypass per-IP rate limiting.
+          for (let i = hops.length - 1; i >= 0; i -= 1) {
+            const hop = hops[i];
+            if (hop && !isPrivateOrLoopbackIp(hop)) {
+              return hop;
+            }
+          }
+          // All entries are private (e.g. direct LAN client behind reverse proxy): use rightmost.
+          const rightmost = hops[hops.length - 1];
+          if (rightmost) return rightmost;
+        }
       }
     }
-    return this.server?.requestIP(request)?.address ?? "direct";
+    return peerIp;
   }
 
   get url(): string {
@@ -1722,6 +1778,9 @@ export class UnharnessChannel {
     const clientIp = this.extractClientIp(request);
     const rateCheck = this.pairRateLimiter.check(clientIp, nowMs);
     if (!rateCheck.allowed) {
+      console.warn(
+        `[unharness] pairing rate_limited scope=${rateCheck.scope} ip=${clientIp} retry_after=${rateCheck.retryAfterSeconds}s`,
+      );
       return problemResponse(
         429,
         "rate_limited",
@@ -1739,8 +1798,39 @@ export class UnharnessChannel {
     const bodyResult = await this.readJsonBody(request, 16 * 1024);
     if (!bodyResult.ok) return bodyResult.response;
 
-    const regResult = await this.devices.exchangePairingCode(bodyResult.data, { now: nowMs });
+    const rawBody = bodyResult.data;
+    const wantsCookie =
+      typeof rawBody === "object" &&
+      rawBody !== null &&
+      "credential" in rawBody &&
+      (rawBody as { credential?: unknown }).credential === "cookie";
+
+    if (wantsCookie) {
+      const originCheck = validateCookieOrigin(request, this.getAllowedOrigins());
+      if (!originCheck.ok) {
+        console.warn(`[unharness] pairing forbidden reason=${originCheck.reason} ip=${clientIp}`);
+        return problemResponse(403, "forbidden", {
+          title: originCheck.problem.title,
+          detail: originCheck.problem.detail,
+        });
+      }
+      const contentType = request.headers.get("content-type")?.trim().toLowerCase() ?? "";
+      if (!contentType.startsWith("application/json")) {
+        console.warn(
+          `[unharness] pairing rejected status=400 code=invalid_content_type ip=${clientIp}`,
+        );
+        return problemResponse(400, "invalid_request", {
+          title: "Invalid Content-Type",
+          detail: "Cookie pairing requires Content-Type: application/json",
+        });
+      }
+    }
+
+    const regResult = await this.devices.exchangePairingCode(rawBody, { now: nowMs });
     if (!regResult.ok) {
+      console.warn(
+        `[unharness] pairing rejected status=${regResult.status} code=${regResult.problem.code} ip=${clientIp}`,
+      );
       return problemResponse(regResult.status, regResult.problem.code, {
         title: regResult.problem.title,
         detail: regResult.problem.detail,

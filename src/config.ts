@@ -627,6 +627,7 @@ export const UnharnessChannelConfigSchema = z.object({
   display_name: z.string().min(1).max(80).default("Personal Assistant"),
   public_origin: z.string().max(256).default(""),
   allowed_origins: z.array(z.string().min(1).max(256)).max(16).default([]),
+  trust_cloudflare_headers: z.boolean().default(false),
   vapid_subject: z.string().max(256).default(""),
   static_dir: z.string().max(512).default(""),
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
@@ -857,6 +858,7 @@ export const AgentConfigSchema = z
           display_name: "Personal Assistant",
           public_origin: "",
           allowed_origins: [],
+          trust_cloudflare_headers: false,
           vapid_subject: "",
           static_dir: "",
           when_busy: "steer",
@@ -901,6 +903,7 @@ export const AgentConfigSchema = z
           display_name: "Personal Assistant",
           public_origin: "",
           allowed_origins: [],
+          trust_cloudflare_headers: false,
           vapid_subject: "",
           static_dir: "",
           when_busy: "steer",
@@ -1306,6 +1309,12 @@ export function loadConfig(
       throw new Error("Invalid UNHARNESS_ALLOWED_ORIGINS: maximum 16 origins allowed");
     }
     parsed.channels.unharness.allowed_origins = origins;
+  }
+  if (env.UNHARNESS_TRUST_CLOUDFLARE?.trim()) {
+    parsed.channels.unharness.trust_cloudflare_headers = parseBooleanEnv(
+      env.UNHARNESS_TRUST_CLOUDFLARE,
+      "UNHARNESS_TRUST_CLOUDFLARE",
+    );
   }
   if (env.UNHARNESS_VAPID_SUBJECT?.trim()) {
     parsed.channels.unharness.vapid_subject = env.UNHARNESS_VAPID_SUBJECT.trim();
