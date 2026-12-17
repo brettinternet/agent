@@ -16,6 +16,7 @@ import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
+import { DeskPresenceTracker } from "./inbox/presence.ts";
 import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
@@ -113,6 +114,7 @@ async function main() {
   let inboxStore: InboxStore | null = null;
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
+  let inboxPresence: DeskPresenceTracker | null = null;
   const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
     ? async (alert: {
         host: string;
@@ -221,9 +223,11 @@ async function main() {
           loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
         })
       : null;
+    inboxPresence = new DeskPresenceTracker();
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
+      presence: inboxPresence,
       feedbackStore,
       resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
       triageEvent: triageRunner ? (event) => triageRunner.evaluate(event) : undefined,
@@ -301,6 +305,11 @@ async function main() {
         );
       },
     });
+    inboxPresence.setTransitionHandler((from, to) => {
+      if (from === "active" && to === "away") {
+        void inboxRouter?.promoteDeskDwellForAway().catch(() => {});
+      }
+    });
     inboxRouter.start();
     if (config.inbox.enabled) {
       const credentials = parseInboxTokens(process.env.AGENT_INBOX_TOKENS);
@@ -309,6 +318,7 @@ async function main() {
         port: config.inbox.port,
         credentials,
         store: inboxStore,
+        presence: inboxPresence,
         rateLimitPerMinute: config.inbox.rate_limit_per_minute,
         adapters: config.inbox.adapters,
         allowQueryToken: config.inbox.allow_query_token,
@@ -452,6 +462,7 @@ async function main() {
       if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
       service.herdr?.watcher.stop();
+      inboxPresence?.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();
 

@@ -11,6 +11,7 @@ import {
   mapNtfyPriority,
   mapPushoverPriority,
 } from "./adapters.ts";
+import { DeskPresenceTracker } from "./presence.ts";
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import {
@@ -24,6 +25,7 @@ import {
   InboxStore,
   isNoReply,
 } from "./store.ts";
+import { buildTriageUserPrompt } from "./triage.ts";
 
 const TOKEN_A = "synthetic-client-a-token-0123456789abcdef";
 const TOKEN_B = "synthetic-client-b-token-fedcba9876543210";
@@ -2068,6 +2070,216 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       if (server) await server.stop();
       db.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DeskPresenceTracker + InboxRouter Herdr desk dwell", () => {
+  it("authenticates POST/GET /v1/presence and fails open to away on TTL expiry", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-inbox-presence-"));
+    const db = new Database(join(dir, "app.sqlite"), { create: true });
+    let nowMs = 1_700_000_000_000;
+    const presence = new DeskPresenceTracker({ now: () => nowMs, autoScheduleTimers: false });
+    const store = new InboxStore(db, { now: () => nowMs });
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`mac:${TOKEN_A}`),
+      store,
+      presence,
+      now: () => nowMs,
+    });
+
+    try {
+      const unauth = await fetch(`${server.url}/v1/presence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: "active" }),
+      });
+      expect(unauth.status).toBe(401);
+
+      const bad = await fetch(`${server.url}/v1/presence`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKEN_A}`,
+        },
+        body: JSON.stringify({ state: "busy" }),
+      });
+      expect(bad.status).toBe(400);
+
+      const ok = await fetch(`${server.url}/v1/presence`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKEN_A}`,
+        },
+        body: JSON.stringify({ state: "active", idle_seconds: 12, locked: false, ttl_seconds: 60 }),
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toMatchObject({
+        ok: true,
+        client: "mac",
+        reported_state: "active",
+        state: "active",
+      });
+
+      const getActive = await fetch(`${server.url}/v1/presence`, {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      });
+      expect(getActive.status).toBe(200);
+      expect(await getActive.json()).toMatchObject({ state: "active" });
+
+      // After TTL elapses, tracker fails open to away so mobile alerts are not suppressed.
+      nowMs += 61_000;
+      const getExpired = await fetch(`${server.url}/v1/presence`, {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      });
+      expect(await getExpired.json()).toMatchObject({ state: "away", reporters: [] });
+    } finally {
+      presence.stop();
+      await server.stop();
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds Herdr blocked events while active, cancels on resolved, suppresses desk_suppress_kinds, and promotes on dwell expiry or away", async () => {
+    const db = new Database(":memory:");
+    let nowMs = 1_700_000_000_000;
+    const presence = new DeskPresenceTracker({ now: () => nowMs, autoScheduleTimers: false });
+    const store = new InboxStore(db, { now: () => nowMs });
+    const triagedEvents: InboxEventRecord[] = [];
+
+    const router = new InboxRouter({
+      store,
+      presence,
+      now: () => nowMs,
+      autoScheduleTimers: false,
+      config: {
+        sources: {
+          "work-a": {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            desk_dwell_seconds: 1500,
+            desk_suppress_kinds: ["completed"],
+            batch_window_seconds: 60,
+          },
+        },
+        budget: {
+          max_per_source_per_hour: 10,
+          max_total_per_day: 50,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 8,20 * * *",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+      },
+      triageEvent: async (event) => {
+        triagedEvents.push(event);
+        return {
+          ok: true,
+          decision: { action: "ignore", reason: "test-triage" },
+        };
+      },
+      submitAndWait: async () => ({ text: "NO_REPLY" }),
+    });
+
+    try {
+      presence.report("mac", { state: "active", ttl_seconds: 3600 });
+
+      // 1. Completed event is dropped at $0 while active at desk.
+      const done = store.record("work-a", {
+        kind: "completed",
+        urgency: "normal",
+        summary: 'Herdr agent "worker-a" is done',
+        herdr: { machine: "work-a", agent: "worker-a", pane_id: "w1:p2" },
+      });
+      expect(await router.handleEvent(done.event)).toEqual({
+        action: "suppressed",
+        reason: "desk_suppressed",
+      });
+      expect(triagedEvents).toHaveLength(0);
+
+      // 2. Blocked event holds in desk_dwell and cancels cleanly on kind=resolved without entering digest.
+      const b1 = store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: 'Herdr agent "worker-a" is blocked',
+        herdr: { machine: "work-a", agent: "worker-a", pane_id: "w1:p2" },
+      });
+      expect(await router.handleEvent(b1.event)).toEqual({
+        action: "debounced",
+        groupKey: "herdr:work-a:w1:p2",
+      });
+
+      const r1 = store.record("work-a", {
+        kind: "resolved",
+        urgency: "low",
+        summary: 'Herdr agent "worker-a" resumed or focused',
+        herdr: { machine: "work-a", agent: "worker-a", pane_id: "w1:p2" },
+      });
+      expect(await router.handleEvent(r1.event)).toEqual({
+        action: "self_resolved",
+        resolvedEventId: b1.event.id,
+      });
+      expect(store.listUndigestedSelfResolved(10)).toHaveLength(0);
+      expect(triagedEvents).toHaveLength(0);
+
+      // Orphan resolved never wakes LLM.
+      const orphan = store.record("work-a", {
+        kind: "resolved",
+        urgency: "low",
+        summary: "orphan resolve",
+        herdr: { machine: "work-a", agent: "worker-z", pane_id: "w9:p9" },
+      });
+      expect(await router.handleEvent(orphan.event)).toEqual({
+        action: "suppressed",
+        reason: "herdr_resolved_noop",
+      });
+
+      // 3. Stale desk blocker promotes after desk_dwell_seconds with desk_dwell_elapsed triage hint.
+      const b2 = store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: 'Herdr agent "deploy-bot" is blocked',
+        details: "Waiting for deploy approval",
+        herdr: { machine: "work-a", agent: "deploy-bot", pane_id: "w1:p3" },
+      });
+      expect((await router.handleEvent(b2.event)).action).toBe("debounced");
+      nowMs += 1_501_000;
+      expect(await router.flushExpiredDebounced()).toBe(1);
+      expect(triagedEvents).toHaveLength(1);
+      const staleEvent = triagedEvents[0];
+      expect(staleEvent?.decisionNote).toBe("desk_dwell_elapsed");
+      if (!staleEvent) throw new Error("expected stale triaged event");
+      const triagePrompt = buildTriageUserPrompt(staleEvent, [], "", {
+        maxRecentEvents: 0,
+        maxPrefsChars: 0,
+      });
+      expect(triagePrompt).toContain('decision_note="desk_dwell_elapsed"');
+
+      // 4. Transition from active -> away immediately promotes held desk_dwell blockers.
+      const b3 = store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: 'Herdr agent "ci-fixer" is blocked',
+        herdr: { machine: "work-a", agent: "ci-fixer", pane_id: "w1:p4" },
+      });
+      expect((await router.handleEvent(b3.event)).action).toBe("debounced");
+      presence.report("mac", { state: "away", locked: true, ttl_seconds: 180 });
+      expect(await router.promoteDeskDwellForAway()).toBe(1);
+      expect(triagedEvents).toHaveLength(2);
+      expect(triagedEvents[1]?.decisionNote).toBe("desk_away_promoted");
+    } finally {
+      presence.stop();
+      await router.stop();
+      db.close();
     }
   });
 });

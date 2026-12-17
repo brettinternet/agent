@@ -710,4 +710,113 @@ describe("HerdrWatcher socket supervision", () => {
       db.close();
     }
   });
+
+  it("autoWatchBlocked applies local dwell, cancels before dwell on focus, and emits resolved after emit", async () => {
+    const db = new Database(":memory:");
+    const alerts: WatchAlertEvent[] = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        if (argv.includes("read")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                type: "pane_read",
+                read: {
+                  pane_id: "w1:p2",
+                  text: "Waiting on user confirmation\n",
+                  truncated: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+
+    const client = new HerdrClient(baseHerdrConfig([]), runner);
+    const watcher = new HerdrWatcher(db, client, {
+      ignoreFocused: true,
+      autoWatchBlocked: true,
+      autoWatchDwellMs: 40,
+      onAlert: (ev) => {
+        alerts.push(ev);
+      },
+    });
+    // Mark started without needing a real socket (we drive reconcile directly).
+    (watcher as unknown as { stopped: boolean }).stopped = false;
+
+    try {
+      // 1. Unfocused blocked agent that gets focused before dwell elapses -> 0 alerts emitted.
+      await watcher.reconcile([
+        {
+          name: "quick-pane",
+          pane_id: "w1:p1",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "blocked",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      await Bun.sleep(10);
+      await watcher.reconcile([
+        {
+          name: "quick-pane",
+          pane_id: "w1:p1",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "blocked",
+          focused: true,
+          state_change_seq: 1,
+        },
+      ]);
+      await Bun.sleep(50);
+      expect(alerts).toHaveLength(0);
+
+      // 2. Unfocused blocked agent that stays blocked past dwell -> emits blocked, then resolved on resume.
+      await watcher.reconcile([
+        {
+          name: "stuck-pane",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "blocked",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(70);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toMatchObject({
+        name: "stuck-pane",
+        status: "blocked",
+        paneId: "w1:p2",
+        tail: "Waiting on user confirmation",
+      });
+
+      await watcher.reconcile([
+        {
+          name: "stuck-pane",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 3,
+        },
+      ]);
+      expect(alerts).toHaveLength(2);
+      expect(alerts[1]).toMatchObject({
+        name: "stuck-pane",
+        status: "resolved",
+        paneId: "w1:p2",
+      });
+    } finally {
+      watcher.stop();
+      db.close();
+    }
+  });
 });

@@ -37,6 +37,10 @@ const MAX_RPC_LINE_BYTES = 1024 * 1024;
 const MAX_TOOL_OUTPUT_CHARS = 64 * 1024;
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const DEFAULT_INBOX_TIMEOUT_MS = 10_000;
+const DEFAULT_PRESENCE_INTERVAL_MS = 60_000;
+const DEFAULT_PRESENCE_IDLE_SECONDS = 300;
+const DEFAULT_PRESENCE_TTL_SECONDS = 180;
+const IOREG_PROBE_TIMEOUT_MS = 3_000;
 
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous pi-durable tool registrations
 type AnyHostTool = ReturnType<typeof defineTool<any, any>>;
@@ -97,6 +101,14 @@ export interface HostBridgeOptions {
   herdrRemotePollIntervalMs?: number;
   /** Start persistent HerdrWatcher on `bridge.start()` (defaults to true when `herdrInbox` is set). */
   startHerdrWatcher?: boolean;
+  /** Periodically report macOS desk presence to `POST /v1/presence` (defaults to true on darwin when `herdrInbox` is set). */
+  reportPresence?: boolean;
+  /** Presence heartbeat interval in milliseconds (default: 60000). */
+  presenceIntervalMs?: number;
+  /** macOS HID idle seconds threshold before reporting `away` (default: 300). */
+  presenceIdleSeconds?: number;
+  /** Presence heartbeat TTL in seconds sent to `/v1/presence` (default: 180). */
+  presenceTtlSeconds?: number;
   /** MCP serverInfo.name (default: "agent-host-mcp-bridge"). */
   serverName?: string;
   /** MCP serverInfo.version (default: "0.1.0"). */
@@ -275,6 +287,54 @@ function normalizeInboxEventsUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
+export function normalizeInboxPresenceUrl(rawUrl: string): string {
+  const eventsUrl = normalizeInboxEventsUrl(rawUrl);
+  const parsed = new URL(eventsUrl);
+  parsed.pathname = parsed.pathname.replace(/\/v1\/events$/, "/v1/presence");
+  return parsed.toString();
+}
+
+export interface MacosDeskPresenceSample {
+  readonly state: "active" | "away";
+  readonly idle_seconds: number;
+  readonly locked: boolean;
+}
+
+/**
+ * Probes macOS desk presence using argv-only `ioreg` calls (`HIDIdleTime` + `IOConsoleLocked`).
+ * Fails open to `away` if `ioreg` cannot be queried so away notifications are never suppressed.
+ */
+export async function probeMacosDeskPresence(
+  runner: CommandRunner,
+  idleThresholdSeconds = DEFAULT_PRESENCE_IDLE_SECONDS,
+): Promise<MacosDeskPresenceSample> {
+  const [hidRes, lockRes] = await Promise.all([
+    runner
+      .exec(["ioreg", "-r", "-c", "IOHIDSystem", "-d", "4", "-k", "HIDIdleTime"], {
+        timeoutMs: IOREG_PROBE_TIMEOUT_MS,
+        sanitizedEnv: true,
+      })
+      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" })),
+    runner
+      .exec(["ioreg", "-n", "Root", "-d1", "-k", "IOConsoleLocked"], {
+        timeoutMs: IOREG_PROBE_TIMEOUT_MS,
+        sanitizedEnv: true,
+      })
+      .catch(() => ({ exitCode: 1, stdout: "", stderr: "" })),
+  ]);
+
+  const lockedMatch = /"IOConsoleLocked"\s*=\s*(Yes|No)/i.exec(lockRes.stdout);
+  const locked = lockedMatch ? lockedMatch[1]?.toLowerCase() === "yes" : false;
+
+  const hidMatch = /"HIDIdleTime"\s*=\s*(\d+)/.exec(hidRes.stdout);
+  if (!hidMatch) {
+    return { state: "away", idle_seconds: idleThresholdSeconds, locked };
+  }
+  const idleSeconds = Math.max(0, Math.floor(Number(hidMatch[1]) / 1_000_000_000));
+  const state = locked || idleSeconds >= idleThresholdSeconds ? "away" : "active";
+  return { state, idle_seconds: idleSeconds, locked };
+}
+
 /**
  * Creates a fail-closed alert handler that forwards HerdrWatcher state transitions
  * to an authenticated Agent Inbox endpoint (`POST /v1/events`).
@@ -442,6 +502,8 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     const client = new HerdrClient(config.herdr, runner, { hostTrustProfiles });
     herdrWatcher = new HerdrWatcher(db, client, {
       ignoreFocused: config.herdr.ignore_focused,
+      autoWatchBlocked: config.herdr.auto_watch_blocked,
+      autoWatchDwellMs: config.herdr.auto_watch_dwell_seconds * 1000,
       onAlert: herdrInboxHandler,
       socketPath: options.herdrSocketPath,
       remotePollIntervalMs: options.herdrRemotePollIntervalMs,
@@ -617,6 +679,60 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     return await handleMessage(parsed);
   }
 
+  const shouldReportPresence = Boolean(options.herdrInbox) && (options.reportPresence ?? isDarwin);
+  const presenceEndpoint =
+    shouldReportPresence && options.herdrInbox
+      ? normalizeInboxPresenceUrl(options.herdrInbox.url)
+      : null;
+  const presenceToken = options.herdrInbox?.token.trim() ?? "";
+  const presenceFetch = options.herdrInbox?.fetch ?? fetch;
+  const presenceTimeoutMs = options.herdrInbox?.timeoutMs ?? DEFAULT_INBOX_TIMEOUT_MS;
+  const presenceIntervalMs = Math.max(
+    1_000,
+    options.presenceIntervalMs ?? DEFAULT_PRESENCE_INTERVAL_MS,
+  );
+  const presenceIdleSeconds = Math.max(
+    1,
+    options.presenceIdleSeconds ?? DEFAULT_PRESENCE_IDLE_SECONDS,
+  );
+  const presenceTtlSeconds = Math.max(
+    10,
+    options.presenceTtlSeconds ?? DEFAULT_PRESENCE_TTL_SECONDS,
+  );
+  const presenceOnError =
+    options.herdrInbox?.onError ??
+    ((msg: string) => process.stderr.write(`[host-mcp-bridge] ${msg}\n`));
+  let presenceTimer: ReturnType<typeof setInterval> | null = null;
+
+  const sendPresenceHeartbeat = async (): Promise<void> => {
+    if (closed || !presenceEndpoint || !presenceToken) return;
+    try {
+      const sample = await probeMacosDeskPresence(runner, presenceIdleSeconds);
+      if (closed) return;
+      const response = await presenceFetch(presenceEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${presenceToken}`,
+        },
+        body: JSON.stringify({
+          state: sample.state,
+          idle_seconds: sample.idle_seconds,
+          locked: sample.locked,
+          ttl_seconds: presenceTtlSeconds,
+        }),
+        signal: AbortSignal.timeout(presenceTimeoutMs),
+      });
+      if (!response.ok) {
+        presenceOnError(`Presence heartbeat rejected with HTTP ${response.status}`);
+      }
+    } catch (error) {
+      presenceOnError(
+        `Presence heartbeat failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+
   return {
     groups,
     toolNames: [...toolMap.keys()],
@@ -626,12 +742,25 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
       if (shouldStartHerdrWatcher && herdrWatcher) {
         await herdrWatcher.start();
       }
+      if (shouldReportPresence && presenceEndpoint && !presenceTimer) {
+        await sendPresenceHeartbeat();
+        if (!closed) {
+          presenceTimer = setInterval(() => {
+            void sendPresenceHeartbeat();
+          }, presenceIntervalMs);
+          presenceTimer.unref?.();
+        }
+      }
     },
     handleLine,
     handleMessage,
     close() {
       if (closed) return;
       closed = true;
+      if (presenceTimer) {
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+      }
       if (herdrWatcher) {
         try {
           herdrWatcher.stop();

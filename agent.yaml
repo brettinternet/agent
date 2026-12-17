@@ -210,6 +210,9 @@ herdr:
   default_worktree: true
   # Skip proactive alerts and refuse mutating panes currently focused by the user.
   ignore_focused: true
+  # Opt in to auto-watch all unfocused local blocked agents after a local dwell period.
+  auto_watch_blocked: false
+  auto_watch_dwell_seconds: 60
 
 web:
   # Read-only public web search (via OpenRouter Perplexity) and SSRF-safe URL fetch.
@@ -277,6 +280,7 @@ inbox:
   # Fail-closed default: reject Gotify ?token= query auth unless explicitly enabled for legacy clients.
   allow_query_token: false
   # Optional per-client deterministic routing rules keyed by authenticated AGENT_INBOX_TOKENS client name.
+  # Supports mode, min_urgency, cooldown_seconds, flap_debounce_seconds, desk_dwell_seconds, desk_suppress_kinds, quiet_hours, trust_profile.
   sources: {}
   # Persistent proactive LLM wake caps (stored in app.sqlite across restarts).
   budget:

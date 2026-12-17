@@ -472,6 +472,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     const client = new HerdrClient(config.herdr, options.runner, { hostTrustProfiles });
     const watcher = new HerdrWatcher(store.appDb, client, {
       ignoreFocused: config.herdr.ignore_focused,
+      autoWatchBlocked: config.herdr.auto_watch_blocked,
+      autoWatchDwellMs: config.herdr.auto_watch_dwell_seconds * 1000,
       onAlert: options.onHerdrAlert,
     });
     herdr = { client, watcher };

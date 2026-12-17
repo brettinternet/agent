@@ -374,12 +374,24 @@ export type InboxSourceMode = z.infer<typeof InboxSourceModeSchema>;
 export const InboxSourceUrgencySchema = z.enum(["low", "normal", "high"]);
 export type InboxSourceUrgency = z.infer<typeof InboxSourceUrgencySchema>;
 
+export const InboxSourceKindSchema = z.enum([
+  "update",
+  "completed",
+  "blocked",
+  "question",
+  "alert",
+  "resolved",
+]);
+export type InboxSourceKind = z.infer<typeof InboxSourceKindSchema>;
+
 export const InboxSourceConfigSchema = z
   .object({
     mode: InboxSourceModeSchema.default("immediate"),
     min_urgency: InboxSourceUrgencySchema.default("low"),
     cooldown_seconds: z.number().int().min(0).max(86_400).default(0),
     flap_debounce_seconds: z.number().int().min(0).max(3_600).default(0),
+    desk_dwell_seconds: z.number().int().min(0).max(14_400).default(0),
+    desk_suppress_kinds: z.array(InboxSourceKindSchema).max(6).default([]),
     batch_window_seconds: z.number().int().min(1).max(3_600).default(60),
     quiet_hours: InboxQuietHoursSchema.optional(),
     trust_profile: TrustProfileSchema.optional(),
@@ -992,6 +1004,8 @@ export const AgentConfigSchema = z
         default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
         default_worktree: z.boolean().default(true),
         ignore_focused: z.boolean().default(true),
+        auto_watch_blocked: z.boolean().default(false),
+        auto_watch_dwell_seconds: z.number().int().min(0).max(3_600).default(60),
       })
       .default({
         enabled: false,
@@ -1004,6 +1018,8 @@ export const AgentConfigSchema = z
         default_kind: "pi",
         default_worktree: true,
         ignore_focused: true,
+        auto_watch_blocked: false,
+        auto_watch_dwell_seconds: 60,
       }),
     web: WebConfigSchema.default({
       search_enabled: true,

@@ -12,6 +12,7 @@ import {
   parseNtfyPayload,
   parsePushoverRawBody,
 } from "./adapters.ts";
+import { type DeskPresenceTracker, PresenceReportSchema, type PresenceState } from "./presence.ts";
 import { InboxEventInputSchema, type InboxEventRecord, type InboxStore } from "./store.ts";
 
 const MAX_BODY_BYTES = 16_384; // 16 KiB
@@ -309,6 +310,7 @@ export interface InboxServerOptions {
   port: number;
   credentials: readonly InboxClientCredential[];
   store: InboxStore;
+  presence?: DeskPresenceTracker;
   rateLimitPerMinute?: number;
   adapters?: InboxServerAdapters;
   allowQueryToken?: boolean;
@@ -711,6 +713,55 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, DELETE" });
         }
         return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, DELETE" });
+      }
+
+      if (request.method === "GET" && url.pathname === "/v1/presence") {
+        const snapshot = options.presence
+          ? options.presence.getSnapshot()
+          : { state: "away" as PresenceState, reporters: [] };
+        return jsonResponse(snapshot, 200);
+      }
+
+      if (request.method === "POST" && url.pathname === "/v1/presence") {
+        if (!limiter.allow(client)) {
+          return jsonResponse(
+            { error: "rate_limited", message: "Rate limit exceeded for this client; retry later." },
+            429,
+          );
+        }
+        const body = await readBoundedJson(request);
+        if (!body.ok) {
+          return jsonResponse({ error: body.error }, body.status);
+        }
+        const parsed = PresenceReportSchema.safeParse(body.value);
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+          return jsonResponse(
+            {
+              error: "invalid_presence",
+              message: `${field}${issue?.message ?? "Invalid presence payload"}`,
+            },
+            400,
+          );
+        }
+        const result = options.presence
+          ? options.presence.report(client, parsed.data)
+          : {
+              previousState: "away" as PresenceState,
+              state: parsed.data.state,
+              expiresAt: (options.now ?? Date.now)() + parsed.data.ttl_seconds * 1000,
+            };
+        return jsonResponse(
+          {
+            ok: true,
+            client,
+            reported_state: parsed.data.state,
+            state: result.state,
+            expires_at: result.expiresAt,
+          },
+          200,
+        );
       }
 
       if (request.method === "POST" && url.pathname === "/v1/events") {
