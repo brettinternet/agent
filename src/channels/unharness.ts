@@ -4200,6 +4200,18 @@ export class UnharnessChannel {
             }),
           };
 
+          const unsubProviderLog = providerSession.onEvent((ev) => {
+            if (ev.type === "error") {
+              console.error(
+                `[unharness] live voice provider error call=${callId} provider=${provider.id} fatal=${String(ev.fatal)}${ev.code ? ` code=${ev.code}` : ""}: ${ev.message}`,
+              );
+            } else if (ev.type === "disconnected") {
+              console.warn(
+                `[unharness] live voice provider disconnected call=${callId} provider=${provider.id}${ev.reason ? ` reason=${ev.reason}` : ""}`,
+              );
+            }
+          });
+
           const controller = new LiveCallController({
             callId,
             sessionId,
@@ -4230,6 +4242,12 @@ export class UnharnessChannel {
                 runtime.log.emitLiveTranscript(ev);
               },
               onEnded: (ev) => {
+                unsubProviderLog();
+                if (ev.reason === "error" || ev.reason === "disconnected") {
+                  console.warn(
+                    `[unharness] live voice call ended call=${callId} provider=${provider.id} reason=${ev.reason} duration=${ev.duration_seconds}s${ev.detail ? ` detail=${ev.detail}` : ""}`,
+                  );
+                }
                 runtime.log.emitLiveEnded(ev);
                 this.cleanupLiveCallState(callId, sessionId);
               },
