@@ -2511,11 +2511,7 @@ export class UnharnessChannel {
       scopes: [...scopes],
       commands: UNHARNESS_COMMANDS.map((cmd) => ({ ...cmd })),
       capabilities: {
-        create_session: {
-          allow_title: true,
-          allow_initial_message: true,
-          options: this.buildSessionOptions(),
-        },
+        create_session: true,
         rename_session: true,
         archive_session: true,
         session_options: true,
@@ -2663,30 +2659,16 @@ export class UnharnessChannel {
         detail: `Unknown context_id "${req.context_id}"`,
       });
     }
-    let requestedThinkingLevel: ModelThinkingLevel | undefined;
-    if (req.options !== undefined) {
-      const declaredOptions = this.buildSessionOptions();
-      for (const [optId, optVal] of Object.entries(req.options)) {
-        const opt = declaredOptions.find((candidate) => candidate.id === optId);
-        if (!opt) {
-          return problemResponse(400, "invalid_request", {
-            detail: `Unknown session option "${optId}"`,
-          });
-        }
-        if (opt.type === "select") {
-          if (
-            typeof optVal !== "string" ||
-            !opt.choices.some((choice) => choice.value === optVal)
-          ) {
-            return problemResponse(400, "invalid_request", {
-              detail: `Option "${optId}" does not allow value ${JSON.stringify(optVal)}`,
-            });
-          }
-          if (opt.id === THINKING_OPTION_ID) {
-            requestedThinkingLevel = optVal as ModelThinkingLevel;
-          }
-        }
-      }
+    if (req.initial_message !== undefined) {
+      return problemResponse(400, "invalid_request", {
+        detail: "This backend does not accept initial_message on session creation",
+      });
+    }
+    if (req.options !== undefined && Object.keys(req.options).length > 0) {
+      const unknownOpt = Object.keys(req.options)[0];
+      return problemResponse(400, "invalid_request", {
+        detail: `Unknown session option "${unknownOpt}"`,
+      });
     }
     const trimmedTitle = req.title?.trim();
     if (trimmedTitle !== undefined && trimmedTitle.length > 200) {
@@ -2705,36 +2687,8 @@ export class UnharnessChannel {
       async () => {
         const created = await this.service.createSession({
           ...(trimmedTitle ? { title: trimmedTitle } : {}),
-          ...(requestedThinkingLevel ? { thinkingLevel: requestedThinkingLevel } : {}),
         });
         const runtime = this.ensureSessionRuntime(created);
-
-        const initialText = req.initial_message?.trim();
-        if (initialText) {
-          const messageId = `msg_u_${randomBase64Url(8)}`;
-          const requestId = `usp:${messageId}`;
-          runtime.pendingRunStart = true;
-          this.emittedUspRequestIds.add(requestId);
-          this.service.events.emitDurable(
-            {
-              type: "message.created",
-              messageId,
-              role: "user",
-              origin: "user",
-              disposition: "started",
-              parts: [{ type: "text", text: initialText }],
-            },
-            created.id,
-          );
-          const submission = await this.service.submit(requestId, initialText, "steer", {
-            sessionId: created.id,
-            conversational: true,
-          });
-          void this.service.waitForReply(submission).catch(() => {
-            runtime.pendingRunStart = false;
-          });
-        }
-
         return { session: runtime.log.getSummary() };
       },
     );

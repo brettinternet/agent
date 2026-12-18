@@ -132,7 +132,12 @@ import {
   type UpdateScheduleInput,
   updateSchedule,
 } from "./schedules/schedules.ts";
-import { type AgentSessionRecord, deriveAutoTitle, SessionRegistry } from "./sessions.ts";
+import {
+  type AgentSessionRecord,
+  deriveAutoTitle,
+  generateSessionTitle,
+  SessionRegistry,
+} from "./sessions.ts";
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
@@ -1514,8 +1519,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
   let harness: Harness;
   let models: Models;
+  let rawModels: Models;
+  const autoTitleAbort = new AbortController();
+  const shouldRunLlmAutoTitle =
+    options.compactionModel !== undefined || compactionModel.provider !== "faux";
   try {
-    models = waitController.wrapModels(options.buildModels(store.credentials));
+    rawModels = options.buildModels(store.credentials);
+    models = waitController.wrapModels(rawModels);
     modelsRef = models;
     const selected = models.getModel(options.model.provider, options.model.modelId);
     if (!selected || !getSupportedThinkingLevels(selected).includes(defaultThinkingLevel)) {
@@ -1994,11 +2004,33 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       }
 
       if (!sessionRec.isDefault && sessionRec.titleSource === "default") {
-        const autoTitle = deriveAutoTitle(extractPlainTextFromUserInput(content));
+        const plainText = extractPlainTextFromUserInput(content);
+        const autoTitle = deriveAutoTitle(plainText);
         if (autoTitle) {
           const renamed = sessions.rename(sessionId, autoTitle, "auto", nowFn());
           if (renamed) {
             emitSessionChange({ type: "updated", session: renamed });
+          }
+          if (shouldRunLlmAutoTitle && !closing) {
+            void generateSessionTitle({
+              models: rawModels,
+              modelRef: compactionModel,
+              userText: plainText,
+              signal: autoTitleAbort.signal,
+              now: nowFn,
+            })
+              .then((llmTitle) => {
+                if (!llmTitle || closing) return;
+                const refined = sessions.rename(sessionId, llmTitle, "auto", nowFn(), {
+                  refineAuto: true,
+                });
+                if (refined && refined.title !== renamed?.title) {
+                  emitSessionChange({ type: "updated", session: refined });
+                }
+              })
+              .catch(() => {
+                // Instant heuristic title already applied; ignore best-effort LLM errors.
+              });
           }
         }
       }
@@ -2617,6 +2649,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       usage: () => harness.usage(context),
       async close() {
         closing = true;
+        autoTitleAbort.abort();
         systemTools.controller.dispose();
         herdr?.watcher.stop();
         for (const bridge of sessionBridges.values()) {
@@ -2631,6 +2664,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     };
   } catch (error) {
     closing = true;
+    autoTitleAbort.abort();
     systemTools.controller.dispose();
     for (const bridge of sessionBridges.values()) {
       await bridge.stop().catch(() => {});

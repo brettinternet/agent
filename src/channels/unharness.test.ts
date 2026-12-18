@@ -4542,8 +4542,9 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(fallbackPayload.changed_by).toBe("backend");
         expect(fallbackPayload.reason).toBe("Clamped thinking level after model fallback");
 
-        // 4. Create secondary session with initial thinking option; mutating it does NOT affect main.
-        const createRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        // 4. POST /sessions rejects unsupported create-time options/initial_message when create_session=true,
+        //    and secondary sessions manage their own thinking option via PUT /sessions/:id/options/thinking.
+        const rejectedOptsRes = await fetch(`${channel.url}/usp/v1/sessions`, {
           method: "POST",
           headers: authHeaders,
           body: JSON.stringify({
@@ -4552,9 +4553,39 @@ describe("UnharnessChannel (USP v0)", () => {
             options: { thinking: "high" },
           }),
         });
+        expect(rejectedOptsRes.status).toBe(400);
+
+        const rejectedInitialRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            initial_message: "Hello",
+          }),
+        });
+        expect(rejectedInitialRes.status).toBe(400);
+
+        const createRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            title: "Deep work",
+          }),
+        });
         expect(createRes.status).toBe(201);
         const createdBody = (await createRes.json()) as { session: { id: string } };
         secondaryId = createdBody.session.id;
+
+        const putHighRes = await fetch(
+          `${channel.url}/usp/v1/sessions/${secondaryId}/options/thinking`,
+          {
+            method: "PUT",
+            headers: authHeaders,
+            body: JSON.stringify({ value: "high" }),
+          },
+        );
+        expect(putHighRes.status).toBe(200);
         expect(service.getThinkingLevel(secondaryId)).toBe("high");
         expect(service.getThinkingLevel("main")).toBe("low");
 

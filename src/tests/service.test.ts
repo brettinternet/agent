@@ -16,6 +16,7 @@ import {
   openService,
   RUNTIME_SAFETY_INSTRUCTIONS,
 } from "../service.ts";
+import { sanitizeGeneratedTitle } from "../sessions.ts";
 import { fake, testDirectory } from "./test-support.ts";
 
 const answer = () => fauxAssistantMessage("Synthetic answer");
@@ -1395,6 +1396,128 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(recallResult.matches[0]?.role).toBe("proactive-alert");
       expect(recallResult.matches[0]?.excerpt).toContain("Route 9");
     } finally {
+      await service.close();
+    }
+  });
+
+  it("refines secondary session auto-title asynchronously via compactionModel without overwriting manual user renames", async () => {
+    expect(sanitizeGeneratedTitle('Title: "Autumn Kyoto Trip."\nExtra details')).toBe(
+      "Autumn Kyoto Trip",
+    );
+    expect(sanitizeGeneratedTitle("**# Planning `weekend` hikes...**")).toBe(
+      "Planning weekend hikes",
+    );
+
+    const directory = await testDirectory();
+    const f = fake([fauxAssistantMessage("Sure thing!"), fauxAssistantMessage("On it!")]);
+
+    const secondTitleGate = Promise.withResolvers<void>();
+    const secondTitleStarted = Promise.withResolvers<void>();
+    let titleCallCount = 0;
+
+    const baseModels = f.models;
+    const compactionModelRef = { provider: "title-fast", modelId: "fast-mini" };
+    const baseModel = baseModels.getModel(f.model.provider, f.model.modelId);
+    if (!baseModel) throw new Error("Expected faux model");
+    const titleModelObj = {
+      ...baseModel,
+      provider: compactionModelRef.provider,
+      id: compactionModelRef.modelId,
+    };
+
+    const customModels = new Proxy(baseModels, {
+      get(target, prop, receiver) {
+        if (prop === "getModel") {
+          return (provider: string, modelId: string) => {
+            if (
+              provider === compactionModelRef.provider &&
+              modelId === compactionModelRef.modelId
+            ) {
+              return titleModelObj;
+            }
+            return target.getModel(provider, modelId);
+          };
+        }
+        if (prop === "completeSimple") {
+          return async (model: { provider: string; id: string }, ctx: unknown, opts?: unknown) => {
+            if (model.provider === compactionModelRef.provider) {
+              titleCallCount += 1;
+              if (titleCallCount === 1) {
+                return fauxAssistantMessage('"Autumn Kyoto Rail & Hotels"');
+              }
+              secondTitleStarted.resolve();
+              await secondTitleGate.promise;
+              return fauxAssistantMessage("Late LLM Title Should Not Win");
+            }
+            return target.completeSimple(model as never, ctx as never, opts as never);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const observedTitles: Array<{ id: string; title: string; source: string }> = [];
+    const service = await openService({
+      directory,
+      buildModels: () => customModels,
+      model: f.model,
+      compactionModel: compactionModelRef,
+    });
+    const unsubscribe = service.onSessionChange((change) => {
+      if (change.type === "updated") {
+        observedTitles.push({
+          id: change.session.id,
+          title: change.session.title,
+          source: change.session.titleSource,
+        });
+      }
+    });
+    try {
+      // 1. First session gets instant heuristic title, then refined by compactionModel.
+      const s1 = await service.createSession();
+      expect(s1.title).toBe("New session");
+      const sub1 = await service.submit(
+        "req-autotitle-1",
+        "Could you help me compare JR pass prices and ryokan options for Kyoto in November?",
+        "steer",
+        { sessionId: s1.id },
+      );
+      // Synchronous heuristic title applied immediately before turn finishes.
+      expect(service.getSession(s1.id)?.title).not.toBe("New session");
+      await service.waitForReply(sub1);
+
+      // Wait briefly for the async LLM title refinement to settle.
+      const deadline = Date.now() + 2_000;
+      while (
+        service.getSession(s1.id)?.title !== "Autumn Kyoto Rail & Hotels" &&
+        Date.now() < deadline
+      ) {
+        await Bun.sleep(10);
+      }
+      expect(service.getSession(s1.id)?.title).toBe("Autumn Kyoto Rail & Hotels");
+      expect(service.getSession(s1.id)?.titleSource).toBe("auto");
+      expect(
+        observedTitles.some((e) => e.id === s1.id && e.title === "Autumn Kyoto Rail & Hotels"),
+      ).toBe(true);
+
+      // 2. Second session: user manually renames while LLM title is in flight -> user rename wins.
+      const s2 = await service.createSession();
+      const sub2 = await service.submit(
+        "req-autotitle-2",
+        "Help me draft a grocery list for Sunday meal prep",
+        "steer",
+        { sessionId: s2.id },
+      );
+      await secondTitleStarted.promise;
+      service.renameSession(s2.id, "Sunday Meal Prep");
+      secondTitleGate.resolve();
+      await service.waitForReply(sub2);
+      await Bun.sleep(25);
+
+      expect(service.getSession(s2.id)?.title).toBe("Sunday Meal Prep");
+      expect(service.getSession(s2.id)?.titleSource).toBe("user");
+    } finally {
+      unsubscribe();
       await service.close();
     }
   });
