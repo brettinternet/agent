@@ -425,6 +425,113 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
+  test("emits idle rollover marker.created before the triggering USP user message.created", async () => {
+    const dir = await testDirectory();
+    let clock = Date.UTC(2026, 3, 22, 9, 0, 0);
+    const { models, model } = fake([
+      fauxAssistantMessage("First reply"),
+      fauxAssistantMessage("Fresh context reply"),
+    ]);
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      now: () => clock,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        context: { idle_reset_hours: 8 },
+      }),
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      now: () => clock,
+    });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Idle Rollover Test",
+          credential: "bearer",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+
+      const stream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
+      try {
+        await stream.waitForFrame((f) => f.event === "replay.complete", "replay.complete");
+
+        // Turn 1: establishes lastUserTimestamp.
+        const firstRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Evening check-in",
+          }),
+        });
+        expect(firstRes.status).toBe(202);
+        await stream.waitForFrame((f) => f.event === "run.finished", "first run.finished");
+
+        // Advance past idle_reset_hours so Turn 2 triggers an automatic context reset.
+        clock += 9 * 3_600_000;
+        const secondRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Morning follow-up",
+          }),
+        });
+        expect(secondRes.status).toBe(202);
+        const secondBody = (await secondRes.json()) as { message_id: string };
+
+        await stream.waitForFrame((f) => {
+          if (f.event !== "message.created") return false;
+          const data = JSON.parse(f.data) as { role?: string; parts?: Array<{ text?: string }> };
+          return data.role === "assistant" && data.parts?.[0]?.text === "Fresh context reply";
+        }, "second assistant reply");
+
+        const history = service.events.history().events;
+        const markerEv = history.find(
+          (ev) => ev.type === "marker.created" && ev.data.kind === "context_reset",
+        );
+        const secondUserEv = history.find(
+          (ev) => ev.type === "message.created" && ev.data.messageId === secondBody.message_id,
+        );
+        const secondRunStartEv = history.find(
+          (ev) => ev.type === "run.started" && markerEv !== undefined && ev.seq > markerEv.seq,
+        );
+
+        expect(markerEv).toBeDefined();
+        expect(secondUserEv).toBeDefined();
+        expect(secondRunStartEv).toBeDefined();
+        if (!markerEv || !secondUserEv || !secondRunStartEv) {
+          throw new Error("Expected marker, user message, and run.started events");
+        }
+        expect(markerEv.seq).toBeLessThan(secondUserEv.seq);
+        expect(secondUserEv.seq).toBeLessThan(secondRunStartEv.seq);
+      } finally {
+        stream.close();
+      }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
   test("handles host slash commands without a model turn and excludes /approve, /deny, /approvals", async () => {
     const dir = await testDirectory();
     const { models, provider, model } = fake([fauxAssistantMessage("Should not be called")]);

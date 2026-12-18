@@ -300,6 +300,8 @@ export interface SubmitOptions {
   sourceHost?: string;
   /** Advisory per-turn client context (device, input, timezone); never stored as memory or shown as a user bubble. */
   clientContext?: NormalizedClientContext;
+  /** Invoked after any idle context rollover and immediately before submitting the input to Pi Durable. */
+  beforeSubmit?: () => void;
 }
 
 export interface CreateAgentSessionInput {
@@ -2235,6 +2237,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           }
         }
       }
+
+      submitOptions?.beforeSubmit?.();
 
       sessions.touch(sessionId, nowFn());
       bridge?.recordPendingRequest(requestId);

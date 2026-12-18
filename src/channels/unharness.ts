@@ -3182,38 +3182,43 @@ export class UnharnessChannel {
             }
             this.emittedUspRequestIds.add(requestId);
 
-            this.service.events.emitDurable(
-              {
-                type: "message.created",
-                messageId,
-                role: "user",
-                origin: "user",
-                idempotencyKey: req.idempotency_key,
-                disposition,
-                replyTo: questionId,
-                ...(matchedOption ? { optionId: matchedOption.id } : {}),
-                parts: busUserParts,
-              },
-              sessionId,
-            );
-
-            this.service.events.emitDurable(
-              {
-                type: "question.resolved",
+            const emitAnswerEvents = (): void => {
+              this.service.events.emitDurable(
+                {
+                  type: "message.created",
+                  messageId,
+                  role: "user",
+                  origin: "user",
+                  idempotencyKey: req.idempotency_key,
+                  disposition,
+                  replyTo: questionId,
+                  ...(matchedOption ? { optionId: matchedOption.id } : {}),
+                  parts: busUserParts,
+                },
                 sessionId,
-                questionId,
-                status: "answered",
-                answerMessageId: messageId,
-                resolvedBy: deviceId,
-              },
-              sessionId,
-            );
+              );
 
-            if (!busy) {
+              this.service.events.emitDurable(
+                {
+                  type: "question.resolved",
+                  sessionId,
+                  questionId,
+                  status: "answered",
+                  answerMessageId: messageId,
+                  resolvedBy: deviceId,
+                },
+                sessionId,
+              );
+            };
+
+            if (busy) {
+              emitAnswerEvents();
+            } else {
               const submission = await this.service.submit(requestId, content, "followUp", {
                 sessionId,
                 conversational: true,
                 ...(clientContext ? { clientContext } : {}),
+                beforeSubmit: emitAnswerEvents,
               });
               void this.service.waitForReply(submission).catch(() => {
                 runtime.pendingRunStart = false;
@@ -3294,18 +3299,6 @@ export class UnharnessChannel {
             runtime.pendingRunStart = true;
           }
           this.emittedUspRequestIds.add(requestId);
-          this.service.events.emitDurable(
-            {
-              type: "message.created",
-              messageId,
-              role: "user",
-              origin: "user",
-              idempotencyKey: req.idempotency_key,
-              disposition,
-              parts: busUserParts,
-            },
-            sessionId,
-          );
 
           // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
           // a send-only automation token must never silence escalations.
@@ -3317,6 +3310,20 @@ export class UnharnessChannel {
               sessionId,
               conversational: true,
               ...(clientContext ? { clientContext } : {}),
+              beforeSubmit: () => {
+                this.service.events.emitDurable(
+                  {
+                    type: "message.created",
+                    messageId,
+                    role: "user",
+                    origin: "user",
+                    idempotencyKey: req.idempotency_key,
+                    disposition,
+                    parts: busUserParts,
+                  },
+                  sessionId,
+                );
+              },
             },
           );
           void this.service.waitForReply(submission).catch(() => {
@@ -4217,36 +4224,38 @@ export class UnharnessChannel {
                     if (!answerResult.ok) return;
                     const requestId = `live:${callId}:q:${++this.liveDelegationCounter}`;
                     this.emittedUspRequestIds.add(requestId);
-                    this.service.events.emitDurable(
-                      {
-                        type: "message.created",
-                        messageId,
-                        role: "user",
-                        origin: "user",
-                        channel: LIVE_VOICE_CHANNEL,
-                        replyTo: input.questionId,
-                        ...(answerResult.matchedOption
-                          ? { optionId: answerResult.matchedOption.id }
-                          : {}),
-                        parts: [{ type: "text", text: answerResult.answerText }],
-                      },
-                      sessionId,
-                    );
-                    this.service.events.emitDurable(
-                      {
-                        type: "question.resolved",
-                        sessionId,
-                        questionId: input.questionId,
-                        status: "answered",
-                        answerMessageId: messageId,
-                        resolvedBy: deviceId,
-                      },
-                      sessionId,
-                    );
                     const llmText = `[Answer to question ${input.questionId}${answerResult.matchedOption ? ` (option: ${answerResult.matchedOption.id})` : ""}]: ${answerResult.answerText}`;
                     const submission = await this.service.submit(requestId, llmText, "followUp", {
                       sessionId,
                       conversational: true,
+                      beforeSubmit: () => {
+                        this.service.events.emitDurable(
+                          {
+                            type: "message.created",
+                            messageId,
+                            role: "user",
+                            origin: "user",
+                            channel: LIVE_VOICE_CHANNEL,
+                            replyTo: input.questionId,
+                            ...(answerResult.matchedOption
+                              ? { optionId: answerResult.matchedOption.id }
+                              : {}),
+                            parts: [{ type: "text", text: answerResult.answerText }],
+                          },
+                          sessionId,
+                        );
+                        this.service.events.emitDurable(
+                          {
+                            type: "question.resolved",
+                            sessionId,
+                            questionId: input.questionId,
+                            status: "answered",
+                            answerMessageId: messageId,
+                            resolvedBy: deviceId,
+                          },
+                          sessionId,
+                        );
+                      },
                     });
                     void this.service.waitForReply(submission).catch(() => {});
                   },
