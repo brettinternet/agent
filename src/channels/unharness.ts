@@ -1080,6 +1080,7 @@ export class UnharnessChannel {
           change.session.isDefault && change.session.titleSource === "default"
             ? this.displayName
             : change.session.title;
+        const desiredCustomTitle = change.session.titleSource === "user";
         const desiredArchived = change.session.archived;
         const desiredArchivedAt =
           desiredArchived && change.session.archivedAt !== null
@@ -1087,11 +1088,13 @@ export class UnharnessChannel {
             : null;
         if (
           current.title !== desiredTitle ||
+          Boolean(current.custom_title) !== desiredCustomTitle ||
           Boolean(current.archived) !== desiredArchived ||
           (current.archived_at ?? null) !== desiredArchivedAt
         ) {
           runtime.log.updateMetadata({
             title: desiredTitle,
+            customTitle: desiredCustomTitle,
             archived: desiredArchived,
             archivedAt: desiredArchivedAt,
           });
@@ -1152,6 +1155,7 @@ export class UnharnessChannel {
     const log = this.hub.createSession({
       id: record.id,
       title,
+      customTitle: record.titleSource === "user",
       default: record.isDefault,
       archived: record.archived,
       ...(record.archived && record.archivedAt !== null
@@ -2718,6 +2722,12 @@ export class UnharnessChannel {
       return problemResponse(400, "invalid_request", {
         detail: parsed.error.message,
       });
+    }
+
+    if (parsed.data.title === null) {
+      this.service.resetSessionTitle(sessionId);
+      const response: UpdateSessionResponse = { session: runtime.log.getSummary() };
+      return jsonResponse(response, 200);
     }
 
     const trimmed = parsed.data.title.trim();

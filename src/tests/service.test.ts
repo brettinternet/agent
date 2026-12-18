@@ -1409,7 +1409,14 @@ describe("AgentService core durability, security, and approval gates", () => {
     );
 
     const directory = await testDirectory();
-    const f = fake([fauxAssistantMessage("Sure thing!"), fauxAssistantMessage("On it!")]);
+    const f = fake([
+      fauxAssistantMessage("Sure thing!"),
+      fauxAssistantMessage("Got it!"),
+      fauxAssistantMessage("Here are the spots!"),
+      fauxAssistantMessage("Booked!"),
+      fauxAssistantMessage("On it!"),
+      fauxAssistantMessage("Done!"),
+    ]);
 
     const secondTitleGate = Promise.withResolvers<void>();
     const secondTitleStarted = Promise.withResolvers<void>();
@@ -1445,9 +1452,15 @@ describe("AgentService core durability, security, and approval gates", () => {
               if (titleCallCount === 1) {
                 return fauxAssistantMessage('"Autumn Kyoto Rail & Hotels"');
               }
-              secondTitleStarted.resolve();
-              await secondTitleGate.promise;
-              return fauxAssistantMessage("Late LLM Title Should Not Win");
+              if (titleCallCount === 2) {
+                return fauxAssistantMessage("Kyoto Rail, Ryokan & Dining");
+              }
+              if (titleCallCount === 3) {
+                secondTitleStarted.resolve();
+                await secondTitleGate.promise;
+                return fauxAssistantMessage("Late LLM Title Should Not Win");
+              }
+              return fauxAssistantMessage("Derived After Custom Reset");
             }
             return target.completeSimple(model as never, ctx as never, opts as never);
           };
@@ -1500,7 +1513,42 @@ describe("AgentService core durability, security, and approval gates", () => {
         observedTitles.some((e) => e.id === s1.id && e.title === "Autumn Kyoto Rail & Hotels"),
       ).toBe(true);
 
-      // 2. Second session: user manually renames while LLM title is in flight -> user rename wins.
+      // Turn 2 does not re-title; turn 3 triggers one bounded evolution refinement; turn 4 stays frozen.
+      const sub1b = await service.submit(
+        "req-autotitle-1b",
+        "Also let's plan kaiseki dinners near Gion",
+        "steer",
+        { sessionId: s1.id },
+      );
+      await service.waitForReply(sub1b);
+      expect(titleCallCount).toBe(1);
+
+      const sub1c = await service.submit(
+        "req-autotitle-1c",
+        "Which restaurants in Nishiki Market take reservations?",
+        "steer",
+        { sessionId: s1.id },
+      );
+      await service.waitForReply(sub1c);
+      const evolveDeadline = Date.now() + 2_000;
+      while (
+        service.getSession(s1.id)?.title !== "Kyoto Rail, Ryokan & Dining" &&
+        Date.now() < evolveDeadline
+      ) {
+        await Bun.sleep(10);
+      }
+      expect(service.getSession(s1.id)?.title).toBe("Kyoto Rail, Ryokan & Dining");
+      expect(titleCallCount).toBe(2);
+
+      const sub1d = await service.submit("req-autotitle-1d", "Thanks, save those notes", "steer", {
+        sessionId: s1.id,
+      });
+      await service.waitForReply(sub1d);
+      await Bun.sleep(25);
+      expect(titleCallCount).toBe(2);
+
+      // 2. Second session: user manually renames while LLM title is in flight -> user rename wins,
+      //    but clearing the custom title restores the preserved derived title immediately.
       const s2 = await service.createSession();
       const sub2 = await service.submit(
         "req-autotitle-2",
@@ -1516,6 +1564,32 @@ describe("AgentService core durability, security, and approval gates", () => {
 
       expect(service.getSession(s2.id)?.title).toBe("Sunday Meal Prep");
       expect(service.getSession(s2.id)?.titleSource).toBe("user");
+
+      const callsBeforeReset = titleCallCount;
+      const restoredS2 = service.resetSessionTitle(s2.id);
+      expect(restoredS2.title).toBe("Late LLM Title Should Not Win");
+      expect(restoredS2.titleSource).toBe("auto");
+      expect(titleCallCount).toBe(callsBeforeReset);
+
+      // 3. Session created with custom title from turn 0: resetting derives + refines title from turns.
+      const s3 = await service.createSession({ title: "Temp Custom Name" });
+      const sub3 = await service.submit(
+        "req-autotitle-3",
+        "Compare solar battery backup sizing for a 200A panel",
+        "steer",
+        { sessionId: s3.id },
+      );
+      await service.waitForReply(sub3);
+      service.resetSessionTitle(s3.id);
+      const resetDeadline = Date.now() + 2_000;
+      while (
+        service.getSession(s3.id)?.title !== "Derived After Custom Reset" &&
+        Date.now() < resetDeadline
+      ) {
+        await Bun.sleep(10);
+      }
+      expect(service.getSession(s3.id)?.title).toBe("Derived After Custom Reset");
+      expect(service.getSession(s3.id)?.titleSource).toBe("auto");
     } finally {
       unsubscribe();
       await service.close();

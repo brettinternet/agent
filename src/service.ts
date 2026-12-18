@@ -389,6 +389,7 @@ export interface AgentService {
   getSession(sessionId: string): AgentSessionRecord | null;
   createSession(input?: CreateAgentSessionInput): Promise<AgentSessionRecord>;
   renameSession(sessionId: string, title: string): AgentSessionRecord;
+  resetSessionTitle(sessionId: string): AgentSessionRecord;
   archiveSession(sessionId: string): Promise<ArchiveSessionResult>;
   restoreSession(sessionId: string): AgentSessionRecord;
   onSessionChange(listener: SessionChangeListener): () => void;
@@ -1443,11 +1444,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   };
 
   let modelsRef: Models | null = null;
+  let onSessionCompactedRef: ((conversationId: ConversationId, summary: string) => void) | null =
+    null;
   const compactionHook = createCompactionHook({
     getModels: () => modelsRef,
     modelRef: compactionModel,
     thinkingLevel: compactionThinkingLevel,
     now: nowFn,
+    onCompacted: (conversationId, summary) => {
+      onSessionCompactedRef?.(conversationId, summary);
+    },
   });
 
   const clientContextHook = hook(GenerationTask, {
@@ -1751,6 +1757,102 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       });
     };
 
+    const TITLE_EVOLVE_TURN_THRESHOLD = 3;
+    const MAX_STORED_TITLE_EXCERPTS = 4;
+    const sessionTitleExcerpts = new Map<string, string[]>();
+    const titleRefinementInFlight = new Set<string>();
+
+    function recordSessionTitleExcerpt(sessionId: string, plainText: string): string[] {
+      const cleaned = plainText.trim();
+      const existing = sessionTitleExcerpts.get(sessionId) ?? [];
+      if (cleaned.length > 0 && !cleaned.startsWith("/")) {
+        existing.push(cleaned);
+        if (existing.length > MAX_STORED_TITLE_EXCERPTS) {
+          existing.splice(0, existing.length - MAX_STORED_TITLE_EXCERPTS);
+        }
+        sessionTitleExcerpts.set(sessionId, existing);
+      }
+      return existing;
+    }
+
+    function collectSessionUserExcerpts(sessionId: string): string[] {
+      const cached = sessionTitleExcerpts.get(sessionId);
+      if (cached && cached.length > 0) return [...cached];
+      const replayed = events.replay(sessionId, 0, 200);
+      const excerpts: string[] = [];
+      for (const envelope of replayed.events) {
+        if (envelope.data.type !== "message.created" || envelope.data.role !== "user") {
+          continue;
+        }
+        const text = envelope.data.parts
+          .filter((p): p is { type: "text"; text: string } => p.type === "text")
+          .map((p) => p.text)
+          .join("\n")
+          .trim();
+        if (text.length > 0 && !text.startsWith("/")) {
+          excerpts.push(text);
+        }
+      }
+      const bounded = excerpts.slice(-MAX_STORED_TITLE_EXCERPTS);
+      if (bounded.length > 0) {
+        sessionTitleExcerpts.set(sessionId, bounded);
+      }
+      return bounded;
+    }
+
+    function triggerAsyncTitleRefinement(
+      sessionId: string,
+      opts: {
+        userText?: string;
+        excerpts?: readonly string[];
+        currentTitle?: string | null;
+        previousTitle?: string | null;
+        autoTitleTurns?: number;
+      },
+    ): void {
+      if (!shouldRunLlmAutoTitle || closing) return;
+      if (titleRefinementInFlight.has(sessionId)) return;
+      titleRefinementInFlight.add(sessionId);
+      void generateSessionTitle({
+        models: rawModels,
+        modelRef: compactionModel,
+        userText: opts.userText,
+        excerpts: opts.excerpts,
+        currentTitle: opts.currentTitle,
+        signal: autoTitleAbort.signal,
+        now: nowFn,
+      })
+        .then((llmTitle) => {
+          if (!llmTitle || closing) return;
+          const refined = sessions.rename(sessionId, llmTitle, "auto", nowFn(), {
+            refineAuto: true,
+            autoTitleTurns: opts.autoTitleTurns,
+          });
+          if (refined && refined.title !== opts.previousTitle) {
+            emitSessionChange({ type: "updated", session: refined });
+          }
+        })
+        .catch(() => {
+          // Best-effort LLM title refinement; keep existing title on error.
+        })
+        .finally(() => {
+          titleRefinementInFlight.delete(sessionId);
+        });
+    }
+
+    onSessionCompactedRef = (conversationId, summary) => {
+      const sessionId = conversationToSession.get(conversationId);
+      if (!sessionId) return;
+      const rec = sessions.get(sessionId);
+      if (!rec || rec.isDefault || rec.kind !== "user") return;
+      triggerAsyncTitleRefinement(sessionId, {
+        excerpts: [summary],
+        currentTitle: rec.title,
+        previousTitle: rec.title,
+        autoTitleTurns: Math.max(rec.autoTitleTurns, 2),
+      });
+    };
+
     function renameSession(sessionId: string, title: string): AgentSessionRecord {
       const trimmed = title.trim();
       if (trimmed.length < 1 || trimmed.length > 200) {
@@ -1759,6 +1861,39 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const updated = sessions.rename(sessionId, trimmed, "user", nowFn());
       if (!updated) {
         throw new Error(`Session "${sessionId}" not found`);
+      }
+      emitSessionChange({ type: "updated", session: updated });
+      return updated;
+    }
+
+    function resetSessionTitle(sessionId: string): AgentSessionRecord {
+      const fallbackTitle = sessionId === DEFAULT_SESSION_ID ? defaultTitle : "New session";
+      let updated = sessions.resetTitle(sessionId, fallbackTitle, nowFn());
+      if (!updated) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      // If no derived title was ever stored (e.g. session was created with a custom title),
+      // derive immediately from existing user turns and refine asynchronously.
+      if (!updated.isDefault && updated.kind === "user" && !updated.derivedTitle) {
+        const excerpts = collectSessionUserExcerpts(sessionId);
+        if (excerpts.length > 0) {
+          const heuristic = deriveAutoTitle(excerpts[0] as string);
+          if (heuristic) {
+            const derived = sessions.rename(sessionId, heuristic, "auto", nowFn(), {
+              refineAuto: true,
+              autoTitleTurns: excerpts.length >= TITLE_EVOLVE_TURN_THRESHOLD ? 2 : 1,
+            });
+            if (derived) {
+              updated = derived;
+            }
+          }
+          triggerAsyncTitleRefinement(sessionId, {
+            ...(excerpts.length > 1 ? { excerpts } : { userText: excerpts[0] }),
+            currentTitle: updated.title,
+            previousTitle: updated.title,
+            autoTitleTurns: excerpts.length >= TITLE_EVOLVE_TURN_THRESHOLD ? 2 : 1,
+          });
+        }
       }
       emitSessionChange({ type: "updated", session: updated });
       return updated;
@@ -2003,35 +2138,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
-      if (!sessionRec.isDefault && sessionRec.titleSource === "default") {
+      if (!sessionRec.isDefault && sessionRec.kind === "user") {
         const plainText = extractPlainTextFromUserInput(content);
-        const autoTitle = deriveAutoTitle(plainText);
-        if (autoTitle) {
-          const renamed = sessions.rename(sessionId, autoTitle, "auto", nowFn());
-          if (renamed) {
-            emitSessionChange({ type: "updated", session: renamed });
-          }
-          if (shouldRunLlmAutoTitle && !closing) {
-            void generateSessionTitle({
-              models: rawModels,
-              modelRef: compactionModel,
+        const excerpts = recordSessionTitleExcerpt(sessionId, plainText);
+        if (sessionRec.titleSource === "default") {
+          const autoTitle = deriveAutoTitle(plainText);
+          if (autoTitle) {
+            const renamed = sessions.rename(sessionId, autoTitle, "auto", nowFn(), {
+              autoTitleTurns: 1,
+            });
+            if (renamed) {
+              emitSessionChange({ type: "updated", session: renamed });
+            }
+            triggerAsyncTitleRefinement(sessionId, {
               userText: plainText,
-              signal: autoTitleAbort.signal,
-              now: nowFn,
-            })
-              .then((llmTitle) => {
-                if (!llmTitle || closing) return;
-                const refined = sessions.rename(sessionId, llmTitle, "auto", nowFn(), {
-                  refineAuto: true,
-                });
-                if (refined && refined.title !== renamed?.title) {
-                  emitSessionChange({ type: "updated", session: refined });
-                }
-              })
-              .catch(() => {
-                // Instant heuristic title already applied; ignore best-effort LLM errors.
-              });
+              previousTitle: renamed?.title ?? null,
+              autoTitleTurns: 1,
+            });
           }
+        } else if (
+          sessionRec.titleSource === "auto" &&
+          sessionRec.autoTitleTurns < 2 &&
+          excerpts.length >= TITLE_EVOLVE_TURN_THRESHOLD
+        ) {
+          // One bounded evolution refinement once early turns settle, then freeze until compaction.
+          triggerAsyncTitleRefinement(sessionId, {
+            excerpts,
+            currentTitle: sessionRec.title,
+            previousTitle: sessionRec.title,
+            autoTitleTurns: 2,
+          });
         }
       }
 
@@ -2567,6 +2703,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       getSession: (sessionId) => sessions.get(sessionId),
       createSession,
       renameSession,
+      resetSessionTitle,
       archiveSession,
       restoreSession,
       onSessionChange: (listener) => {

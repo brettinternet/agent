@@ -8,6 +8,7 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   CompactionEntry,
   CompactionTask,
+  type ConversationId,
   type EntryRecord,
   hook,
   type ModelRef,
@@ -362,6 +363,7 @@ export interface CompactionHookOptions {
   readonly timeoutMs?: number;
   readonly maxTokens?: number;
   readonly now?: () => number;
+  readonly onCompacted?: (conversationId: ConversationId, summary: string) => void;
 }
 
 /**
@@ -440,6 +442,11 @@ export function createCompactionHook(options: CompactionHookOptions) {
 
         const anchored = formatAnchoredSummary(summaryBody, anchors);
         const committed = await api.memo<string>(COMPACTION_MEMO_KEY, anchored, context);
+        try {
+          options.onCompacted?.(api.conversationId, summaryBody);
+        } catch {
+          // Best-effort post-compaction hook (e.g. session title evolution).
+        }
         return { summary: committed };
       } catch (error) {
         if (context.abortSignal?.aborted) {
