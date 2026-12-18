@@ -667,8 +667,8 @@ export const LIVE_VOICE_TRANSPORTS = ["websocket", "webrtc"] as const;
 export type LiveVoiceTransportConfig = (typeof LIVE_VOICE_TRANSPORTS)[number];
 
 export const DEFAULT_OPENAI_REALTIME_VOICES = [
-  { id: "cedar", label: "Cedar" },
   { id: "marin", label: "Marin" },
+  { id: "cedar", label: "Cedar" },
   { id: "ash", label: "Ash" },
   { id: "ballad", label: "Ballad" },
   { id: "coral", label: "Coral" },
@@ -685,7 +685,7 @@ export const DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG = {
   model: "",
   base_url: "",
   api_key_env: "",
-  voice: "cedar",
+  voice: "marin",
   voices: DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v })),
   transports: ["websocket"] as LiveVoiceTransportConfig[],
   allow_webrtc: false,
@@ -714,7 +714,7 @@ export const UnharnessLiveVoiceConfigSchema = z
         "api_key_env must be empty or an uppercase environment variable name",
       )
       .default(""),
-    voice: z.string().min(1).max(64).default("cedar"),
+    voice: z.string().min(1).max(64).default("marin"),
     voices: z
       .array(
         z.object({

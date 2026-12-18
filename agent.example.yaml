@@ -96,7 +96,7 @@ channels:
     #   enabled: true
     #   provider: openai # openai | realtime_ws | self_hosted
     #   model: "" # defaults to gpt-realtime (WS) / gpt-live-1.1 (WebRTC)
-    #   voice: cedar
+    #   voice: marin
     #   transports:
     #     - websocket
     #   # WebRTC sends audio over classical DTLS-SRTP directly from the phone; requires explicit opt-in:
