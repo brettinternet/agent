@@ -69,6 +69,7 @@ import {
   validateVapidSubject,
 } from "@unharness/protocol/server";
 import { formatHttpEtag } from "../artifacts/store.ts";
+import { type NormalizedClientContext, parseClientContext } from "../context.ts";
 import {
   type MessagePart as BusMessagePart,
   DEFAULT_SESSION_ID,
@@ -597,6 +598,7 @@ interface QueuedFollowUp {
   messageId: string;
   requestId: string;
   content: UserInput;
+  clientContext?: NormalizedClientContext;
 }
 
 interface UspSessionRuntime {
@@ -1635,7 +1637,11 @@ export class UnharnessChannel {
     );
 
     void this.service
-      .submit(next.requestId, next.content, "followUp", { sessionId, conversational: true })
+      .submit(next.requestId, next.content, "followUp", {
+        sessionId,
+        conversational: true,
+        ...(next.clientContext ? { clientContext: next.clientContext } : {}),
+      })
       .then((submission) => this.service.waitForReply(submission))
       .catch(() => {
         runtime.pendingRunStart = false;
@@ -2527,6 +2533,7 @@ export class UnharnessChannel {
 
     const isQuestionAnswer = req.reply_to !== undefined;
     const rawText = req.text ?? "";
+    const clientContext = parseClientContext(req.client_context);
     const slash = !isQuestionAnswer && rawText ? parseSlashCommandText(rawText) : null;
 
     interface DecodedAttachment {
@@ -2721,7 +2728,12 @@ export class UnharnessChannel {
             const disposition = busy ? "queued" : "started";
 
             if (busy) {
-              runtime.queuedMessages.push({ messageId, requestId, content });
+              runtime.queuedMessages.push({
+                messageId,
+                requestId,
+                content,
+                ...(clientContext ? { clientContext } : {}),
+              });
             } else {
               runtime.pendingRunStart = true;
             }
@@ -2758,6 +2770,7 @@ export class UnharnessChannel {
               const submission = await this.service.submit(requestId, content, "followUp", {
                 sessionId,
                 conversational: true,
+                ...(clientContext ? { clientContext } : {}),
               });
               void this.service.waitForReply(submission).catch(() => {
                 runtime.pendingRunStart = false;
@@ -2812,7 +2825,12 @@ export class UnharnessChannel {
           const mode: BusyMode = req.mode ?? this.defaultBusyMode;
 
           if (busy && mode === "follow_up") {
-            runtime.queuedMessages.push({ messageId, requestId, content });
+            runtime.queuedMessages.push({
+              messageId,
+              requestId,
+              content,
+              ...(clientContext ? { clientContext } : {}),
+            });
             this.service.events.emitDurable(
               {
                 type: "message.created",
@@ -2852,7 +2870,11 @@ export class UnharnessChannel {
             requestId,
             content,
             mode === "steer" ? "steer" : "followUp",
-            { sessionId, conversational: true },
+            {
+              sessionId,
+              conversational: true,
+              ...(clientContext ? { clientContext } : {}),
+            },
           );
           void this.service.waitForReply(submission).catch(() => {
             runtime.pendingRunStart = false;

@@ -15,7 +15,9 @@ import {
   type ConversationId,
   createRegistry,
   defineExtension,
+  GenerationTask,
   Harness,
+  hook,
   LiveDoc,
   type ModelRef,
   section,
@@ -56,11 +58,16 @@ import {
   resolveNotesVaultDir,
 } from "./config.ts";
 import {
+  attachClientContextHintToMessages,
   type ContextStats,
   estimateContextStats,
   extractAssistantText,
+  formatClientContextHint,
   formatTimeHeader,
   IDLE_ROLLOVER_HANDOFF,
+  type NormalizedClientContext,
+  parseClientContext,
+  resolveConfiguredTimezone,
 } from "./context.ts";
 import {
   createDeepWorkerTask,
@@ -76,6 +83,7 @@ import { SessionEventBus, type SessionEventRetentionOptions } from "./events/bus
 import { attachPiEventBridge, type PiEventBridge } from "./events/pi-bridge.ts";
 import {
   type ActiveSubagentSummary,
+  type ArtifactDraft,
   DEFAULT_SESSION_ID,
   type MessagePart,
   type RunWaitState,
@@ -263,6 +271,8 @@ export interface OpenServiceOptions {
   eventRetention?: SessionEventRetentionOptions;
   artifactRetention?: ArtifactStoreOptions;
   onWaitNotify?: (event: ProviderWaitNotifyEvent) => void | Promise<void>;
+  /** Override configured/host baseline IANA timezone (defaults to inbox config or host timezone). */
+  configuredTimezone?: string;
   now?: () => number;
 }
 
@@ -281,6 +291,8 @@ export interface SubmitOptions {
   receivedAt?: number;
   /** External source host/tenant that triggered this turn (watch delta or inbox event). */
   sourceHost?: string;
+  /** Advisory per-turn client context (device, input, timezone); never stored as memory or shown as a user bubble. */
+  clientContext?: NormalizedClientContext;
 }
 
 export interface CreateAgentSessionInput {
@@ -934,7 +946,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   }) => {
     const targetSessionId = input.sessionId ?? DEFAULT_SESSION_ID;
     const parts: MessagePart[] = [{ type: "text", text: input.text }];
-    const draftRecords: ArtifactRecord[] = [];
+    const draftRecords: Array<{ record: ArtifactRecord; draft: ArtifactDraft }> = [];
     for (const draft of extractCopyDrafts(input.text)) {
       try {
         const record = await artifacts.put({
@@ -945,7 +957,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           data: draft.text,
           inlinePreview: draft.text,
         });
-        draftRecords.push(record);
+        draftRecords.push({ record, draft: draft.draft ?? { channel: "other" } });
         parts.push({ type: "artifact", artifactId: record.id });
       } catch {
         // Do not block message emission if artifact persistence fails.
@@ -962,7 +974,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       targetSessionId,
     );
-    for (const record of draftRecords) {
+    for (const { record, draft } of draftRecords) {
       events.emitDurable(
         {
           type: "artifact.created",
@@ -974,7 +986,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           byteSize: record.sizeBytes,
           etag: record.etag,
           ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-          draft: { channel: "other" },
+          draft,
         },
         targetSessionId,
       );
@@ -1267,7 +1279,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return lines.join("\n");
   })();
 
+  const configuredTimezone =
+    options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);
   const requestSourceHosts = new Map<string, string>();
+  const requestClientContexts = new Map<string, NormalizedClientContext>();
   const resolveTurnSourceHosts = async (
     // biome-ignore lint/suspicious/noExplicitAny: Pi Durable ToolTask runtime
     runtime: any,
@@ -1304,6 +1319,31 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     now: nowFn,
   });
 
+  const clientContextHook = hook(GenerationTask, {
+    beforeRequest: async (request, api, hookContext) => {
+      const sessionId = conversationToSession.get(api.conversationId);
+      if (!sessionId) return undefined;
+      const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+      const inputIds = live?.run?.inputs;
+      if (!Array.isArray(inputIds) || inputIds.length === 0) return undefined;
+
+      const latestInputId = inputIds[inputIds.length - 1];
+      if (latestInputId === undefined) return undefined;
+
+      const sub = await store.storage.submission(latestInputId, hookContext);
+      const activeClientContext = sub?.requestId
+        ? requestClientContexts.get(`${sessionId}\0${sub.requestId}`)
+        : undefined;
+
+      const hint = formatClientContextHint(activeClientContext, {
+        nowMs: nowFn(),
+        configuredTimezone,
+      });
+      if (!hint) return undefined;
+      return { messages: attachClientContextHintToMessages(request.messages, hint) };
+    },
+  });
+
   const extension = defineExtension({
     name: "agent",
     tools: allTools,
@@ -1314,6 +1354,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         resolveSessionId: (runtime) => resolveSessionIdForConversation(runtime.conversationId),
       }),
       compactionHook,
+      clientContextHook,
     ],
     sections: [
       section("identity", () => soul),
@@ -1759,6 +1800,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         if (requestSourceHosts.size > 256) {
           const oldest = requestSourceHosts.keys().next().value;
           if (oldest !== undefined) requestSourceHosts.delete(oldest);
+        }
+      }
+
+      const normalizedClientContext = parseClientContext(submitOptions?.clientContext);
+      if (normalizedClientContext) {
+        requestClientContexts.set(`${sessionId}\0${requestId}`, normalizedClientContext);
+        if (requestClientContexts.size > 256) {
+          const oldest = requestClientContexts.keys().next().value;
+          if (oldest !== undefined) requestClientContexts.delete(oldest);
         }
       }
 

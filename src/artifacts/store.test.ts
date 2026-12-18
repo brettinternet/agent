@@ -20,6 +20,7 @@ import {
   MAX_INLINE_PREVIEW_BYTES,
   matchesEtag,
   truncateUtf8Bytes,
+  validateDraftMetadata,
 } from "./store.ts";
 
 function openTestDb(): Database {
@@ -527,6 +528,87 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
 
     expect(extractCopyDrafts("<copy>Single unnamed draft.</copy>")).toEqual([
       { title: "Draft", text: "Single unnamed draft." },
+    ]);
+  });
+
+  test("validateDraftMetadata and extractCopyDrafts validate channel/to/subject and fall back to other on invalid values", () => {
+    expect(
+      validateDraftMetadata({
+        channel: "email",
+        to: "alex@example.com",
+        subject: "Q3 Launch Update",
+      }),
+    ).toEqual({
+      channel: "email",
+      to: "alex@example.com",
+      subject: "Q3 Launch Update",
+    });
+
+    expect(
+      validateDraftMetadata({ channel: "sms", to: "+1 555-0199", subject: "Ignored" }),
+    ).toEqual({
+      channel: "sms",
+      to: "+1555-0199",
+    });
+
+    // Invalid channels, recipients, subjects, control chars, and overlong values fall back to channel: "other".
+    expect(validateDraftMetadata({ channel: "slack", to: "#ops" })).toEqual({ channel: "other" });
+    expect(validateDraftMetadata({ to: "alex@example.com" })).toEqual({ channel: "other" });
+    expect(validateDraftMetadata({ channel: "email", to: "not-an-email" })).toEqual({
+      channel: "other",
+    });
+    expect(
+      validateDraftMetadata({ channel: "email", to: "alex@example.com?bcc=evil@example.com" }),
+    ).toEqual({ channel: "other" });
+    expect(
+      validateDraftMetadata({ channel: "email", to: `${"a".repeat(250)}@example.com` }),
+    ).toEqual({ channel: "other" });
+    expect(
+      validateDraftMetadata({
+        channel: "email",
+        to: "alex@example.com",
+        subject: "Line1\r\nBcc: evil@example.com",
+      }),
+    ).toEqual({ channel: "other" });
+    expect(
+      validateDraftMetadata({
+        channel: "email",
+        to: "alex@example.com",
+        subject: "S".repeat(201),
+      }),
+    ).toEqual({ channel: "other" });
+    expect(validateDraftMetadata({ channel: "sms", to: "alex@example.com" })).toEqual({
+      channel: "other",
+    });
+    expect(validateDraftMetadata({ channel: "sms", to: "12" })).toEqual({ channel: "other" });
+    expect(validateDraftMetadata({ channel: "sms", to: "+15550199?body=evil" })).toEqual({
+      channel: "other",
+    });
+    expect(validateDraftMetadata({ channel: "sms", to: "+1234567890123456" })).toEqual({
+      channel: "other",
+    });
+
+    const reply = [
+      '<copy channel="email" to="alex@example.com" subject="Project Sync">See you at 2pm.</copy>',
+      '<copy title="Text Sam" channel="sms" to="+15550199">Running 5m late.</copy>',
+      '<copy title="Bad Recipient" channel="email" to="not-an-email">Fallback body.</copy>',
+    ].join("\n\n");
+
+    expect(extractCopyDrafts(reply)).toEqual([
+      {
+        title: "Project Sync",
+        text: "See you at 2pm.",
+        draft: { channel: "email", to: "alex@example.com", subject: "Project Sync" },
+      },
+      {
+        title: "Text Sam",
+        text: "Running 5m late.",
+        draft: { channel: "sms", to: "+15550199" },
+      },
+      {
+        title: "Bad Recipient",
+        text: "Fallback body.",
+      },
     ]);
   });
 

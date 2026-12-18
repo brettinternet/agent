@@ -130,4 +130,31 @@ describe("splitTelegramMessages and stripCopyTags", () => {
       { kind: "markdown", text: "Let me know." },
     ]);
   });
+
+  it("parses optional channel, to, and subject attributes on <copy> while stripping them cleanly", () => {
+    const reply = [
+      "Ready to send:",
+      '<copy title="Email Alex" channel="email" to="alex@example.com" subject="Q3 Launch">Hi Alex, all set.</copy>',
+      "<copy channel='sms' to='+15550199'>On my way!</copy>",
+    ].join("\n\n");
+
+    expect(splitTelegramMessages(reply)).toEqual([
+      { kind: "markdown", text: "Ready to send:" },
+      {
+        kind: "copy",
+        text: "Hi Alex, all set.",
+        title: "Email Alex",
+        channel: "email",
+        to: "alex@example.com",
+        subject: "Q3 Launch",
+      },
+      {
+        kind: "copy",
+        text: "On my way!",
+        channel: "sms",
+        to: "+15550199",
+      },
+    ]);
+    expect(stripCopyTags(reply)).toBe("Ready to send:\n\nHi Alex, all set.\n\nOn my way!");
+  });
 });
