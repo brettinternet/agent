@@ -3,10 +3,11 @@ import { describe, expect, it } from "bun:test";
 import { buildLeaseRenewArgs, buildRemoteReadArgs } from "../../scripts/watch-pull.ts";
 import { AgentConfigSchema } from "../config.ts";
 import { InboxRouter } from "../inbox/router.ts";
-import { InboxStore } from "../inbox/store.ts";
+import { buildInboxAlertCard, InboxStore } from "../inbox/store.ts";
 import {
   createProactiveWatchDeltaHandler,
   createWatchInboxRouterHandler,
+  mapWatchDeltaToInboxEvent,
   parseWatchIngestTokens,
   resolveWatchIngestCredentials,
   startWatchIngestServer,
@@ -903,6 +904,95 @@ describe("Watch relay compatibility and Inbox routing", () => {
       expect(low.submitted).toBe(false);
     } finally {
       await router.stop();
+      db.close();
+    }
+  });
+
+  it("formats single-item Watch traffic alerts as clean structured cards with an Open source URL action and no LLM plumbing", () => {
+    const db = new Database(":memory:");
+    const inbox = new InboxStore(db);
+    try {
+      const mapped = mapWatchDeltaToInboxEvent(
+        {
+          host: "home-server",
+          newItems: [
+            {
+              key: "traffic:home:42",
+              at: "2026-12-17T23:47:00.000Z",
+              priority: "normal",
+              category: "hazard",
+              reason:
+                "A full closure from a crash on a major road near the user is a traffic disruption to plan around.",
+              notified: false,
+              actions: [],
+              signals: [
+                {
+                  key: "home:42",
+                  kind: "traffic",
+                  source: "home",
+                  channel: "Route 9",
+                  author: "DOT",
+                  time: "2026-12-17T23:45:00.000Z",
+                  text: "Full closure: Crash, NB Main St at 100 S. Closed.",
+                  url: "https://511.example.gov/Event/Incidents/42",
+                },
+              ],
+            },
+          ],
+          escalatedItems: [],
+          newFollowups: [],
+        },
+        { mac_host: { enabled: true, host: "home-server" } },
+      );
+
+      expect(mapped.input.summary).toBe(
+        "Route 9 — Full closure: Crash, NB Main St at 100 S. Closed.",
+      );
+      expect(mapped.input.details).not.toContain("[normal]");
+      expect(mapped.input.details).not.toContain("traffic/home");
+      expect(mapped.input.details).not.toContain("mcp_mac_host_inbox_get");
+
+      const { event } = inbox.record(mapped.client, mapped.input);
+      const card = buildInboxAlertCard(event, { mode: "triage", urgencyOverride: "high" });
+      expect(card.title).toBe("Route 9 — Full closure: Crash, NB Main St at 100 S. Closed.");
+      expect(card.badge).toBe("High");
+      expect(card.blocks.find((b) => b.type === "fields")).toEqual({
+        type: "fields",
+        items: [
+          { label: "Source", value: "Traffic (home)" },
+          { label: "Road", value: "Route 9" },
+          { label: "Agency", value: "DOT" },
+        ],
+      });
+      const actions = card.blocks.find((b) => b.type === "actions");
+      expect(actions?.type).toBe("actions");
+      if (actions?.type === "actions") {
+        expect(actions.items[0]).toEqual({
+          action: "open_url",
+          label: "Open",
+          url: "https://511.example.gov/Event/Incidents/42",
+        });
+      }
+      // Internal MCP hints are also stripped if present on other alert payloads, and bare URLs still become Open actions.
+      const { event: legacyEvent } = inbox.record("watch:work-a", {
+        kind: "update",
+        urgency: "normal",
+        summary: "Road closure reported",
+        details:
+          "Closed near Main St (https://511.example.gov/map)\n\nInspect full context via mcp_work_a_inbox_get / mcp_work_a_slack_thread",
+      });
+      const legacyCard = buildInboxAlertCard(legacyEvent, { mode: "triage" });
+      expect(JSON.stringify(legacyCard)).not.toContain("mcp_work_a_inbox_get");
+      const legacyActions = legacyCard.blocks.find((b) => b.type === "actions");
+      expect(legacyActions?.type).toBe("actions");
+      if (legacyActions?.type === "actions") {
+        expect(legacyActions.items[0]).toEqual({
+          action: "open_url",
+          label: "Open",
+          url: "https://511.example.gov/map",
+        });
+      }
+    } finally {
       db.close();
     }
   });

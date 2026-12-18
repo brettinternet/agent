@@ -6,6 +6,8 @@ export const RECALL_ENTRY_KINDS = new Set([
   "pi.assistant",
   "pi.tool-result",
   "agent.deep_result",
+  "agent.proactive_alert",
+  "agent.schedule_result",
 ]);
 
 export const SELF_HISTORY_TOOLS = new Set(["history_recall", "history_read"]);
@@ -20,6 +22,7 @@ export type HistoryRole =
   | "assistant"
   | "tool-result"
   | "deep-result"
+  | "proactive-alert"
   | "compaction"
   | "reset"
   | "other";
@@ -67,6 +70,9 @@ export function entryRole(entry: EntryRecord): HistoryRole {
       return "tool-result";
     case "agent.deep_result":
       return "deep-result";
+    case "agent.proactive_alert":
+    case "agent.schedule_result":
+      return "proactive-alert";
     case "pi.compaction":
       return "compaction";
     case "pi.reset":

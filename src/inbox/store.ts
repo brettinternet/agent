@@ -542,6 +542,40 @@ function shouldShowProject(event: InboxEventRecord): boolean {
   return true;
 }
 
+const INTERNAL_LLM_HINT_LINE_RE = /^Inspect full context via\s+mcp_/i;
+const INLINE_SAFE_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
+
+/** Removes internal LLM-only tool hints from text before rendering user-facing alerts/cards. */
+export function stripInternalLlmHints(input: string): string {
+  return input
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .filter((line) => !INTERNAL_LLM_HINT_LINE_RE.test(line.trim()))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Extracts the first valid `http:` or `https:` URL without credentials from arbitrary text. */
+export function extractFirstSafeUrl(input: string): string | null {
+  if (!/https?:\/\//i.test(input)) return null;
+  INLINE_SAFE_URL_RE.lastIndex = 0;
+  let match = INLINE_SAFE_URL_RE.exec(input);
+  while (match !== null) {
+    let candidate = match[0];
+    while (candidate.length > 0 && ".,;:!?'".includes(candidate[candidate.length - 1] ?? "")) {
+      candidate = candidate.slice(0, -1);
+    }
+    while (candidate.endsWith(")") && candidate.split(")").length > candidate.split("(").length) {
+      candidate = candidate.slice(0, -1);
+    }
+    const safe = parseSafeCardUrl(candidate);
+    if (safe) return safe.href;
+    match = INLINE_SAFE_URL_RE.exec(input);
+  }
+  return null;
+}
+
 /**
  * Formats a bounded, secret-redacted direct alert for plain-text / Telegram delivery
  * when proactive LLM budgets are exhausted or triage fails.
@@ -577,10 +611,12 @@ export function formatFailOpenAlert(
     lines.push(`[Focus in Herdr](${focusUrl})`);
   }
   if (event.details) {
-    const safeDetails = redactInboxText(event.details).trim();
-    const bounded =
-      safeDetails.length > 800 ? `${safeDetails.slice(0, 799).trimEnd()}…` : safeDetails;
-    lines.push("", bounded);
+    const safeDetails = stripInternalLlmHints(redactInboxText(event.details));
+    if (safeDetails) {
+      const bounded =
+        safeDetails.length > 800 ? `${safeDetails.slice(0, 799).trimEnd()}…` : safeDetails;
+      lines.push("", bounded);
+    }
   }
   return lines.join("\n");
 }
@@ -646,7 +682,7 @@ export function buildInboxAlertCard(
   let hasProjectField = false;
 
   if (event.details) {
-    const safeDetails = redactInboxText(event.details).replace(/\r\n?/g, "\n").trim();
+    const safeDetails = stripInternalLlmHints(redactInboxText(event.details));
     for (const rawLine of safeDetails.split("\n")) {
       const line = rawLine.trim();
       if (!line) {
@@ -695,6 +731,10 @@ export function buildInboxAlertCard(
       }
 
       proseLines.push(stripInlineMarkdown(line));
+    }
+
+    if (!actionUrl) {
+      actionUrl = extractFirstSafeUrl(safeDetails);
     }
   }
 

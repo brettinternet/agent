@@ -364,6 +364,13 @@ export interface AgentService {
   setThinkingLevel(level: ModelThinkingLevel): Promise<void>;
   startDeepTask(input: EnqueueDeepJobInput, sessionId?: string): Promise<DeepJobRecord>;
   listDeepJobs(sessionId?: string): Promise<DeepJobRecord[]>;
+  recordProactiveAlert(input: {
+    messageId: string;
+    source: string;
+    title: string;
+    body: string;
+    timestamp?: number;
+  }): Promise<void>;
   submit(
     requestId: string,
     content: UserInput,
@@ -2282,6 +2289,26 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }),
       listDeepJobs: (sessionId = DEFAULT_SESSION_ID) =>
         listDeepJobs(getSessionConversation(sessionId)),
+      async recordProactiveAlert(input) {
+        if (!rootRef || closing) return;
+        const title = input.title.trim() || "Proactive alert";
+        const body = input.body.trim();
+        const boundedBody = body.length > 2000 ? `${body.slice(0, 1999).trimEnd()}…` : body;
+        const content = boundedBody
+          ? `[Proactive alert delivered to user (${input.source}): ${title}]\n${boundedBody}`
+          : `[Proactive alert delivered to user (${input.source}): ${title}]`;
+        await rootRef.submit(
+          {
+            type: "write",
+            requestId: `proactive-alert:${input.messageId}`,
+            entry: {
+              kind: "agent.proactive_alert",
+              model: [{ role: "user", content, timestamp: input.timestamp ?? nowFn() }],
+            },
+          },
+          context,
+        );
+      },
       submit,
       waitForReply,
       ask,

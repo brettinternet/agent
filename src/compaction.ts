@@ -178,6 +178,17 @@ export function serializeEntriesForCompaction(entries: readonly EntryRecord[]): 
       continue;
     }
 
+    if (entry.kind === "agent.proactive_alert") {
+      const text = (entry.model ?? [])
+        .map((m) => extractMessageText(m.content))
+        .join("\n")
+        .trim();
+      if (text.length > 0) {
+        parts.push(`[#${entry.id} Proactive alert]: ${truncateText(text, TOOL_RESULT_MAX_CHARS)}`);
+      }
+      continue;
+    }
+
     for (const message of entry.model ?? []) {
       if (message.role === "user") {
         const text = extractMessageText(message.content).trim();
@@ -268,6 +279,21 @@ export function extractTranscriptAnchors(
         byId.set(entry.id, {
           entryId: entry.id,
           tag: "deep",
+          preview: singleLinePreview(raw),
+        });
+      }
+      continue;
+    }
+
+    if (entry.kind === "agent.proactive_alert") {
+      const raw = (entry.model ?? [])
+        .map((m) => extractMessageText(m.content))
+        .join("\n")
+        .trim();
+      if (raw.length > 0) {
+        byId.set(entry.id, {
+          entryId: entry.id,
+          tag: "alert",
           preview: singleLinePreview(raw),
         });
       }

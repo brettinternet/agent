@@ -7,6 +7,7 @@ import {
   buildHerdrFocusUrl,
   escapeClosingTag,
   escapeXmlAttr,
+  extractFirstSafeUrl,
   formatEventXml,
   type InboxEventRecord,
   type InboxStore,
@@ -239,6 +240,10 @@ export function formatTriageNotifyAlert(
   const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
   if (focusUrl) {
     lines.push(`[Focus in Herdr](${focusUrl})`);
+  }
+  const sourceUrl = event.details ? extractFirstSafeUrl(redactInboxText(event.details)) : null;
+  if (sourceUrl && sourceUrl !== focusUrl && !safeSummary.includes(sourceUrl)) {
+    lines.push(`[Open](${sourceUrl})`);
   }
   return lines.join("\n");
 }

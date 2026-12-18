@@ -242,6 +242,16 @@ async function main() {
         return true;
       },
       emitToEventBus: async (alert) => {
+        const recordPassive = () =>
+          service
+            .recordProactiveAlert({
+              messageId: alert.messageId,
+              source: alert.source,
+              title: alert.card?.title ?? alert.source,
+              body: alert.text,
+            })
+            .catch(() => {});
+
         if (alert.card) {
           try {
             const cardInlinePreview =
@@ -285,6 +295,7 @@ async function main() {
               },
               DEFAULT_SESSION_ID,
             );
+            await recordPassive();
             return;
           } catch {
             // Fall back to plain-text alert emission if artifact persistence fails.
@@ -303,6 +314,7 @@ async function main() {
           },
           DEFAULT_SESSION_ID,
         );
+        await recordPassive();
       },
     });
     inboxPresence.setTransitionHandler((from, to) => {

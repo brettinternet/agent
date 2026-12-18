@@ -5,15 +5,17 @@ import { type InboxEventInput, type InboxStore, isNoReply } from "../inbox/store
 import { normalizeMcpToolName } from "../mcp/bridge.ts";
 import {
   filterQualifyingDelta,
-  formatWatchDeltaBody,
   formatWatchDeltaPrompt,
   hasWatchDelta,
   highestDeltaPriority,
   parseIncomingWatchSnapshot,
   type WatchIngestDelta,
+  type WatchItem,
   type WatchPriority,
   type WatchStore,
 } from "./store.ts";
+
+type WatchSignal = WatchItem["signals"][number];
 
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
 const HOST_NAME_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -353,6 +355,206 @@ function safeWatchHost(host: string): string {
   return host.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "host";
 }
 
+const WATCH_KIND_LABELS: Readonly<Record<string, string>> = {
+  traffic: "Traffic",
+  weather: "Weather",
+  slack: "Slack",
+  github: "GitHub",
+  linear: "Linear",
+  jira: "Jira",
+  mail: "Mail",
+  usps: "USPS",
+  betterstack: "Better Stack",
+  rootly: "Rootly",
+  feed: "Feed",
+  hackernews: "Hacker News",
+  airquality: "Air Quality",
+  earthquake: "Earthquake",
+};
+
+const SELF_CONTAINED_WATCH_KINDS = new Set([
+  "traffic",
+  "weather",
+  "feed",
+  "hackernews",
+  "airquality",
+  "earthquake",
+]);
+
+function capitalizeLabel(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+function formatWatchSourceLabel(kind: string, source: string): string {
+  const kindLabel = WATCH_KIND_LABELS[kind.toLowerCase()] ?? capitalizeLabel(kind);
+  const src = source.trim();
+  if (!src || src.toLowerCase() === kind.toLowerCase()) return kindLabel;
+  return `${kindLabel} (${src})`;
+}
+
+function cleanSingleLine(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function firstSignalUrl(item: WatchItem): string | null {
+  for (const sig of item.signals) {
+    if (sig.url?.trim()) return sig.url.trim();
+  }
+  for (const link of item.research?.links ?? []) {
+    if (link.trim()) return link.trim();
+  }
+  return null;
+}
+
+function formatSingleItemHeadline(item: WatchItem): string {
+  const primary = item.signals[0];
+  const kind = primary?.kind.toLowerCase();
+  if (primary && (kind === "traffic" || kind === "weather") && primary.text?.trim()) {
+    const snippet = cleanSingleLine(primary.text);
+    const channel = primary.channel.trim();
+    const headline =
+      channel && !snippet.toLowerCase().includes(channel.toLowerCase())
+        ? `${channel} — ${snippet}`
+        : snippet;
+    return headline.slice(0, 240);
+  }
+  const reason = cleanSingleLine(item.reason);
+  if (reason) return reason.slice(0, 240);
+  if (primary?.text?.trim()) return cleanSingleLine(primary.text).slice(0, 240);
+  return "Watch update";
+}
+
+function formatWatchSignalSummary(sig: WatchSignal): string {
+  const sourceLabel = formatWatchSourceLabel(sig.kind, sig.source);
+  const parts = [sourceLabel, sig.channel.trim(), sig.author.trim()].filter(
+    (part, idx, arr) =>
+      part.length > 0 &&
+      !(idx === 2 && part.toLowerCase() === sig.source.trim().toLowerCase()) &&
+      arr.indexOf(part) === idx,
+  );
+  const snippet = sig.text?.trim() ? `: ${cleanSingleLine(sig.text).slice(0, 240)}` : "";
+  return `${parts.join(" · ")}${snippet}`;
+}
+
+function formatWatchInboxDetails(
+  delta: WatchIngestDelta,
+  singleItem: { item: WatchItem; previousPriority?: WatchPriority } | null,
+  headline: string,
+): string {
+  if (singleItem) {
+    const { item, previousPriority } = singleItem;
+    const primary = item.signals[0];
+    const kind = primary?.kind.toLowerCase() ?? "";
+    const lines: string[] = [];
+
+    if (primary) {
+      lines.push(`Source: ${formatWatchSourceLabel(primary.kind, primary.source)}`);
+      if (primary.channel.trim()) {
+        const channelKey =
+          kind === "traffic" ? "Road" : kind === "weather" ? "Location" : "Channel";
+        lines.push(`${channelKey}: ${cleanSingleLine(primary.channel)}`);
+      }
+      if (
+        primary.author.trim() &&
+        primary.author.trim().toLowerCase() !== primary.source.trim().toLowerCase()
+      ) {
+        const authorKey = kind === "traffic" ? "Agency" : "From";
+        lines.push(`${authorKey}: ${cleanSingleLine(primary.author)}`);
+      }
+    }
+    if (previousPriority) {
+      lines.push(`Escalated: ${previousPriority} -> ${item.priority}`);
+    }
+    if (
+      item.category.trim() &&
+      kind !== "traffic" &&
+      kind !== "weather" &&
+      item.category.trim().toLowerCase() !== kind
+    ) {
+      lines.push(`Category: ${capitalizeLabel(item.category)}`);
+    }
+    if (item.research?.findings) {
+      lines.push(`Research: ${cleanSingleLine(item.research.findings)}`);
+    }
+    if (item.research?.next_action) {
+      lines.push(`Next: ${cleanSingleLine(item.research.next_action)}`);
+    }
+    const url = firstSignalUrl(item);
+    if (url) {
+      lines.push(`URL: ${url}`);
+    }
+
+    const prose: string[] = [];
+    const reason = cleanSingleLine(item.reason);
+    const usedSignalAsHeadline =
+      primary !== undefined && (kind === "traffic" || kind === "weather") && Boolean(primary.text);
+    if (!usedSignalAsHeadline && primary?.text?.trim()) {
+      const snippet = cleanSingleLine(primary.text).slice(0, 320);
+      if (snippet.toLowerCase() !== headline.toLowerCase()) {
+        prose.push(snippet);
+      }
+    } else if (usedSignalAsHeadline && reason && !/\bthe user\b/i.test(reason)) {
+      if (reason.toLowerCase() !== headline.toLowerCase()) {
+        prose.push(reason);
+      }
+    }
+
+    for (const extra of item.signals.slice(1, 3)) {
+      prose.push(`• ${formatWatchSignalSummary(extra)}`);
+    }
+    if (item.signals.length > 3) {
+      prose.push(`• … (+${item.signals.length - 3} more)`);
+    }
+
+    if (prose.length > 0) {
+      if (lines.length > 0) lines.push("");
+      lines.push(...prose);
+    }
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [];
+  let firstUrl: string | null = null;
+  const recordUrl = (url: string | null | undefined) => {
+    if (!firstUrl && url?.trim()) firstUrl = url.trim();
+  };
+
+  for (const entry of delta.escalatedItems) {
+    recordUrl(firstSignalUrl(entry.item));
+    lines.push(
+      `• Escalated (${entry.previousPriority} -> ${entry.item.priority}): ${formatSingleItemHeadline(entry.item)}`,
+    );
+    for (const sig of entry.item.signals.slice(0, 2)) {
+      lines.push(`  ${formatWatchSignalSummary(sig)}`);
+    }
+  }
+  for (const item of delta.newItems) {
+    recordUrl(firstSignalUrl(item));
+    lines.push(`• ${formatSingleItemHeadline(item)}`);
+    for (const sig of item.signals.slice(0, 2)) {
+      const summary = formatWatchSignalSummary(sig);
+      if (!summary.toLowerCase().includes(formatSingleItemHeadline(item).toLowerCase())) {
+        lines.push(`  ${summary}`);
+      }
+    }
+    if (item.research?.findings) {
+      lines.push(`  Research: ${cleanSingleLine(item.research.findings)}`);
+    }
+  }
+  for (const followup of delta.newFollowups) {
+    recordUrl(followup.url);
+    const sourcePart = followup.source ? `${followup.source} · ` : "";
+    lines.push(`• Follow-up: ${sourcePart}${cleanSingleLine(followup.ask)}`);
+  }
+
+  if (firstUrl) {
+    lines.unshift(`URL: ${firstUrl}`, "");
+  }
+  return lines.join("\n").trim();
+}
+
 /** Maps a qualifying Watch delta to an Agent Inbox event under client `watch:<host>`. */
 export function mapWatchDeltaToInboxEvent(
   delta: WatchIngestDelta,
@@ -362,28 +564,50 @@ export function mapWatchDeltaToInboxEvent(
   const highest = highestDeltaPriority(delta);
   const urgency =
     highest === "high" || highest === "emergency" ? "high" : highest === "low" ? "low" : "normal";
-  const hasIncident = [...delta.newItems, ...delta.escalatedItems.map((e) => e.item)].some(
-    (item) => item.category.toLowerCase() === "incident",
-  );
-  const first =
-    delta.escalatedItems[0]?.item.reason ??
-    delta.newItems[0]?.reason ??
-    delta.newFollowups[0]?.ask ??
-    "";
+  const allItems = [...delta.escalatedItems.map((e) => e.item), ...delta.newItems];
+  const hasIncident = allItems.some((item) => item.category.toLowerCase() === "incident");
   const total = delta.newItems.length + delta.escalatedItems.length + delta.newFollowups.length;
+
+  const singleItem =
+    total === 1 && delta.newFollowups.length === 0
+      ? delta.escalatedItems[0]
+        ? {
+            item: delta.escalatedItems[0].item,
+            previousPriority: delta.escalatedItems[0].previousPriority,
+          }
+        : delta.newItems[0]
+          ? { item: delta.newItems[0] }
+          : null
+      : null;
+
+  const firstHeadline = singleItem
+    ? formatSingleItemHeadline(singleItem.item)
+    : delta.escalatedItems[0]
+      ? formatSingleItemHeadline(delta.escalatedItems[0].item)
+      : delta.newItems[0]
+        ? formatSingleItemHeadline(delta.newItems[0])
+        : delta.newFollowups[0]
+          ? cleanSingleLine(delta.newFollowups[0].ask)
+          : "Watch update";
+
   const summary =
-    `[${delta.host}] ${total} Watch update${total === 1 ? "" : "s"}: ${first.replace(/\s+/g, " ")}`.slice(
-      0,
-      300,
-    );
+    total > 1
+      ? `${firstHeadline.slice(0, 260)} (+${total - 1} more)`.slice(0, 300)
+      : firstHeadline.slice(0, 300);
 
   const serverName = Object.entries(mcpServers).find(
     ([name, srv]) => srv.enabled && (srv.host ?? name).toLowerCase() === delta.host.toLowerCase(),
   )?.[0];
-  const hint = serverName
-    ? `\n\nInspect full context via ${normalizeMcpToolName(serverName, "inbox_get")} / ${normalizeMcpToolName(serverName, "slack_thread")}`
-    : "";
-  const details = formatWatchDeltaBody(delta).slice(0, 4096 - hint.length) + hint;
+  const allSignals = allItems.flatMap((item) => item.signals);
+  const allSelfContained =
+    allSignals.length > 0 &&
+    allSignals.every((sig) => SELF_CONTAINED_WATCH_KINDS.has(sig.kind.toLowerCase()));
+  const hint =
+    serverName && !allSelfContained
+      ? `\n\nInspect full context via ${normalizeMcpToolName(serverName, "inbox_get")} / ${normalizeMcpToolName(serverName, "slack_thread")}`
+      : "";
+  const formattedBody = formatWatchInboxDetails(delta, singleItem, firstHeadline);
+  const details = formattedBody.slice(0, 4096 - hint.length) + hint;
 
   const fingerprint = createHash("sha256")
     .update(

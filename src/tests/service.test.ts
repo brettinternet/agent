@@ -1328,4 +1328,74 @@ describe("AgentService core durability, security, and approval gates", () => {
       await service.close();
     }
   });
+
+  it("records passive proactive alerts into Pi Durable transcript for follow-up context and history_recall without duplicating USP events", async () => {
+    const directory = await testDirectory();
+    let seenContextTexts: string[] = [];
+    let observedRecallRaw = "";
+    const f = fake([
+      (ctx) => {
+        seenContextTexts = ctx.messages.map((m) =>
+          typeof m.content === "string"
+            ? m.content
+            : m.content
+                .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                .map((b) => b.text)
+                .join("\n"),
+        );
+        return fauxAssistantMessage(fauxToolCall("history_recall", { query: "Oak St closure" }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult") {
+          observedRecallRaw = last.content
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("\n");
+        }
+        return fauxAssistantMessage("I see the traffic closure alert that was delivered.");
+      },
+    ]);
+
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+    });
+    try {
+      const beforeEvents = service.events.replay("main", 0).events.length;
+      await service.recordProactiveAlert({
+        messageId: "msg_inbox_triage_evt_traffic_1",
+        source: "inbox:triage:watch_home",
+        title: "Route 9 — Full closure: Crash on NB Oak St",
+        body: "Source: Traffic (home)\n[Open](https://511.example.gov/Event/Incidents/42)",
+      });
+
+      // Passive write must not echo a duplicate message onto the USP event bus.
+      const afterPassiveEvents = service.events.replay("main", 0).events.length;
+      expect(afterPassiveEvents).toBe(beforeEvents);
+
+      // Follow-up turn sees the delivered alert directly in context and via history_recall.
+      const reply = await service.ask("u-followup", "Did you send me that Oak St traffic alert?");
+      expect(reply).toBe("I see the traffic closure alert that was delivered.");
+      expect(
+        seenContextTexts.some(
+          (t) =>
+            t.includes("Proactive alert delivered to user") &&
+            t.includes("511.example.gov/Event/Incidents/42"),
+        ),
+      ).toBe(true);
+
+      const recallResult = JSON.parse(observedRecallRaw) as {
+        matches: Array<{ role: string; excerpt: string }>;
+      };
+      expect(recallResult.matches.length).toBeGreaterThanOrEqual(1);
+      expect(recallResult.matches[0]?.role).toBe("proactive-alert");
+      expect(recallResult.matches[0]?.excerpt).toContain("Route 9");
+    } finally {
+      await service.close();
+    }
+  });
 });

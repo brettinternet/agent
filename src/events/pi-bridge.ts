@@ -33,6 +33,7 @@ const PASSIVE_ENTRY_KINDS = new Set([
   "agent.schedule_result",
   "agent.deep_result",
   "agent.approval_result",
+  "agent.proactive_alert",
   "pi.compaction",
   "pi.reset",
 ]);
