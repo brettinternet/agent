@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import {
   type AgentConfig,
@@ -448,6 +449,37 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   } else {
     checks.push({ name: "unharness", status: "info", detail: "disabled" });
+  }
+
+  // 5c. Unharness Live Voice
+  const liveVoice = config.channels.unharness.live_voice;
+  if (liveVoice.enabled) {
+    const resolved = resolveLiveVoiceCredentials(liveVoice, env);
+    const transportList = resolved.transports.length > 0 ? resolved.transports.join(",") : "none";
+    if (!config.channels.unharness.enabled) {
+      checks.push({
+        name: "unharness:live_voice",
+        status: "warn",
+        detail: `provider=${resolved.provider}; transports=${transportList}; channels.unharness is disabled`,
+      });
+    } else if (!resolved.ok) {
+      checks.push({
+        name: "unharness:live_voice",
+        status: "warn",
+        detail: `provider=${resolved.provider}; transports=${transportList}; credentials=unresolved (${resolved.reason ?? "missing credentials"})`,
+      });
+    } else {
+      const credNote = resolved.envVar
+        ? `credentials=resolved (${resolved.envVar})`
+        : "credentials=none required (self_hosted)";
+      checks.push({
+        name: "unharness:live_voice",
+        status: "pass",
+        detail: `provider=${resolved.provider}; transports=${transportList}; ${credNote}`,
+      });
+    }
+  } else if (config.channels.unharness.enabled) {
+    checks.push({ name: "unharness:live_voice", status: "info", detail: "disabled" });
   }
 
   // 6. Watch (local + ingest + pull_sources)

@@ -1,5 +1,6 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ModelRef, UsageState } from "@earendil-works/pi-durable";
+import { formatCallDuration } from "@unharness/live-voice";
 import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
@@ -10,6 +11,7 @@ import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { ScheduleRecord } from "../schedules/schedules.ts";
 import type { AgentService } from "../service.ts";
 import type { StoredWatchHost } from "../watch/store.ts";
+import type { LiveVoiceUsageSummary } from "./live-voice.ts";
 import type { InlineKeyboardButton } from "./types.ts";
 
 export interface StatusSnapshot {
@@ -209,11 +211,13 @@ function sortUsageEntries(entries: Array<[string, Usage]>): Array<[string, Usage
   });
 }
 
-export function formatUsageCommand(usage: UsageState): string {
+export function formatUsageCommand(usage: UsageState, liveVoice?: LiveVoiceUsageSummary): string {
   const models = sortUsageEntries(Object.entries(usage.models));
   const tools = sortUsageEntries(Object.entries(usage.tools));
+  const hasLiveVoice =
+    liveVoice !== undefined && (liveVoice.totalSeconds > 0 || liveVoice.totalCalls > 0);
 
-  if (models.length === 0 && tools.length === 0) {
+  if (models.length === 0 && tools.length === 0 && !hasLiveVoice) {
     return "**Usage**\n\nNo model usage recorded yet.";
   }
 
@@ -221,7 +225,10 @@ export function formatUsageCommand(usage: UsageState): string {
     models.reduce((sum, [, u]) => sum + u.cost.total, 0) +
     tools.reduce((sum, [, u]) => sum + u.cost.total, 0);
 
-  const lines: string[] = [`**Usage** — **${formatCost(totalCost)}** total`];
+  const lines: string[] =
+    models.length > 0 || tools.length > 0
+      ? [`**Usage** — **${formatCost(totalCost)}** total`]
+      : ["**Usage**"];
 
   if (models.length > 0) {
     lines.push("");
@@ -234,6 +241,20 @@ export function formatUsageCommand(usage: UsageState): string {
     lines.push("", "**Tool usage**");
     for (const [id, u] of tools) {
       lines.push(...formatUsageLine(id, u));
+    }
+  }
+
+  if (hasLiveVoice && liveVoice) {
+    lines.push("", "**Live Voice**");
+    const callLabel = liveVoice.totalCalls === 1 ? "call" : "calls";
+    lines.push(
+      `- Today: \`${formatCallDuration(liveVoice.todaySeconds)}\` · Total: \`${formatCallDuration(liveVoice.totalSeconds)}\` (${liveVoice.totalCalls} ${callLabel})`,
+    );
+    for (const item of liveVoice.byProvider) {
+      const itemCalls = item.calls === 1 ? "call" : "calls";
+      lines.push(
+        `  \`${item.provider}/${item.transport}\` · \`${formatCallDuration(item.seconds)}\` (${item.calls} ${itemCalls})`,
+      );
     }
   }
 
@@ -445,7 +466,7 @@ export async function handleSlashCommand(
       }
     }
     case "usage":
-      return formatUsageCommand(await service.usage());
+      return formatUsageCommand(await service.usage(), service.liveVoiceUsage.getSummary());
     case "new": {
       const note = args.trim();
       await service.resetContext(note || undefined, sessionId);

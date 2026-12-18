@@ -94,6 +94,42 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   STT); and enforces exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict`
   cookies behind HTTPS / `X-Forwarded-Proto: https`, and per-IP + global
   sliding-window rate limiting on `POST /usp/v1/pair`.
+- **Live Voice (`src/channels/live-voice.ts`, `@unharness/live-voice`):** Opt-in
+  full-duplex realtime voice channel (`channels.unharness.live_voice`, off by
+  default) mounted on `UnharnessChannel` (`POST /sessions/:id/live/calls`,
+  `POST /sessions/:id/live/calls/:call_id/context`,
+  `DELETE /sessions/:id/live/calls/:call_id`, and
+  `WS /sessions/:id/live/calls/:call_id/audio`). `capabilities.live_voice` is
+  advertised only when enabled and fail-closed credentials resolve
+  (`LIVE_VOICE_API_KEY` or `OPENAI_API_KEY`, or `base_url` for `self_hosted`).
+  `websocket` is the default transport (same-origin WebSocket upgrade with exact
+  `Origin` validation, single-use 256-bit `audio_ticket` in the first frame, and
+  `LiveAudioRelay`); `webrtc` sends call audio over classical DTLS-SRTP directly
+  from the client to the provider and requires explicit `allow_webrtc: true`.
+  - **Orchestration & durable trace:** `LiveCallController` delegates and steers
+    turns through `AgentService.submit` with matching `whenBusy` mode,
+    acknowledges open Tell escalations on voice turns, cancels active runs and
+    deep tasks via `service.stop(false/true, sessionId)`, emits a durable
+    `channel: "live_voice"` user message per delegated turn (passing the user's
+    verbatim transcript into the model input for `user_stated` memory
+    provenance), and writes a call-end Markdown transcript artifact plus system
+    message on call termination. Realtime provider instructions include only
+    `SOUL.md` plus a concise spoken-style block (never curated memory).
+  - **Security & egress policy:** Tier-2 approvals stay strictly screen-only
+    (voice never approves; spoken deny and spoken question answers default to
+    off). Actions are accepted only on finalized user speech turns, never in
+    response to backend-injected context. `createAgentLiveContextPolicy` treats
+    voice context as an egress channel: it injects only bounded summaries framed
+    as `[UNTRUSTED_CONTEXT]`, never injects raw `tool.completed` output, and
+    withholds anything from a `trust_profile: restricted` host (including
+    subsequent replies and artifacts in tainted runs) from third-party
+    providers; only `provider: self_hosted` may opt in via
+    `allow_restricted_context: true`. Logs never record audio or transcripts.
+  - **Limits, metering & drain:** Idle, disconnect, max-duration, and daily
+    budget limits (`live_voice_usage` in `.state/app.sqlite`) terminate calls
+    cleanly; call time appears in `/usage`. `SIGTERM` drain ends all active
+    calls and closes provider sessions before exit so restarts leave no orphaned
+    provider sessions.
 
 ## Context, Compaction, Deep Workers & Lazy Tools
 

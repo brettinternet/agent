@@ -532,6 +532,7 @@ async function main() {
       staticDir,
       messageFeedback: uhCfg.message_feedback,
       feedbackStore,
+      liveVoiceConfig: uhCfg.live_voice,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice
         : undefined,

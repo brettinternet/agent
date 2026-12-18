@@ -20,6 +20,10 @@
       "@unharness/protocol/conformance": [
         "../unharness/packages/protocol/src/conformance/index.ts",
         "../../../unharness/packages/protocol/src/conformance/index.ts"
+      ],
+      "@unharness/live-voice": [
+        "../unharness/packages/live-voice/src/index.ts",
+        "../../../unharness/packages/live-voice/src/index.ts"
       ]
     }
   },
