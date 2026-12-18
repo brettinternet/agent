@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
+import { isThinkingLevel } from "./models.ts";
 
 export type SessionKind = "main" | "user" | "schedule";
 export type SessionTitleSource = "default" | "auto" | "user";
@@ -13,6 +15,7 @@ export interface AgentSessionRecord {
   readonly isDefault: boolean;
   readonly kind: SessionKind;
   readonly scheduleId: string | null;
+  readonly thinkingLevel: ModelThinkingLevel | null;
   readonly archived: boolean;
   readonly archivedAt: number | null;
   readonly createdAt: number;
@@ -27,6 +30,7 @@ interface SessionRow {
   is_default: number;
   kind: SessionKind;
   schedule_id: string | null;
+  thinking_level: string | null;
   archived: number;
   archived_at: number | null;
   created_at: number;
@@ -42,6 +46,8 @@ function rowToRecord(row: SessionRow): AgentSessionRecord {
     isDefault: row.is_default === 1,
     kind: row.kind,
     scheduleId: row.schedule_id,
+    thinkingLevel:
+      row.thinking_level && isThinkingLevel(row.thinking_level) ? row.thinking_level : null,
     archived: row.archived === 1,
     archivedAt: row.archived_at,
     createdAt: row.created_at,
@@ -122,6 +128,7 @@ export class SessionRegistry {
         is_default INTEGER NOT NULL DEFAULT 0,
         kind TEXT NOT NULL DEFAULT 'user',
         schedule_id TEXT,
+        thinking_level TEXT,
         archived INTEGER NOT NULL DEFAULT 0,
         archived_at INTEGER,
         created_at INTEGER NOT NULL,
@@ -131,6 +138,13 @@ export class SessionRegistry {
       CREATE INDEX IF NOT EXISTS idx_agent_sessions_schedule
         ON agent_sessions (schedule_id);
     `);
+
+    const columns = this.db.prepare("PRAGMA table_info(agent_sessions)").all() as Array<{
+      name: string;
+    }>;
+    if (!columns.some((col) => col.name === "thinking_level")) {
+      this.db.exec("ALTER TABLE agent_sessions ADD COLUMN thinking_level TEXT");
+    }
   }
 
   ensureMain(
@@ -168,6 +182,7 @@ export class SessionRegistry {
     titleSource: SessionTitleSource;
     kind: Exclude<SessionKind, "main">;
     scheduleId?: string | null;
+    thinkingLevel?: ModelThinkingLevel | null;
     nowMs?: number;
   }): AgentSessionRecord {
     const nowMs = input.nowMs ?? Date.now();
@@ -175,9 +190,9 @@ export class SessionRegistry {
       .prepare(
         `INSERT INTO agent_sessions (
            id, conversation_id, title, title_source, is_default, kind,
-           schedule_id, archived, archived_at, created_at, updated_at
+           schedule_id, thinking_level, archived, archived_at, created_at, updated_at
          )
-         VALUES (?, ?, ?, ?, 0, ?, ?, 0, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, NULL, ?, ?)`,
       )
       .run(
         input.id,
@@ -186,6 +201,7 @@ export class SessionRegistry {
         input.titleSource,
         input.kind,
         input.scheduleId ?? null,
+        input.thinkingLevel ?? null,
         nowMs,
         nowMs,
       );
@@ -302,6 +318,19 @@ export class SessionRegistry {
          WHERE id = ?`,
       )
       .run(nowMs, id);
+    return this.get(id);
+  }
+
+  setThinkingLevel(
+    id: string,
+    thinkingLevel: ModelThinkingLevel | null,
+    nowMs = Date.now(),
+  ): AgentSessionRecord | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    this.db
+      .prepare("UPDATE agent_sessions SET thinking_level = ?, updated_at = ? WHERE id = ?")
+      .run(thinkingLevel, nowMs, id);
     return this.get(id);
   }
 

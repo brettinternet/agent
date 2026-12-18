@@ -1,3 +1,4 @@
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
 
@@ -212,6 +213,12 @@ export type LiveEventPayload =
       type: "run.wait.updated";
       runId: string;
       wait: RunWaitState | null;
+    }
+  | {
+      type: "session.options.updated";
+      thinkingLevel: ModelThinkingLevel;
+      changedBy?: "user" | "backend";
+      reason?: string;
     };
 
 export type DurableSessionEvent<T extends DurableEventPayload = DurableEventPayload> =

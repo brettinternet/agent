@@ -60,9 +60,12 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `surface_session` schedules run in separate ownerless durable Pi conversations
   persisted in `agent_sessions` (`.state/app.sqlite`). Each session has its own
   `PiEventBridge`, durable event log (`epoch` + `seq`), `read_seq` cursor,
-  steering/stop controls, `/new` and compaction lifecycle, and push doorbell
-  routing. Auto-generated concise titles arrive as non-durable `session.updated`
-  events and yield permanently to explicit user renames
+  steering/stop controls, persisted per-session `thinking_level` options
+  (`GET /usp/v1/sessions/:id/options`, `PUT /usp/v1/sessions/:id/options/:id`,
+  non-durable `session.options.updated` live sync across picker, `/think`,
+  Telegram, and startup model fallbacks), `/new` and compaction lifecycle, and
+  push doorbell routing. Auto-generated concise titles arrive as non-durable
+  `session.updated` events and yield permanently to explicit user renames
   (`PATCH /usp/v1/sessions/:id`). Curated memory is shared across all sessions;
   `PolicyGate` approvals (`approvals.session_id`), escalations, and background
   deep workers are scoped to the originating session, and archiving a secondary
