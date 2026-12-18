@@ -553,7 +553,8 @@ describe("Live Voice integration (BL-50)", () => {
     expect(selfHostedToolInj?.channel).toBe("commentary");
     expect(selfHostedToolInj?.text).toContain("[UNTRUSTED_CONTEXT");
 
-    // 3. Subsequent assistant reply in the tainted run is withheld from third-party!
+    // 3. Subsequent assistant reply in the tainted run withholds ALL restricted content from
+    // third-party providers, emitting only a content-free screen pointer (no text, no host name).
     const taintedReply = {
       event: "message.created",
       data: {
@@ -564,7 +565,14 @@ describe("Live Voice integration (BL-50)", () => {
         parts: [{ type: "text", text: "Patient record summary from restricted host." }],
       },
     } as unknown as KnownDurableEventEnvelope;
-    expect(thirdPartyPolicy.evaluateDurableEvent({ event: taintedReply, artifacts })).toBeNull();
+    const thirdPartyTaintedReply = thirdPartyPolicy.evaluateDurableEvent({
+      event: taintedReply,
+      artifacts,
+    });
+    expect(thirdPartyTaintedReply?.channel).toBe("speakable");
+    expect(thirdPartyTaintedReply?.text).toContain("check their screen");
+    expect(thirdPartyTaintedReply?.text).not.toContain("Patient record");
+    expect(thirdPartyTaintedReply?.text).not.toContain("work-phi");
     const selfHostedReply = selfHostedPolicy.evaluateDurableEvent({
       event: taintedReply,
       artifacts,

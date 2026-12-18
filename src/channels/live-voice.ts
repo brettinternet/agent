@@ -234,6 +234,7 @@ export function createLiveVoiceProvider(
         inputAudioTranscription: { model: "gpt-4o-mini-transcribe" },
         noiseReduction: { type: "near_field" },
         turnDetection: { type: "semantic_vad", eagerness: "auto" },
+        awaitSessionUpdatedMs: 2_000,
       })
     : null;
 
@@ -498,7 +499,11 @@ export function createAgentLiveContextPolicy(
             if (isRestricted) {
               taintedSubagentIds.add(event.data.subagent_id);
               if (runId !== undefined) taintedRunIds.add(runId);
-              return null;
+              return {
+                channel: "speakable",
+                text: "A background task finished and posted details in the thread. Tell the user briefly to check their screen.",
+                correlationId: event.data.subagent_id,
+              };
             }
             break;
           }
@@ -557,7 +562,13 @@ export function createAgentLiveContextPolicy(
               hasRestrictedText
             ) {
               taintedMessageIds.add(event.data.message_id);
-              return null;
+              // Never send restricted content or host names to a third-party voice provider;
+              // emit only a content-free pointer so the user isn't left in dead silence.
+              return {
+                channel: "speakable",
+                text: "A reply was posted in the thread. Tell the user briefly to check their screen.",
+                correlationId: event.data.message_id,
+              };
             }
             break;
           }
