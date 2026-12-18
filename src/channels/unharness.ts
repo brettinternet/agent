@@ -2,6 +2,17 @@ import type { Database } from "bun:sqlite";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
 import {
+  buildResumeInstructions,
+  LiveAudioRelay,
+  type LiveAudioSink,
+  type LiveCallBackendBridge,
+  LiveCallController,
+  type LiveCallMemorySnapshot,
+  type LiveCallTraceSink,
+  type LiveProviderSession,
+  type LiveVoiceProvider,
+} from "@unharness/live-voice";
+import {
   type ApprovalOption,
   type ApprovalRequest,
   type ApprovalResolutionItem,
@@ -10,6 +21,8 @@ import {
   attachmentMimeToArtifactKind,
   type BusyMode,
   type CommandInfo,
+  CreateLiveCallRequestSchema,
+  type CreateLiveCallResponse,
   CreateSessionRequestSchema,
   type CreateSessionResponse,
   DevicePresenceRequestSchema,
@@ -17,6 +30,11 @@ import {
   type ErrorCode,
   HistoryQuerySchema,
   type InfoResponse,
+  type KnownDurableEventEnvelope,
+  LIVE_VOICE_CHANNEL,
+  type LiveVoiceAudioEncoding,
+  type LiveVoiceCapability,
+  type LiveVoiceTransport,
   MessageFeedbackRequestSchema,
   type MessageFeedbackResponse,
   type MessagePart,
@@ -35,6 +53,8 @@ import {
   type SessionOption,
   type SessionOptionsResponse,
   SetSessionOptionRequestSchema,
+  StageLiveCallContextRequestSchema,
+  type StageLiveCallContextResponse,
   StopRequestSchema,
   type StopResponse,
   UpdateSessionRequestSchema,
@@ -55,6 +75,8 @@ import {
   formatPairingUrl,
   IdempotencyStore,
   jsonResponse,
+  LiveAudioTicketManager,
+  LiveCallRegistry,
   type MintedPairingCode,
   type MintPairingCodeOptions,
   type PairingCodeRecord,
@@ -71,8 +93,10 @@ import {
   UspSessionHub,
   validateCookieOrigin,
   validateVapidSubject,
+  validateWebSocketOrigin,
 } from "@unharness/protocol/server";
 import { formatHttpEtag } from "../artifacts/store.ts";
+import type { UnharnessLiveVoiceConfig } from "../config.ts";
 import { type NormalizedClientContext, parseClientContext } from "../context.ts";
 import {
   type MessagePart as BusMessagePart,
@@ -86,6 +110,13 @@ import type { QuestionRecord } from "../questions/store.ts";
 import type { AgentService } from "../service.ts";
 import type { AgentSessionRecord } from "../sessions.ts";
 import { handleSlashCommand } from "./commands.ts";
+import {
+  type AgentLiveContextPolicy,
+  buildLiveVoiceInstructions,
+  createAgentLiveContextPolicy,
+  createLiveVoiceProvider,
+  resolveLiveVoiceCredentials,
+} from "./live-voice.ts";
 import {
   ACCEPTED_ATTACHMENT_TYPES,
   AttachmentError,
@@ -668,6 +699,16 @@ export interface UnharnessChannelOptions {
   pushTransport?: PushTransport;
   /** Advertise and accept `PUT .../feedback` thumbs up/down on assistant messages (default: true). */
   messageFeedback?: boolean;
+  /** Optional Live Voice (`usp/1 live_voice`) configuration. Off by default. */
+  liveVoiceConfig?: UnharnessLiveVoiceConfig;
+  /** Optional custom/fake `LiveVoiceProvider` override (primarily for tests). */
+  liveVoiceProvider?: LiveVoiceProvider;
+  /** Optional environment override for Live Voice credential resolution (defaults to `process.env`). */
+  liveVoiceEnv?: NodeJS.ProcessEnv;
+  /** Optional single-use `audio_ticket` TTL override in ms (capped at 30_000 ms). */
+  liveAudioTicketTtlMs?: number;
+  /** Optional metering interval override in ms for Live Voice calls (defaults to 15_000 ms). */
+  liveMeteringIntervalMs?: number | null;
   /** Durable feedback store (defaults to one backed by the service `appDb`). */
   feedbackStore?: ProactiveFeedbackStore;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
@@ -817,6 +858,29 @@ function extractMessagePreviewText(
   return chunks.join(" ").trim();
 }
 
+interface ActiveLiveCallState {
+  readonly callId: string;
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly transport: LiveVoiceTransport;
+  readonly providerId: string;
+  readonly controller: LiveCallController;
+  readonly contextPolicy: AgentLiveContextPolicy;
+  readonly providerSession: LiveProviderSession;
+  readonly relays: Set<LiveAudioRelay>;
+  readonly audioSink?: LiveAudioSink;
+  readonly audioStream?: AsyncIterable<Uint8Array>;
+  readonly providerSampleRate?: number;
+  readonly clientSampleRate?: number;
+  readonly encoding?: LiveVoiceAudioEncoding;
+}
+
+interface LiveAudioSocketData {
+  readonly sessionId: string;
+  readonly callId: string;
+  relay: LiveAudioRelay | null;
+}
+
 /**
  * First-class Unharness Session Protocol (`usp/1`) channel wired to the personal
  * durable agent alongside Telegram via `SessionEventBus` and `PolicyGate`.
@@ -843,6 +907,17 @@ export class UnharnessChannel {
   private readonly feedbackStore: ProactiveFeedbackStore;
   private readonly assistantMessageMeta = new Map<string, AssistantMessageMeta>();
 
+  private readonly liveVoiceConfig: UnharnessLiveVoiceConfig | null;
+  private readonly liveVoiceProvider: LiveVoiceProvider | null;
+  private readonly liveVoiceTransports: readonly LiveVoiceTransport[];
+  private readonly liveMeteringIntervalMs?: number | null;
+  readonly liveAudioTickets: LiveAudioTicketManager;
+  readonly liveCallRegistry: LiveCallRegistry;
+  private readonly activeLiveCalls = new Map<string, ActiveLiveCallState>();
+  private readonly activeLiveCallBySession = new Map<string, ActiveLiveCallState>();
+  private readonly pendingLiveCallEnds = new Set<Promise<void>>();
+  private liveDelegationCounter = 0;
+
   private readonly deviceStore: SqliteDeviceStore;
   private readonly pairingStore: SqlitePairingCodeStore;
   readonly devices: DeviceRegistry;
@@ -857,7 +932,7 @@ export class UnharnessChannel {
   private readonly sessionRuntimes = new Map<string, UspSessionRuntime>();
   private readonly staticBundleHandler: StaticBundleHandler | null;
 
-  private server: ReturnType<typeof Bun.serve> | null = null;
+  private server: ReturnType<typeof Bun.serve<LiveAudioSocketData>> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeSessionChanges: (() => void) | null = null;
   private readonly emittedUspRequestIds = new Set<string>();
@@ -946,6 +1021,45 @@ export class UnharnessChannel {
 
     this.idempotency = new IdempotencyStore({ now: this.now });
     this.hub = new UspSessionHub({ now: this.now });
+    this.liveAudioTickets = new LiveAudioTicketManager({
+      now: this.now,
+      ...(options.liveAudioTicketTtlMs !== undefined
+        ? { defaultTtlMs: options.liveAudioTicketTtlMs }
+        : {}),
+    });
+    this.liveCallRegistry = new LiveCallRegistry({ now: this.now });
+    this.liveMeteringIntervalMs = options.liveMeteringIntervalMs;
+
+    if (options.liveVoiceConfig?.enabled) {
+      this.liveVoiceConfig = options.liveVoiceConfig;
+      if (options.liveVoiceProvider) {
+        const permitted: LiveVoiceTransport[] = [];
+        for (const t of options.liveVoiceConfig.transports) {
+          if (t === "webrtc" && !options.liveVoiceConfig.allow_webrtc) continue;
+          if (options.liveVoiceProvider.transports.includes(t)) {
+            permitted.push(t);
+          }
+        }
+        this.liveVoiceTransports = permitted;
+        this.liveVoiceProvider = permitted.length > 0 ? options.liveVoiceProvider : null;
+      } else {
+        const resolved = resolveLiveVoiceCredentials(
+          options.liveVoiceConfig,
+          options.liveVoiceEnv ?? process.env,
+        );
+        if (resolved.ok) {
+          this.liveVoiceProvider = createLiveVoiceProvider(options.liveVoiceConfig, resolved);
+          this.liveVoiceTransports = [...resolved.transports];
+        } else {
+          this.liveVoiceProvider = null;
+          this.liveVoiceTransports = [];
+        }
+      }
+    } else {
+      this.liveVoiceConfig = null;
+      this.liveVoiceProvider = null;
+      this.liveVoiceTransports = [];
+    }
 
     this.staticBundleHandler = options.staticDir?.trim()
       ? createStaticBundleHandler({ rootDir: options.staticDir.trim() })
@@ -1368,10 +1482,11 @@ export class UnharnessChannel {
 
     const ts = new Date(event.ts).toISOString();
     const durableOpts = event.seq > sessionLog.getLastSeq() ? { ts, seq: event.seq } : { ts };
+    let appendedForLive: KnownDurableEventEnvelope | null = null;
     switch (event.data.type) {
       case "run.started": {
         runtime.pendingRunStart = false;
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "run.started",
           {
             run_id: event.data.runId,
@@ -1379,12 +1494,12 @@ export class UnharnessChannel {
             ...(event.data.model ? { model: event.data.model } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "run.finished": {
         runtime.pendingRunStart = false;
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "run.finished",
           {
             run_id: event.data.runId,
@@ -1392,7 +1507,7 @@ export class UnharnessChannel {
             ...(event.data.error ? { error: event.data.error } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         if (event.data.status !== "stopped") {
           this.drainNextQueuedMessage(event.sessionId, runtime);
         }
@@ -1407,12 +1522,23 @@ export class UnharnessChannel {
           this.emittedUspRequestIds.delete(event.data.requestId);
           break;
         }
+        const activeCallForSource = this.activeLiveCallBySession.get(event.sessionId);
+        if (
+          activeCallForSource &&
+          event.data.source &&
+          activeCallForSource.contextPolicy.referencesRestrictedHost(event.data.source)
+        ) {
+          activeCallForSource.contextPolicy.markTaintedMessage(event.data.messageId);
+          if (event.data.runId) {
+            activeCallForSource.contextPolicy.markTaintedRun(event.data.runId);
+          }
+        }
         const parts: MessagePart[] = event.data.parts.map((part) =>
           part.type === "artifact"
             ? { type: "artifact", artifact_id: part.artifactId }
             : { type: part.type, text: part.text },
         );
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "message.created",
           {
             message_id: event.data.messageId,
@@ -1426,7 +1552,7 @@ export class UnharnessChannel {
             parts,
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         if (event.data.role === "assistant") {
           this.trackAssistantMessage(
             event.data.messageId,
@@ -1487,7 +1613,7 @@ export class UnharnessChannel {
         break;
       }
       case "tool.started": {
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "tool.started",
           {
             tool_call_id: event.data.toolCallId,
@@ -1499,11 +1625,11 @@ export class UnharnessChannel {
             ...(event.data.subagentId ? { subagent_id: event.data.subagentId } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "tool.completed": {
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "tool.completed",
           {
             tool_call_id: event.data.toolCallId,
@@ -1515,11 +1641,11 @@ export class UnharnessChannel {
             ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "subagent.started": {
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "subagent.started",
           {
             run_id: event.data.runId ?? "background",
@@ -1529,11 +1655,11 @@ export class UnharnessChannel {
             ...(event.data.model ? { model: event.data.model } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "subagent.completed": {
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "subagent.completed",
           {
             run_id: event.data.runId ?? "background",
@@ -1543,11 +1669,11 @@ export class UnharnessChannel {
             ...(event.data.artifactId ? { artifact_id: event.data.artifactId } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "artifact.created": {
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "artifact.created",
           {
             artifact_id: event.data.artifactId,
@@ -1563,7 +1689,7 @@ export class UnharnessChannel {
             ...(event.data.draft ? { draft: event.data.draft } : {}),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "approval.requested": {
@@ -1586,7 +1712,11 @@ export class UnharnessChannel {
               options: APPROVAL_OPTIONS.map((opt) => ({ ...opt })),
               ...(event.data.runId ? { run_id: event.data.runId } : {}),
             };
-        sessionLog.appendDurable("approval.requested", request, durableOpts);
+        appendedForLive = sessionLog.appendDurable(
+          "approval.requested",
+          request,
+          durableOpts,
+        ) as KnownDurableEventEnvelope;
         this.dispatchApprovalPush(request);
         break;
       }
@@ -1601,7 +1731,7 @@ export class UnharnessChannel {
             : event.data.decision === "withdrawn"
               ? "withdrawn"
               : "resolved";
-        sessionLog.appendDurable(
+        appendedForLive = sessionLog.appendDurable(
           "approval.resolved",
           {
             session_id: event.data.sessionId,
@@ -1613,7 +1743,7 @@ export class UnharnessChannel {
             resolved_at: new Date(event.data.resolvedAt).toISOString(),
           },
           durableOpts,
-        );
+        ) as KnownDurableEventEnvelope;
         break;
       }
       case "question.requested": {
@@ -1630,7 +1760,11 @@ export class UnharnessChannel {
             : {}),
           ...(event.data.runId ? { run_id: event.data.runId } : {}),
         };
-        sessionLog.appendDurable("question.requested", request, durableOpts);
+        appendedForLive = sessionLog.appendDurable(
+          "question.requested",
+          request,
+          durableOpts,
+        ) as KnownDurableEventEnvelope;
         this.dispatchQuestionPush(request);
         break;
       }
@@ -1662,6 +1796,10 @@ export class UnharnessChannel {
         );
         break;
       }
+    }
+
+    if (appendedForLive !== null) {
+      this.forwardDurableEventToLiveCall(event.sessionId, appendedForLive);
     }
   }
 
@@ -1781,15 +1919,92 @@ export class UnharnessChannel {
 
   start(): void {
     if (this.server) return;
-    this.server = Bun.serve({
+    this.server = Bun.serve<LiveAudioSocketData>({
       hostname: this.bind,
       port: this.requestedPort,
       idleTimeout: 120,
-      fetch: (request) => this.handleRequest(request),
+      fetch: (request, server) => this.handleFetch(request, server),
+      websocket: {
+        open: (ws) => {
+          const call = this.activeLiveCalls.get(ws.data.callId);
+          if (
+            !call ||
+            call.sessionId !== ws.data.sessionId ||
+            call.transport !== "websocket" ||
+            !call.audioSink ||
+            !call.audioStream
+          ) {
+            ws.close(1008, "call_not_found");
+            return;
+          }
+          const relay = new LiveAudioRelay({
+            socket: {
+              sendText: (data) => {
+                ws.sendText(data);
+              },
+              sendBinary: (data) => {
+                ws.sendBinary(data);
+              },
+              close: (code, reason) => {
+                ws.close(code, reason);
+              },
+            },
+            ticketManager: this.liveAudioTickets,
+            sessionId: call.sessionId,
+            callId: call.callId,
+            clientSampleRate: call.clientSampleRate ?? 24_000,
+            providerSampleRate: call.providerSampleRate ?? 24_000,
+            encoding: call.encoding ?? "pcm16",
+            providerSession: call.providerSession,
+            audioSink: call.audioSink,
+            audioStream: call.audioStream,
+            onMuteChange: (muted) => {
+              void call.controller.setMuted(muted).catch(() => {});
+            },
+            onClose: () => {
+              call.relays.delete(relay);
+            },
+          });
+          ws.data.relay = relay;
+          call.relays.add(relay);
+          relay.start();
+        },
+        message: (ws, message) => {
+          const relay = ws.data.relay;
+          if (!relay) return;
+          if (typeof message === "string") {
+            void relay.handleMessage(message).catch(() => {});
+          } else {
+            const bytes =
+              message instanceof Uint8Array
+                ? new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+                : new Uint8Array(message);
+            void relay.handleMessage(bytes).catch(() => {});
+          }
+        },
+        close: (ws, code, reason) => {
+          ws.data.relay?.handleSocketClosed(code, reason);
+          ws.data.relay = null;
+        },
+      },
     });
   }
 
   async stop(): Promise<void> {
+    // End all active Live Voice calls cleanly so provider sessions close before SIGTERM exit.
+    const callsToEnd = [...this.activeLiveCalls.values()];
+    for (const call of callsToEnd) {
+      this.closeLiveCallRelays(call, 1001, "server_shutdown");
+      this.liveAudioTickets.revokeForCall(call.callId);
+      this.liveCallRegistry.end(call.callId);
+    }
+    await Promise.allSettled([
+      ...this.pendingLiveCallEnds,
+      ...callsToEnd.map((call) => call.controller.end("ended")),
+    ]);
+    this.activeLiveCalls.clear();
+    this.activeLiveCallBySession.clear();
+
     if (this.unsubscribeEvents) {
       this.unsubscribeEvents();
       this.unsubscribeEvents = null;
@@ -1803,6 +2018,27 @@ export class UnharnessChannel {
       await this.server.stop(true);
       this.server = null;
     }
+  }
+
+  private async handleFetch(
+    request: Request,
+    server: ReturnType<typeof Bun.serve<LiveAudioSocketData>>,
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    if (pathname.startsWith(`${USP_BASE_PATH}/`)) {
+      const subPath = pathname.slice(USP_BASE_PATH.length);
+      const audioWsMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)\/audio$/.exec(subPath);
+      if (audioWsMatch?.[1] && audioWsMatch[2]) {
+        return this.handleLiveAudioUpgrade(
+          request,
+          server,
+          decodeURIComponent(audioWsMatch[1]),
+          decodeURIComponent(audioWsMatch[2]),
+        );
+      }
+    }
+    return this.handleRequest(request);
   }
 
   private async readJsonBody(
@@ -1997,6 +2233,50 @@ export class UnharnessChannel {
       }
 
       return this.handleDeleteMessage(sessionId, decodeURIComponent(messageDeleteMatch[2]));
+    }
+
+    const liveCallsMatch = /^\/sessions\/([^/]+)\/live\/calls$/.exec(subPath);
+    if (method === "POST" && liveCallsMatch?.[1]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleCreateLiveCall(
+        decodeURIComponent(liveCallsMatch[1]),
+        request,
+        auth.device.device_id,
+      );
+    }
+
+    const liveCallContextMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)\/context$/.exec(
+      subPath,
+    );
+    if (method === "POST" && liveCallContextMatch?.[1] && liveCallContextMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleStageLiveCallContext(
+        decodeURIComponent(liveCallContextMatch[1]),
+        decodeURIComponent(liveCallContextMatch[2]),
+        request,
+        auth.device.device_id,
+      );
+    }
+
+    const liveCallEndMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)$/.exec(subPath);
+    if (method === "DELETE" && liveCallEndMatch?.[1] && liveCallEndMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleEndLiveCall(
+        decodeURIComponent(liveCallEndMatch[1]),
+        decodeURIComponent(liveCallEndMatch[2]),
+      );
     }
 
     const sessionOptionsMatch = /^\/sessions\/([^/]+)\/options(?:\/([^/]+))?$/.exec(subPath);
@@ -2250,6 +2530,7 @@ export class UnharnessChannel {
         message_feedback: this.messageFeedbackEnabled,
         artifacts: true,
         voice_stt: this.isVoiceSttEnabled(),
+        live_voice: this.getLiveVoiceCapability() ?? false,
         push:
           this.pushDispatcher && this.vapidPublicKey
             ? {
@@ -3496,5 +3777,701 @@ export class UnharnessChannel {
         detail: error instanceof Error ? error.message : "Audio transcription failed",
       });
     }
+  }
+
+  private isLiveVoiceEnabled(): boolean {
+    return (
+      this.liveVoiceConfig !== null &&
+      this.liveVoiceProvider !== null &&
+      this.liveVoiceTransports.length > 0
+    );
+  }
+
+  private getLiveVoiceCapability(): LiveVoiceCapability | null {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig) {
+      return null;
+    }
+    return {
+      transports: [...this.liveVoiceTransports],
+      ...(this.liveVoiceConfig.voices.length > 0
+        ? {
+            voices: this.liveVoiceConfig.voices.map((v) => ({ id: v.id, label: v.label })),
+          }
+        : {}),
+      default_voice: this.liveVoiceConfig.voice,
+      context_staging: this.liveVoiceConfig.context_staging,
+    };
+  }
+
+  private forwardDurableEventToLiveCall(
+    sessionId: string,
+    envelope: KnownDurableEventEnvelope,
+  ): void {
+    const activeCall = this.activeLiveCallBySession.get(sessionId);
+    if (!activeCall || activeCall.controller.isEnded()) {
+      return;
+    }
+    void activeCall.controller.handleDurableEvent(envelope).catch(() => {});
+  }
+
+  private closeLiveCallRelays(call: ActiveLiveCallState, code: number, reason: string): void {
+    for (const relay of [...call.relays]) {
+      relay.close(code, reason);
+    }
+    call.relays.clear();
+  }
+
+  private trackLiveCallEnd(promise: Promise<void>): void {
+    const tracked = promise
+      .catch(() => {})
+      .finally(() => {
+        this.pendingLiveCallEnds.delete(tracked);
+      });
+    this.pendingLiveCallEnds.add(tracked);
+  }
+
+  private cleanupLiveCallState(callId: string, sessionId: string): void {
+    const existing = this.activeLiveCalls.get(callId);
+    if (existing) {
+      this.closeLiveCallRelays(existing, 1000, "call_ended");
+      this.activeLiveCalls.delete(callId);
+    }
+    const sessionCall = this.activeLiveCallBySession.get(sessionId);
+    if (sessionCall?.callId === callId) {
+      this.activeLiveCallBySession.delete(sessionId);
+    }
+    this.liveAudioTickets.revokeForCall(callId);
+    this.liveCallRegistry.end(callId);
+  }
+
+  private handleLiveAudioUpgrade(
+    request: Request,
+    server: ReturnType<typeof Bun.serve<LiveAudioSocketData>>,
+    sessionId: string,
+    callId: string,
+  ): Response {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceTransports.includes("websocket")) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice WebSocket transport is not enabled on this backend",
+      });
+    }
+
+    const originCheck = validateWebSocketOrigin(request, this.getAllowedOrigins());
+    if (!originCheck.ok) {
+      return problemResponse(403, "forbidden", {
+        title: originCheck.problem.title,
+        detail: originCheck.problem.detail,
+      });
+    }
+
+    const call = this.activeLiveCalls.get(callId);
+    if (!call || call.sessionId !== sessionId || call.transport !== "websocket") {
+      return problemResponse(404, "not_found", {
+        detail: `Active WebSocket Live Voice call "${callId}" not found for session "${sessionId}"`,
+      });
+    }
+
+    const upgraded = server.upgrade(request, {
+      data: {
+        sessionId,
+        callId,
+        relay: null,
+      },
+    });
+    if (!upgraded) {
+      return problemResponse(400, "invalid_request", {
+        detail: "WebSocket upgrade required",
+      });
+    }
+    return undefined as unknown as Response;
+  }
+
+  private async handleCreateLiveCall(
+    sessionId: string,
+    request: Request,
+    deviceId: string,
+  ): Promise<Response> {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig || !this.liveVoiceProvider) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice is not enabled or provider credentials are unavailable",
+      });
+    }
+
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (runtime.log.isArchived()) {
+      return problemResponse(409, "invalid_request", {
+        detail: `Session "${sessionId}" is archived`,
+      });
+    }
+
+    const body = await this.readJsonBody(request, 256 * 1024);
+    if (!body.ok) return body.response;
+
+    const parsed = CreateLiveCallRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+    const req = parsed.data;
+
+    if (!this.liveVoiceTransports.includes(req.transport)) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: `Live Voice transport "${req.transport}" is not enabled on this backend`,
+      });
+    }
+
+    const lvConfig = this.liveVoiceConfig;
+    const provider = this.liveVoiceProvider;
+    const dailyBudgetSeconds = lvConfig.daily_budget_minutes * 60;
+    if (
+      dailyBudgetSeconds > 0 &&
+      this.service.liveVoiceUsage.getDailySeconds(this.now()) >= dailyBudgetSeconds
+    ) {
+      return problemResponse(429, "rate_limited", {
+        detail: "Daily Live Voice budget reached",
+      });
+    }
+
+    let execution: Awaited<ReturnType<IdempotencyStore["execute"]>>;
+    try {
+      execution = await this.idempotency.execute<CreateLiveCallResponse>(
+        {
+          deviceId,
+          route: `POST /sessions/${sessionId}/live/calls`,
+          idempotencyKey: req.idempotency_key,
+        },
+        req,
+        async () => {
+          // Single-call per session with clean transfer of bounded memory.
+          let previousMemory: LiveCallMemorySnapshot | undefined;
+          const existing = this.activeLiveCallBySession.get(sessionId);
+          if (existing && !existing.controller.isEnded()) {
+            previousMemory = existing.controller.exportMemory();
+            this.closeLiveCallRelays(existing, 1000, "transferred");
+            this.liveAudioTickets.revokeForCall(existing.callId);
+            await existing.controller.end("transferred");
+          }
+
+          const callId = `call_${randomBase64Url(12)}`;
+          const voice = req.voice ?? lvConfig.voice;
+          const baseInstructions = buildLiveVoiceInstructions(this.service.soulPrompt, {
+            allowSpokenQuestionAnswers: lvConfig.allow_spoken_question_answers,
+          });
+          const instructions = buildResumeInstructions(baseInstructions, previousMemory);
+
+          let providerSession: LiveProviderSession;
+          let responseBody: CreateLiveCallResponse;
+          let audioSink: LiveAudioSink | undefined;
+          let audioStream: AsyncIterable<Uint8Array> | undefined;
+          let providerSampleRate: number | undefined;
+          let clientSampleRate: number | undefined;
+          let encoding: LiveVoiceAudioEncoding | undefined;
+
+          if (req.transport === "webrtc") {
+            if (!provider.startWebRtcCall) {
+              throw new UspProblemError(
+                501,
+                "capability_unsupported",
+                "Configured Live Voice provider does not support WebRTC",
+              );
+            }
+            const started = await provider.startWebRtcCall({
+              sdpOffer: req.sdp_offer,
+              instructions,
+              voice,
+              sessionId,
+            });
+            providerSession = started.session;
+            const expiresAt = new Date(
+              this.now() + lvConfig.max_call_minutes * 60_000,
+            ).toISOString();
+            responseBody = {
+              call_id: callId,
+              transport: "webrtc",
+              sdp_answer: started.sdpAnswer,
+              expires_at: expiresAt,
+            };
+          } else {
+            if (!provider.startWebSocketCall) {
+              throw new UspProblemError(
+                501,
+                "capability_unsupported",
+                "Configured Live Voice provider does not support WebSocket audio",
+              );
+            }
+            const started = await provider.startWebSocketCall({
+              instructions,
+              voice,
+              sessionId,
+            });
+            providerSession = started.session;
+            audioSink = started.audioSink;
+            audioStream = started.audioStream;
+            providerSampleRate = started.sampleRate;
+            clientSampleRate = lvConfig.sample_rate;
+            encoding = started.encoding;
+
+            const issued = await this.liveAudioTickets.issue({
+              sessionId,
+              callId,
+              deviceId,
+            });
+            responseBody = {
+              call_id: callId,
+              transport: "websocket",
+              audio_path: `${USP_BASE_PATH}/sessions/${encodeURIComponent(sessionId)}/live/calls/${encodeURIComponent(callId)}/audio`,
+              audio_ticket: issued.ticket,
+              sample_rate: clientSampleRate,
+              encoding,
+              expires_at: issued.expires_at,
+            };
+          }
+
+          const contextPolicy = createAgentLiveContextPolicy({
+            restrictedHosts: this.service.restrictedHosts,
+            allowRestrictedContext:
+              lvConfig.provider === "self_hosted" && lvConfig.allow_restricted_context,
+          });
+
+          const pendingTurnRequestIds = new Map<string, { messageId: string; requestId: string }>();
+
+          const traceSink: LiveCallTraceSink = {
+            appendDelegatedTurn: async (turn) => {
+              this.liveDelegationCounter += 1;
+              const messageId = `msg_lv_${randomBase64Url(8)}`;
+              const requestId = `live:${callId}:${this.liveDelegationCounter}`;
+              pendingTurnRequestIds.set(`${turn.turnId}:${turn.task}`, {
+                messageId,
+                requestId,
+              });
+              this.emittedUspRequestIds.add(requestId);
+              const busy = this.isSessionBusy(runtime);
+              const disposition = busy ? (turn.mode === "steer" ? "steered" : "queued") : "started";
+              this.service.events.emitDurable(
+                {
+                  type: "message.created",
+                  messageId,
+                  role: "user",
+                  origin: "user",
+                  channel: LIVE_VOICE_CHANNEL,
+                  disposition,
+                  parts: [{ type: "text", text: turn.task }],
+                },
+                sessionId,
+              );
+            },
+            appendCallSummary: async (summary) => {
+              const markdownBytes = new TextEncoder().encode(summary.markdown);
+              const artifact = await this.service.artifacts.put({
+                sessionId,
+                kind: "markdown",
+                title: summary.title,
+                mimeType: "text/markdown",
+                data: markdownBytes,
+                inlinePreview: summary.markdown.slice(0, 500),
+              });
+              const messageId = `msg_lv_end_${randomBase64Url(8)}`;
+              this.service.events.emitDurable(
+                {
+                  type: "artifact.created",
+                  artifactId: artifact.id,
+                  messageId,
+                  kind: "markdown",
+                  title: summary.title,
+                  mimeType: "text/markdown",
+                  byteSize: markdownBytes.byteLength,
+                  etag: artifact.etag,
+                  inlinePreview: summary.markdown.slice(0, 500),
+                },
+                sessionId,
+              );
+              this.service.events.emitDurable(
+                {
+                  type: "message.created",
+                  messageId,
+                  role: "system",
+                  origin: "user",
+                  channel: LIVE_VOICE_CHANNEL,
+                  parts: [{ type: "artifact", artifactId: artifact.id }],
+                },
+                sessionId,
+              );
+            },
+          };
+
+          const backend: LiveCallBackendBridge = {
+            delegate: async (input) => {
+              const turnKey = `${input.turnId}:${input.task}`;
+              const tracked = pendingTurnRequestIds.get(turnKey);
+              pendingTurnRequestIds.delete(turnKey);
+              const messageId = tracked?.messageId ?? `msg_lv_${randomBase64Url(8)}`;
+              const requestId =
+                tracked?.requestId ?? `live:${callId}:${++this.liveDelegationCounter}`;
+              if (!tracked) {
+                this.emittedUspRequestIds.add(requestId);
+              }
+
+              // Voice turns count as an active user reply for escalation acknowledgement.
+              await this.service
+                .acknowledgeEscalations("all", LIVE_VOICE_CHANNEL, sessionId)
+                .catch(() => {});
+
+              // Include user's verbatim transcript so memory provenance (`user_stated`)
+              // rests on what the user actually said, plus any staged notes/attachments.
+              const textSections: string[] = [input.task];
+              if (
+                input.userTranscript.trim().length > 0 &&
+                input.userTranscript.trim() !== input.task.trim()
+              ) {
+                textSections.push(
+                  `[User verbatim transcript (provenance: user_stated)]\n${input.userTranscript.trim()}`,
+                );
+              }
+              const preparedAttachments: PreparedAttachment[] = [];
+              for (const staged of input.stagedContext) {
+                if (staged.text?.trim()) {
+                  textSections.push(`[Staged note]\n${staged.text.trim()}`);
+                }
+                if (staged.attachments && staged.attachments.length > 0) {
+                  for (const att of staged.attachments) {
+                    const bytes = new Uint8Array(Buffer.from(att.data, "base64"));
+                    const prepared = await prepareAttachment(
+                      bytes,
+                      {
+                        filename: att.name,
+                        mimeType: att.mime_type,
+                        maxBytes: this.maxAttachmentBytes,
+                        acceptedTypes: ACCEPTED_ATTACHMENT_TYPES,
+                      },
+                      this.mediaDeps,
+                    );
+                    preparedAttachments.push(prepared);
+                  }
+                }
+              }
+
+              const composedText = textSections.join("\n\n");
+              const content: UserInput =
+                preparedAttachments.length > 0
+                  ? composeAttachmentUserInput(composedText, preparedAttachments)
+                  : composedText;
+
+              const busy = this.isSessionBusy(runtime);
+              const disposition = busy
+                ? input.mode === "steer"
+                  ? "steered"
+                  : "queued"
+                : "started";
+              if (!busy) {
+                runtime.pendingRunStart = true;
+              }
+              const submission = await this.service.submit(
+                requestId,
+                content,
+                input.mode === "steer" ? "steer" : "followUp",
+                { sessionId, conversational: true },
+              );
+              void this.service.waitForReply(submission).catch(() => {
+                runtime.pendingRunStart = false;
+              });
+              return { messageId, disposition };
+            },
+            cancelCurrent: async () => {
+              await this.service.stop(false, sessionId);
+            },
+            cancelSubagent: async () => {
+              await this.service.stop(true, sessionId);
+            },
+            ...(lvConfig.allow_spoken_question_answers
+              ? {
+                  answerQuestion: async (input) => {
+                    const messageId = `msg_lv_q_${randomBase64Url(8)}`;
+                    const answerResult = this.service.questions.answer(input.questionId, {
+                      sessionId,
+                      text: input.answer,
+                      optionId: input.optionId,
+                      answerMessageId: messageId,
+                      resolvedBy: deviceId,
+                      now: this.now(),
+                    });
+                    if (!answerResult.ok) return;
+                    const requestId = `live:${callId}:q:${++this.liveDelegationCounter}`;
+                    this.emittedUspRequestIds.add(requestId);
+                    this.service.events.emitDurable(
+                      {
+                        type: "message.created",
+                        messageId,
+                        role: "user",
+                        origin: "user",
+                        channel: LIVE_VOICE_CHANNEL,
+                        replyTo: input.questionId,
+                        ...(answerResult.matchedOption
+                          ? { optionId: answerResult.matchedOption.id }
+                          : {}),
+                        parts: [{ type: "text", text: answerResult.answerText }],
+                      },
+                      sessionId,
+                    );
+                    this.service.events.emitDurable(
+                      {
+                        type: "question.resolved",
+                        sessionId,
+                        questionId: input.questionId,
+                        status: "answered",
+                        answerMessageId: messageId,
+                        resolvedBy: deviceId,
+                      },
+                      sessionId,
+                    );
+                    const llmText = `[Answer to question ${input.questionId}${answerResult.matchedOption ? ` (option: ${answerResult.matchedOption.id})` : ""}]: ${answerResult.answerText}`;
+                    const submission = await this.service.submit(requestId, llmText, "followUp", {
+                      sessionId,
+                      conversational: true,
+                    });
+                    void this.service.waitForReply(submission).catch(() => {});
+                  },
+                }
+              : {}),
+            getStatus: () => ({
+              activeRun: this.isSessionBusy(runtime),
+              queuedCount: runtime.queuedMessages.length,
+              activeSubagentCount: 0,
+              pendingApprovals: this.service.policy.listPending(this.now(), sessionId).length,
+            }),
+          };
+
+          const controller = new LiveCallController({
+            callId,
+            sessionId,
+            deviceId,
+            transport: req.transport,
+            voice,
+            providerSession,
+            backend,
+            contextPolicy,
+            initialMemory: previousMemory,
+            defaultBusyMode: this.defaultBusyMode,
+            idleTimeoutMs: lvConfig.idle_timeout_seconds * 1000,
+            maxDurationMs: lvConfig.max_call_minutes * 60_000,
+            disconnectTimeoutMs: lvConfig.disconnect_timeout_seconds * 1000,
+            ...(this.liveMeteringIntervalMs !== undefined
+              ? { meteringIntervalMs: this.liveMeteringIntervalMs }
+              : {}),
+            now: this.now,
+            events: {
+              onStarted: (ev) => {
+                runtime.log.emitLiveStarted(ev);
+              },
+              onStatus: (ev) => {
+                this.liveCallRegistry.updateStatus(callId, ev);
+                runtime.log.emitLiveStatus(ev);
+              },
+              onTranscript: (ev) => {
+                runtime.log.emitLiveTranscript(ev);
+              },
+              onEnded: (ev) => {
+                runtime.log.emitLiveEnded(ev);
+                this.cleanupLiveCallState(callId, sessionId);
+              },
+            },
+            traceSink,
+            onMeter: (sample) => {
+              this.service.liveVoiceUsage.recordSeconds(
+                provider.id,
+                req.transport,
+                sample.deltaSeconds,
+                this.now(),
+              );
+              if (
+                !sample.final &&
+                dailyBudgetSeconds > 0 &&
+                this.service.liveVoiceUsage.getDailySeconds(this.now()) >= dailyBudgetSeconds
+              ) {
+                this.trackLiveCallEnd(
+                  controller.end("max_duration", "Daily Live Voice budget reached"),
+                );
+              }
+            },
+          });
+
+          const activeState: ActiveLiveCallState = {
+            callId,
+            sessionId,
+            deviceId,
+            transport: req.transport,
+            providerId: provider.id,
+            controller,
+            contextPolicy,
+            providerSession,
+            relays: new Set(),
+            audioSink,
+            audioStream,
+            providerSampleRate,
+            clientSampleRate,
+            encoding,
+          };
+
+          this.liveCallRegistry.startOrTransfer({
+            callId,
+            sessionId,
+            deviceId,
+            transport: req.transport,
+            voice,
+          });
+          this.activeLiveCalls.set(callId, activeState);
+          this.activeLiveCallBySession.set(sessionId, activeState);
+          this.service.liveVoiceUsage.recordCallStart(provider.id, req.transport, this.now());
+
+          controller.start();
+          return responseBody;
+        },
+      );
+    } catch (error) {
+      if (error instanceof UspProblemError) {
+        return problemResponse(error.status, error.code, { detail: error.detail });
+      }
+      return problemResponse(502, "invalid_request", {
+        title: "Live Voice Provider Error",
+        detail: error instanceof Error ? error.message : "Failed to start Live Voice call",
+      });
+    }
+
+    if (execution.status === "conflict") {
+      return problemResponse(409, "invalid_request", {
+        title: execution.problem.title,
+        detail: execution.problem.detail,
+      });
+    }
+
+    return jsonResponse(execution.value, 201);
+  }
+
+  private async handleStageLiveCallContext(
+    sessionId: string,
+    callId: string,
+    request: Request,
+    deviceId: string,
+  ): Promise<Response> {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig?.context_staging) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice context staging is not enabled on this backend",
+      });
+    }
+
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+
+    const maxBodyBytes = Math.max(256 * 1024, Math.ceil(this.maxAttachmentBytes * 1.5) + 65_536);
+    const body = await this.readJsonBody(request, maxBodyBytes);
+    if (!body.ok) return body.response;
+
+    const parsed = StageLiveCallContextRequestSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+    const req = parsed.data;
+
+    const activeCall = this.activeLiveCalls.get(callId);
+    if (!activeCall || activeCall.sessionId !== sessionId || activeCall.controller.isEnded()) {
+      return problemResponse(404, "not_found", {
+        detail: `Active Live Voice call "${callId}" not found`,
+      });
+    }
+
+    if (req.attachments && req.attachments.length > 0) {
+      for (const att of req.attachments) {
+        const bytes = new Uint8Array(Buffer.from(att.data, "base64"));
+        try {
+          await prepareAttachment(
+            bytes,
+            {
+              filename: att.name,
+              mimeType: att.mime_type,
+              maxBytes: this.maxAttachmentBytes,
+              acceptedTypes: ACCEPTED_ATTACHMENT_TYPES,
+            },
+            this.mediaDeps,
+          );
+        } catch (error) {
+          if (error instanceof AttachmentError) {
+            if (error.code === "too_large") {
+              return problemResponse(413, "payload_too_large", { detail: error.message });
+            }
+            if (error.code === "unsupported_media_type") {
+              return problemResponse(415, "unsupported_media_type", { detail: error.message });
+            }
+            return problemResponse(400, "invalid_request", { detail: error.message });
+          }
+          return problemResponse(400, "invalid_request", {
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
+    const execution = await this.idempotency.execute<StageLiveCallContextResponse>(
+      {
+        deviceId,
+        route: `POST /sessions/${sessionId}/live/calls/${callId}/context`,
+        idempotencyKey: req.idempotency_key,
+      },
+      req,
+      async () => {
+        const staged = await activeCall.controller.stageContext({
+          text: req.text,
+          attachments: req.attachments,
+        });
+        return {
+          staged_id: staged.stagedId,
+          call_id: callId,
+        };
+      },
+    );
+
+    if (execution.status === "conflict") {
+      return problemResponse(409, "invalid_request", {
+        title: execution.problem.title,
+        detail: execution.problem.detail,
+      });
+    }
+
+    return jsonResponse(execution.value, 202);
+  }
+
+  private async handleEndLiveCall(sessionId: string, callId: string): Promise<Response> {
+    if (!this.isLiveVoiceEnabled()) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice is not enabled on this backend",
+      });
+    }
+
+    if (!this.getSessionRuntime(sessionId)) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+
+    const activeCall = this.activeLiveCalls.get(callId);
+    if (!activeCall || activeCall.sessionId !== sessionId) {
+      // Idempotent DELETE per USP §11.
+      return new Response(null, { status: 204 });
+    }
+
+    this.closeLiveCallRelays(activeCall, 1000, "ended");
+    this.liveAudioTickets.revokeForCall(callId);
+    await activeCall.controller.end("ended");
+    return new Response(null, { status: 204 });
   }
 }

@@ -90,6 +90,20 @@ channels:
     # static_dir: ../unharness/apps/web/dist
     # Accept thumbs up/down feedback on proactive messages (usp/1 message_feedback); false returns 501.
     # message_feedback: true
+    # Optional full-duplex Live Voice (usp/1 live_voice); off by default.
+    # Set LIVE_VOICE_API_KEY (or OPENAI_API_KEY for provider: openai) in .env.local.
+    # live_voice:
+    #   enabled: true
+    #   provider: openai # openai | realtime_ws | self_hosted
+    #   model: "" # defaults to gpt-realtime (WS) / gpt-live-1.1 (WebRTC)
+    #   voice: ash
+    #   transports:
+    #     - websocket
+    #   # WebRTC sends audio over classical DTLS-SRTP directly from the phone; requires explicit opt-in:
+    #   # allow_webrtc: true
+    #   idle_timeout_seconds: 180
+    #   max_call_minutes: 60
+    #   daily_budget_minutes: 60
 
 notes:
   # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).

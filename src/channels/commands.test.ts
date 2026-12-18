@@ -203,4 +203,20 @@ describe("Telegram slash command formatting", () => {
     expect(multiMd).toContain("`/approve all`");
     expect(multiMd).toContain("`/deny all`");
   });
+
+  it("formatUsageCommand includes Live Voice call time even without model usage", () => {
+    const output = formatUsageCommand(
+      { models: {}, tools: {} },
+      {
+        todaySeconds: 135,
+        totalSeconds: 330,
+        totalCalls: 2,
+        byProvider: [{ provider: "openai", transport: "websocket", seconds: 330, calls: 2 }],
+      },
+    );
+    expect(output).toContain("**Live Voice**");
+    expect(output).toContain("2m 15s");
+    expect(output).toContain("5m 30s");
+    expect(output).toContain("openai/websocket");
+  });
 });

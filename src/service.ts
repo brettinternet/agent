@@ -44,6 +44,7 @@ import {
   type ScheduleEscalationInput,
   scheduleEscalation,
 } from "./channels/escalation.ts";
+import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
 import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
@@ -367,6 +368,9 @@ export interface AgentService {
   readonly watch: WatchStore;
   readonly policy: PolicyGate;
   readonly questions: QuestionStore;
+  readonly liveVoiceUsage: LiveVoiceUsageStore;
+  readonly soulPrompt: string;
+  readonly restrictedHosts: ReadonlySet<string>;
   readonly tell: TellNotifier;
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
   readonly model: ModelRef;
@@ -470,6 +474,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
   const store = await openStore(options.directory);
   const sessions = new SessionRegistry(store.appDb);
+  const liveVoiceUsage = new LiveVoiceUsageStore(store.appDb, nowFn);
   const events = new SessionEventBus(store.appDb, {
     now: nowFn,
     ...options.eventRetention,
@@ -2512,6 +2517,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       watch,
       policy,
       questions,
+      liveVoiceUsage,
+      soulPrompt: soul,
+      restrictedHosts,
       tell,
       herdr,
       model: options.model,

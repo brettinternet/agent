@@ -1,14 +1,16 @@
 # syntax=docker/dockerfile:1.7
 # Hardened multi-stage Linux container for `agent` (Bun + Pi Durable + Unharness usp/1).
 #
-# Build with the sibling `@unharness/protocol` package (and optional built PWA
-# bundle `apps/web/dist`) via BuildKit named contexts:
+# Build with the sibling `@unharness/protocol` and `@unharness/live-voice`
+# packages (and optional built PWA bundle `apps/web/dist`) via BuildKit named contexts:
 #   docker buildx build \
 #     --build-context unharness-protocol=../unharness/packages/protocol \
+#     --build-context unharness-live-voice=../unharness/packages/live-voice \
 #     --build-context unharness-web=../unharness/apps/web/dist \
 #     -t personal-agent:local .
 
 FROM scratch AS unharness-protocol
+FROM scratch AS unharness-live-voice
 FROM scratch AS unharness-web
 
 FROM oven/bun:1.4.5-slim AS deps
@@ -34,17 +36,24 @@ COPY package.json tsconfig.json agent.yaml SOUL.md ./
 COPY src ./src
 COPY scripts ./scripts
 
-# Mount `@unharness/protocol` at `/unharness/packages/protocol` so `tsconfig.json`
-# path aliases (`../unharness/packages/protocol/src/...`) resolve cleanly without
-# modifying `package.json` or `bun.lock`.
+# Mount `@unharness/protocol` and `@unharness/live-voice` under `/unharness/packages/`
+# so `tsconfig.json` path aliases (`../unharness/packages/...`) resolve cleanly
+# without modifying `package.json` or `bun.lock`.
 COPY --from=unharness-protocol . /unharness/packages/protocol
+COPY --from=unharness-live-voice . /unharness/packages/live-voice
 RUN if [ ! -f /unharness/packages/protocol/src/index.ts ]; then \
       echo "ERROR: missing @unharness/protocol build context." >&2; \
       echo "Pass: --build-context unharness-protocol=../unharness/packages/protocol" >&2; \
       exit 1; \
     fi \
-    && rm -rf /unharness/packages/protocol/node_modules \
+    && if [ ! -f /unharness/packages/live-voice/src/index.ts ]; then \
+      echo "ERROR: missing @unharness/live-voice build context." >&2; \
+      echo "Pass: --build-context unharness-live-voice=../unharness/packages/live-voice" >&2; \
+      exit 1; \
+    fi \
+    && rm -rf /unharness/packages/protocol/node_modules /unharness/packages/live-voice/node_modules \
     && ln -s /app/node_modules /unharness/packages/protocol/node_modules \
+    && ln -s /app/node_modules /unharness/packages/live-voice/node_modules \
     && mkdir -p /app/.state \
     && chown bun:bun /app/.state \
     && chmod 0700 /app/.state

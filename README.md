@@ -106,9 +106,15 @@ herdr:
   replies and device-timezone relative-time interpretation without storing
   memory or re-zoning stored schedules), `<copy>` draft hand-off metadata
   (`channel="email"|"sms"`, `to`, `subject` flowing into
-  `artifact.created.draft`), and native alert/tool cards
-  (`application/vnd.unharness.card+json`). Pair devices with `task pair` (or
-  `agent pair` in containers).
+  `artifact.created.draft`), native alert/tool cards
+  (`application/vnd.unharness.card+json`), and opt-in full-duplex **Live Voice**
+  (`channels.unharness.live_voice`, off by default: realtime voice model
+  fronting the durable session via `websocket` audio relay by default or
+  explicitly opted-in `webrtc`, with `SOUL.md` persona only, screen-only
+  approvals, untrusted-framed context egress that withholds restricted-host data
+  from third-party providers, call-end transcript artifacts, and daily budget
+  metering in `/usage`). Pair devices with `task pair` (or `agent pair` in
+  containers).
 - **Telegram:** Text, media/PDF/Office attachments, voice STT (local
   `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
   `[Approve] [Deny]` / `[Approve All]` buttons, `ask_user` inline quick-reply
@@ -124,10 +130,34 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                  |
 | `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness) |
 | `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
-| `/usage`                                                | Token and cost totals by model and tool                                                                  |
+| `/usage`                                                | Token, cost, and Live Voice call-time totals by model, tool, and provider                                |
 | `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                           |
 | `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
+
+### Live Voice (`channels.unharness.live_voice`)
+
+Live Voice puts a realtime voice model in front of the durable session through
+Unharness (`usp/1` `live_voice`). It is **off by default** and advertises
+`capabilities.live_voice` only when enabled and its provider credentials
+resolve:
+
+- **Setup:** Set `LIVE_VOICE_API_KEY` (or `OPENAI_API_KEY` for
+  `provider: openai`) in gitignored `.env.local` (declared fail-closed in
+  `.env.schema`), enable `channels.unharness.live_voice.enabled: true` in
+  `agent.local.yaml`, and verify provider, enabled transports, and credential
+  resolution with `agent doctor`.
+- **Transports & WebRTC opt-in risk:** `websocket` is the default transport
+  (same-origin `WS /usp/v1/sessions/:id/live/calls/:call_id/audio` authenticated
+  via a single-use 256-bit `audio_ticket` in the first frame and exact `Origin`
+  validation). `webrtc` sends call audio over **classical DTLS-SRTP directly
+  from the phone/browser to the third-party provider**, bypassing the backend
+  audio relay; enabling it requires **both** listing `webrtc` in `transports`
+  and setting `allow_webrtc: true`.
+- **Reverse proxy WebSocket upgrades:** Ensure your reverse proxy forwards HTTP
+  `Upgrade` / `Connection: upgrade` headers and preserves the exact `Origin`
+  header on `/usp/v1/sessions/*/live/calls/*/audio` (see
+  [docs/containers.md](docs/containers.md)).
 
 ## Tools & guardrails
 

@@ -730,4 +730,95 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates channels.unharness.live_voice defaults, WebRTC opt-in, restricted-context guard, and env overrides", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-live-voice-"));
+    try {
+      const defaults = loadConfig(dir, {});
+      expect(defaults.channels.unharness.live_voice.enabled).toBe(false);
+      expect(defaults.channels.unharness.live_voice.transports).toEqual(["websocket"]);
+      expect(defaults.channels.unharness.live_voice.allow_webrtc).toBe(false);
+      expect(defaults.channels.unharness.live_voice.allow_restricted_context).toBe(false);
+
+      // WebRTC without explicit allow_webrtc: true must fail closed.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "    live_voice:",
+          "      enabled: true",
+          "      provider: openai",
+          "      transports: [websocket, webrtc]",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/allow_webrtc/);
+
+      // Third-party provider with allow_restricted_context: true must fail closed.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "    live_voice:",
+          "      enabled: true",
+          "      provider: openai",
+          "      allow_restricted_context: true",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/self_hosted/);
+
+      // Explicit allow_webrtc: true on openai succeeds.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "    live_voice:",
+          "      enabled: true",
+          "      provider: openai",
+          "      transports: [websocket, webrtc]",
+          "      allow_webrtc: true",
+          "      idle_timeout_seconds: 120",
+          "      max_call_minutes: 30",
+          "      daily_budget_minutes: 45",
+        ].join("\n"),
+      );
+      const webrtcEnabled = loadConfig(dir, {});
+      expect(webrtcEnabled.channels.unharness.live_voice.transports).toEqual([
+        "websocket",
+        "webrtc",
+      ]);
+      expect(webrtcEnabled.channels.unharness.live_voice.allow_webrtc).toBe(true);
+      expect(webrtcEnabled.channels.unharness.live_voice.daily_budget_minutes).toBe(45);
+
+      // Self-hosted provider may opt into allow_restricted_context and env overrides.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "    live_voice:",
+          "      enabled: false",
+          "      provider: self_hosted",
+          "      allow_restricted_context: true",
+        ].join("\n"),
+      );
+      const selfHosted = loadConfig(dir, {
+        UNHARNESS_LIVE_VOICE_ENABLED: "true",
+        UNHARNESS_LIVE_VOICE_BASE_URL: "ws://127.0.0.1:8080/v1/realtime",
+      });
+      expect(selfHosted.channels.unharness.live_voice.enabled).toBe(true);
+      expect(selfHosted.channels.unharness.live_voice.base_url).toBe(
+        "ws://127.0.0.1:8080/v1/realtime",
+      );
+      expect(selfHosted.channels.unharness.live_voice.allow_restricted_context).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -448,4 +448,75 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("reports unharness:live_voice provider, enabled transports, and credential status", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-live-voice-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "    live_voice:",
+          "      enabled: true",
+          "      provider: openai",
+          "      transports: [websocket, webrtc]",
+          "      allow_webrtc: true",
+        ].join("\n"),
+      );
+
+      // Without credentials -> warn with provider, transports, and unresolved status.
+      const missingChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {},
+      });
+      const missingLv = missingChecks.find((c) => c.name === "unharness:live_voice");
+      expect(missingLv?.status).toBe("warn");
+      expect(missingLv?.detail).toContain("provider=openai");
+      expect(missingLv?.detail).toContain("transports=websocket,webrtc");
+      expect(missingLv?.detail).toContain("unresolved");
+
+      // With LIVE_VOICE_API_KEY -> pass with resolved status.
+      const okChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: { LIVE_VOICE_API_KEY: "test-synthetic-live-voice-key" },
+      });
+      const okLv = okChecks.find((c) => c.name === "unharness:live_voice");
+      expect(okLv?.status).toBe("pass");
+      expect(okLv?.detail).toContain("provider=openai");
+      expect(okLv?.detail).toContain("transports=websocket,webrtc");
+      expect(okLv?.detail).toContain("credentials=resolved (LIVE_VOICE_API_KEY)");
+
+      // Self-hosted with base_url -> pass without requiring an API key.
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "channels:",
+          "  unharness:",
+          "    live_voice:",
+          "      provider: self_hosted",
+          "      base_url: ws://127.0.0.1:8080/v1/realtime",
+          "      transports: [websocket]",
+          "      allow_webrtc: false",
+        ].join("\n"),
+      );
+      const selfHostedChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {},
+      });
+      const shLv = selfHostedChecks.find((c) => c.name === "unharness:live_voice");
+      expect(shLv?.status).toBe("pass");
+      expect(shLv?.detail).toContain("provider=self_hosted");
+      expect(shLv?.detail).toContain("transports=websocket");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

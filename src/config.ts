@@ -660,6 +660,131 @@ export const TellEscalationConfigSchema = z.object({
 
 export type TellEscalationConfig = z.infer<typeof TellEscalationConfigSchema>;
 
+export const LIVE_VOICE_PROVIDERS = ["openai", "realtime_ws", "self_hosted"] as const;
+export type LiveVoiceProviderKind = (typeof LIVE_VOICE_PROVIDERS)[number];
+
+export const LIVE_VOICE_TRANSPORTS = ["websocket", "webrtc"] as const;
+export type LiveVoiceTransportConfig = (typeof LIVE_VOICE_TRANSPORTS)[number];
+
+export const DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG = {
+  enabled: false,
+  provider: "openai" as LiveVoiceProviderKind,
+  model: "",
+  base_url: "",
+  api_key_env: "",
+  voice: "ash",
+  voices: [
+    { id: "ash", label: "Ash" },
+    { id: "coral", label: "Coral" },
+  ],
+  transports: ["websocket"] as LiveVoiceTransportConfig[],
+  allow_webrtc: false,
+  idle_timeout_seconds: 180,
+  disconnect_timeout_seconds: 15,
+  max_call_minutes: 60,
+  daily_budget_minutes: 60,
+  sample_rate: 24_000,
+  context_staging: true,
+  allow_spoken_deny: false,
+  allow_spoken_question_answers: false,
+  allow_restricted_context: false,
+};
+
+export const UnharnessLiveVoiceConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    provider: z.enum(LIVE_VOICE_PROVIDERS).default("openai"),
+    model: z.string().max(128).default(""),
+    base_url: z.string().max(512).default(""),
+    api_key_env: z
+      .string()
+      .max(64)
+      .refine(
+        (v) => v === "" || /^[A-Z][A-Z0-9_]*$/.test(v),
+        "api_key_env must be empty or an uppercase environment variable name",
+      )
+      .default(""),
+    voice: z.string().min(1).max(64).default("ash"),
+    voices: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          label: z.string().min(1).max(64),
+        }),
+      )
+      .max(16)
+      .default([
+        { id: "ash", label: "Ash" },
+        { id: "coral", label: "Coral" },
+      ]),
+    transports: z.array(z.enum(LIVE_VOICE_TRANSPORTS)).min(1).max(2).default(["websocket"]),
+    // WebRTC sends call audio over classical DTLS-SRTP directly from the device to the provider;
+    // requires an explicit opt-in in addition to listing "webrtc" in transports.
+    allow_webrtc: z.boolean().default(false),
+    idle_timeout_seconds: z.number().int().min(10).max(3600).default(180),
+    disconnect_timeout_seconds: z.number().int().min(5).max(300).default(15),
+    max_call_minutes: z.number().int().min(1).max(240).default(60),
+    daily_budget_minutes: z.number().int().min(0).max(1440).default(60),
+    sample_rate: z.number().int().min(8000).max(48_000).default(24_000),
+    context_staging: z.boolean().default(true),
+    allow_spoken_deny: z.boolean().default(false),
+    allow_spoken_question_answers: z.boolean().default(false),
+    allow_restricted_context: z.boolean().default(false),
+  })
+  .superRefine((val, ctx) => {
+    const uniqueTransports = new Set(val.transports);
+    if (uniqueTransports.size !== val.transports.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["transports"],
+        message: "channels.unharness.live_voice.transports must not contain duplicates",
+      });
+    }
+    if (val.transports.includes("webrtc") && !val.allow_webrtc) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["allow_webrtc"],
+        message:
+          "webrtc transport sends call audio over classical DTLS-SRTP directly from the device; set allow_webrtc: true to opt in explicitly",
+      });
+    }
+    if (val.transports.includes("webrtc") && val.provider !== "openai") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["transports"],
+        message: `provider "${val.provider}" only supports the "websocket" transport`,
+      });
+    }
+    if (val.allow_restricted_context && val.provider !== "self_hosted") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["allow_restricted_context"],
+        message:
+          'allow_restricted_context is only permitted when provider is "self_hosted" (third-party voice providers must never receive restricted-host context)',
+      });
+    }
+    if (val.base_url.trim().length > 0) {
+      try {
+        const parsed = new URL(val.base_url.trim());
+        if (!["https:", "http:", "wss:", "ws:"].includes(parsed.protocol)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["base_url"],
+            message: "base_url must use https://, http://, wss://, or ws://",
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: "custom",
+          path: ["base_url"],
+          message: "base_url must be a valid URL",
+        });
+      }
+    }
+  });
+
+export type UnharnessLiveVoiceConfig = z.infer<typeof UnharnessLiveVoiceConfigSchema>;
+
 export const UnharnessChannelConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
@@ -679,6 +804,11 @@ export const UnharnessChannelConfigSchema = z.object({
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
   max_attachment_mb: z.number().int().min(1).max(20).default(10),
   message_feedback: z.boolean().default(true),
+  live_voice: UnharnessLiveVoiceConfigSchema.default(() => ({
+    ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
+    voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
+    transports: [...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.transports],
+  })),
 });
 
 export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
@@ -911,6 +1041,11 @@ export const AgentConfigSchema = z
           when_busy: "steer",
           max_attachment_mb: 10,
           message_feedback: true,
+          live_voice: {
+            ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
+            voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
+            transports: [...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.transports],
+          },
         }),
       })
       .default({
@@ -956,6 +1091,11 @@ export const AgentConfigSchema = z
           when_busy: "steer",
           max_attachment_mb: 10,
           message_feedback: true,
+          live_voice: {
+            ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
+            voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
+            transports: [...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.transports],
+          },
         },
       }),
     notes: z
@@ -1369,6 +1509,37 @@ export function loadConfig(
   }
   if (env.UNHARNESS_VAPID_SUBJECT?.trim()) {
     parsed.channels.unharness.vapid_subject = env.UNHARNESS_VAPID_SUBJECT.trim();
+  }
+  if (env.UNHARNESS_LIVE_VOICE_ENABLED?.trim()) {
+    parsed.channels.unharness.live_voice.enabled = parseBooleanEnv(
+      env.UNHARNESS_LIVE_VOICE_ENABLED,
+      "UNHARNESS_LIVE_VOICE_ENABLED",
+    );
+  }
+  if (env.UNHARNESS_LIVE_VOICE_PROVIDER?.trim()) {
+    const provider = z
+      .enum(LIVE_VOICE_PROVIDERS)
+      .safeParse(env.UNHARNESS_LIVE_VOICE_PROVIDER.trim());
+    if (!provider.success) {
+      throw new Error(
+        "Invalid UNHARNESS_LIVE_VOICE_PROVIDER: expected openai, realtime_ws, or self_hosted",
+      );
+    }
+    parsed.channels.unharness.live_voice.provider = provider.data;
+  }
+  if (env.UNHARNESS_LIVE_VOICE_BASE_URL?.trim()) {
+    const rawBaseUrl = env.UNHARNESS_LIVE_VOICE_BASE_URL.trim();
+    try {
+      const parsedUrl = new URL(rawBaseUrl);
+      if (!["https:", "http:", "wss:", "ws:"].includes(parsedUrl.protocol)) {
+        throw new Error("unsupported protocol");
+      }
+    } catch {
+      throw new Error(
+        "Invalid UNHARNESS_LIVE_VOICE_BASE_URL: expected an http(s):// or ws(s):// URL",
+      );
+    }
+    parsed.channels.unharness.live_voice.base_url = rawBaseUrl;
   }
   if (env.AGENT_VOICE_PROVIDER?.trim()) {
     const provider = TelegramVoiceConfigSchema.shape.provider.safeParse(

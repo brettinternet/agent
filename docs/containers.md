@@ -7,14 +7,15 @@ liveness probe, and graceful `SIGTERM` turn draining.
 
 ## Building the image
 
-`@unharness/protocol` is resolved from the sibling `../unharness` checkout via
-`tsconfig.json` path aliases rather than a published registry package. Pass it
-as a BuildKit named build context so `bun install --frozen-lockfile` and local
-development stay untouched:
+`@unharness/protocol` and `@unharness/live-voice` are resolved from the sibling
+`../unharness` checkout via `tsconfig.json` path aliases rather than published
+registry packages. Pass both as BuildKit named build contexts so
+`bun install --frozen-lockfile` and local development stay untouched:
 
 ```sh
 docker buildx build \
   --build-context unharness-protocol=../unharness/packages/protocol \
+  --build-context unharness-live-voice=../unharness/packages/live-voice \
   --build-context unharness-web=../unharness/apps/web/dist \
   -t personal-agent:local .
 ```
@@ -163,7 +164,28 @@ Traefik v3 and `cloudflared`:
    - A dedicated higher-priority router (`priority: "100"`) for
      ``Path(`/usp/v1/pair`)`` with rate limiting (`average: 5`, `burst: 10`,
      `period: 1m`), protecting the only unauthenticated API endpoint.
-4. Start the stack:
+4. **Live Voice WebSocket upgrades (`transport: "websocket"`):**
+   - Full-duplex Live Voice audio uses same-origin WebSocket upgrades at
+     `WS /usp/v1/sessions/:id/live/calls/:call_id/audio` (authenticated via a
+     single-use `audio_ticket` in the first JSON frame; credentials never appear
+     in URLs).
+   - **Traefik v3 + Cloudflare Tunnel:** Traefik proxies HTTP/1.1
+     `Upgrade: websocket` and `Connection: upgrade` headers automatically;
+     ensure Cloudflare WebSockets are enabled on the zone and do not strip or
+     rewrite the browser `Origin` header (the backend fails closed with `403` if
+     `Origin` does not match `public_origin` / `allowed_origins`).
+   - **Tailscale Serve:** `tailscale serve --bg http://127.0.0.1:4174` forwards
+     WebSocket upgrades transparently with the `https://<node>.<tailnet>.ts.net`
+     origin intact.
+   - **nginx / Caddy:** Explicitly forward `Upgrade` and `Connection "upgrade"`,
+     preserve `Origin` and `Host`, and raise proxy read timeouts above your
+     `channels.unharness.live_voice.idle_timeout_seconds` (default `180s`).
+   - **WebRTC opt-in risk:** `websocket` is the default transport so all audio
+     stays on your same-origin HTTPS/WSS edge and backend relay. Enabling
+     `webrtc` requires setting both `transports: [..., webrtc]` and
+     `allow_webrtc: true`, because WebRTC sends call audio directly from the
+     phone/browser to the third-party provider over classical DTLS-SRTP.
+5. Start the stack:
 
 ```sh
 PUBLIC_DOMAIN=example.com \
