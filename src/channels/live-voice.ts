@@ -231,7 +231,6 @@ export function createLiveVoiceProvider(
         apiKey,
         model: configuredModel ?? "gpt-realtime",
         sampleRate: config.sample_rate,
-        headers: { "OpenAI-Beta": "realtime=v1" },
       })
     : null;
 
