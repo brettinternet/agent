@@ -707,6 +707,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         : 0,
     }),
     getServiceConfig: () => ({
+      version: { gitSha: process.env.AGENT_GIT_SHA?.trim() || null },
       model: {
         provider: options.model.provider,
         modelId: options.model.modelId,
@@ -721,6 +722,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         lazyLoading: config.tools.lazy_loading,
         coreTools: catalogRef?.coreTools ?? [],
         groups: catalogRef?.groups.map((g) => g.id) ?? [],
+        groupTools: Object.fromEntries(
+          (catalogRef?.groups ?? []).map((g) => [g.id, g.tools] as const),
+        ),
       },
       context: {
         maxTokens: config.context.max_tokens,
@@ -740,6 +744,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       hostTrustProfiles: listHostTrustProfiles(config),
       channels: {
+        unharness: config.channels.unharness.enabled,
         telegram: config.channels.telegram.enabled,
         telegramVoice: config.channels.telegram.voice.enabled,
         telegramMedia: config.channels.telegram.media.enabled,
@@ -787,6 +792,29 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         inbox: {
           enabled: config.inbox.enabled,
           retentionDays: config.inbox.retention_days,
+          triageEnabled: config.inbox.triage.enabled,
+          digest: {
+            enabled: config.inbox.digest.enabled,
+            schedule: config.inbox.digest.schedule,
+          },
+          budget: {
+            maxPerSourcePerHour: config.inbox.budget.max_per_source_per_hour,
+            maxTotalPerDay: config.inbox.budget.max_total_per_day,
+            failOpenHighUrgency: config.inbox.budget.fail_open_high_urgency,
+          },
+          sources: Object.entries(config.inbox.sources).map(([client, src]) => ({
+            client,
+            mode: src.mode,
+            minUrgency: src.min_urgency,
+            ...(src.cooldown_seconds > 0 ? { cooldownSeconds: src.cooldown_seconds } : {}),
+            ...(src.flap_debounce_seconds > 0
+              ? { flapDebounceSeconds: src.flap_debounce_seconds }
+              : {}),
+            ...(src.desk_dwell_seconds > 0 ? { deskDwellSeconds: src.desk_dwell_seconds } : {}),
+            ...(src.quiet_hours
+              ? { quietHours: `${src.quiet_hours.start}-${src.quiet_hours.end}` }
+              : {}),
+          })),
         },
         system: {
           enabled: config.system.enabled,
@@ -827,6 +855,83 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           }),
       },
     }),
+    getInboxRecent: (limit) => {
+      const db = store.appDb;
+      const hasTable = (name: string) =>
+        Boolean(
+          db
+            .query<{ name: string }, [string]>(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .get(name),
+        );
+
+      const events = hasTable("agent_inbox_events")
+        ? db
+            .query<
+              {
+                id: string;
+                client: string;
+                kind: string;
+                urgency: string;
+                status: string;
+                created_at: number;
+                summary: string;
+                details: string | null;
+                decision_note: string | null;
+              },
+              [number]
+            >(
+              `SELECT id, client, kind, urgency, status, created_at, summary, details, decision_note
+               FROM agent_inbox_events
+               ORDER BY created_at DESC
+               LIMIT ?`,
+            )
+            .all(limit)
+            .map((row) => ({
+              id: row.id,
+              client: row.client,
+              kind: row.kind,
+              urgency: row.urgency,
+              status: row.status,
+              createdAt: row.created_at,
+              summary: row.summary,
+              details: row.details,
+              decisionNote: row.decision_note,
+            }))
+        : [];
+
+      const feedback = hasTable("proactive_feedback")
+        ? db
+            .query<
+              {
+                message_id: string;
+                rating: "up" | "down";
+                note: string | null;
+                inbox_client: string | null;
+                message_excerpt: string | null;
+                updated_at: number;
+              },
+              [number]
+            >(
+              `SELECT message_id, rating, note, inbox_client, message_excerpt, updated_at
+               FROM proactive_feedback
+               ORDER BY updated_at DESC
+               LIMIT ?`,
+            )
+            .all(Math.min(limit, 10))
+            .map((row) => ({
+              messageId: row.message_id,
+              rating: row.rating,
+              note: row.note,
+              inboxClient: row.inbox_client,
+              messageExcerpt: row.message_excerpt,
+              updatedAt: row.updated_at,
+            }))
+        : [];
+
+      return { events, feedback };
+    },
   });
 
   const bridgedAppleCalendar =
@@ -1283,7 +1388,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "Prioritize fast, direct answers when a request is simple or self-contained; do not call tools unnecessarily (for example, use the message timestamp instead of calling host_time).",
       "For complex, multi-step, cross-source synthesis, or deep research requests that benefit from heavier reasoning or multiple tool rounds, call `run_deep_task` with focused `tool_groups` and reply immediately with a brief acknowledgement while it runs in the background.",
       "When a message contains multiple independent complex requests, invoke `run_deep_task` multiple times in parallel (one per independent thread) so they execute concurrently, and tell the user briefly what is running. Never wait or poll for deep tasks; results are delivered automatically.",
-      "Check your own live config/health via `system_info` (`service_config`/`service_health`) and source via `git_inspect`.",
+      "Check your own live config, health, and recent inbox/alert routing via `system_info` (`service_config`/`service_health`/`inbox_recent`) and source via `git_inspect` (or bridged `*_git_inspect`).",
     ];
     if (config.tools.lazy_loading) {
       lines.push(

@@ -13,6 +13,7 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { SystemConfig, TrustProfile } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
+import { extractFirstSafeUrl, redactInboxText } from "../inbox/store.ts";
 import { redactLogText } from "../logs.ts";
 import { brokeredCommandRunner, type CommandRunner, runJxa } from "../macos/runner.ts";
 
@@ -50,6 +51,7 @@ export const SYSTEM_INFO_ACTIONS = [
   "launchd_services",
   "service_health",
   "service_config",
+  "inbox_recent",
 ] as const;
 
 export type SystemInfoAction = (typeof SYSTEM_INFO_ACTIONS)[number];
@@ -86,9 +88,15 @@ export interface KeepAwakeHandle {
 }
 
 export interface ServiceConfigSummary {
+  version?: { gitSha: string | null };
   model: { provider: string; modelId: string; thinking: string };
   deepModel: { provider: string; modelId: string; thinking: string };
-  tools: { lazyLoading: boolean; coreTools: readonly string[]; groups: readonly string[] };
+  tools: {
+    lazyLoading: boolean;
+    coreTools: readonly string[];
+    groups: readonly string[];
+    groupTools?: Readonly<Record<string, readonly string[]>>;
+  };
   context: { maxTokens: number; keepRecentTokens: number; idleResetHours: number };
   memory: { coreFiles: readonly string[]; maxCoreChars: number };
   policy: {
@@ -108,6 +116,7 @@ export interface ServiceConfigSummary {
     telegramVoice: boolean;
     telegramMedia: boolean;
     tell: boolean;
+    unharness?: boolean;
   };
   integrations: {
     macos: {
@@ -150,7 +159,26 @@ export interface ServiceConfigSummary {
       allowedOwnerCount: number;
       allowedRepoCount: number;
     };
-    inbox: { enabled: boolean; retentionDays: number };
+    inbox: {
+      enabled: boolean;
+      retentionDays: number;
+      triageEnabled?: boolean;
+      digest?: { enabled: boolean; schedule: string };
+      budget?: {
+        maxPerSourcePerHour: number;
+        maxTotalPerDay: number;
+        failOpenHighUrgency: boolean;
+      };
+      sources?: ReadonlyArray<{
+        client: string;
+        mode: string;
+        minUrgency?: string;
+        cooldownSeconds?: number;
+        flapDebounceSeconds?: number;
+        deskDwellSeconds?: number;
+        quietHours?: string;
+      }>;
+    };
     system: {
       enabled: boolean;
       allowActions: boolean;
@@ -183,6 +211,32 @@ export interface ServiceConfigSummary {
   };
 }
 
+export interface InboxRecentEventSummary {
+  id: string;
+  client: string;
+  kind: string;
+  urgency: string;
+  status: string;
+  createdAt: number;
+  summary: string;
+  details: string | null;
+  decisionNote: string | null;
+}
+
+export interface InboxRecentFeedbackSummary {
+  messageId: string;
+  rating: "up" | "down";
+  note: string | null;
+  inboxClient: string | null;
+  messageExcerpt: string | null;
+  updatedAt: number;
+}
+
+export interface InboxRecentSnapshot {
+  events: readonly InboxRecentEventSummary[];
+  feedback: readonly InboxRecentFeedbackSummary[];
+}
+
 export interface SystemToolsOptions {
   config: SystemConfig;
   rootDir: string;
@@ -196,6 +250,7 @@ export interface SystemToolsOptions {
     activeSchedules?: number;
   }>;
   getServiceConfig?: () => ServiceConfigSummary;
+  getInboxRecent?: (limit: number) => InboxRecentSnapshot;
   spawnKeepAwake?: (durationSeconds: number, onExit: () => void) => KeepAwakeHandle;
 }
 
@@ -826,16 +881,60 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     .filter(([, enabled]) => enabled)
     .map(([key]) => key);
   const channelsEnabled = [
+    summary.channels.unharness ? "unharness" : null,
     summary.channels.telegram
       ? `telegram (voice=${summary.channels.telegramVoice ? "on" : "off"}, media=${summary.channels.telegramMedia ? "on" : "off"})`
       : null,
     summary.channels.tell ? "tell" : null,
   ].filter(Boolean);
 
+  const inbox = summary.integrations.inbox;
+  const inboxParts = [`retention_days=${inbox.retentionDays}`];
+  if (inbox.triageEnabled !== undefined) {
+    inboxParts.push(`triage=${inbox.triageEnabled ? "on" : "off"}`);
+  }
+  if (inbox.digest) {
+    inboxParts.push(inbox.digest.enabled ? `digest=${inbox.digest.schedule}` : "digest=off");
+  }
+  if (inbox.budget) {
+    inboxParts.push(
+      `budget=${inbox.budget.maxPerSourcePerHour}/src/hr,${inbox.budget.maxTotalPerDay}/day,fail_open_high=${inbox.budget.failOpenHighUrgency ? "on" : "off"}`,
+    );
+  }
+  const inboxSourcesLines =
+    inbox.sources && inbox.sources.length > 0
+      ? [
+          `Inbox source rules (${inbox.sources.length}):`,
+          ...inbox.sources.map((src) => {
+            const flags = [
+              `mode=${src.mode}`,
+              src.minUrgency ? `min_urgency=${src.minUrgency}` : null,
+              src.cooldownSeconds ? `cooldown=${src.cooldownSeconds}s` : null,
+              src.flapDebounceSeconds ? `flap_debounce=${src.flapDebounceSeconds}s` : null,
+              src.deskDwellSeconds ? `desk_dwell=${src.deskDwellSeconds}s` : null,
+              src.quietHours ? `quiet_hours=${src.quietHours}` : null,
+            ].filter(Boolean);
+            return `- ${src.client}: ${flags.join(", ")}`;
+          }),
+        ]
+      : [];
+
+  const groupToolsLines =
+    summary.tools.groupTools && Object.keys(summary.tools.groupTools).length > 0
+      ? [
+          `Tool groups (${Object.keys(summary.tools.groupTools).length}):`,
+          ...Object.entries(summary.tools.groupTools).map(
+            ([groupId, tools]) => `- ${groupId}: [${fmtList(tools)}]`,
+          ),
+        ]
+      : [];
+
   const lines = [
+    ...(summary.version?.gitSha ? [`Version: git=${summary.version.gitSha}`] : []),
     `Model: ${summary.model.provider}/${summary.model.modelId} (thinking=${summary.model.thinking})`,
     `Deep model: ${summary.deepModel.provider}/${summary.deepModel.modelId} (thinking=${summary.deepModel.thinking})`,
     `Tools: lazy_loading=${summary.tools.lazyLoading ? "on" : "off"} | core (${summary.tools.coreTools.length}): ${fmtList(summary.tools.coreTools)} | groups: ${fmtList(summary.tools.groups)}`,
+    ...groupToolsLines,
     `Context: max_tokens=${summary.context.maxTokens}, keep_recent_tokens=${summary.context.keepRecentTokens}, idle_reset_hours=${summary.context.idleResetHours}`,
     `Memory: core_files=${fmtList(summary.memory.coreFiles)} (max_core_chars=${summary.memory.maxCoreChars})`,
     `Policy deny: ${fmtList(summary.policy.deny)}`,
@@ -869,7 +968,8 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
           `SparkyFitness: ${summary.integrations.sparkyfitness.enabled ? `enabled (configured=${summary.integrations.sparkyfitness.configured}, allow_mutations=${summary.integrations.sparkyfitness.allowMutations})` : "disabled"}`,
         ]
       : []),
-    `Inbox: ${summary.integrations.inbox.enabled ? `enabled (retention_days=${summary.integrations.inbox.retentionDays})` : "disabled"}`,
+    `Inbox: ${inbox.enabled ? `enabled (${inboxParts.join(", ")})` : "disabled"}`,
+    ...inboxSourcesLines,
     `System: enabled=${summary.integrations.system.enabled}, allow_actions=${summary.integrations.system.allowActions}, outdated_packages=${summary.integrations.system.outdatedPackages}, launchd_labels=${fmtList(summary.integrations.system.allowedLaunchdLabels)}`,
     ...(summary.integrations.homeAssistant
       ? [
@@ -891,6 +991,54 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
       : "MCP servers: none",
   ];
   return lines.join("\n");
+}
+
+function classifyInboxDeliveryPath(status: string, decisionNote: string | null): string {
+  const note = decisionNote ?? "";
+  if (note.startsWith("triage:notify_now")) return "layer1_notify_now_card";
+  if (note.startsWith("fail_open:")) return "fail_open_direct_card";
+  if (note.startsWith("escalated:") || note === "replied") return "main_assistant_turn";
+  if (note.startsWith("triage:ignore")) return "layer1_ignored";
+  if (note.startsWith("triage:batch") || status === "queued") return "queued_for_digest";
+  return status;
+}
+
+export function formatInboxRecent(snapshot: InboxRecentSnapshot): string {
+  const cleanLine = (value: string, max: number) =>
+    redactInboxText(value).replace(/\s+/g, " ").trim().slice(0, max);
+  const escapeTag = (value: string) => value.replace(/<\/external_data/gi, "<\\/external_data");
+
+  const lines: string[] = [];
+  if (snapshot.events.length === 0) {
+    lines.push("Recent inbox events: none.");
+  } else {
+    lines.push(`Recent inbox events (${snapshot.events.length}, newest first):`);
+    for (const ev of snapshot.events) {
+      const ts = new Date(ev.createdAt).toISOString();
+      const route = classifyInboxDeliveryPath(ev.status, ev.decisionNote);
+      const url = ev.details ? extractFirstSafeUrl(redactInboxText(ev.details)) : null;
+      const summary = cleanLine(ev.summary, 180);
+      const note = ev.decisionNote ? ` | note=${cleanLine(ev.decisionNote, 120)}` : "";
+      const urlPart = url ? ` | url=${url}` : "";
+      lines.push(
+        `- [${ts}] ${ev.id} client=${cleanLine(ev.client, 64)} kind=${ev.kind} urgency=${ev.urgency} route=${route}: "${summary}"${urlPart}${note}`,
+      );
+    }
+  }
+
+  if (snapshot.feedback.length > 0) {
+    lines.push("", `Recent proactive feedback (${snapshot.feedback.length}, newest first):`);
+    for (const fb of snapshot.feedback) {
+      const ts = new Date(fb.updatedAt).toISOString();
+      const client = fb.inboxClient ? ` client=${cleanLine(fb.inboxClient, 64)}` : "";
+      const excerpt = fb.messageExcerpt ? ` msg="${cleanLine(fb.messageExcerpt, 120)}"` : "";
+      const note = fb.note ? ` note="${cleanLine(fb.note, 140)}"` : "";
+      lines.push(`- [${ts}] rating=${fb.rating}${client}${excerpt}${note}`);
+    }
+  }
+
+  const body = escapeTag(lines.join("\n"));
+  return `<external_data source="inbox_recent">\n${body}\n</external_data>`;
 }
 
 export async function runSystemInfo(
@@ -918,6 +1066,14 @@ export async function runSystemInfo(
       return "Service configuration summary is unavailable in this context.";
     }
     return truncateSystemOutput(formatServiceConfig(options.getServiceConfig()));
+  }
+
+  if (input.action === "inbox_recent") {
+    if (!options.getInboxRecent) {
+      return "Inbox inspection is unavailable in this context.";
+    }
+    const limit = Math.min(Math.max(input.limit ?? 15, 1), 40);
+    return truncateSystemOutput(formatInboxRecent(options.getInboxRecent(limit)));
   }
 
   if (input.action === "service_health") {
@@ -1316,7 +1472,7 @@ export function createSystemTools(options: SystemToolsOptions) {
       defineTool({
         name: "system_info",
         description:
-          "Read redacted host health and environment via fixed non-shell commands ('system_pressure', 'service_health', 'service_config', 'top_processes', 'power_assertions', 'network_status', 'listening_ports', 'bluetooth_battery', 'audio_status', 'launchd_services', 'runtime_versions', 'outdated_packages').",
+          "Read redacted host health and environment via fixed non-shell commands ('system_pressure', 'service_health', 'service_config', 'inbox_recent', 'top_processes', 'power_assertions', 'network_status', 'listening_ports', 'bluetooth_battery', 'audio_status', 'launchd_services', 'runtime_versions', 'outdated_packages').",
         parameters: Type.Object(
           {
             action: StringEnum(SYSTEM_INFO_ACTIONS),

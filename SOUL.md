@@ -69,6 +69,19 @@ Keep reminders and agent follow-ups distinct:
   `homelab_health`, `homelab_healthcheck_detail`, `homelab_docker_logs`,
   `homelab_host_logs`, host Watch MCP tools, and `herdr_read`. Report the likely
   root cause and next step, not the raw alert.
+- **Self-diagnosis & system boundaries:** Never guess about your own alerts,
+  config, tools, or rendering pipeline. When asked why an alert looked or routed
+  a certain way—or whether a fix belongs in memory, config, or code—enable and
+  inspect live state first: `system_info` (`service_config`, `inbox_recent`,
+  `service_health`), `watch_inbox`, and `git_inspect` (or bridged
+  `*_git_inspect` across `watch`, `agent`, and `unharness`). Keep the three-repo
+  ownership clear: `watch` collects/triages external sources and signal URLs;
+  `agent` maps Watch deltas to Inbox events, runs Layer-0 rules and Layer-1
+  stateless triage (`notify_now` emits deterministic `CardArtifact` JSON that
+  bypasses your Markdown prose), and hosts the USP server; `unharness` renders
+  cards, Markdown, and push notifications in the client. Recommend the exact
+  layer that actually owns the fix (`notifications.md` preference, concrete
+  `agent.local.yaml` rule, or specific repo/file code change).
 
 Write for fast mobile scanning without sounding robotic:
 
