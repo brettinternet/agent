@@ -302,6 +302,7 @@ describe("UnharnessChannel (USP v0)", () => {
         "sessions.create_session",
         "sessions.rename_session",
         "sessions.archive_session",
+        "sessions.delete_session",
         "session_options.capability_gating",
         "session_options.contract",
         "wait_status.wait_lifecycle",
@@ -3762,9 +3763,43 @@ describe("UnharnessChannel (USP v0)", () => {
         },
       );
       expect(restoredSend.status).toBe(202);
+
+      // Delete the secondary session permanently and verify cleanup.
+      const deleteRes = await fetch(
+        `${channel2.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${token}` },
+        },
+      );
+      expect(deleteRes.status).toBe(204);
+      expect(service2.getSession(createdSessionId)).toBeNull();
+      expect(service2.events.replay(createdSessionId, 0, 50).events).toHaveLength(0);
     } finally {
       await channel2.stop();
       await service2.close();
+    }
+
+    // Second restart: deleted session does not reappear.
+    const f3 = fake([]);
+    const service3 = await openService({
+      directory: dir,
+      buildModels: () => f3.models,
+      model: f3.model,
+      config,
+    });
+    const channel3 = new UnharnessChannel({ service: service3, bind: "127.0.0.1", port: 0 });
+    channel3.start();
+    try {
+      const token = await pairSessionToken(channel3, ["read"], "Phone3");
+      const listRes = await fetch(`${channel3.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const listBody = (await listRes.json()) as { sessions: Array<{ id: string }> };
+      expect(listBody.sessions.some((s) => s.id === createdSessionId)).toBe(false);
+    } finally {
+      await channel3.stop();
+      await service3.close();
     }
   });
 

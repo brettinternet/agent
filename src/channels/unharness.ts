@@ -1071,6 +1071,10 @@ export class UnharnessChannel {
       this.handleBusEvent(event);
     });
     this.unsubscribeSessionChanges = this.service.onSessionChange((change) => {
+      if (change.type === "deleted") {
+        this.cleanupDeletedSessionRuntime(change.sessionId);
+        return;
+      }
       if (change.type === "created") {
         this.ensureSessionRuntime(change.session);
       } else {
@@ -1346,6 +1350,21 @@ export class UnharnessChannel {
       .get(sessionId) as { epoch: string; read_seq: number } | null;
     if (!row || row.epoch !== epoch) return 0;
     return Math.max(0, row.read_seq);
+  }
+
+  private cleanupDeletedSessionRuntime(sessionId: string): void {
+    this.service.store.appDb
+      .prepare("DELETE FROM usp_session_state WHERE session_id = ?")
+      .run(sessionId);
+    const runtime = this.sessionRuntimes.get(sessionId);
+    if (runtime) {
+      runtime.pendingRunStart = false;
+      runtime.queuedMessages.length = 0;
+      this.sessionRuntimes.delete(sessionId);
+    }
+    if (this.hub.getSession(sessionId)) {
+      this.hub.deleteSession(sessionId);
+    }
   }
 
   private persistReadSeq(sessionId: string, epoch: string, readSeq: number): void {
@@ -2163,6 +2182,14 @@ export class UnharnessChannel {
       if (!auth.ok) return auth.response();
       return this.handleRenameSession(request, decodeURIComponent(sessionRenameMatch[1]));
     }
+    if (method === "DELETE" && sessionRenameMatch?.[1]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleDeleteSession(decodeURIComponent(sessionRenameMatch[1]));
+    }
 
     const sessionLifecycleMatch = /^\/sessions\/([^/]+)\/(archive|restore)$/.exec(subPath);
     if (method === "POST" && sessionLifecycleMatch?.[1] && sessionLifecycleMatch[2]) {
@@ -2518,6 +2545,7 @@ export class UnharnessChannel {
         create_session: true,
         rename_session: true,
         archive_session: true,
+        delete_session: true,
         session_options: true,
         delete_message: true,
         steer: true,
@@ -2804,6 +2832,28 @@ export class UnharnessChannel {
     this.service.restoreSession(sessionId);
     const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
     return jsonResponse(response, 200);
+  }
+
+  private async handleDeleteSession(sessionId: string): Promise<Response> {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (runtime.log.isDefaultSession()) {
+      return problemResponse(409, "invalid_request", {
+        detail: `Default session "${sessionId}" cannot be deleted`,
+      });
+    }
+
+    runtime.pendingRunStart = false;
+    runtime.queuedMessages.length = 0;
+
+    await this.service.deleteSession(sessionId);
+    this.cleanupDeletedSessionRuntime(sessionId);
+
+    return new Response(null, { status: 204 });
   }
 
   private handleGetSessionOptions(sessionId: string): Response {

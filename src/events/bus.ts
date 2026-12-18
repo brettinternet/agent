@@ -503,4 +503,15 @@ export class SessionEventBus {
       hasMore,
     };
   }
+
+  /** Permanently deletes all durable events and sequence metadata for a session. */
+  deleteSession(sessionId: string): void {
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM session_events WHERE session_id = ?").run(sessionId);
+      this.db.prepare("DELETE FROM session_event_meta WHERE session_id = ?").run(sessionId);
+    });
+    tx();
+    this.appendsSincePrune.delete(sessionId);
+    this.sessionListeners.delete(sessionId);
+  }
 }

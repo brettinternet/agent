@@ -565,4 +565,14 @@ export class SessionRegistry {
   touch(id: string, nowMs = Date.now()): void {
     this.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE id = ?").run(nowMs, id);
   }
+
+  delete(id: string): boolean {
+    const existing = this.get(id);
+    if (!existing) return false;
+    if (existing.isDefault) {
+      throw new Error(`Default session "${id}" cannot be deleted`);
+    }
+    const res = this.db.prepare("DELETE FROM agent_sessions WHERE id = ?").run(id);
+    return res.changes > 0;
+  }
 }

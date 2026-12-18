@@ -315,10 +315,9 @@ export interface SetThinkingLevelMeta {
   reason?: string;
 }
 
-export interface SessionChangeEvent {
-  readonly type: "created" | "updated";
-  readonly session: AgentSessionRecord;
-}
+export type SessionChangeEvent =
+  | { readonly type: "created" | "updated"; readonly session: AgentSessionRecord }
+  | { readonly type: "deleted"; readonly sessionId: string };
 
 export type SessionChangeListener = (event: SessionChangeEvent) => void;
 
@@ -392,6 +391,7 @@ export interface AgentService {
   resetSessionTitle(sessionId: string): AgentSessionRecord;
   archiveSession(sessionId: string): Promise<ArchiveSessionResult>;
   restoreSession(sessionId: string): AgentSessionRecord;
+  deleteSession(sessionId: string): Promise<void>;
   onSessionChange(listener: SessionChangeListener): () => void;
   getThinkingLevel(sessionId?: string): ModelThinkingLevel;
   getSupportedThinkingLevels(): readonly ModelThinkingLevel[];
@@ -1970,6 +1970,31 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return restored;
     }
 
+    async function deleteSession(sessionId: string): Promise<void> {
+      const existing = sessions.get(sessionId);
+      if (!existing) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      if (existing.isDefault) {
+        throw new Error(`Default session "${sessionId}" cannot be deleted`);
+      }
+
+      await stopSession(false, sessionId).catch(() => {});
+      const nowMs = nowFn();
+      policy.withdrawPendingForSession(sessionId, nowMs);
+      withdrawOpenQuestions(sessionId);
+
+      sessionConversations.delete(sessionId);
+      conversationToSession.delete(existing.conversationId);
+      sessionBridges.delete(sessionId);
+      activeSubagentsBySession.delete(sessionId);
+      activeScheduleRunIds.delete(sessionId);
+
+      events.deleteSession(sessionId);
+      sessions.delete(sessionId);
+      emitSessionChange({ type: "deleted", sessionId });
+    }
+
     harness.resume();
 
     async function contextStats(sessionId = DEFAULT_SESSION_ID): Promise<ContextStats> {
@@ -2706,6 +2731,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resetSessionTitle,
       archiveSession,
       restoreSession,
+      deleteSession,
       onSessionChange: (listener) => {
         sessionChangeListeners.add(listener);
         return () => {
