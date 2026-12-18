@@ -5,9 +5,12 @@ import {
   type ApprovalRequest,
   type ApprovalResolutionItem,
   type ApprovalResolutionResult,
+  type ArchiveSessionResponse,
   attachmentMimeToArtifactKind,
   type BusyMode,
   type CommandInfo,
+  CreateSessionRequestSchema,
+  type CreateSessionResponse,
   DevicePresenceRequestSchema,
   type DevicePresenceResponse,
   type ErrorCode,
@@ -27,6 +30,8 @@ import {
   type SendMessageResponse,
   StopRequestSchema,
   type StopResponse,
+  UpdateSessionRequestSchema,
+  type UpdateSessionResponse,
   USP_BASE_PATH,
   USP_PROTOCOL_VERSION,
 } from "@unharness/protocol";
@@ -70,6 +75,7 @@ import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionRecord } from "../questions/store.ts";
 import type { AgentService } from "../service.ts";
+import type { AgentSessionRecord } from "../sessions.ts";
 import { handleSlashCommand } from "./commands.ts";
 import {
   ACCEPTED_ATTACHMENT_TYPES,
@@ -576,6 +582,12 @@ interface QueuedFollowUp {
   content: UserInput;
 }
 
+interface UspSessionRuntime {
+  readonly log: SessionEventLog;
+  readonly queuedMessages: QueuedFollowUp[];
+  pendingRunStart: boolean;
+}
+
 const MAX_TRACKED_MESSAGE_META = 2_000;
 const MAX_FEEDBACK_BODY_BYTES = 4 * 1024;
 
@@ -652,7 +664,7 @@ function parseArgsObject(argsJson: string): Record<string, unknown> {
 
 function approvalRecordToUspRequest(record: ApprovalRecord, runId?: string): ApprovalRequest {
   const request: ApprovalRequest = {
-    session_id: DEFAULT_SESSION_ID,
+    session_id: record.sessionId || DEFAULT_SESSION_ID,
     approval_id: record.id,
     tool_name: record.toolName,
     args: parseArgsObject(record.argsJson),
@@ -807,17 +819,16 @@ export class UnharnessChannel {
   private readonly pairRateLimiter: SlidingWindowPairRateLimiter;
   private readonly idempotency: IdempotencyStore;
   readonly hub: UspSessionHub;
-  private readonly mainSession: SessionEventLog;
+  private readonly sessionRuntimes = new Map<string, UspSessionRuntime>();
   private readonly staticBundleHandler: StaticBundleHandler | null;
 
   private server: ReturnType<typeof Bun.serve> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
-  private readonly queuedMessages: QueuedFollowUp[] = [];
+  private unsubscribeSessionChanges: (() => void) | null = null;
   private readonly emittedUspRequestIds = new Set<string>();
   private readonly locallyResolvedApprovals = new Set<string>();
   private readonly knownApprovalIds = new Set<string>();
   private readonly knownQuestionIds = new Set<string>();
-  private pendingRunStart = false;
   private hydrated = false;
 
   constructor(options: UnharnessChannelOptions) {
@@ -901,23 +912,42 @@ export class UnharnessChannel {
     this.idempotency = new IdempotencyStore({ now: this.now });
     this.hub = new UspSessionHub({ now: this.now });
 
-    const busMeta = this.service.events.getMeta(DEFAULT_SESSION_ID);
-    this.mainSession = this.hub.createSession({
-      id: DEFAULT_SESSION_ID,
-      title: this.displayName,
-      default: true,
-      epoch: busMeta.epoch,
-      ...(busMeta.prunedThroughSeq > 0 ? { initialLastSeq: busMeta.prunedThroughSeq } : {}),
-    });
-
     this.staticBundleHandler = options.staticDir?.trim()
       ? createStaticBundleHandler({ rootDir: options.staticDir.trim() })
       : null;
 
     this.hydrateFromBusAndPolicy();
     this.hydrated = true;
-    this.unsubscribeEvents = this.service.events.subscribeSession(DEFAULT_SESSION_ID, (event) => {
+    this.unsubscribeEvents = this.service.events.subscribe((event) => {
       this.handleBusEvent(event);
+    });
+    this.unsubscribeSessionChanges = this.service.onSessionChange((change) => {
+      if (change.type === "created") {
+        this.ensureSessionRuntime(change.session);
+      } else {
+        const runtime = this.ensureSessionRuntime(change.session);
+        const current = runtime.log.getSummary();
+        const desiredTitle =
+          change.session.isDefault && change.session.titleSource === "default"
+            ? this.displayName
+            : change.session.title;
+        const desiredArchived = change.session.archived;
+        const desiredArchivedAt =
+          desiredArchived && change.session.archivedAt !== null
+            ? new Date(change.session.archivedAt).toISOString()
+            : null;
+        if (
+          current.title !== desiredTitle ||
+          Boolean(current.archived) !== desiredArchived ||
+          (current.archived_at ?? null) !== desiredArchivedAt
+        ) {
+          runtime.log.updateMetadata({
+            title: desiredTitle,
+            archived: desiredArchived,
+            archivedAt: desiredArchivedAt,
+          });
+        }
+      }
     });
   }
 
@@ -939,20 +969,74 @@ export class UnharnessChannel {
     return Boolean(this.transcribeBuffer || this.voiceConfig?.enabled);
   }
 
+  private ensureSessionRuntime(
+    record: AgentSessionRecord,
+    options: { hydrate?: boolean } = {},
+  ): UspSessionRuntime {
+    const existing = this.sessionRuntimes.get(record.id);
+    if (existing) return existing;
+
+    const busMeta = this.service.events.getMeta(record.id);
+    const title =
+      record.isDefault && record.titleSource === "default" ? this.displayName : record.title;
+    const log = this.hub.createSession({
+      id: record.id,
+      title,
+      default: record.isDefault,
+      archived: record.archived,
+      ...(record.archived && record.archivedAt !== null
+        ? { archivedAt: new Date(record.archivedAt).toISOString() }
+        : {}),
+      epoch: busMeta.epoch,
+      ...(busMeta.prunedThroughSeq > 0 ? { initialLastSeq: busMeta.prunedThroughSeq } : {}),
+    });
+    const runtime: UspSessionRuntime = {
+      log,
+      queuedMessages: [],
+      pendingRunStart: false,
+    };
+    this.sessionRuntimes.set(record.id, runtime);
+
+    if (options.hydrate) {
+      const replayed = this.service.events.replay(record.id, 0, 2000);
+      for (const ev of replayed.events) {
+        this.handleBusEvent(ev);
+      }
+      const persistedReadSeq = this.loadPersistedReadSeq(record.id, log.getEpoch());
+      if (persistedReadSeq > 0) {
+        log.advanceReadCursor(persistedReadSeq);
+      }
+    }
+    return runtime;
+  }
+
+  private getSessionRuntime(sessionId: string): UspSessionRuntime | null {
+    const existing = this.sessionRuntimes.get(sessionId);
+    if (existing) return existing;
+    const rec = this.service.getSession(sessionId);
+    if (!rec) return null;
+    return this.ensureSessionRuntime(rec);
+  }
+
   private getAttentionBadgeCount(): number {
-    return (
-      this.mainSession.getPendingApprovals().length + this.mainSession.getOpenQuestions().length
-    );
+    let total = 0;
+    for (const runtime of this.sessionRuntimes.values()) {
+      if (runtime.log.isArchived()) continue;
+      total += runtime.log.getPendingApprovals().length + runtime.log.getOpenQuestions().length;
+    }
+    return total;
   }
 
   private dispatchApprovalPush(request: ApprovalRequest): void {
     if (!this.hydrated || !this.pushDispatcher) return;
+    const runtime = this.getSessionRuntime(request.session_id);
+    if (runtime?.log.isArchived()) return;
     const badge = this.getAttentionBadgeCount();
     const hostSuffix = request.host_badge ? ` (${request.host_badge})` : "";
     void this.pushDispatcher
       .sendDoorbell({
         kind: "approval",
-        session_id: DEFAULT_SESSION_ID,
+        session_id: request.session_id,
         target_id: request.approval_id,
         urgency: "high",
         expires_at: request.expires_at,
@@ -1028,12 +1112,16 @@ export class UnharnessChannel {
   }
 
   private dispatchMessagePush(
+    sessionId: string,
     messageId: string,
     origin: "proactive" | "schedule",
     parts: readonly MessagePart[],
     options?: { urgency?: "low" | "normal" | "high"; tag?: string },
   ): void {
     if (!this.hydrated || !this.pushDispatcher) return;
+    const runtime = this.getSessionRuntime(sessionId);
+    if (runtime?.log.isArchived()) return;
+    const sessionTitle = runtime?.log.getSummary().title || this.displayName;
     const badge = this.getAttentionBadgeCount();
     const previewBody = this.previewText(parts) || "New message";
     const urgency = options?.urgency ?? (origin === "proactive" ? "high" : "normal");
@@ -1043,13 +1131,13 @@ export class UnharnessChannel {
     void this.pushDispatcher
       .sendDoorbell({
         kind: "message",
-        session_id: DEFAULT_SESSION_ID,
+        session_id: sessionId,
         target_id: messageId,
         urgency,
         ...(tag ? { tag } : {}),
         badge,
         preview: {
-          title: origin === "schedule" ? `Scheduled · ${this.displayName}` : this.displayName,
+          title: origin === "schedule" ? `Scheduled · ${sessionTitle}` : sessionTitle,
           body: previewBody,
         },
       })
@@ -1077,34 +1165,30 @@ export class UnharnessChannel {
     `);
   }
 
-  private loadPersistedReadSeq(epoch: string): number {
+  private loadPersistedReadSeq(sessionId: string, epoch: string): number {
     const row = this.service.store.appDb
       .prepare("SELECT epoch, read_seq FROM usp_session_state WHERE session_id = ?")
-      .get(DEFAULT_SESSION_ID) as { epoch: string; read_seq: number } | null;
+      .get(sessionId) as { epoch: string; read_seq: number } | null;
     if (!row || row.epoch !== epoch) return 0;
     return Math.max(0, row.read_seq);
   }
 
-  private persistReadSeq(readSeq: number): void {
+  private persistReadSeq(sessionId: string, epoch: string, readSeq: number): void {
     this.service.store.appDb
       .prepare(
         `INSERT OR REPLACE INTO usp_session_state (session_id, epoch, read_seq, updated_at)
          VALUES (?, ?, ?, ?)`,
       )
-      .run(DEFAULT_SESSION_ID, this.mainSession.getEpoch(), readSeq, this.now());
+      .run(sessionId, epoch, readSeq, this.now());
   }
 
   private hydrateFromBusAndPolicy(): void {
-    const replayed = this.service.events.replay(DEFAULT_SESSION_ID, 0, 2000);
-    for (const ev of replayed.events) {
-      this.handleBusEvent(ev);
+    const allSessions = this.service.listSessions({ includeArchived: true });
+    for (const rec of allSessions) {
+      this.ensureSessionRuntime(rec, { hydrate: true });
     }
     this.syncPendingApprovals();
     this.syncOpenQuestions();
-    const persistedReadSeq = this.loadPersistedReadSeq(this.mainSession.getEpoch());
-    if (persistedReadSeq > 0) {
-      this.mainSession.advanceReadCursor(persistedReadSeq);
-    }
   }
 
   /**
@@ -1116,9 +1200,11 @@ export class UnharnessChannel {
     const pending = this.service.policy.listPending(this.now());
     for (const record of pending) {
       if (this.knownApprovalIds.has(record.id)) continue;
+      const runtime = this.getSessionRuntime(record.sessionId || DEFAULT_SESSION_ID);
+      if (!runtime || runtime.log.isArchived()) continue;
       this.knownApprovalIds.add(record.id);
       const req = approvalRecordToUspRequest(record);
-      this.mainSession.appendDurable("approval.requested", req, {
+      runtime.log.appendDurable("approval.requested", req, {
         ts: new Date(record.createdAt).toISOString(),
       });
       this.dispatchApprovalPush(req);
@@ -1131,15 +1217,19 @@ export class UnharnessChannel {
    * USP session log and `GET /attention`.
    */
   syncOpenQuestions(): void {
-    const open = this.service.questions.listOpen(DEFAULT_SESSION_ID, this.now());
-    for (const record of open) {
-      if (this.knownQuestionIds.has(record.id)) continue;
-      this.knownQuestionIds.add(record.id);
-      const req = questionRecordToUspRequest(record);
-      this.mainSession.appendDurable("question.requested", req, {
-        ts: new Date(record.createdAt).toISOString(),
-      });
-      this.dispatchQuestionPush(req);
+    const nowMs = this.now();
+    for (const [sessionId, runtime] of this.sessionRuntimes) {
+      if (runtime.log.isArchived()) continue;
+      const open = this.service.questions.listOpen(sessionId, nowMs);
+      for (const record of open) {
+        if (this.knownQuestionIds.has(record.id)) continue;
+        this.knownQuestionIds.add(record.id);
+        const req = questionRecordToUspRequest(record);
+        runtime.log.appendDurable("question.requested", req, {
+          ts: new Date(record.createdAt).toISOString(),
+        });
+        this.dispatchQuestionPush(req);
+      }
     }
   }
 
@@ -1149,42 +1239,48 @@ export class UnharnessChannel {
 
   private syncExpiredApprovals(): void {
     const nowMs = this.now();
-    for (const pending of this.mainSession.getPendingApprovals()) {
-      const expiresAtMs = Date.parse(pending.expires_at);
-      if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
-        this.mainSession.appendDurable("approval.resolved", {
-          session_id: pending.session_id,
-          approval_id: pending.approval_id,
-          status: "expired",
-          resolved_at: new Date(nowMs).toISOString(),
-        });
+    for (const runtime of this.sessionRuntimes.values()) {
+      for (const pending of runtime.log.getPendingApprovals()) {
+        const expiresAtMs = Date.parse(pending.expires_at);
+        if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
+          runtime.log.appendDurable("approval.resolved", {
+            session_id: pending.session_id,
+            approval_id: pending.approval_id,
+            status: "expired",
+            resolved_at: new Date(nowMs).toISOString(),
+          });
+        }
       }
     }
   }
 
-  private isSessionBusy(): boolean {
-    return this.pendingRunStart || this.mainSession.getActiveRuns().length > 0;
+  private isSessionBusy(runtime: UspSessionRuntime): boolean {
+    return runtime.pendingRunStart || runtime.log.getActiveRuns().length > 0;
   }
 
   private handleBusEvent(event: SessionEvent): void {
+    const runtime = this.getSessionRuntime(event.sessionId);
+    if (!runtime) return;
+    const sessionLog = runtime.log;
+
     if (event.kind === "live") {
       switch (event.data.type) {
         case "text.delta":
-          this.mainSession.emitTextDelta({
+          sessionLog.emitTextDelta({
             run_id: event.data.runId,
             message_id: event.data.messageId,
             delta: event.data.delta,
           });
           break;
         case "thinking.delta":
-          this.mainSession.emitThinkingDelta({
+          sessionLog.emitThinkingDelta({
             run_id: event.data.runId,
             message_id: event.data.messageId,
             delta: event.data.delta,
           });
           break;
         case "tool.progress":
-          this.mainSession.emitToolProgress({
+          sessionLog.emitToolProgress({
             tool_call_id: event.data.toolCallId,
             text: event.data.text,
             ...(event.data.runId ? { run_id: event.data.runId } : {}),
@@ -1195,11 +1291,11 @@ export class UnharnessChannel {
     }
 
     const ts = new Date(event.ts).toISOString();
-    const durableOpts = event.seq > this.mainSession.getLastSeq() ? { ts, seq: event.seq } : { ts };
+    const durableOpts = event.seq > sessionLog.getLastSeq() ? { ts, seq: event.seq } : { ts };
     switch (event.data.type) {
       case "run.started": {
-        this.pendingRunStart = false;
-        this.mainSession.appendDurable(
+        runtime.pendingRunStart = false;
+        sessionLog.appendDurable(
           "run.started",
           {
             run_id: event.data.runId,
@@ -1211,8 +1307,8 @@ export class UnharnessChannel {
         break;
       }
       case "run.finished": {
-        this.pendingRunStart = false;
-        this.mainSession.appendDurable(
+        runtime.pendingRunStart = false;
+        sessionLog.appendDurable(
           "run.finished",
           {
             run_id: event.data.runId,
@@ -1222,7 +1318,7 @@ export class UnharnessChannel {
           durableOpts,
         );
         if (event.data.status !== "stopped") {
-          this.drainNextQueuedMessage();
+          this.drainNextQueuedMessage(event.sessionId, runtime);
         }
         break;
       }
@@ -1240,7 +1336,7 @@ export class UnharnessChannel {
             ? { type: "artifact", artifact_id: part.artifactId }
             : { type: part.type, text: part.text },
         );
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "message.created",
           {
             message_id: event.data.messageId,
@@ -1267,15 +1363,21 @@ export class UnharnessChannel {
           (event.data.role === "assistant" || event.data.role === "system") &&
           (event.data.origin === "proactive" || event.data.origin === "schedule")
         ) {
-          this.dispatchMessagePush(event.data.messageId, event.data.origin, parts, {
-            urgency: event.data.pushUrgency,
-            tag: event.data.notificationTag,
-          });
+          this.dispatchMessagePush(
+            event.sessionId,
+            event.data.messageId,
+            event.data.origin,
+            parts,
+            {
+              urgency: event.data.pushUrgency,
+              tag: event.data.notificationTag,
+            },
+          );
         }
         break;
       }
       case "message.updated": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "message.updated",
           {
             message_id: event.data.messageId,
@@ -1286,7 +1388,7 @@ export class UnharnessChannel {
         break;
       }
       case "message.feedback": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "message.feedback",
           {
             message_id: event.data.messageId,
@@ -1299,7 +1401,7 @@ export class UnharnessChannel {
         break;
       }
       case "message.deleted": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "message.deleted",
           {
             message_id: event.data.messageId,
@@ -1309,7 +1411,7 @@ export class UnharnessChannel {
         break;
       }
       case "tool.started": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "tool.started",
           {
             tool_call_id: event.data.toolCallId,
@@ -1325,7 +1427,7 @@ export class UnharnessChannel {
         break;
       }
       case "tool.completed": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "tool.completed",
           {
             tool_call_id: event.data.toolCallId,
@@ -1341,7 +1443,7 @@ export class UnharnessChannel {
         break;
       }
       case "subagent.started": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "subagent.started",
           {
             run_id: event.data.runId ?? "background",
@@ -1355,7 +1457,7 @@ export class UnharnessChannel {
         break;
       }
       case "subagent.completed": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "subagent.completed",
           {
             run_id: event.data.runId ?? "background",
@@ -1369,7 +1471,7 @@ export class UnharnessChannel {
         break;
       }
       case "artifact.created": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "artifact.created",
           {
             artifact_id: event.data.artifactId,
@@ -1408,7 +1510,7 @@ export class UnharnessChannel {
               options: APPROVAL_OPTIONS.map((opt) => ({ ...opt })),
               ...(event.data.runId ? { run_id: event.data.runId } : {}),
             };
-        this.mainSession.appendDurable("approval.requested", request, durableOpts);
+        sessionLog.appendDurable("approval.requested", request, durableOpts);
         this.dispatchApprovalPush(request);
         break;
       }
@@ -1417,8 +1519,13 @@ export class UnharnessChannel {
           this.locallyResolvedApprovals.delete(event.data.approvalId);
           break;
         }
-        const status = event.data.decision === "expired" ? "expired" : "resolved";
-        this.mainSession.appendDurable(
+        const status =
+          event.data.decision === "expired"
+            ? "expired"
+            : event.data.decision === "withdrawn"
+              ? "withdrawn"
+              : "resolved";
+        sessionLog.appendDurable(
           "approval.resolved",
           {
             session_id: event.data.sessionId,
@@ -1447,12 +1554,12 @@ export class UnharnessChannel {
             : {}),
           ...(event.data.runId ? { run_id: event.data.runId } : {}),
         };
-        this.mainSession.appendDurable("question.requested", request, durableOpts);
+        sessionLog.appendDurable("question.requested", request, durableOpts);
         this.dispatchQuestionPush(request);
         break;
       }
       case "question.resolved": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "question.resolved",
           {
             session_id: event.data.sessionId,
@@ -1468,7 +1575,7 @@ export class UnharnessChannel {
         break;
       }
       case "marker.created": {
-        this.mainSession.appendDurable(
+        sessionLog.appendDurable(
           "marker.created",
           {
             marker_id: event.data.markerId,
@@ -1482,32 +1589,32 @@ export class UnharnessChannel {
     }
   }
 
-  private drainNextQueuedMessage(): void {
-    if (this.isSessionBusy()) return;
-    const next = this.queuedMessages.shift();
+  private drainNextQueuedMessage(sessionId: string, runtime: UspSessionRuntime): void {
+    if (runtime.log.isArchived() || this.isSessionBusy(runtime)) return;
+    const next = runtime.queuedMessages.shift();
     if (!next) return;
 
-    this.pendingRunStart = true;
+    runtime.pendingRunStart = true;
     this.service.events.emitDurable(
       {
         type: "message.updated",
         messageId: next.messageId,
         status: "started",
       },
-      DEFAULT_SESSION_ID,
+      sessionId,
     );
 
     void this.service
-      .submit(next.requestId, next.content, "followUp", { conversational: true })
+      .submit(next.requestId, next.content, "followUp", { sessionId, conversational: true })
       .then((submission) => this.service.waitForReply(submission))
       .catch(() => {
-        this.pendingRunStart = false;
+        runtime.pendingRunStart = false;
       });
   }
 
-  private async stopActiveRun(): Promise<void> {
-    this.pendingRunStart = false;
-    await this.service.stop(false);
+  private async stopActiveRun(sessionId: string, runtime: UspSessionRuntime): Promise<void> {
+    runtime.pendingRunStart = false;
+    await this.service.stop(false, sessionId);
   }
 
   getAllowedOrigins(): string[] {
@@ -1606,6 +1713,10 @@ export class UnharnessChannel {
     if (this.unsubscribeEvents) {
       this.unsubscribeEvents();
       this.unsubscribeEvents = null;
+    }
+    if (this.unsubscribeSessionChanges) {
+      this.unsubscribeSessionChanges();
+      this.unsubscribeSessionChanges = null;
     }
     this.hub.closeAllStreams();
     if (this.server) {
@@ -1720,9 +1831,30 @@ export class UnharnessChannel {
         allowedOrigins,
       });
       if (!auth.ok) return auth.response();
-      return problemResponse(501, "capability_unsupported", {
-        detail: "This backend does not support creating additional sessions",
+      return this.handleCreateSession(request, auth.device.device_id);
+    }
+
+    const sessionRenameMatch = /^\/sessions\/([^/]+)$/.exec(subPath);
+    if (method === "PATCH" && sessionRenameMatch?.[1]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "send",
+        allowedOrigins,
       });
+      if (!auth.ok) return auth.response();
+      return this.handleRenameSession(request, decodeURIComponent(sessionRenameMatch[1]));
+    }
+
+    const sessionLifecycleMatch = /^\/sessions\/([^/]+)\/(archive|restore)$/.exec(subPath);
+    if (method === "POST" && sessionLifecycleMatch?.[1] && sessionLifecycleMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "send",
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      const sessionId = decodeURIComponent(sessionLifecycleMatch[1]);
+      return sessionLifecycleMatch[2] === "archive"
+        ? this.handleArchiveSession(sessionId)
+        : this.handleRestoreSession(sessionId);
     }
 
     if (method === "GET" && subPath === "/attention") {
@@ -1778,13 +1910,13 @@ export class UnharnessChannel {
       if (!auth.ok) return auth.response();
 
       const sessionId = decodeURIComponent(messageDeleteMatch[1]);
-      if (sessionId !== DEFAULT_SESSION_ID) {
+      if (!this.getSessionRuntime(sessionId)) {
         return problemResponse(404, "not_found", {
           detail: `Session "${sessionId}" not found`,
         });
       }
 
-      return this.handleDeleteMessage(decodeURIComponent(messageDeleteMatch[2]));
+      return this.handleDeleteMessage(sessionId, decodeURIComponent(messageDeleteMatch[2]));
     }
 
     const sessionOptionsMatch = /^\/sessions\/([^/]+)\/options(?:\/([^/]+))?$/.exec(subPath);
@@ -1815,7 +1947,8 @@ export class UnharnessChannel {
       });
       if (!auth.ok) return auth.response();
 
-      if (sessionId !== DEFAULT_SESSION_ID) {
+      const runtime = this.getSessionRuntime(sessionId);
+      if (!runtime) {
         return problemResponse(404, "not_found", {
           detail: `Session "${sessionId}" not found`,
         });
@@ -1836,19 +1969,19 @@ export class UnharnessChannel {
       }
 
       if (method === "GET" && action === "history") {
-        return this.handleHistory(url);
+        return this.handleHistory(runtime, url);
       }
 
       if (method === "POST" && action === "messages") {
-        return this.handleSendMessage(request, auth.device.device_id);
+        return this.handleSendMessage(sessionId, runtime, request, auth.device.device_id);
       }
 
       if (method === "POST" && action === "read") {
-        return this.handleReadCursor(request);
+        return this.handleReadCursor(sessionId, runtime, request);
       }
 
       if (method === "POST" && action === "stop") {
-        return this.handleStop(request, auth.device.device_id);
+        return this.handleStop(sessionId, runtime, request, auth.device.device_id);
       }
     }
 
@@ -2002,7 +2135,12 @@ export class UnharnessChannel {
       scopes: [...scopes],
       commands: UNHARNESS_COMMANDS.map((cmd) => ({ ...cmd })),
       capabilities: {
-        create_session: false,
+        create_session: {
+          allow_title: true,
+          allow_initial_message: true,
+        },
+        rename_session: true,
+        archive_session: true,
         delete_message: true,
         steer: true,
         follow_up: true,
@@ -2123,7 +2261,187 @@ export class UnharnessChannel {
     return jsonResponse(body, 200);
   }
 
-  private handleHistory(url: URL): Response {
+  private async handleCreateSession(request: Request, deviceId: string): Promise<Response> {
+    const bodyResult = await this.readJsonBody(request, 64 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = CreateSessionRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+
+    const req = parsed.data;
+    if (req.agent_id !== undefined) {
+      return problemResponse(400, "invalid_request", {
+        detail: `Unknown agent_id "${req.agent_id}"`,
+      });
+    }
+    if (req.context_id !== undefined) {
+      return problemResponse(400, "invalid_request", {
+        detail: `Unknown context_id "${req.context_id}"`,
+      });
+    }
+    if (req.options !== undefined && Object.keys(req.options).length > 0) {
+      return problemResponse(400, "invalid_request", {
+        detail: "This backend does not declare session creation options",
+      });
+    }
+    const trimmedTitle = req.title?.trim();
+    if (trimmedTitle !== undefined && trimmedTitle.length > 200) {
+      return problemResponse(400, "invalid_request", {
+        detail: "Session title must be at most 200 characters",
+      });
+    }
+
+    const execution = await this.idempotency.execute<CreateSessionResponse>(
+      {
+        deviceId,
+        route: "POST /sessions",
+        idempotencyKey: req.idempotency_key,
+      },
+      req,
+      async () => {
+        const created = await this.service.createSession({
+          ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        });
+        const runtime = this.ensureSessionRuntime(created);
+
+        const initialText = req.initial_message?.trim();
+        if (initialText) {
+          const messageId = `msg_u_${randomBase64Url(8)}`;
+          const requestId = `usp:${messageId}`;
+          runtime.pendingRunStart = true;
+          this.emittedUspRequestIds.add(requestId);
+          this.service.events.emitDurable(
+            {
+              type: "message.created",
+              messageId,
+              role: "user",
+              origin: "user",
+              disposition: "started",
+              parts: [{ type: "text", text: initialText }],
+            },
+            created.id,
+          );
+          const submission = await this.service.submit(requestId, initialText, "steer", {
+            sessionId: created.id,
+            conversational: true,
+          });
+          void this.service.waitForReply(submission).catch(() => {
+            runtime.pendingRunStart = false;
+          });
+        }
+
+        return { session: runtime.log.getSummary() };
+      },
+    );
+
+    if (execution.status === "conflict") {
+      return problemResponse(409, "invalid_request", {
+        title: execution.problem.title,
+        detail: execution.problem.detail,
+      });
+    }
+    return jsonResponse(execution.value, 201);
+  }
+
+  private async handleRenameSession(request: Request, sessionId: string): Promise<Response> {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+
+    const bodyResult = await this.readJsonBody(request, 16 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = UpdateSessionRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+
+    const trimmed = parsed.data.title.trim();
+    if (trimmed.length < 1 || trimmed.length > 200) {
+      return problemResponse(400, "invalid_request", {
+        detail: "Session title must be between 1 and 200 non-whitespace characters",
+      });
+    }
+
+    this.service.renameSession(sessionId, trimmed);
+    const response: UpdateSessionResponse = { session: runtime.log.getSummary() };
+    return jsonResponse(response, 200);
+  }
+
+  private async handleArchiveSession(sessionId: string): Promise<Response> {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (runtime.log.isDefaultSession()) {
+      return problemResponse(409, "invalid_request", {
+        detail: `Default session "${sessionId}" cannot be archived`,
+      });
+    }
+    if (runtime.log.isArchived()) {
+      const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
+      return jsonResponse(response, 200);
+    }
+
+    runtime.pendingRunStart = false;
+    while (runtime.queuedMessages.length > 0) {
+      const queued = runtime.queuedMessages.shift();
+      if (!queued) break;
+      this.service.events.emitDurable(
+        {
+          type: "message.updated",
+          messageId: queued.messageId,
+          status: "canceled",
+        },
+        sessionId,
+      );
+    }
+
+    await this.service.archiveSession(sessionId);
+
+    const nowIso = new Date(this.now()).toISOString();
+    for (const question of runtime.log.getOpenQuestions()) {
+      runtime.log.appendDurable("question.resolved", {
+        session_id: sessionId,
+        question_id: question.question_id,
+        status: "withdrawn",
+        resolved_at: nowIso,
+      });
+    }
+
+    const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
+    return jsonResponse(response, 200);
+  }
+
+  private handleRestoreSession(sessionId: string): Response {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (!runtime.log.isArchived()) {
+      const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
+      return jsonResponse(response, 200);
+    }
+
+    this.service.restoreSession(sessionId);
+    const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
+    return jsonResponse(response, 200);
+  }
+
+  private handleHistory(runtime: UspSessionRuntime, url: URL): Response {
     const rawBefore = url.searchParams.get("before_seq");
     const rawLimit = url.searchParams.get("limit");
     const candidate: Record<string, unknown> = {};
@@ -2136,10 +2454,21 @@ export class UnharnessChannel {
         detail: "Invalid history query parameters",
       });
     }
-    return jsonResponse(this.mainSession.getHistory(parsed.data));
+    return jsonResponse(runtime.log.getHistory(parsed.data));
   }
 
-  private async handleSendMessage(request: Request, deviceId: string): Promise<Response> {
+  private async handleSendMessage(
+    sessionId: string,
+    runtime: UspSessionRuntime,
+    request: Request,
+    deviceId: string,
+  ): Promise<Response> {
+    if (runtime.log.isArchived()) {
+      return problemResponse(409, "invalid_request", {
+        detail: `Session "${sessionId}" is archived; restore it before sending messages`,
+      });
+    }
+
     // Allow base64 overhead (~4/3) plus JSON envelope overhead.
     const maxBodyBytes = Math.ceil((this.maxAttachmentBytes * 4) / 3) + MAX_JSON_OVERHEAD_BYTES;
     const bodyResult = await this.readJsonBody(request, maxBodyBytes);
@@ -2236,7 +2565,7 @@ export class UnharnessChannel {
             ? item.prepared.extracted.text
             : null;
         const record = await this.service.artifacts.put({
-          sessionId: DEFAULT_SESSION_ID,
+          sessionId,
           kind,
           title: item.name,
           mimeType: item.mimeType,
@@ -2255,7 +2584,7 @@ export class UnharnessChannel {
             etag: record.etag,
             ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
           },
-          DEFAULT_SESSION_ID,
+          sessionId,
         );
         parts.push({ type: "artifact", artifactId: record.id });
       }
@@ -2267,7 +2596,7 @@ export class UnharnessChannel {
       execution = await this.idempotency.execute<SendMessageResponse>(
         {
           deviceId,
-          route: `POST /sessions/${DEFAULT_SESSION_ID}/messages`,
+          route: `POST /sessions/${sessionId}/messages`,
           idempotencyKey: req.idempotency_key,
         },
         req,
@@ -2276,7 +2605,7 @@ export class UnharnessChannel {
             const questionId = req.reply_to;
             const messageId = `msg_u_${randomBase64Url(8)}`;
             const answerResult = this.service.questions.answer(questionId, {
-              sessionId: DEFAULT_SESSION_ID,
+              sessionId,
               optionId: req.option_id,
               text: req.text,
               hasAttachments: decodedAttachments.length > 0,
@@ -2291,7 +2620,7 @@ export class UnharnessChannel {
                   throw new UspProblemError(
                     404,
                     "not_found",
-                    `Question "${questionId}" was not found in session "${DEFAULT_SESSION_ID}"`,
+                    `Question "${questionId}" was not found in session "${sessionId}"`,
                   );
                 case "already_closed":
                   throw new UspProblemError(
@@ -2338,9 +2667,7 @@ export class UnharnessChannel {
             const answerText = answerResult.answerText;
             const matchedOption = answerResult.matchedOption;
             const attachmentParts = await storeAttachmentArtifacts(messageId);
-            const busUserParts: Array<
-              { type: "text"; text: string } | { type: "artifact"; artifactId: string }
-            > = [
+            const busUserParts: BusMessagePart[] = [
               ...(answerText ? [{ type: "text" as const, text: answerText }] : []),
               ...attachmentParts,
             ];
@@ -2353,14 +2680,15 @@ export class UnharnessChannel {
               llmText,
               decodedAttachments.map((item) => item.prepared),
             );
-            const busy = this.isSessionBusy();
+            const busy = this.isSessionBusy(runtime);
             const disposition = busy ? "queued" : "started";
 
             if (busy) {
-              this.queuedMessages.push({ messageId, requestId, content });
+              runtime.queuedMessages.push({ messageId, requestId, content });
             } else {
-              this.pendingRunStart = true;
+              runtime.pendingRunStart = true;
             }
+            this.emittedUspRequestIds.add(requestId);
 
             this.service.events.emitDurable(
               {
@@ -2374,27 +2702,28 @@ export class UnharnessChannel {
                 ...(matchedOption ? { optionId: matchedOption.id } : {}),
                 parts: busUserParts,
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
 
             this.service.events.emitDurable(
               {
                 type: "question.resolved",
-                sessionId: DEFAULT_SESSION_ID,
+                sessionId,
                 questionId,
                 status: "answered",
                 answerMessageId: messageId,
                 resolvedBy: deviceId,
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
 
             if (!busy) {
               const submission = await this.service.submit(requestId, content, "followUp", {
+                sessionId,
                 conversational: true,
               });
               void this.service.waitForReply(submission).catch(() => {
-                this.pendingRunStart = false;
+                runtime.pendingRunStart = false;
               });
             }
 
@@ -2423,9 +2752,9 @@ export class UnharnessChannel {
                 disposition: "handled",
                 parts: busUserParts,
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
-            const reply = await handleSlashCommand(this.service, slash.name, slash.args);
+            const reply = await handleSlashCommand(this.service, slash.name, slash.args, sessionId);
             this.service.events.emitDurable(
               {
                 type: "message.created",
@@ -2434,7 +2763,7 @@ export class UnharnessChannel {
                 origin: "user",
                 parts: [{ type: "text", text: reply ?? "Done." }],
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
             return { message_id: messageId, disposition: "handled" };
           }
@@ -2442,11 +2771,11 @@ export class UnharnessChannel {
           const requestId = `usp:${messageId}`;
           const content = preparedContent ?? rawText;
 
-          const busy = this.isSessionBusy();
+          const busy = this.isSessionBusy(runtime);
           const mode: BusyMode = req.mode ?? this.defaultBusyMode;
 
           if (busy && mode === "follow_up") {
-            this.queuedMessages.push({ messageId, requestId, content });
+            runtime.queuedMessages.push({ messageId, requestId, content });
             this.service.events.emitDurable(
               {
                 type: "message.created",
@@ -2457,15 +2786,16 @@ export class UnharnessChannel {
                 disposition: "queued",
                 parts: busUserParts,
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
             return { message_id: messageId, disposition: "queued" };
           }
 
           const disposition = busy ? "steered" : "started";
           if (!busy) {
-            this.pendingRunStart = true;
+            runtime.pendingRunStart = true;
           }
+          this.emittedUspRequestIds.add(requestId);
           this.service.events.emitDurable(
             {
               type: "message.created",
@@ -2476,7 +2806,7 @@ export class UnharnessChannel {
               disposition,
               parts: busUserParts,
             },
-            DEFAULT_SESSION_ID,
+            sessionId,
           );
 
           // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
@@ -2485,10 +2815,10 @@ export class UnharnessChannel {
             requestId,
             content,
             mode === "steer" ? "steer" : "followUp",
-            { conversational: true },
+            { sessionId, conversational: true },
           );
           void this.service.waitForReply(submission).catch(() => {
-            this.pendingRunStart = false;
+            runtime.pendingRunStart = false;
           });
 
           return { message_id: messageId, disposition };
@@ -2521,7 +2851,8 @@ export class UnharnessChannel {
         detail: "This backend does not accept message feedback",
       });
     }
-    if (sessionId !== DEFAULT_SESSION_ID) {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
       return problemResponse(404, "not_found", { detail: `Session "${sessionId}" not found` });
     }
     const bodyResult = await this.readJsonBody(request, MAX_FEEDBACK_BODY_BYTES);
@@ -2531,10 +2862,10 @@ export class UnharnessChannel {
       return problemResponse(400, "invalid_request", { detail: parsed.error.message });
     }
 
-    if (this.mainSession.isMessageDeleted(messageId) || !this.mainSession.hasMessage(messageId)) {
+    if (runtime.log.isMessageDeleted(messageId) || !runtime.log.hasMessage(messageId)) {
       return problemResponse(404, "not_found", { detail: `Message "${messageId}" not found` });
     }
-    if (this.mainSession.getMessageRole(messageId) !== "assistant") {
+    if (runtime.log.getMessageRole(messageId) !== "assistant") {
       return problemResponse(409, "invalid_request", {
         detail: "Feedback is only accepted on assistant messages",
       });
@@ -2545,7 +2876,7 @@ export class UnharnessChannel {
     const meta = this.assistantMessageMeta.get(messageId);
     const stored = this.feedbackStore.setFeedback({
       messageId,
-      sessionId: DEFAULT_SESSION_ID,
+      sessionId,
       rating,
       note,
       ...(meta ? { origin: meta.origin, source: meta.source, messageExcerpt: meta.excerpt } : {}),
@@ -2560,7 +2891,7 @@ export class UnharnessChannel {
         ...(rating !== null && note ? { note } : {}),
         updatedBy: deviceId,
       },
-      DEFAULT_SESSION_ID,
+      sessionId,
     );
     const response: MessageFeedbackResponse = {
       message_id: messageId,
@@ -2571,18 +2902,24 @@ export class UnharnessChannel {
     return jsonResponse(response, 200);
   }
 
-  private handleDeleteMessage(messageId: string): Response {
-    if (this.mainSession.isMessageDeleted(messageId)) {
+  private handleDeleteMessage(sessionId: string, messageId: string): Response {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (runtime.log.isMessageDeleted(messageId)) {
       return new Response(null, { status: 204 });
     }
-    if (!this.mainSession.hasMessage(messageId)) {
+    if (!runtime.log.hasMessage(messageId)) {
       return problemResponse(404, "not_found", {
         detail: `Message "${messageId}" not found`,
       });
     }
     if (
-      this.mainSession.isMessageActivelyQueued(messageId) ||
-      this.queuedMessages.some((item) => item.messageId === messageId)
+      runtime.log.isMessageActivelyQueued(messageId) ||
+      runtime.queuedMessages.some((item) => item.messageId === messageId)
     ) {
       return problemResponse(409, "run_active", {
         detail: `Queued message "${messageId}" must be canceled before removing`,
@@ -2594,12 +2931,16 @@ export class UnharnessChannel {
         type: "message.deleted",
         messageId,
       },
-      DEFAULT_SESSION_ID,
+      sessionId,
     );
     return new Response(null, { status: 204 });
   }
 
-  private async handleReadCursor(request: Request): Promise<Response> {
+  private async handleReadCursor(
+    sessionId: string,
+    runtime: UspSessionRuntime,
+    request: Request,
+  ): Promise<Response> {
     const bodyResult = await this.readJsonBody(request, 16 * 1024);
     if (!bodyResult.ok) return bodyResult.response;
 
@@ -2610,19 +2951,24 @@ export class UnharnessChannel {
       });
     }
 
-    const prevReadSeq = this.mainSession.getReadSeq();
-    const readSeq = this.mainSession.advanceReadCursor(parsed.data.seq);
+    const prevReadSeq = runtime.log.getReadSeq();
+    const readSeq = runtime.log.advanceReadCursor(parsed.data.seq);
     if (readSeq > prevReadSeq) {
-      this.persistReadSeq(readSeq);
+      this.persistReadSeq(sessionId, runtime.log.getEpoch(), readSeq);
     }
     if (parsed.data.seq > 0 && (readSeq > prevReadSeq || readSeq > 0)) {
-      await this.service.acknowledgeEscalations("all", "read_cursor").catch(() => {});
+      await this.service.acknowledgeEscalations("all", "read_cursor", sessionId).catch(() => {});
     }
 
     return jsonResponse({ read_seq: readSeq });
   }
 
-  private async handleStop(request: Request, deviceId: string): Promise<Response> {
+  private async handleStop(
+    sessionId: string,
+    runtime: UspSessionRuntime,
+    request: Request,
+    deviceId: string,
+  ): Promise<Response> {
     const bodyResult = await this.readJsonBody(request, 16 * 1024);
     if (!bodyResult.ok) return bodyResult.response;
 
@@ -2637,41 +2983,41 @@ export class UnharnessChannel {
     const execution = await this.idempotency.execute<StopResponse>(
       {
         deviceId,
-        route: `POST /sessions/${DEFAULT_SESSION_ID}/stop`,
+        route: `POST /sessions/${sessionId}/stop`,
         idempotencyKey: req.idempotency_key,
       },
       req,
       async () => {
         if (req.target_id !== undefined) {
-          const queuedIdx = this.queuedMessages.findIndex(
+          const queuedIdx = runtime.queuedMessages.findIndex(
             (item) => item.messageId === req.target_id,
           );
           if (queuedIdx !== -1) {
-            this.queuedMessages.splice(queuedIdx, 1);
+            runtime.queuedMessages.splice(queuedIdx, 1);
             this.service.events.emitDurable(
               {
                 type: "message.updated",
                 messageId: req.target_id,
                 status: "canceled",
               },
-              DEFAULT_SESSION_ID,
+              sessionId,
             );
             return { stopped: true, target_id: req.target_id };
           }
-          const matchingRun = this.mainSession
+          const matchingRun = runtime.log
             .getActiveRuns()
             .find((run) => run.run_id === req.target_id);
           if (matchingRun) {
-            await this.stopActiveRun();
+            await this.stopActiveRun(sessionId, runtime);
             return { stopped: true, target_id: req.target_id };
           }
           return { stopped: false, target_id: req.target_id };
         }
 
-        if (!this.isSessionBusy()) {
+        if (!this.isSessionBusy(runtime)) {
           return { stopped: false };
         }
-        await this.stopActiveRun();
+        await this.stopActiveRun(sessionId, runtime);
         return { stopped: true };
       },
     );
@@ -2689,7 +3035,11 @@ export class UnharnessChannel {
     item: ApprovalResolutionItem,
     deviceId: string,
     nowMs: number,
-  ): { result: ApprovalResolutionResult; approvedRecord?: ApprovalRecord } {
+  ): {
+    result: ApprovalResolutionResult;
+    approvedRecord?: ApprovalRecord;
+    resolvedSessionId?: string;
+  } {
     const optionDecision =
       item.option_id === "approve" ? "approved" : item.option_id === "deny" ? "denied" : null;
 
@@ -2714,12 +3064,15 @@ export class UnharnessChannel {
 
     if (!res.ok) {
       if (res.error === "expired") {
-        const stillPending = this.mainSession
+        const existing = this.service.policy.get(item.approval_id);
+        const targetSessionId = existing?.sessionId || DEFAULT_SESSION_ID;
+        const runtime = this.getSessionRuntime(targetSessionId);
+        const stillPending = runtime?.log
           .getPendingApprovals()
           .some((a) => a.approval_id === item.approval_id);
-        if (stillPending) {
-          this.mainSession.appendDurable("approval.resolved", {
-            session_id: DEFAULT_SESSION_ID,
+        if (runtime && stillPending) {
+          runtime.log.appendDurable("approval.resolved", {
+            session_id: targetSessionId,
             approval_id: item.approval_id,
             status: "expired",
             resolved_at: new Date(nowMs).toISOString(),
@@ -2729,20 +3082,22 @@ export class UnharnessChannel {
       return { result: { approval_id: item.approval_id, status: res.error } };
     }
 
+    const targetSessionId = res.approval.sessionId || DEFAULT_SESSION_ID;
+    const runtime = this.getSessionRuntime(targetSessionId);
     const resolvedAt = res.approval.resolvedAt ?? nowMs;
     this.locallyResolvedApprovals.add(res.approval.id);
     this.service.events.emitDurable(
       {
         type: "approval.resolved",
-        sessionId: DEFAULT_SESSION_ID,
+        sessionId: targetSessionId,
         approvalId: res.approval.id,
         decision: optionDecision,
         resolvedAt,
       },
-      DEFAULT_SESSION_ID,
+      targetSessionId,
     );
-    this.mainSession.appendDurable("approval.resolved", {
-      session_id: DEFAULT_SESSION_ID,
+    runtime?.log.appendDurable("approval.resolved", {
+      session_id: targetSessionId,
       approval_id: res.approval.id,
       option_id: item.option_id,
       status: "resolved",
@@ -2752,6 +3107,7 @@ export class UnharnessChannel {
 
     return {
       result: { approval_id: item.approval_id, status: "resolved" },
+      resolvedSessionId: targetSessionId,
       ...(optionDecision === "approved" ? { approvedRecord: res.approval } : {}),
     };
   }
@@ -2779,23 +3135,23 @@ export class UnharnessChannel {
         const nowMs = this.now();
         const results: ApprovalResolutionResult[] = [];
         const toExecute: ApprovalRecord[] = [];
-        let anyResolved = false;
+        const resolvedSessions = new Set<string>();
 
         // Resolve all items synchronously before any async side effects so concurrent
         // resolves across devices race atomically in SQLite.
         for (const item of req.resolutions) {
           const outcome = this.resolveOnePolicyApproval(item, deviceId, nowMs);
           results.push(outcome.result);
-          if (outcome.result.status === "resolved") {
-            anyResolved = true;
+          if (outcome.result.status === "resolved" && outcome.resolvedSessionId) {
+            resolvedSessions.add(outcome.resolvedSessionId);
           }
           if (outcome.approvedRecord) {
             toExecute.push(outcome.approvedRecord);
           }
         }
 
-        if (anyResolved) {
-          await this.service.acknowledgeEscalations("all", "approval").catch(() => {});
+        for (const sid of resolvedSessions) {
+          await this.service.acknowledgeEscalations("all", "approval", sid).catch(() => {});
         }
 
         // Execute approved tools asynchronously so POST /approvals/resolve returns 200 promptly.

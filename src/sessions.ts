@@ -1,0 +1,311 @@
+import type { Database } from "bun:sqlite";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { DEFAULT_SESSION_ID } from "./events/types.ts";
+
+export type SessionKind = "main" | "user" | "schedule";
+export type SessionTitleSource = "default" | "auto" | "user";
+
+export interface AgentSessionRecord {
+  readonly id: string;
+  readonly conversationId: ConversationId;
+  readonly title: string;
+  readonly titleSource: SessionTitleSource;
+  readonly isDefault: boolean;
+  readonly kind: SessionKind;
+  readonly scheduleId: string | null;
+  readonly archived: boolean;
+  readonly archivedAt: number | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+interface SessionRow {
+  id: string;
+  conversation_id: number;
+  title: string;
+  title_source: SessionTitleSource;
+  is_default: number;
+  kind: SessionKind;
+  schedule_id: string | null;
+  archived: number;
+  archived_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToRecord(row: SessionRow): AgentSessionRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id as ConversationId,
+    title: row.title,
+    titleSource: row.title_source,
+    isDefault: row.is_default === 1,
+    kind: row.kind,
+    scheduleId: row.schedule_id,
+    archived: row.archived === 1,
+    archivedAt: row.archived_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const MAX_AUTO_TITLE_CHARS = 48;
+const TIME_HEADER_RE = /^\[Current local time:[^\]]*\]\s*/i;
+
+/**
+ * Derives a concise, readable session title from the first user message.
+ * Returns `null` for empty text or slash commands.
+ */
+export function deriveAutoTitle(rawText: string): string | null {
+  let text = rawText.replace(/\r\n?/g, "\n").trim();
+  if (!text || text.startsWith("/")) return null;
+
+  text = text.replace(TIME_HEADER_RE, "").trim();
+  if (!text) return null;
+
+  // Take first non-empty line, strip markdown formatting noise.
+  const firstLine =
+    text
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  let cleaned = firstLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/^>\s*/, "")
+    .replace(/!?\[([^\]\n]+)\]\([^)\s]+\)/g, "$1")
+    .replace(/[`*_~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return null;
+
+  // Trim at the first sentence boundary if there is a clear sentence early on.
+  const sentenceMatch = /^(.{6,}?)[.!?](?:\s|$)/.exec(cleaned);
+  if (sentenceMatch?.[1] && sentenceMatch[1].length <= MAX_AUTO_TITLE_CHARS) {
+    cleaned = sentenceMatch[1].trim();
+  }
+
+  if (cleaned.length > MAX_AUTO_TITLE_CHARS) {
+    const slice = cleaned.slice(0, MAX_AUTO_TITLE_CHARS);
+    const lastSpace = slice.lastIndexOf(" ");
+    cleaned = (lastSpace >= 16 ? slice.slice(0, lastSpace) : slice).trim();
+    cleaned = cleaned.replace(/[,;:\-–—]+$/, "").trim();
+    if (cleaned.length > 0) {
+      cleaned = `${cleaned}…`;
+    }
+  } else {
+    cleaned = cleaned.replace(/[,;:\-–—.]+$/, "").trim();
+  }
+
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Durable SQLite registry for multi-session threads (`main` + secondary user & schedule sessions).
+ */
+export class SessionRegistry {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_sessions (
+        id TEXT PRIMARY KEY,
+        conversation_id INTEGER NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        title_source TEXT NOT NULL DEFAULT 'default',
+        is_default INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'user',
+        schedule_id TEXT,
+        archived INTEGER NOT NULL DEFAULT 0,
+        archived_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_sessions_schedule
+        ON agent_sessions (schedule_id);
+    `);
+  }
+
+  ensureMain(
+    conversationId: ConversationId,
+    defaultTitle: string,
+    nowMs = Date.now(),
+  ): AgentSessionRecord {
+    const existing = this.get(DEFAULT_SESSION_ID);
+    if (existing) {
+      if (existing.conversationId !== conversationId) {
+        this.db
+          .prepare("UPDATE agent_sessions SET conversation_id = ?, updated_at = ? WHERE id = ?")
+          .run(conversationId, nowMs, DEFAULT_SESSION_ID);
+        return this.get(DEFAULT_SESSION_ID) as AgentSessionRecord;
+      }
+      return existing;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+           id, conversation_id, title, title_source, is_default, kind,
+           schedule_id, archived, archived_at, created_at, updated_at
+         )
+         VALUES (?, ?, ?, 'default', 1, 'main', NULL, 0, NULL, ?, ?)`,
+      )
+      .run(DEFAULT_SESSION_ID, conversationId, defaultTitle, nowMs, nowMs);
+    return this.get(DEFAULT_SESSION_ID) as AgentSessionRecord;
+  }
+
+  create(input: {
+    id: string;
+    conversationId: ConversationId;
+    title: string;
+    titleSource: SessionTitleSource;
+    kind: Exclude<SessionKind, "main">;
+    scheduleId?: string | null;
+    nowMs?: number;
+  }): AgentSessionRecord {
+    const nowMs = input.nowMs ?? Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+           id, conversation_id, title, title_source, is_default, kind,
+           schedule_id, archived, archived_at, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, 0, ?, ?, 0, NULL, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.conversationId,
+        input.title,
+        input.titleSource,
+        input.kind,
+        input.scheduleId ?? null,
+        nowMs,
+        nowMs,
+      );
+    return this.get(input.id) as AgentSessionRecord;
+  }
+
+  get(id: string): AgentSessionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM agent_sessions WHERE id = ?")
+      .get(id) as SessionRow | null;
+    return row ? rowToRecord(row) : null;
+  }
+
+  getByConversationId(conversationId: ConversationId): AgentSessionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM agent_sessions WHERE conversation_id = ?")
+      .get(conversationId) as SessionRow | null;
+    return row ? rowToRecord(row) : null;
+  }
+
+  getByScheduleId(scheduleId: string): AgentSessionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM agent_sessions WHERE schedule_id = ?")
+      .get(scheduleId) as SessionRow | null;
+    return row ? rowToRecord(row) : null;
+  }
+
+  list(options: { includeArchived?: boolean } = {}): AgentSessionRecord[] {
+    const includeArchived = options.includeArchived ?? true;
+    const rows = (
+      includeArchived
+        ? this.db
+            .prepare(
+              "SELECT * FROM agent_sessions ORDER BY is_default DESC, archived ASC, updated_at DESC, created_at ASC",
+            )
+            .all()
+        : this.db
+            .prepare(
+              "SELECT * FROM agent_sessions WHERE archived = 0 ORDER BY is_default DESC, updated_at DESC, created_at ASC",
+            )
+            .all()
+    ) as SessionRow[];
+    return rows.map(rowToRecord);
+  }
+
+  /**
+   * Renames a session.
+   *
+   * - `source === "user"` always wins and locks `title_source = "user"`.
+   * - `source === "auto"` only applies when `title_source === "default"` and the session is not `main`.
+   */
+  rename(
+    id: string,
+    title: string,
+    source: "user" | "auto",
+    nowMs = Date.now(),
+  ): AgentSessionRecord | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    const trimmed = title.trim();
+    if (!trimmed) return existing;
+
+    if (source === "auto") {
+      if (existing.isDefault || existing.titleSource !== "default") {
+        return null;
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE agent_sessions
+           SET title = ?, title_source = 'auto', updated_at = ?
+           WHERE id = ? AND is_default = 0 AND title_source = 'default'`,
+        )
+        .run(trimmed, nowMs, id);
+      return res.changes === 1 ? this.get(id) : null;
+    }
+
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET title = ?, title_source = 'user', updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(trimmed, nowMs, id);
+    return this.get(id);
+  }
+
+  archive(id: string, nowMs = Date.now()): AgentSessionRecord | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    if (existing.isDefault) {
+      throw new Error(`Default session "${id}" cannot be archived`);
+    }
+    if (existing.archived) return existing;
+
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET archived = 1, archived_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nowMs, nowMs, id);
+    return this.get(id);
+  }
+
+  restore(id: string, nowMs = Date.now()): AgentSessionRecord | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    if (!existing.archived) return existing;
+
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET archived = 0, archived_at = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nowMs, id);
+    return this.get(id);
+  }
+
+  touch(id: string, nowMs = Date.now()): void {
+    this.db.prepare("UPDATE agent_sessions SET updated_at = ? WHERE id = ?").run(nowMs, id);
+  }
+}

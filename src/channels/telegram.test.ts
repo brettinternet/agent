@@ -1116,6 +1116,7 @@ describe("TelegramChannel", () => {
         hostBadge: "local",
         warnings: [] as string[],
         previewJson: "{}",
+        sessionId: "main",
         status: "pending" as const,
         createdAt: 1_700_000_000_000,
         expiresAt: 1_700_000_900_000,

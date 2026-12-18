@@ -89,4 +89,45 @@ describe("SIGKILL crash recovery and exclusive SQLite lock", () => {
       }
     }, 15_000);
   }
+
+  it("recovers multiple concurrent active sessions after SIGKILL without cross-contamination or duplicate turns", async () => {
+    const directory = await testDirectory();
+    const first = launch(directory, "multi-session", "first");
+    try {
+      await Promise.race([
+        first.reached,
+        first.exited.then(() => {
+          throw new Error("Multi-session fixture exited before both runs reached generation");
+        }),
+      ]);
+
+      first.proc.kill("SIGKILL");
+      await first.exited;
+
+      const second = launch(directory, "multi-session", "resume");
+      try {
+        expect(await second.exited).toBe(0);
+        const firstSubs = first.messages.find((m) => m.submissions)?.submissions;
+        const secondSubs = second.messages.find((m) => m.submissions)?.submissions;
+        expect(secondSubs).toEqual(firstSubs);
+
+        const doneMsg = second.messages.find((m) => m.status === "done");
+        expect(doneMsg).toBeDefined();
+        expect(doneMsg?.mainTurns).toBe(1);
+        expect(doneMsg?.secTurns).toBe(1);
+        expect([doneMsg?.mainText, doneMsg?.secText].sort()).toEqual([
+          "Recovered answer A",
+          "Recovered answer B",
+        ]);
+        expect(doneMsg?.sessions).toEqual([
+          { id: "main", title: "Personal Assistant" },
+          { id: "sess_crash_alpha", title: "Alpha Project" },
+        ]);
+      } finally {
+        second.proc.kill("SIGKILL");
+      }
+    } finally {
+      first.proc.kill("SIGKILL");
+    }
+  }, 15_000);
 });

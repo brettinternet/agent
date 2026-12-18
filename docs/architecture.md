@@ -54,6 +54,20 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `>4 KiB` tool outputs) read and written with canonical path containment and
   `O_NOFOLLOW`, served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
   `304 Not Modified` and `X-Content-Type-Options: nosniff`.
+- Multi-session runtime (`src/sessions.ts`, `src/service.ts`): `main` stays
+  pinned as `default: true` (non-archivable), while users and opt-in
+  `surface_session` schedules run in separate ownerless durable Pi conversations
+  persisted in `agent_sessions` (`.state/app.sqlite`). Each session has its own
+  `PiEventBridge`, durable event log (`epoch` + `seq`), `read_seq` cursor,
+  steering/stop controls, `/new` and compaction lifecycle, and push doorbell
+  routing. Auto-generated concise titles arrive as non-durable `session.updated`
+  events and yield permanently to explicit user renames
+  (`PATCH /usp/v1/sessions/:id`). Curated memory is shared across all sessions;
+  `PolicyGate` approvals (`approvals.session_id`), escalations, and background
+  deep workers are scoped to the originating session, and archiving a secondary
+  session (`POST /usp/v1/sessions/:id/archive`) stops active work, withdraws
+  pending approvals (`status: "withdrawn"`), clears unread/attention counts, and
+  blocks new messages until restored (`POST /usp/v1/sessions/:id/restore`).
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
   `usp/1` under `/usp/v1` and acts as a complete primary delivery and Web Push
   channel even when `channels.telegram.enabled` is `false` (displaying full

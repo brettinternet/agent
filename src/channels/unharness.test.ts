@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import {
   fauxAssistantMessage,
@@ -247,6 +248,9 @@ describe("UnharnessChannel (USP v0)", () => {
         "messages.attachments_echo",
         "messages.attachments_type_refusal",
         "messages.attachments_size_refusal",
+        "sessions.create_session",
+        "sessions.rename_session",
+        "sessions.archive_session",
       ]) {
         const check = report.checks.find((c) => c.id === id);
         expect(check?.status).toBe("pass");
@@ -259,14 +263,14 @@ describe("UnharnessChannel (USP v0)", () => {
         "wait_status.wait_lifecycle",
         "wait_status.session_error",
         "plans.lifecycle",
-        "sessions.create_session",
-        "sessions.rename_session",
-        "sessions.archive_session",
         "session_options.contract",
         "device_admin.scope_enforcement",
         "device_admin.list_devices_no_token_material",
         "device_admin.mint_pairing_code_scope_ceiling",
         "device_admin.revoke_closes_live_stream",
+        "live_voice.lifecycle_auth",
+        "live_voice.websocket_audio_security",
+        "live_voice.transfer_reconnect_and_trace",
       ]);
       expect(report.summary.passed).toBe(report.summary.total - skipped.length);
     } finally {
@@ -3410,6 +3414,606 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel2.stop();
       await service2.close();
+    }
+  });
+
+  test("supports multi-session auto-titles, user rename precedence, per-session stop/archive/restore, push routing, and restart persistence", async () => {
+    const pairSessionToken = async (
+      channel: UnharnessChannel,
+      scopes: ("read" | "send" | "approve")[],
+      name: string,
+    ): Promise<string> => {
+      const minted = await channel.mintPairingCode({ scopes });
+      const res = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { token: string }).token;
+    };
+    const dir = await testDirectory();
+    const stopGate = Promise.withResolvers<void>();
+    const stopStarted = Promise.withResolvers<void>();
+
+    const f1 = fake([
+      fauxAssistantMessage("Ready to plan the trip."),
+      async (_ctx, options) => {
+        stopStarted.resolve();
+        await new Promise<void>((resolve) => {
+          options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          void stopGate.promise.then(resolve);
+        });
+        return fauxAssistantMessage("Should be stopped");
+      },
+      fauxAssistantMessage("Main stays responsive."),
+    ]);
+
+    const config = AgentConfigSchema.parse({ channels: { tell: { enabled: false } } });
+    const service1 = await openService({
+      directory: dir,
+      buildModels: () => f1.models,
+      model: f1.model,
+      config,
+    });
+    const channel1 = new UnharnessChannel({ service: service1, bind: "127.0.0.1", port: 0 });
+    channel1.start();
+
+    let createdSessionId = "";
+    try {
+      const token = await pairSessionToken(channel1, ["read", "send", "approve"], "Phone");
+
+      // Open backend stream to verify auto-title and rename arrive as session.updated.
+      const streamRes = await fetch(`${channel1.url}/usp/v1/events`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(streamRes.status).toBe(200);
+      const reader = streamRes.body?.getReader();
+      expect(reader).toBeDefined();
+
+      // Create secondary session without a title -> starts with default title "New session".
+      const createRes = await fetch(`${channel1.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ idempotency_key: generateUuidV7() }),
+      });
+      expect(createRes.status).toBe(201);
+      const createdBody = (await createRes.json()) as {
+        session: { id: string; title: string; default?: boolean };
+      };
+      createdSessionId = createdBody.session.id;
+      expect(createdBody.session.default).toBeUndefined();
+      expect(createdBody.session.title).toBe("New session");
+
+      // First message auto-generates a concise title.
+      const sendRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Plan our autumn Kyoto itinerary. Include train passes and hotels.",
+          }),
+        },
+      );
+      expect(sendRes.status).toBe(202);
+
+      // Verify auto-title updated the session summary.
+      const listAfterFirst = await fetch(`${channel1.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const listAfterFirstBody = (await listAfterFirst.json()) as {
+        sessions: Array<{ id: string; title: string; default?: boolean; last_seq: number }>;
+      };
+      const autoTitled = listAfterFirstBody.sessions.find((s) => s.id === createdSessionId);
+      expect(autoTitled?.title).toBe("Plan our autumn Kyoto itinerary");
+      expect(listAfterFirstBody.sessions.find((s) => s.id === DEFAULT_SESSION_ID)?.default).toBe(
+        true,
+      );
+
+      // User rename wins permanently and never allocates a durable seq.
+      const seqBeforeRename = autoTitled?.last_seq ?? 0;
+      const renameRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ title: "Kyoto Trip" }),
+        },
+      );
+      expect(renameRes.status).toBe(200);
+      const renamedBody = (await renameRes.json()) as {
+        session: { id: string; title: string; last_seq: number };
+      };
+      expect(renamedBody.session.title).toBe("Kyoto Trip");
+      expect(renamedBody.session.last_seq).toBe(seqBeforeRename);
+
+      // Start a long run in secondary session and stop it independently without affecting main.
+      const longSend = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Start long work",
+          }),
+        },
+      );
+      expect(longSend.status).toBe(202);
+      await stopStarted.promise;
+
+      const stopRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/stop`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ idempotency_key: generateUuidV7() }),
+        },
+      );
+      expect(stopRes.status).toBe(200);
+      stopGate.resolve();
+
+      // Main still works cleanly.
+      const mainReply = await service1.ask("ms-main-after-stop", "Ping main", "followUp", {
+        sessionId: DEFAULT_SESSION_ID,
+      });
+      expect(mainReply).toBe("Main stays responsive.");
+
+      // Advance read cursor on secondary session, then archive it.
+      const readRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/read`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ seq: 1 }),
+        },
+      );
+      expect(readRes.status).toBe(200);
+
+      // Archiving main is rejected with 409.
+      const archiveMain = await fetch(`${channel1.url}/usp/v1/sessions/main/archive`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(archiveMain.status).toBe(409);
+
+      // Add a pending approval to secondary session, then archive -> approval withdrawn & unread_count=0.
+      const pendingAppr = service1.policy.requestApproval(
+        "reminders_add",
+        { list: "Travel", title: "Buy JR Pass" },
+        'Add reminder in "Travel": Buy JR Pass',
+        Date.now(),
+        { sessionId: createdSessionId },
+      );
+      channel1.syncPendingApprovals();
+      const beforeArchiveList = (await (
+        await fetch(`${channel1.url}/usp/v1/sessions`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { sessions: Array<{ id: string; pending_approvals: number }> };
+      expect(
+        beforeArchiveList.sessions.find((s) => s.id === createdSessionId)?.pending_approvals,
+      ).toBe(1);
+      expect(
+        beforeArchiveList.sessions.find((s) => s.id === DEFAULT_SESSION_ID)?.pending_approvals,
+      ).toBe(0);
+
+      const archiveRes = await fetch(
+        `${channel1.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/archive`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+        },
+      );
+      expect(archiveRes.status).toBe(200);
+      const archivedBody = (await archiveRes.json()) as {
+        session: {
+          archived?: boolean;
+          unread_count: number;
+          pending_approvals: number;
+        };
+      };
+      expect(archivedBody.session.archived).toBe(true);
+      expect(archivedBody.session.unread_count).toBe(0);
+      expect(archivedBody.session.pending_approvals).toBe(0);
+      expect(service1.policy.get(pendingAppr.id)?.status).toBe("withdrawn");
+
+      await reader?.cancel();
+    } finally {
+      await channel1.stop();
+      await service1.close();
+    }
+
+    // Restart: secondary session, user title, archived state, and read cursor all persist.
+    const f2 = fake([fauxAssistantMessage("Restored reply")]);
+    const service2 = await openService({
+      directory: dir,
+      buildModels: () => f2.models,
+      model: f2.model,
+      config,
+    });
+    const channel2 = new UnharnessChannel({ service: service2, bind: "127.0.0.1", port: 0 });
+    channel2.start();
+    try {
+      const token = await pairSessionToken(channel2, ["read", "send"], "Phone2");
+      const listRes = await fetch(`${channel2.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const listBody = (await listRes.json()) as {
+        sessions: Array<{
+          id: string;
+          title: string;
+          archived?: boolean;
+          read_seq: number;
+          default?: boolean;
+        }>;
+      };
+      const persisted = listBody.sessions.find((s) => s.id === createdSessionId);
+      expect(persisted).toBeDefined();
+      expect(persisted?.title).toBe("Kyoto Trip");
+      expect(persisted?.archived).toBe(true);
+      expect(persisted?.read_seq).toBeGreaterThanOrEqual(1);
+
+      // Sending while archived -> 409; restore -> 200; then sending succeeds.
+      const blockedSend = await fetch(
+        `${channel2.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), text: "Blocked" }),
+        },
+      );
+      expect(blockedSend.status).toBe(409);
+
+      const restoreRes = await fetch(
+        `${channel2.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/restore`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+        },
+      );
+      expect(restoreRes.status).toBe(200);
+      const restoredSend = await fetch(
+        `${channel2.url}/usp/v1/sessions/${encodeURIComponent(createdSessionId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), text: "Back online" }),
+        },
+      );
+      expect(restoredSend.status).toBe(202);
+    } finally {
+      await channel2.stop();
+      await service2.close();
+    }
+  });
+
+  test("surfaces isolated schedules as inspectable sessions without cluttering main and tracks per-session approval needs_you counts", async () => {
+    const dir = await testDirectory();
+    const f = fake([
+      fauxAssistantMessage("Morning briefing: 2 meetings today, all systems green."),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      scheduleMinIntervalMinutes: 1,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read", "send", "approve"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Phone", credential: "bearer" }),
+      });
+      const token = ((await pairRes.json()) as { token: string }).token;
+      const mainEventsBefore = service.events.replay(DEFAULT_SESSION_ID, 0, 500).events.length;
+
+      const schedule = await service.createSchedule({
+        id: "morning_brief",
+        label: "Morning Brief",
+        goal: "Summarize today's meetings and system health.",
+        schedule: { kind: "interval", everyMinutes: 60 },
+        quietIfNothing: false,
+        surfaceSession: true,
+      });
+
+      const run = await service.runScheduleNow(schedule.id);
+      await service.harness.waitForTask(run.taskId, context);
+
+      // Main session has ZERO new events or turns from the surfaced schedule.
+      expect(service.events.replay(DEFAULT_SESSION_ID, 0, 500).events.length).toBe(
+        mainEventsBefore,
+      );
+      expect((await service.contextStats(DEFAULT_SESSION_ID)).turns).toBe(0);
+
+      // Inspectable schedule session appears in GET /sessions with the schedule's message.
+      const listRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const listBody = (await listRes.json()) as {
+        sessions: Array<{ id: string; title: string; pending_approvals: number }>;
+      };
+      const schedSession = listBody.sessions.find((s) => s.id === "sched_morning_brief");
+      expect(schedSession).toBeDefined();
+      expect(schedSession?.title).toBe("Morning Brief");
+
+      const histRes = await fetch(
+        `${channel.url}/usp/v1/sessions/sched_morning_brief/history?limit=50`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(histRes.status).toBe(200);
+      const hist = (await histRes.json()) as HistoryResponse;
+      expect(
+        hist.events.some(
+          (ev) =>
+            ev.event === "message.created" &&
+            ev.data.origin === "schedule" &&
+            JSON.stringify(ev.data.parts).includes("Morning briefing: 2 meetings today"),
+        ),
+      ).toBe(true);
+
+      // Pending approvals update per-session pending_approvals (needs_you) counts accurately.
+      const schedAppr = service.policy.requestApproval(
+        "reminders_add",
+        { list: "Work", title: "Follow up on briefing" },
+        'Add reminder in "Work": Follow up on briefing',
+        Date.now(),
+        { sessionId: "sched_morning_brief" },
+      );
+      channel.syncPendingApprovals();
+
+      const afterApprList = (await (
+        await fetch(`${channel.url}/usp/v1/sessions`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as {
+        sessions: Array<{ id: string; pending_approvals: number }>;
+      };
+      expect(
+        afterApprList.sessions.find((s) => s.id === "sched_morning_brief")?.pending_approvals,
+      ).toBe(1);
+      expect(
+        afterApprList.sessions.find((s) => s.id === DEFAULT_SESSION_ID)?.pending_approvals,
+      ).toBe(0);
+
+      const attentionRes = await fetch(`${channel.url}/usp/v1/attention`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const attention = (await attentionRes.json()) as {
+        pending_approvals: Array<{ approval_id: string; session_id: string; action_hash: string }>;
+      };
+      expect(attention.pending_approvals).toHaveLength(1);
+      expect(attention.pending_approvals[0]?.session_id).toBe("sched_morning_brief");
+
+      // Resolving the approval decrements the schedule session's needs_you count back to 0.
+      const resolveRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          resolutions: [
+            {
+              approval_id: schedAppr.id,
+              option_id: "deny",
+              action_hash: schedAppr.actionHash,
+            },
+          ],
+        }),
+      });
+      expect(resolveRes.status).toBe(200);
+
+      const afterResolveList = (await (
+        await fetch(`${channel.url}/usp/v1/sessions`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as {
+        sessions: Array<{ id: string; pending_approvals: number }>;
+      };
+      expect(
+        afterResolveList.sessions.find((s) => s.id === "sched_morning_brief")?.pending_approvals,
+      ).toBe(0);
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("scopes ask_user questions, reply_to answers, open_questions counts, and archive withdrawal per session", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "Which city should we book first?",
+          options: [
+            { id: "tokyo", label: "Tokyo" },
+            { id: "kyoto", label: "Kyoto" },
+          ],
+          allow_text: false,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxText("Asked the user.")),
+      fauxAssistantMessage(fauxText("Booked Kyoto.")),
+    ]);
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+    });
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+    });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read", "send", "approve"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Phone", credential: "bearer" }),
+      });
+      const token = ((await pairRes.json()) as { token: string }).token;
+
+      // Create two secondary sessions.
+      const createA = await fetch(`${channel.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotency_key: generateUuidV7(), title: "Japan Trip" }),
+      });
+      expect(createA.status).toBe(201);
+      const sessionA = ((await createA.json()) as { session: { id: string } }).session.id;
+
+      const createB = await fetch(`${channel.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotency_key: generateUuidV7(), title: "Budget" }),
+      });
+      expect(createB.status).toBe(201);
+      const sessionB = ((await createB.json()) as { session: { id: string } }).session.id;
+
+      // Trigger ask_user from sessionA.
+      const sendRes = await fetch(`${channel.url}/usp/v1/sessions/${sessionA}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ idempotency_key: generateUuidV7(), text: "Plan Japan trip" }),
+      });
+      expect(sendRes.status).toBe(202);
+
+      // Wait for open question on sessionA.
+      const deadline = Date.now() + 5_000;
+      let questionId = "";
+      while (Date.now() < deadline) {
+        const attnRes = await fetch(`${channel.url}/usp/v1/attention`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        const attn = (await attnRes.json()) as {
+          open_questions: Array<{ question_id: string; session_id: string }>;
+        };
+        const match = attn.open_questions.find((q) => q.session_id === sessionA);
+        if (match) {
+          questionId = match.question_id;
+          break;
+        }
+        await Bun.sleep(25);
+      }
+      expect(questionId).toBeTruthy();
+
+      // open_questions count is 1 on sessionA and 0 on main and sessionB.
+      const listRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const listBody = (await listRes.json()) as {
+        sessions: Array<{ id: string; open_questions: number }>;
+      };
+      expect(listBody.sessions.find((s) => s.id === sessionA)?.open_questions).toBe(1);
+      expect(listBody.sessions.find((s) => s.id === DEFAULT_SESSION_ID)?.open_questions).toBe(0);
+      expect(listBody.sessions.find((s) => s.id === sessionB)?.open_questions).toBe(0);
+
+      // Answering sessionA's question from main must fail with 404 not_found.
+      const wrongSessionRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: questionId,
+          option_id: "kyoto",
+        }),
+      });
+      expect(wrongSessionRes.status).toBe(404);
+
+      // Answering from sessionA succeeds and resolves open_questions to 0.
+      const rightSessionRes = await fetch(`${channel.url}/usp/v1/sessions/${sessionA}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: questionId,
+          option_id: "kyoto",
+        }),
+      });
+      expect(rightSessionRes.status).toBe(202);
+      expect(service.questions.get(questionId)?.state).toBe("answered");
+
+      const listAfterAnswer = (await (
+        await fetch(`${channel.url}/usp/v1/sessions`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as {
+        sessions: Array<{ id: string; open_questions: number }>;
+      };
+      expect(listAfterAnswer.sessions.find((s) => s.id === sessionA)?.open_questions).toBe(0);
+
+      // Open a question on sessionB, then archive sessionB -> question is withdrawn and removed from GET /attention.
+      const qB = await service.askQuestion({
+        sessionId: sessionB,
+        prompt: "Approve Q3 budget?",
+        options: [{ id: "yes", label: "Yes" }],
+        allowText: true,
+      });
+      const attnBeforeArchive = (await (
+        await fetch(`${channel.url}/usp/v1/attention`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { open_questions: Array<{ question_id: string }> };
+      expect(attnBeforeArchive.open_questions.map((q) => q.question_id)).toContain(qB.id);
+
+      const archiveRes = await fetch(`${channel.url}/usp/v1/sessions/${sessionB}/archive`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(archiveRes.status).toBe(200);
+      expect(service.questions.get(qB.id)?.state).toBe("withdrawn");
+
+      const attnAfterArchive = (await (
+        await fetch(`${channel.url}/usp/v1/attention`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { open_questions: Array<{ question_id: string }> };
+      expect(attnAfterArchive.open_questions.map((q) => q.question_id)).not.toContain(qB.id);
+    } finally {
+      await channel.stop();
+      await service.close();
     }
   });
 });

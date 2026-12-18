@@ -9,6 +9,8 @@ import {
   Harness,
   UserEntry,
 } from "@earendil-works/pi-durable";
+import { AgentConfigSchema } from "../config.ts";
+import { openService } from "../service.ts";
 import { openStore } from "../storage/store.ts";
 import { fake } from "./test-support.ts";
 
@@ -22,6 +24,69 @@ if (!directory || !mode || !phase) {
 }
 
 const hold = () => new Promise<never>(() => {});
+
+if (mode === "multi-session") {
+  let startedCount = 0;
+  const f = fake(
+    phase === "first"
+      ? [
+          async () => {
+            startedCount += 1;
+            if (startedCount === 2) send({ stage: "generation" });
+            return hold();
+          },
+          async () => {
+            startedCount += 1;
+            if (startedCount === 2) send({ stage: "generation" });
+            return hold();
+          },
+        ]
+      : [fauxAssistantMessage("Recovered answer A"), fauxAssistantMessage("Recovered answer B")],
+  );
+  const service = await openService({
+    directory,
+    buildModels: () => f.models,
+    model: f.model,
+    config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+  });
+  const secondary =
+    service.getSession("sess_crash_alpha") ??
+    (await service.createSession({ id: "sess_crash_alpha", title: "Alpha Project" }));
+
+  const [mainSub, secSub] = await Promise.all([
+    service.submit("multi-crash-main", "Main crash input", "followUp", { sessionId: "main" }),
+    service.submit("multi-crash-sec", "Secondary crash input", "followUp", {
+      sessionId: secondary.id,
+    }),
+  ]);
+  send({
+    submissions: { main: mainSub.id, secondary: secSub.id },
+    sessions: service
+      .listSessions()
+      .map((s) => s.id)
+      .sort(),
+  });
+  const [mainReply, secReply] = await Promise.all([
+    service.waitForReply(mainSub),
+    service.waitForReply(secSub),
+  ]);
+  const mainStats = await service.contextStats("main");
+  const secStats = await service.contextStats(secondary.id);
+  send({
+    status: "done",
+    mainText: mainReply?.text,
+    secText: secReply?.text,
+    mainTurns: mainStats.turns,
+    secTurns: secStats.turns,
+    sessions: service
+      .listSessions()
+      .map((s) => ({ id: s.id, title: s.title }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  });
+  await service.close();
+  process.exit(0);
+}
+
 const f = fake(
   phase === "first"
     ? [
