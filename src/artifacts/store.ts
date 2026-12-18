@@ -4,7 +4,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { splitTelegramMessages } from "../channels/telegram-format.ts";
-import { type ArtifactKind, DEFAULT_SESSION_ID } from "../events/types.ts";
+import { type ArtifactDraft, type ArtifactKind, DEFAULT_SESSION_ID } from "../events/types.ts";
 
 export const MAX_INLINE_PREVIEW_BYTES = 4_096;
 export const DEFAULT_MAX_ARTIFACT_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -156,9 +156,89 @@ export function matchesEtag(ifNoneMatch: string | null | undefined, etag: string
 export interface CopyDraft {
   readonly title: string;
   readonly text: string;
+  readonly draft?: ArtifactDraft;
 }
 
 const MAX_DRAFT_TITLE_CHARS = 60;
+const MAX_DRAFT_EMAIL_CHARS = 254;
+const MAX_DRAFT_PHONE_CHARS = 32;
+const MAX_DRAFT_SUBJECT_CHARS = 200;
+
+const SAFE_EMAIL_RE =
+  /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+const SAFE_PHONE_RE = /^\+?[0-9][0-9().-]*$/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates optional `<copy>` hand-off metadata (`channel`, `to`, `subject`) for `artifact.created.draft`.
+ * Any invalid channel, recipient, or subject falls back cleanly to `{ channel: "other" }`.
+ */
+export function validateDraftMetadata(input: {
+  readonly channel?: string;
+  readonly to?: string;
+  readonly subject?: string;
+}): ArtifactDraft {
+  const rawChannel = input.channel?.trim().toLowerCase();
+  if (rawChannel !== "email" && rawChannel !== "sms") {
+    return { channel: "other" };
+  }
+
+  const rawTo = input.to?.trim();
+  if (rawChannel === "email") {
+    let validTo: string | undefined;
+    if (rawTo !== undefined && rawTo.length > 0) {
+      if (
+        rawTo.length > MAX_DRAFT_EMAIL_CHARS ||
+        hasControlChars(rawTo) ||
+        !SAFE_EMAIL_RE.test(rawTo)
+      ) {
+        return { channel: "other" };
+      }
+      validTo = rawTo;
+    }
+
+    const rawSubject = input.subject?.trim();
+    let validSubject: string | undefined;
+    if (rawSubject !== undefined && rawSubject.length > 0) {
+      if (rawSubject.length > MAX_DRAFT_SUBJECT_CHARS || hasControlChars(rawSubject)) {
+        return { channel: "other" };
+      }
+      validSubject = rawSubject;
+    }
+
+    return {
+      channel: "email",
+      ...(validTo ? { to: validTo } : {}),
+      ...(validSubject ? { subject: validSubject } : {}),
+    };
+  }
+
+  // channel === "sms"
+  let validTo: string | undefined;
+  if (rawTo !== undefined && rawTo.length > 0) {
+    if (rawTo.length > MAX_DRAFT_PHONE_CHARS || hasControlChars(rawTo)) {
+      return { channel: "other" };
+    }
+    const compactPhone = rawTo.replace(/\s+/g, "");
+    const digits = compactPhone.replace(/\D/g, "");
+    if (!SAFE_PHONE_RE.test(compactPhone) || digits.length < 3 || digits.length > 15) {
+      return { channel: "other" };
+    }
+    validTo = compactPhone;
+  }
+
+  return {
+    channel: "sms",
+    ...(validTo ? { to: validTo } : {}),
+  };
+}
 
 function sanitizeDraftTitle(raw: string): string | undefined {
   const collapsed = raw.replace(/\s+/g, " ").trim();
@@ -218,12 +298,22 @@ export function extractCopyDrafts(text: string): CopyDraft[] {
   const candidates = splitTelegramMessages(text).filter(
     (segment) => segment.kind === "copy" && !isStandaloneFencedCodeBlock(segment.text),
   );
-  return candidates.map((segment, idx) => ({
-    title:
-      inferDraftTitle(segment.text, segment.title) ??
-      (candidates.length === 1 ? "Draft" : `Draft ${idx + 1}`),
-    text: segment.text,
-  }));
+  return candidates.map((segment, idx) => {
+    const validated = validateDraftMetadata({
+      channel: segment.channel,
+      to: segment.to,
+      subject: segment.subject,
+    });
+    const titleHint =
+      segment.title ?? (validated.channel === "email" ? validated.subject : undefined);
+    return {
+      title:
+        inferDraftTitle(segment.text, titleHint) ??
+        (candidates.length === 1 ? "Draft" : `Draft ${idx + 1}`),
+      text: segment.text,
+      ...(validated.channel !== "other" ? { draft: validated } : {}),
+    };
+  });
 }
 
 /**

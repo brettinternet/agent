@@ -45,8 +45,9 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   fallback), and `artifacts` (channel-neutral Artifact Store metadata with
   SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
-  (rendered PNG visuals, `<copy>` drafts, round-tripped Unharness user message
-  attachments stored via the shared `src/channels/media.ts` pipeline,
+  (rendered PNG visuals, `<copy>` drafts with validated `channel`/`to`/`subject`
+  hand-off metadata on `artifact.created.draft`, round-tripped Unharness user
+  message attachments stored via the shared `src/channels/media.ts` pipeline,
   declarative `card` artifacts `application/vnd.unharness.card+json` for native
   inbox alerts and structured direct-executed tools such as `herdr_snapshot`,
   untruncated `json` artifacts for generic direct-executed JSON tool outputs
@@ -82,11 +83,14 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   for actively viewing devices via `POST /usp/v1/presence` (in-memory
   `DevicePresenceRegistry`); supports message deletion via
   `DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted` SSE
-  events (`delete_message` capability); exposes `POST /usp/v1/transcribe`
-  (Opus/MP4/M4A/OGG, local or OpenRouter-first cloud STT); and enforces exact
-  `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict` cookies behind HTTPS /
-  `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate limiting
-  on `POST /usp/v1/pair`.
+  events (`delete_message` capability); parses advisory per-turn
+  `client_context` (`device`, `input`, `timezone`) into an ephemeral
+  `beforeRequest` harness hint (never persisted as memory or shown as a user
+  bubble, and never silently re-zoning stored schedules); exposes
+  `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG, local or OpenRouter-first cloud
+  STT); and enforces exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict`
+  cookies behind HTTPS / `X-Forwarded-Proto: https`, and per-IP + global
+  sliding-window rate limiting on `POST /usp/v1/pair`.
 
 ## Context, Compaction, Deep Workers & Lazy Tools
 

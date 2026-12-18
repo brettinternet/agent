@@ -12,10 +12,48 @@ export interface TelegramSegment {
   readonly kind: "markdown" | "copy";
   readonly text: string;
   readonly title?: string;
+  readonly channel?: string;
+  readonly to?: string;
+  readonly subject?: string;
 }
 
 const FENCED_CODE_RE = /```[a-zA-Z0-9_+-]*[ \t]*\n[\s\S]*?```/g;
-const COPY_BLOCK_RE = /<copy(?:\s+title=(?:"([^"]*)"|'([^']*)'))?\s*>([\s\S]*?)<\/copy>/gi;
+const COPY_BLOCK_RE = /<copy(\s[^>]*)?>([\s\S]*?)<\/copy>/gi;
+const COPY_ATTR_RE = /\b([a-z][a-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+
+function parseCopyAttributes(rawAttrs: string | undefined): {
+  title?: string;
+  channel?: string;
+  to?: string;
+  subject?: string;
+} {
+  if (!rawAttrs) return {};
+  let title: string | undefined;
+  let channel: string | undefined;
+  let to: string | undefined;
+  let subject: string | undefined;
+
+  COPY_ATTR_RE.lastIndex = 0;
+  for (
+    let match = COPY_ATTR_RE.exec(rawAttrs);
+    match !== null;
+    match = COPY_ATTR_RE.exec(rawAttrs)
+  ) {
+    const key = match[1]?.toLowerCase();
+    const value = (match[2] ?? match[3] ?? "").trim();
+    if (!value) continue;
+    if (key === "title") title = value;
+    else if (key === "channel") channel = value;
+    else if (key === "to") to = value;
+    else if (key === "subject") subject = value;
+  }
+  return {
+    ...(title ? { title } : {}),
+    ...(channel ? { channel } : {}),
+    ...(to ? { to } : {}),
+    ...(subject ? { subject } : {}),
+  };
+}
 
 function maskFencedCode(text: string): { masked: string; restore: (input: string) => string } {
   const blocks: string[] = [];
@@ -51,14 +89,14 @@ export function splitTelegramMessages(text: string): TelegramSegment[] {
     if (before) {
       segments.push({ kind: "markdown", text: before });
     }
-    const rawTitle = (match[1] ?? match[2] ?? "").trim();
-    const copyBody = restore(match[3] ?? "").trim();
+    const attrs = parseCopyAttributes(match[1]);
+    const copyBody = restore(match[2] ?? "").trim();
     if (copyBody) {
-      segments.push(
-        rawTitle
-          ? { kind: "copy", text: copyBody, title: rawTitle }
-          : { kind: "copy", text: copyBody },
-      );
+      segments.push({
+        kind: "copy",
+        text: copyBody,
+        ...attrs,
+      });
     }
     lastIndex = match.index + match[0].length;
   }
@@ -76,13 +114,10 @@ export function stripCopyTags(text: string): string {
   const normalized = text.replace(/\r\n/g, "\n");
   if (!/<copy(?:\s|>)/i.test(normalized)) return text;
   const { masked, restore } = maskFencedCode(normalized);
-  const stripped = masked.replace(
-    COPY_BLOCK_RE,
-    (_m, _doubleTitle: string | undefined, _singleTitle: string | undefined, body: string) => {
-      const trimmed = body.trim();
-      return trimmed ? `\n\n${trimmed}\n\n` : "";
-    },
-  );
+  const stripped = masked.replace(COPY_BLOCK_RE, (_m, _attrs: string | undefined, body: string) => {
+    const trimmed = body.trim();
+    return trimmed ? `\n\n${trimmed}\n\n` : "";
+  });
   return restore(stripped)
     .replace(/\n{3,}/g, "\n\n")
     .trim();

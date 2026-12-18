@@ -97,9 +97,14 @@ herdr:
   `accepted_attachment_types` in `GET /usp/v1/info`, and framed as bounded
   untrusted data alongside Telegram media), provider wait status
   (`capabilities.wait_status`, non-durable `run.wait.updated`, and
-  `POST /usp/v1/sessions/:id/retry` for early `retry_now`), and native
-  alert/tool cards (`application/vnd.unharness.card+json`). Pair devices with
-  `task pair` (or `agent pair` in containers).
+  `POST /usp/v1/sessions/:id/retry` for early `retry_now`), advisory per-turn
+  `client_context` hints (`device`, `input`, `timezone` — concise mobile/voice
+  replies and device-timezone relative-time interpretation without storing
+  memory or re-zoning stored schedules), `<copy>` draft hand-off metadata
+  (`channel="email"|"sms"`, `to`, `subject` flowing into
+  `artifact.created.draft`), and native alert/tool cards
+  (`application/vnd.unharness.card+json`). Pair devices with `task pair` (or
+  `agent pair` in containers).
 - **Telegram:** Text, media/PDF/Office attachments, voice STT (local
   `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
   `[Approve] [Deny]` / `[Approve All]` buttons, `ask_user` inline quick-reply

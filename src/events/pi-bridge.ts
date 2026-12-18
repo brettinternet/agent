@@ -23,6 +23,7 @@ import { isNoReply } from "../inbox/store.ts";
 import type { SessionEventBus } from "./bus.ts";
 import {
   type ActiveRunSummary,
+  type ArtifactDraft,
   type ArtifactKind,
   DEFAULT_SESSION_ID,
   type MessageOrigin,
@@ -641,7 +642,7 @@ export async function attachPiEventBridge(
           }
 
           if (!suppressedProactive && parts.length > 0) {
-            const draftRecords: ArtifactRecord[] = [];
+            const draftRecords: Array<{ record: ArtifactRecord; draft: ArtifactDraft }> = [];
             if (options.artifacts) {
               const drafts = extractCopyDrafts(plainText);
               for (const draft of drafts) {
@@ -654,7 +655,7 @@ export async function attachPiEventBridge(
                     data: draft.text,
                     inlinePreview: draft.text,
                   });
-                  draftRecords.push(record);
+                  draftRecords.push({ record, draft: draft.draft ?? { channel: "other" } });
                   parts.push({ type: "artifact", artifactId: record.id });
                 } catch {
                   // Do not block message delivery if artifact persistence fails.
@@ -680,7 +681,7 @@ export async function attachPiEventBridge(
               sessionId,
             );
 
-            for (const record of draftRecords) {
+            for (const { record, draft } of draftRecords) {
               options.bus.emitDurable(
                 {
                   type: "artifact.created",
@@ -693,7 +694,7 @@ export async function attachPiEventBridge(
                   byteSize: record.sizeBytes,
                   etag: record.etag,
                   ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-                  draft: { channel: "other" },
+                  draft,
                 },
                 sessionId,
               );
