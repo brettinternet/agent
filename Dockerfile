@@ -51,9 +51,13 @@ RUN if [ ! -f /unharness/packages/protocol/src/index.ts ]; then \
       echo "Pass: --build-context unharness-live-voice=../unharness/packages/live-voice" >&2; \
       exit 1; \
     fi \
+    && mkdir -p /app/node_modules/@unharness \
+    && ln -s /unharness/packages/protocol /app/node_modules/@unharness/protocol \
+    && ln -s /unharness/packages/live-voice /app/node_modules/@unharness/live-voice \
     && rm -rf /unharness/packages/protocol/node_modules /unharness/packages/live-voice/node_modules \
     && ln -s /app/node_modules /unharness/packages/protocol/node_modules \
     && ln -s /app/node_modules /unharness/packages/live-voice/node_modules \
+    && bun -e 'await import("./src/channels/unharness.ts"); await import("@unharness/live-voice"); await import("@unharness/protocol/server");' \
     && mkdir -p /app/.state \
     && chown bun:bun /app/.state \
     && chmod 0700 /app/.state
