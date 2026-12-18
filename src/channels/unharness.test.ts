@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { FauxResponseStep, Message } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai/models";
 import {
   fauxAssistantMessage,
+  fauxProvider,
   fauxText,
   fauxThinking,
   fauxToolCall,
@@ -47,6 +49,7 @@ import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
+import { handleSlashCommand } from "./commands.ts";
 import { SqlitePairingCodeStore, stripMarkdownForPreview, UnharnessChannel } from "./unharness.ts";
 import { createWebPushTransport, generateVapidKeyPairSync } from "./web-push.ts";
 
@@ -192,9 +195,11 @@ describe("UnharnessChannel (USP v0)", () => {
   test("passes 100% of @unharness/protocol conformance checks against the real durable runtime", async () => {
     const dir = await testDirectory();
     const triggeredWaits = new Set<string>();
-    const { models, model } = fake(
-      Array.from({ length: 18 }, () => makeAdaptiveFauxStep(triggeredWaits)),
-    );
+    const faux = fauxProvider({ models: [{ id: "faux-1", reasoning: true }] });
+    faux.setResponses(Array.from({ length: 18 }, () => makeAdaptiveFauxStep(triggeredWaits)));
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const model = { provider: "faux", modelId: "faux-1" };
     const config = AgentConfigSchema.parse({
       channels: {
         tell: { enabled: false },
@@ -297,11 +302,15 @@ describe("UnharnessChannel (USP v0)", () => {
         "sessions.create_session",
         "sessions.rename_session",
         "sessions.archive_session",
+        "session_options.capability_gating",
+        "session_options.contract",
         "wait_status.wait_lifecycle",
       ]) {
         const check = report.checks.find((c) => c.id === id);
         expect(check?.status).toBe("pass");
       }
+      const optionsCheck = report.checks.find((c) => c.id === "session_options.contract");
+      expect(optionsCheck?.detail).toContain("full-list PUT & live multi-device sync passed");
       // Only loopback TLS and optional unadvertised capabilities are skipped.
       const skipped = report.checks.filter((c) => c.status === "skip");
       expect(skipped.map((c) => c.id)).toEqual([
@@ -309,7 +318,6 @@ describe("UnharnessChannel (USP v0)", () => {
         "search.contract",
         "wait_status.session_error",
         "plans.lifecycle",
-        "session_options.contract",
         "device_admin.scope_enforcement",
         "device_admin.list_devices_no_token_material",
         "device_admin.mint_pairing_code_scope_ceiling",
@@ -4371,6 +4379,238 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel.stop();
       await service.close();
+    }
+  });
+
+  test("declares model-limited thinking option per session, persists across restart, and syncs /think, Telegram, and fallbacks live", async () => {
+    const dir = await testDirectory();
+    const buildFilteredModels = () => {
+      const faux = fauxProvider({
+        models: [
+          {
+            id: "faux-filtered",
+            reasoning: true,
+          },
+        ],
+      });
+      const fauxModel = faux.provider.getModels()[0];
+      if (fauxModel) {
+        fauxModel.thinkingLevelMap = {
+          off: null,
+          minimal: null,
+          low: "low",
+          medium: "medium",
+          high: "high",
+        };
+      }
+      faux.setResponses([fauxAssistantMessage("Synthetic reply")]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      return models;
+    };
+    const model = { provider: "faux", modelId: "faux-filtered" };
+
+    const service = await openService({
+      directory: dir,
+      buildModels: buildFilteredModels,
+      model,
+      thinkingLevel: "low",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    let secondaryId = "";
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Options Test",
+          credential: "bearer",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+
+      // Only levels supported by the active model are declared (`low|medium|high`; `off` & `minimal` excluded).
+      const getMainRes = await fetch(`${channel.url}/usp/v1/sessions/main/options`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(getMainRes.status).toBe(200);
+      const mainOptions = (await getMainRes.json()) as {
+        options: Array<{
+          id: string;
+          type: string;
+          category?: string;
+          value: string;
+          choices: Array<{ value: string; label: string }>;
+        }>;
+      };
+      expect(mainOptions.options).toHaveLength(1);
+      expect(mainOptions.options[0]?.id).toBe("thinking");
+      expect(mainOptions.options[0]?.category).toBe("effort");
+      expect(mainOptions.options[0]?.value).toBe("low");
+      expect(mainOptions.options[0]?.choices.map((c) => c.value)).toEqual([
+        "low",
+        "medium",
+        "high",
+      ]);
+
+      // Disallowed thinking level for this model fails closed with 400 invalid_request.
+      const disallowedRes = await fetch(`${channel.url}/usp/v1/sessions/main/options/thinking`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ value: "minimal" }),
+      });
+      expect(disallowedRes.status).toBe(400);
+
+      // Open SSE stream on main to observe live updates from /think, Telegram, and backend fallback.
+      const mainStream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
+      try {
+        const snapFrame = await mainStream.waitForFrame(
+          (f) => f.event === "session.snapshot",
+          "main snapshot",
+        );
+        const snap = JSON.parse(snapFrame.data) as {
+          options?: Array<{ id: string; value: string }>;
+        };
+        expect(snap.options?.find((o) => o.id === "thinking")?.value).toBe("low");
+        await mainStream.waitForFrame((f) => f.event === "replay.complete", "main replay.complete");
+
+        // 1. /think via Unharness POST /messages still works and pushes live session.options.updated.
+        const beforeSlash = mainStream.frames.length;
+        const slashRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "/think high",
+          }),
+        });
+        expect(slashRes.status).toBe(202);
+        const slashUpdate = await mainStream.waitForFrame(
+          (f) =>
+            mainStream.frames.indexOf(f) >= beforeSlash && f.event === "session.options.updated",
+          "slash /think live update",
+        );
+        expect(slashUpdate.id).toBeUndefined();
+        expect(
+          (JSON.parse(slashUpdate.data) as { options: Array<{ id: string; value: string }> })
+            .options[0]?.value,
+        ).toBe("high");
+        expect(service.getThinkingLevel("main")).toBe("high");
+
+        // 2. External Telegram /think updates main and pushes live session.options.updated.
+        const beforeTelegram = mainStream.frames.length;
+        const tgReply = await handleSlashCommand(service, "think", "medium");
+        expect(tgReply).toContain("medium");
+        const tgUpdate = await mainStream.waitForFrame(
+          (f) =>
+            mainStream.frames.indexOf(f) >= beforeTelegram && f.event === "session.options.updated",
+          "telegram /think live update",
+        );
+        expect(tgUpdate.id).toBeUndefined();
+        expect(
+          (JSON.parse(tgUpdate.data) as { options: Array<{ id: string; value: string }> })
+            .options[0]?.value,
+        ).toBe("medium");
+
+        // 3. Backend fallback pushes live session.options.updated with changed_by="backend" & reason.
+        const beforeFallback = mainStream.frames.length;
+        await service.setThinkingLevel("low", "main", {
+          changedBy: "backend",
+          reason: "Clamped thinking level after model fallback",
+        });
+        const fallbackUpdate = await mainStream.waitForFrame(
+          (f) =>
+            mainStream.frames.indexOf(f) >= beforeFallback && f.event === "session.options.updated",
+          "fallback live update",
+        );
+        expect(fallbackUpdate.id).toBeUndefined();
+        const fallbackPayload = JSON.parse(fallbackUpdate.data) as {
+          options: Array<{ id: string; value: string }>;
+          changed_by?: string;
+          reason?: string;
+        };
+        expect(fallbackPayload.options[0]?.value).toBe("low");
+        expect(fallbackPayload.changed_by).toBe("backend");
+        expect(fallbackPayload.reason).toBe("Clamped thinking level after model fallback");
+
+        // 4. Create secondary session with initial thinking option; mutating it does NOT affect main.
+        const createRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            title: "Deep work",
+            options: { thinking: "high" },
+          }),
+        });
+        expect(createRes.status).toBe(201);
+        const createdBody = (await createRes.json()) as { session: { id: string } };
+        secondaryId = createdBody.session.id;
+        expect(service.getThinkingLevel(secondaryId)).toBe("high");
+        expect(service.getThinkingLevel("main")).toBe("low");
+
+        const putSecRes = await fetch(
+          `${channel.url}/usp/v1/sessions/${secondaryId}/options/thinking`,
+          {
+            method: "PUT",
+            headers: authHeaders,
+            body: JSON.stringify({ value: "medium" }),
+          },
+        );
+        expect(putSecRes.status).toBe(200);
+        const putSecBody = (await putSecRes.json()) as {
+          options: Array<{ id: string; value: string }>;
+        };
+        expect(putSecBody.options[0]?.value).toBe("medium");
+        expect(service.getThinkingLevel(secondaryId)).toBe("medium");
+        expect(service.getThinkingLevel("main")).toBe("low");
+      } finally {
+        mainStream.close();
+      }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+
+    // 5. Reopen on same state dir: secondary session keeps "medium", and switching to a non-reasoning
+    //    model clamps persisted "medium" cleanly back to "off".
+    const service2 = await openService({
+      directory: dir,
+      buildModels: buildFilteredModels,
+      model,
+      thinkingLevel: "low",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    try {
+      expect(service2.getThinkingLevel("main")).toBe("low");
+      expect(service2.getThinkingLevel(secondaryId)).toBe("medium");
+    } finally {
+      await service2.close();
+    }
+
+    const { models: nonReasoningModels, model: nonReasoningModel } = fake();
+    const service3 = await openService({
+      directory: dir,
+      buildModels: () => nonReasoningModels,
+      model: nonReasoningModel,
+      thinkingLevel: "off",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    try {
+      expect(service3.getThinkingLevel("main")).toBe("off");
+      expect(service3.getThinkingLevel(secondaryId)).toBe("off");
+      expect(service3.getSupportedThinkingLevels()).toEqual(["off"]);
+    } finally {
+      await service3.close();
     }
   });
 });

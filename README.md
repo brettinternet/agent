@@ -97,7 +97,11 @@ herdr:
   `accepted_attachment_types` in `GET /usp/v1/info`, and framed as bounded
   untrusted data alongside Telegram media), provider wait status
   (`capabilities.wait_status`, non-durable `run.wait.updated`, and
-  `POST /usp/v1/sessions/:id/retry` for early `retry_now`), advisory per-turn
+  `POST /usp/v1/sessions/:id/retry` for early `retry_now`), per-session options
+  (`capabilities.session_options`, `GET /usp/v1/sessions/:id/options`,
+  `PUT /usp/v1/sessions/:id/options/:option_id`, and non-durable
+  `session.options.updated` live sync exposing thinking effort limited to the
+  active model's supported levels alongside `/think`), advisory per-turn
   `client_context` hints (`device`, `input`, `timezone` — concise mobile/voice
   replies and device-timezone relative-time interpretation without storing
   memory or re-zoning stored schedules), `<copy>` draft hand-off metadata
@@ -114,16 +118,16 @@ herdr:
 Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 `/deny` are Telegram text equivalents to Unharness approval cards):
 
-| Command                                                 | Action                                                                                            |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `/status`                                               | Model tiers, active provider wait, deep tasks & schedules, context tokens, approvals, Watch/Herdr |
-| `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                           |
-| `/think [level]`                                        | Inspect or set root thinking (`off\|minimal\|low\|medium\|high\|xhigh\|max`)                      |
-| `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                            |
-| `/usage`                                                | Token and cost totals by model and tool                                                           |
-| `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                    |
-| `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                          |
-| `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                        |
+| Command                                                 | Action                                                                                                   |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `/status`                                               | Model tiers, active provider wait, deep tasks & schedules, context tokens, approvals, Watch/Herdr        |
+| `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                  |
+| `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness) |
+| `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
+| `/usage`                                                | Token and cost totals by model and tool                                                                  |
+| `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                           |
+| `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
+| `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
 
 ## Tools & guardrails
 

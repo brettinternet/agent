@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { UserInput } from "@earendil-works/pi-durable";
 import {
   type ApprovalOption,
@@ -31,6 +32,9 @@ import {
   ScopeSchema,
   SendMessageRequestSchema,
   type SendMessageResponse,
+  type SessionOption,
+  type SessionOptionsResponse,
+  SetSessionOptionRequestSchema,
   StopRequestSchema,
   type StopResponse,
   UpdateSessionRequestSchema,
@@ -143,6 +147,18 @@ function runWaitStateToUsp(wait: RunWaitState): RunWait {
  * approvals MUST only resolve through `POST /usp/v1/approvals/resolve` with an
  * echoed `action_hash`.
  */
+const THINKING_OPTION_ID = "thinking";
+
+const THINKING_LEVEL_LABELS: Record<ModelThinkingLevel, string> = {
+  off: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
 export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
   {
     name: "status",
@@ -988,6 +1004,27 @@ export class UnharnessChannel {
     return Boolean(this.transcribeBuffer || this.voiceConfig?.enabled);
   }
 
+  private buildSessionOptions(sessionId?: string): SessionOption[] {
+    const supported = this.service.getSupportedThinkingLevels();
+    const current = sessionId
+      ? this.service.getThinkingLevel(sessionId)
+      : this.service.thinkingLevel;
+    return [
+      {
+        id: THINKING_OPTION_ID,
+        label: "Thinking",
+        type: "select",
+        category: "effort",
+        value: current,
+        choices: supported.map((level) => ({
+          value: level,
+          label: THINKING_LEVEL_LABELS[level],
+        })),
+        mutable_during_run: true,
+      },
+    ];
+  }
+
   private ensureSessionRuntime(
     record: AgentSessionRecord,
     options: { hydrate?: boolean } = {},
@@ -1006,6 +1043,7 @@ export class UnharnessChannel {
       ...(record.archived && record.archivedAt !== null
         ? { archivedAt: new Date(record.archivedAt).toISOString() }
         : {}),
+      sessionOptions: this.buildSessionOptions(record.id),
       epoch: busMeta.epoch,
       ...(busMeta.prunedThroughSeq > 0 ? { initialLastSeq: busMeta.prunedThroughSeq } : {}),
     });
@@ -1317,6 +1355,12 @@ export class UnharnessChannel {
             event.data.runId,
             event.data.wait ? runWaitStateToUsp(event.data.wait) : null,
           );
+          break;
+        case "session.options.updated":
+          sessionLog.setSessionOptions(this.buildSessionOptions(event.sessionId), {
+            ...(event.data.changedBy ? { changed_by: event.data.changedBy } : {}),
+            ...(event.data.reason ? { reason: event.data.reason } : {}),
+          });
           break;
       }
       return;
@@ -1957,16 +2001,26 @@ export class UnharnessChannel {
 
     const sessionOptionsMatch = /^\/sessions\/([^/]+)\/options(?:\/([^/]+))?$/.exec(subPath);
     if (sessionOptionsMatch?.[1]) {
-      const hasOptionId = Boolean(sessionOptionsMatch[2]);
-      if ((method === "GET" && !hasOptionId) || (method === "PUT" && hasOptionId)) {
+      const optionId = sessionOptionsMatch[2];
+      if (method === "GET" && !optionId) {
         const auth = await this.devices.authenticateRequest(request, {
-          requiredScope: method === "GET" ? "read" : "send",
+          requiredScope: "read",
           allowedOrigins,
         });
         if (!auth.ok) return auth.response();
-        return problemResponse(501, "capability_unsupported", {
-          detail: "This backend does not support session options",
+        return this.handleGetSessionOptions(decodeURIComponent(sessionOptionsMatch[1]));
+      }
+      if (method === "PUT" && optionId) {
+        const auth = await this.devices.authenticateRequest(request, {
+          requiredScope: "send",
+          allowedOrigins,
         });
+        if (!auth.ok) return auth.response();
+        return this.handleSetSessionOption(
+          request,
+          decodeURIComponent(sessionOptionsMatch[1]),
+          decodeURIComponent(optionId),
+        );
       }
     }
 
@@ -2180,9 +2234,11 @@ export class UnharnessChannel {
         create_session: {
           allow_title: true,
           allow_initial_message: true,
+          options: this.buildSessionOptions(),
         },
         rename_session: true,
         archive_session: true,
+        session_options: true,
         delete_message: true,
         steer: true,
         follow_up: true,
@@ -2326,10 +2382,30 @@ export class UnharnessChannel {
         detail: `Unknown context_id "${req.context_id}"`,
       });
     }
-    if (req.options !== undefined && Object.keys(req.options).length > 0) {
-      return problemResponse(400, "invalid_request", {
-        detail: "This backend does not declare session creation options",
-      });
+    let requestedThinkingLevel: ModelThinkingLevel | undefined;
+    if (req.options !== undefined) {
+      const declaredOptions = this.buildSessionOptions();
+      for (const [optId, optVal] of Object.entries(req.options)) {
+        const opt = declaredOptions.find((candidate) => candidate.id === optId);
+        if (!opt) {
+          return problemResponse(400, "invalid_request", {
+            detail: `Unknown session option "${optId}"`,
+          });
+        }
+        if (opt.type === "select") {
+          if (
+            typeof optVal !== "string" ||
+            !opt.choices.some((choice) => choice.value === optVal)
+          ) {
+            return problemResponse(400, "invalid_request", {
+              detail: `Option "${optId}" does not allow value ${JSON.stringify(optVal)}`,
+            });
+          }
+          if (opt.id === THINKING_OPTION_ID) {
+            requestedThinkingLevel = optVal as ModelThinkingLevel;
+          }
+        }
+      }
     }
     const trimmedTitle = req.title?.trim();
     if (trimmedTitle !== undefined && trimmedTitle.length > 200) {
@@ -2348,6 +2424,7 @@ export class UnharnessChannel {
       async () => {
         const created = await this.service.createSession({
           ...(trimmedTitle ? { title: trimmedTitle } : {}),
+          ...(requestedThinkingLevel ? { thinkingLevel: requestedThinkingLevel } : {}),
         });
         const runtime = this.ensureSessionRuntime(created);
 
@@ -2481,6 +2558,77 @@ export class UnharnessChannel {
 
     this.service.restoreSession(sessionId);
     const response: ArchiveSessionResponse = { session: runtime.log.getSummary() };
+    return jsonResponse(response, 200);
+  }
+
+  private handleGetSessionOptions(sessionId: string): Response {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    const response: SessionOptionsResponse = {
+      options: this.buildSessionOptions(sessionId),
+    };
+    return jsonResponse(response, 200);
+  }
+
+  private async handleSetSessionOption(
+    request: Request,
+    sessionId: string,
+    optionId: string,
+  ): Promise<Response> {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    if (runtime.log.isArchived()) {
+      return problemResponse(409, "invalid_request", {
+        detail: `Session "${sessionId}" is archived; restore it before changing options`,
+      });
+    }
+
+    const bodyResult = await this.readJsonBody(request, 16 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = SetSessionOptionRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        title: "Invalid Option Request",
+        detail: parsed.error.issues[0]?.message ?? "Request body failed schema validation",
+      });
+    }
+
+    const currentOptions = this.buildSessionOptions(sessionId);
+    const target = currentOptions.find((opt) => opt.id === optionId);
+    if (!target) {
+      return problemResponse(404, "not_found", {
+        title: "Option Not Found",
+        detail: `Unknown session option "${optionId}"`,
+      });
+    }
+
+    const value = parsed.data.value;
+    if (target.type === "select") {
+      if (typeof value !== "string" || !target.choices.some((choice) => choice.value === value)) {
+        return problemResponse(400, "invalid_request", {
+          title: "Invalid Option Value",
+          detail: `Option "${optionId}" does not allow value ${JSON.stringify(value)}`,
+        });
+      }
+      if (target.id === THINKING_OPTION_ID) {
+        await this.service.setThinkingLevel(value as ModelThinkingLevel, sessionId, {
+          changedBy: "user",
+        });
+      }
+    }
+
+    const response: SessionOptionsResponse = {
+      options: this.buildSessionOptions(sessionId),
+    };
     return jsonResponse(response, 200);
   }
 

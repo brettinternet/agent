@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
   type CredentialStore,
+  clampThinkingLevel,
   getSupportedThinkingLevels,
   type Models,
   type ModelThinkingLevel,
@@ -300,6 +301,12 @@ export interface CreateAgentSessionInput {
   title?: string;
   kind?: "user" | "schedule";
   scheduleId?: string;
+  thinkingLevel?: ModelThinkingLevel;
+}
+
+export interface SetThinkingLevelMeta {
+  changedBy?: "user" | "backend";
+  reason?: string;
 }
 
 export interface SessionChangeEvent {
@@ -376,7 +383,13 @@ export interface AgentService {
   archiveSession(sessionId: string): Promise<ArchiveSessionResult>;
   restoreSession(sessionId: string): AgentSessionRecord;
   onSessionChange(listener: SessionChangeListener): () => void;
-  setThinkingLevel(level: ModelThinkingLevel): Promise<void>;
+  getThinkingLevel(sessionId?: string): ModelThinkingLevel;
+  getSupportedThinkingLevels(): readonly ModelThinkingLevel[];
+  setThinkingLevel(
+    level: ModelThinkingLevel,
+    sessionId?: string,
+    meta?: SetThinkingLevelMeta,
+  ): Promise<void>;
   startDeepTask(input: EnqueueDeepJobInput, sessionId?: string): Promise<DeepJobRecord>;
   listDeepJobs(sessionId?: string): Promise<DeepJobRecord[]>;
   recordProactiveAlert(input: {
@@ -446,9 +459,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const platform = options.platform ?? process.platform;
   const isDarwin = platform === "darwin";
   const config = options.config ?? AgentConfigSchema.parse({});
-  let currentThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
+  const defaultThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
   const deepModel: ModelRef = options.deepModel ?? options.model;
-  const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? currentThinkingLevel;
+  const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? defaultThinkingLevel;
   const compactionModel: ModelRef = options.compactionModel ?? options.model;
   const compactionThinkingLevel: ModelThinkingLevel = options.compactionThinkingLevel ?? "off";
   const nowFn = options.now ?? Date.now;
@@ -697,7 +710,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       model: {
         provider: options.model.provider,
         modelId: options.model.modelId,
-        thinking: currentThinkingLevel,
+        thinking: getThinkingLevel(DEFAULT_SESSION_ID),
       },
       deepModel: {
         provider: deepModel.provider,
@@ -994,7 +1007,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   };
 
   const scheduleTask = createScheduleTask({
-    getPrimaryModel: () => ({ model: options.model, thinkingLevel: currentThinkingLevel }),
+    getPrimaryModel: () => ({
+      model: options.model,
+      thinkingLevel: resolveSessionThinkingLevel(sessions.get(DEFAULT_SESSION_ID)),
+    }),
     deepModel,
     deepThinkingLevel,
     catalog,
@@ -1392,7 +1408,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     models = waitController.wrapModels(options.buildModels(store.credentials));
     modelsRef = models;
     const selected = models.getModel(options.model.provider, options.model.modelId);
-    if (!selected || !getSupportedThinkingLevels(selected).includes(currentThinkingLevel)) {
+    if (!selected || !getSupportedThinkingLevels(selected).includes(defaultThinkingLevel)) {
       throw new Error("Unsupported model or thinking level");
     }
     const selectedDeep = models.getModel(deepModel.provider, deepModel.modelId);
@@ -1435,11 +1451,34 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     throw error;
   }
 
+  function getSupportedModelThinkingLevels(): readonly ModelThinkingLevel[] {
+    const selected = models.getModel(options.model.provider, options.model.modelId);
+    return selected ? getSupportedThinkingLevels(selected) : ["off"];
+  }
+
+  function resolveSessionThinkingLevel(record: AgentSessionRecord | null): ModelThinkingLevel {
+    if (!record?.thinkingLevel) return defaultThinkingLevel;
+    const selected = models.getModel(options.model.provider, options.model.modelId);
+    if (!selected) return defaultThinkingLevel;
+    const supported = getSupportedThinkingLevels(selected);
+    if (supported.includes(record.thinkingLevel)) {
+      return record.thinkingLevel;
+    }
+    const clamped = clampThinkingLevel(selected, record.thinkingLevel);
+    return supported.includes(clamped) ? clamped : defaultThinkingLevel;
+  }
+
+  function getThinkingLevel(sessionId = DEFAULT_SESSION_ID): ModelThinkingLevel {
+    return resolveSessionThinkingLevel(sessions.get(sessionId));
+  }
+
   try {
+    const existingMain = sessions.get(DEFAULT_SESSION_ID);
+    const mainThinkingLevel = resolveSessionThinkingLevel(existingMain);
     const root = await harness.root(context, {
       agent: {
         model: options.model,
-        thinkingLevel: currentThinkingLevel,
+        thinkingLevel: mainThinkingLevel,
         extensions: [extension],
         tools: rootTools,
       },
@@ -1448,7 +1487,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     await root.configure(
       {
         model: options.model,
-        thinkingLevel: currentThinkingLevel,
+        thinkingLevel: mainThinkingLevel,
         extensions: [extension],
         tools: rootTools,
       },
@@ -1456,7 +1495,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     );
     rootRef = root;
     const defaultTitle = config.channels.unharness.display_name || "Personal Assistant";
-    sessions.ensureMain(root.id, defaultTitle, nowFn());
+    const mainRecord = sessions.ensureMain(root.id, defaultTitle, nowFn());
+    if (mainRecord.thinkingLevel && mainRecord.thinkingLevel !== mainThinkingLevel) {
+      sessions.setThinkingLevel(DEFAULT_SESSION_ID, mainThinkingLevel, nowFn());
+    }
     sessionConversations.set(DEFAULT_SESSION_ID, root);
     conversationToSession.set(root.id, DEFAULT_SESSION_ID);
 
@@ -1487,11 +1529,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (rec.id === DEFAULT_SESSION_ID) continue;
       const conv = await harness.conversation(rec.conversationId, context);
       if (!conv) continue;
+      const effectiveThinking = resolveSessionThinkingLevel(rec);
+      if (rec.thinkingLevel && rec.thinkingLevel !== effectiveThinking) {
+        sessions.setThinkingLevel(rec.id, effectiveThinking, nowFn());
+      }
       if (!rec.archived) {
         await conv.configure(
           {
             model: options.model,
-            thinkingLevel: currentThinkingLevel,
+            thinkingLevel: effectiveThinking,
             extensions: [extension],
             tools: rootTools,
           },
@@ -1533,13 +1579,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const title = rawTitle || "New session";
       const titleSource = rawTitle ? "user" : "default";
       const kind = input.kind ?? "user";
+      const supported = getSupportedModelThinkingLevels();
+      if (input.thinkingLevel !== undefined && !supported.includes(input.thinkingLevel)) {
+        throw new Error(
+          `Thinking level "${input.thinkingLevel}" is not supported by ${options.model.provider}/${options.model.modelId} (supported: ${supported.join(", ")}).`,
+        );
+      }
+      const effectiveThinking = input.thinkingLevel ?? defaultThinkingLevel;
 
       const conv = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
             model: options.model,
-            thinkingLevel: currentThinkingLevel,
+            thinkingLevel: effectiveThinking,
             extensions: [extension],
             tools: rootTools,
           },
@@ -1553,6 +1606,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         titleSource,
         kind,
         scheduleId: input.scheduleId ?? null,
+        thinkingLevel: input.thinkingLevel ?? null,
         nowMs: nowFn(),
       });
       sessionConversations.set(record.id, conv);
@@ -1649,7 +1703,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           .configure(
             {
               model: options.model,
-              thinkingLevel: currentThinkingLevel,
+              thinkingLevel: getThinkingLevel(sessionId),
               extensions: [extension],
               tools: rootTools,
             },
@@ -1692,19 +1746,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       );
     }
 
-    async function setThinkingLevel(level: ModelThinkingLevel): Promise<void> {
-      const selected = models.getModel(options.model.provider, options.model.modelId);
-      if (!selected || !getSupportedThinkingLevels(selected).includes(level)) {
-        const supported = selected ? getSupportedThinkingLevels(selected).join(", ") : "none";
+    async function setThinkingLevel(
+      level: ModelThinkingLevel,
+      sessionId = DEFAULT_SESSION_ID,
+      meta?: SetThinkingLevelMeta,
+    ): Promise<void> {
+      const sessionRec = sessions.get(sessionId);
+      if (!sessionRec) {
+        throw new Error(`Session "${sessionId}" not found`);
+      }
+      if (sessionRec.archived) {
+        throw new Error(`Session "${sessionId}" is archived`);
+      }
+      const supported = getSupportedModelThinkingLevels();
+      if (!supported.includes(level)) {
         throw new Error(
-          `Thinking level "${level}" is not supported by ${options.model.provider}/${options.model.modelId} (supported: ${supported}).`,
+          `Thinking level "${level}" is not supported by ${options.model.provider}/${options.model.modelId} (supported: ${supported.join(", ")}).`,
         );
       }
-      for (const [sid, conv] of sessionConversations.entries()) {
-        if (sessions.get(sid)?.archived) continue;
-        await conv.configure({ thinkingLevel: level }, context);
-      }
-      currentThinkingLevel = level;
+      const conv = getSessionConversation(sessionId);
+      await conv.configure({ thinkingLevel: level }, context);
+      sessions.setThinkingLevel(sessionId, level, nowFn());
+      events.emitLive(
+        {
+          type: "session.options.updated",
+          thinkingLevel: level,
+          changedBy: meta?.changedBy ?? "user",
+          ...(meta?.reason ? { reason: meta.reason } : {}),
+        },
+        sessionId,
+      );
     }
 
     async function compactContext(
@@ -2340,7 +2411,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       herdr,
       model: options.model,
       get thinkingLevel() {
-        return currentThinkingLevel;
+        return getThinkingLevel(DEFAULT_SESSION_ID);
       },
       deepModel,
       deepThinkingLevel,
@@ -2359,6 +2430,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           sessionChangeListeners.delete(listener);
         };
       },
+      getThinkingLevel,
+      getSupportedThinkingLevels: getSupportedModelThinkingLevels,
       setThinkingLevel,
       startDeepTask: (input, sessionId = DEFAULT_SESSION_ID) =>
         enqueueDeepJob(getSessionConversation(sessionId), deepWorkerTask, input, {

@@ -4,7 +4,7 @@ import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
-import { isThinkingLevel, THINKING_LEVELS } from "../models.ts";
+import { isThinkingLevel } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { ScheduleRecord } from "../schedules/schedules.ts";
@@ -383,7 +383,7 @@ export async function handleSlashCommand(
       return formatStatusCommand({
         provider: service.model.provider,
         modelId: service.model.modelId,
-        thinkingLevel: service.thinkingLevel,
+        thinkingLevel: service.getThinkingLevel(sessionId),
         deepModel: service.deepModel,
         deepThinkingLevel: service.deepThinkingLevel,
         compactionModel: service.compactionModel,
@@ -429,14 +429,16 @@ export async function handleSlashCommand(
     }
     case "think": {
       const requested = args.trim().toLowerCase();
+      const current = service.getThinkingLevel(sessionId);
+      const supported = service.getSupportedThinkingLevels();
       if (!requested) {
-        return `Root thinking: \`${service.thinkingLevel}\` (\`${service.model.provider}/${service.model.modelId}\`) · Deep worker: \`${service.deepThinkingLevel}\` (\`${service.deepModel.provider}/${service.deepModel.modelId}\`).\nSet with \`/think <${THINKING_LEVELS.join("|")}>\`.`;
+        return `Root thinking: \`${current}\` (\`${service.model.provider}/${service.model.modelId}\`) · Deep worker: \`${service.deepThinkingLevel}\` (\`${service.deepModel.provider}/${service.deepModel.modelId}\`).\nSet with \`/think <${supported.join("|")}>\`.`;
       }
       if (!isThinkingLevel(requested)) {
-        return `Invalid thinking level \`${requested}\`. Valid levels: ${THINKING_LEVELS.map((l) => `\`${l}\``).join(", ")}.`;
+        return `Invalid thinking level \`${requested}\`. Valid levels: ${supported.map((l) => `\`${l}\``).join(", ")}.`;
       }
       try {
-        await service.setThinkingLevel(requested);
+        await service.setThinkingLevel(requested, sessionId, { changedBy: "user" });
         return `Root thinking set to \`${requested}\` for \`${service.model.provider}/${service.model.modelId}\`.`;
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
