@@ -2,6 +2,7 @@ import type { Usage } from "@earendil-works/pi-ai";
 import type { ModelRef, UsageState } from "@earendil-works/pi-durable";
 import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
+import type { RunWaitState } from "../events/types.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import { isThinkingLevel, THINKING_LEVELS } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
@@ -22,6 +23,7 @@ export interface StatusSnapshot {
   lazyToolsEnabled?: boolean;
   activeDeepJobs?: readonly DeepJobRecord[];
   activeSchedules?: readonly ScheduleRecord[];
+  activeWait?: RunWaitState | null;
   context?: ContextStats;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
@@ -73,6 +75,31 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
     "",
     `- **Model:** \`${snapshot.provider}/${snapshot.modelId}\` · thinking \`${snapshot.thinkingLevel}\``,
   ];
+  if (snapshot.activeWait) {
+    const w = snapshot.activeWait;
+    const kindLabel =
+      w.kind === "quota_reset"
+        ? "quota reset"
+        : w.kind === "retry_backoff"
+          ? "transient retry"
+          : "rate limit";
+    const providerLabel = w.provider ? ` (${w.provider})` : "";
+    const attemptPart =
+      w.attempt !== undefined
+        ? w.maxAttempts !== undefined
+          ? ` · attempt ${w.attempt}/${w.maxAttempts}`
+          : ` · attempt ${w.attempt}`
+        : "";
+    if (w.resetAt) {
+      const resetMs = Date.parse(w.resetAt);
+      const remaining = Number.isFinite(resetMs)
+        ? `in ${formatTimeRemaining(resetMs, now)} (\`${w.resetAt}\`)`
+        : `\`${w.resetAt}\``;
+      lines.push(`- **Wait:** ${kindLabel}${providerLabel} · resets ${remaining}${attemptPart}`);
+    } else {
+      lines.push(`- **Wait:** ${kindLabel}${providerLabel} · retrying automatically${attemptPart}`);
+    }
+  }
   if (snapshot.deepModel) {
     const deepThinking = snapshot.deepThinkingLevel ?? "high";
     const lazySuffix = snapshot.lazyToolsEnabled ? " · lazy tools" : "";
@@ -364,6 +391,7 @@ export async function handleSlashCommand(
         lazyToolsEnabled: service.lazyToolsEnabled,
         activeDeepJobs,
         activeSchedules,
+        activeWait: service.getActiveWait(sessionId),
         context: await service.contextStats(sessionId),
         pendingApprovals: service.policy.listPending(undefined, sessionId).length,
         watchHosts: service.watch.listHosts(),

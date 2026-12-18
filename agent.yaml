@@ -25,6 +25,19 @@ model:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
+  # Durable wait policy for provider rate limits, quota resets, and transient errors.
+  wait:
+    enabled: true
+    # Base backoff delay (ms) when the provider omits a reset time.
+    base_delay_ms: 2000
+    # Maximum backoff delay (ms) when the provider omits a reset time.
+    max_delay_ms: 300000
+    # Maximum attempts for transient retry_backoff errors (5xx, overload, transport drops).
+    max_transient_attempts: 10
+    # Maximum single wait duration (ms) before failing the run (default: 24h).
+    max_wait_ms: 86400000
+    # Only notify on scheduled/proactive waits longer than this threshold (ms; default: 15m).
+    proactive_notify_threshold_ms: 900000
 
 tools:
   # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.

@@ -24,6 +24,9 @@ import {
   type QuestionRequest,
   ReadCursorRequestSchema,
   ResolveApprovalsRequestSchema,
+  RetryWaitRequestSchema,
+  type RetryWaitResponse,
+  type RunWait,
   type Scope,
   ScopeSchema,
   SendMessageRequestSchema,
@@ -69,6 +72,7 @@ import { formatHttpEtag } from "../artifacts/store.ts";
 import {
   type MessagePart as BusMessagePart,
   DEFAULT_SESSION_ID,
+  type RunWaitState,
   type SessionEvent,
 } from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
@@ -115,6 +119,19 @@ function questionRecordToUspRequest(record: QuestionRecord): QuestionRequest {
     allow_text: record.allowText,
     ...(record.expiresAt !== null ? { expires_at: new Date(record.expiresAt).toISOString() } : {}),
     ...(record.runId ? { run_id: record.runId } : {}),
+  };
+}
+
+function runWaitStateToUsp(wait: RunWaitState): RunWait {
+  return {
+    kind: wait.kind,
+    ...(wait.provider ? { provider: wait.provider } : {}),
+    ...(wait.pool ? { pool: wait.pool } : {}),
+    reason: wait.reason,
+    ...(wait.resetAt ? { reset_at: wait.resetAt } : {}),
+    ...(wait.attempt !== undefined ? { attempt: wait.attempt } : {}),
+    ...(wait.maxAttempts !== undefined ? { max_attempts: wait.maxAttempts } : {}),
+    ...(wait.retryNow !== undefined ? { retry_now: wait.retryNow } : {}),
   };
 }
 
@@ -1189,6 +1206,13 @@ export class UnharnessChannel {
     }
     this.syncPendingApprovals();
     this.syncOpenQuestions();
+    for (const entry of this.service.getActiveWaitEntries()) {
+      if (!entry.runId) continue;
+      const runtime = this.getSessionRuntime(entry.sessionId);
+      if (runtime && !runtime.log.isArchived()) {
+        runtime.log.setRunWait(entry.runId, runWaitStateToUsp(entry.wait));
+      }
+    }
   }
 
   /**
@@ -1285,6 +1309,12 @@ export class UnharnessChannel {
             text: event.data.text,
             ...(event.data.runId ? { run_id: event.data.runId } : {}),
           });
+          break;
+        case "run.wait.updated":
+          sessionLog.setRunWait(
+            event.data.runId,
+            event.data.wait ? runWaitStateToUsp(event.data.wait) : null,
+          );
           break;
       }
       return;
@@ -1934,7 +1964,9 @@ export class UnharnessChannel {
       }
     }
 
-    const sessionMatch = /^\/sessions\/([^/]+)\/(events|history|messages|read|stop)$/.exec(subPath);
+    const sessionMatch = /^\/sessions\/([^/]+)\/(events|history|messages|read|stop|retry)$/.exec(
+      subPath,
+    );
     if (sessionMatch?.[1] && sessionMatch[2]) {
       const sessionId = decodeURIComponent(sessionMatch[1]);
       const action = sessionMatch[2];
@@ -1982,6 +2014,10 @@ export class UnharnessChannel {
 
       if (method === "POST" && action === "stop") {
         return this.handleStop(sessionId, runtime, request, auth.device.device_id);
+      }
+
+      if (method === "POST" && action === "retry") {
+        return this.handleRetry(sessionId, request, auth.device.device_id);
       }
     }
 
@@ -2145,6 +2181,7 @@ export class UnharnessChannel {
         steer: true,
         follow_up: true,
         stop: true,
+        wait_status: true,
         approvals: true,
         batch_approvals: true,
         questions: true,
@@ -3019,6 +3056,44 @@ export class UnharnessChannel {
         }
         await this.stopActiveRun(sessionId, runtime);
         return { stopped: true };
+      },
+    );
+
+    if (execution.status === "conflict") {
+      return problemResponse(409, "invalid_request", {
+        title: execution.problem.title,
+        detail: execution.problem.detail,
+      });
+    }
+    return jsonResponse(execution.value, 200);
+  }
+
+  private async handleRetry(
+    sessionId: string,
+    request: Request,
+    deviceId: string,
+  ): Promise<Response> {
+    const bodyResult = await this.readJsonBody(request, 16 * 1024);
+    if (!bodyResult.ok) return bodyResult.response;
+
+    const parsed = RetryWaitRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+
+    const req = parsed.data;
+    const execution = await this.idempotency.execute<RetryWaitResponse>(
+      {
+        deviceId,
+        route: `POST /sessions/${sessionId}/retry`,
+        idempotencyKey: req.idempotency_key,
+      },
+      req,
+      async () => {
+        const retried = this.service.retryWaitNow(req.run_id, sessionId);
+        return { retried };
       },
     );
 

@@ -28,6 +28,19 @@ export type MessagePart =
 export type RunTrigger = "user" | "schedule" | "event";
 export type MessageOrigin = "user" | "schedule" | "proactive";
 
+export type RunWaitKind = "rate_limit" | "quota_reset" | "retry_backoff";
+
+export interface RunWaitState {
+  readonly kind: RunWaitKind;
+  readonly provider?: string;
+  readonly pool?: string;
+  readonly reason: string;
+  readonly resetAt?: string;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly retryNow?: boolean;
+}
+
 export type DurableEventPayload =
   | {
       type: "run.started";
@@ -194,6 +207,11 @@ export type LiveEventPayload =
       name: string;
       text: string;
       runId?: string;
+    }
+  | {
+      type: "run.wait.updated";
+      runId: string;
+      wait: RunWaitState | null;
     };
 
 export type DurableSessionEvent<T extends DurableEventPayload = DurableEventPayload> =
@@ -242,6 +260,7 @@ export interface ActiveRunSummary {
   readonly trigger: RunTrigger;
   readonly model?: string;
   readonly startedAt: number;
+  readonly wait?: RunWaitState;
 }
 
 export interface ActiveSubagentSummary {

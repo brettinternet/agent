@@ -96,6 +96,19 @@ async function main() {
           : `**${completion.label}** failed: ${completion.error ?? "unknown error"}`;
       await telegram.sendText(chatId, body);
     },
+    onWaitNotify: async (event) => {
+      const chatId = telegram?.getLastChatId();
+      if (telegram && chatId) {
+        await telegram.sendText(chatId, event.message);
+      }
+      if (event.trigger !== "user") {
+        await service.tell.notify({
+          title: "Agent waiting on provider",
+          body: event.message,
+          level: "low",
+        });
+      }
+    },
     onSendVisual: config.channels.telegram.enabled
       ? async (png, caption) => {
           const chatId = telegram?.getLastChatId();

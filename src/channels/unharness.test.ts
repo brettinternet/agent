@@ -126,7 +126,7 @@ async function openTestStream(
   };
 }
 
-function makeAdaptiveFauxStep(): FauxResponseStep {
+function makeAdaptiveFauxStep(triggeredWaits = new Set<string>()): FauxResponseStep {
   return async (ctx, options) => {
     const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
     const lastText =
@@ -138,6 +138,18 @@ function makeAdaptiveFauxStep(): FauxResponseStep {
               .map((b) => (b as { text: string }).text)
               .join("\n")
           : "";
+
+    const waitMarker = /__conformance_wait:(rate_limit|retry_backoff):([a-z0-9_-]+)/i.exec(
+      lastText,
+    );
+    if (waitMarker?.[1] && waitMarker[2] && !triggeredWaits.has(waitMarker[2])) {
+      triggeredWaits.add(waitMarker[2]);
+      const errorMessage =
+        waitMarker[1] === "rate_limit"
+          ? "429 Too Many Requests; Retry-After: 30"
+          : "503 Service Unavailable: upstream overloaded; Retry-After: 30";
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage });
+    }
 
     if (lastText.toLowerCase().includes("slow")) {
       await new Promise<void>((resolve) => {
@@ -171,7 +183,10 @@ function makeAdaptiveFauxStep(): FauxResponseStep {
 describe("UnharnessChannel (USP v0)", () => {
   test("passes 100% of @unharness/protocol conformance checks against the real durable runtime", async () => {
     const dir = await testDirectory();
-    const { models, model } = fake(Array.from({ length: 12 }, () => makeAdaptiveFauxStep()));
+    const triggeredWaits = new Set<string>();
+    const { models, model } = fake(
+      Array.from({ length: 18 }, () => makeAdaptiveFauxStep(triggeredWaits)),
+    );
     const config = AgentConfigSchema.parse({
       channels: {
         tell: { enabled: false },
@@ -239,6 +254,29 @@ describe("UnharnessChannel (USP v0)", () => {
             action_hash: expired.actionHash,
           };
         },
+        triggerWait: async (sessionId, kind) => {
+          const targetSession = sessionId || DEFAULT_SESSION_ID;
+          const token = `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          let startedRunId: string | undefined;
+          const unsubscribe = service.events.subscribeSession(targetSession, (ev) => {
+            if (ev.kind === "durable" && ev.data.type === "run.started") {
+              startedRunId = ev.data.runId;
+            }
+          });
+          try {
+            await service.submit(
+              `wait_conf_${token}`,
+              `__conformance_wait:${kind}:${token}`,
+              "followUp",
+              {
+                sessionId: targetSession,
+              },
+            );
+            return await waitFor(() => startedRunId);
+          } finally {
+            unsubscribe();
+          }
+        },
       });
 
       const failed = report.checks.filter((c) => c.status === "fail");
@@ -251,6 +289,7 @@ describe("UnharnessChannel (USP v0)", () => {
         "sessions.create_session",
         "sessions.rename_session",
         "sessions.archive_session",
+        "wait_status.wait_lifecycle",
       ]) {
         const check = report.checks.find((c) => c.id === id);
         expect(check?.status).toBe("pass");
@@ -260,7 +299,6 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(skipped.map((c) => c.id)).toEqual([
         "transport.tls_x25519mlkem768",
         "search.contract",
-        "wait_status.wait_lifecycle",
         "wait_status.session_error",
         "plans.lifecycle",
         "session_options.contract",
