@@ -666,17 +666,27 @@ export type LiveVoiceProviderKind = (typeof LIVE_VOICE_PROVIDERS)[number];
 export const LIVE_VOICE_TRANSPORTS = ["websocket", "webrtc"] as const;
 export type LiveVoiceTransportConfig = (typeof LIVE_VOICE_TRANSPORTS)[number];
 
+export const DEFAULT_OPENAI_REALTIME_VOICES = [
+  { id: "cedar", label: "Cedar" },
+  { id: "marin", label: "Marin" },
+  { id: "ash", label: "Ash" },
+  { id: "ballad", label: "Ballad" },
+  { id: "coral", label: "Coral" },
+  { id: "echo", label: "Echo" },
+  { id: "sage", label: "Sage" },
+  { id: "shimmer", label: "Shimmer" },
+  { id: "verse", label: "Verse" },
+  { id: "alloy", label: "Alloy" },
+];
+
 export const DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG = {
   enabled: false,
   provider: "openai" as LiveVoiceProviderKind,
   model: "",
   base_url: "",
   api_key_env: "",
-  voice: "ash",
-  voices: [
-    { id: "ash", label: "Ash" },
-    { id: "coral", label: "Coral" },
-  ],
+  voice: "cedar",
+  voices: DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v })),
   transports: ["websocket"] as LiveVoiceTransportConfig[],
   allow_webrtc: false,
   idle_timeout_seconds: 180,
@@ -704,7 +714,7 @@ export const UnharnessLiveVoiceConfigSchema = z
         "api_key_env must be empty or an uppercase environment variable name",
       )
       .default(""),
-    voice: z.string().min(1).max(64).default("ash"),
+    voice: z.string().min(1).max(64).default("cedar"),
     voices: z
       .array(
         z.object({
@@ -713,10 +723,7 @@ export const UnharnessLiveVoiceConfigSchema = z
         }),
       )
       .max(16)
-      .default([
-        { id: "ash", label: "Ash" },
-        { id: "coral", label: "Coral" },
-      ]),
+      .default(() => DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v }))),
     transports: z.array(z.enum(LIVE_VOICE_TRANSPORTS)).min(1).max(2).default(["websocket"]),
     // WebRTC sends call audio over classical DTLS-SRTP directly from the device to the provider;
     // requires an explicit opt-in in addition to listing "webrtc" in transports.

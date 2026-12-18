@@ -188,12 +188,28 @@ channels:
       model: "" # empty uses provider default (gpt-realtime for WS, gpt-live-1.1 for WebRTC)
       base_url: "" # required for realtime_ws and self_hosted
       api_key_env: "" # optional override (defaults to LIVE_VOICE_API_KEY, or OPENAI_API_KEY for openai)
-      voice: ash
+      voice: cedar
       voices:
+        - id: cedar
+          label: Cedar
+        - id: marin
+          label: Marin
         - id: ash
           label: Ash
+        - id: ballad
+          label: Ballad
         - id: coral
           label: Coral
+        - id: echo
+          label: Echo
+        - id: sage
+          label: Sage
+        - id: shimmer
+          label: Shimmer
+        - id: verse
+          label: Verse
+        - id: alloy
+          label: Alloy
       transports:
         - websocket
       # WebRTC sends call audio over classical DTLS-SRTP directly from the device to the provider.
