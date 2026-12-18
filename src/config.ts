@@ -80,6 +80,36 @@ export {
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+export const ProviderWaitConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  base_delay_ms: z.number().int().min(10).max(300_000).default(2_000),
+  max_delay_ms: z.number().int().min(10).max(3_600_000).default(300_000),
+  max_transient_attempts: z.number().int().min(1).max(100).default(10),
+  max_wait_ms: z
+    .number()
+    .int()
+    .min(100)
+    .max(7 * 24 * 3_600_000)
+    .default(24 * 3_600_000),
+  proactive_notify_threshold_ms: z
+    .number()
+    .int()
+    .min(0)
+    .max(24 * 3_600_000)
+    .default(15 * 60_000),
+});
+
+export type ProviderWaitConfig = z.infer<typeof ProviderWaitConfigSchema>;
+
+const DEFAULT_PROVIDER_WAIT_CONFIG: ProviderWaitConfig = {
+  enabled: true,
+  base_delay_ms: 2_000,
+  max_delay_ms: 300_000,
+  max_transient_attempts: 10,
+  max_wait_ms: 24 * 3_600_000,
+  proactive_notify_threshold_ms: 15 * 60_000,
+};
+
 export const TelegramVoiceConfigSchema = z.object({
   enabled: z.boolean().default(true),
   provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openrouter", "openai"]).default("auto"),
@@ -684,8 +714,9 @@ export const AgentConfigSchema = z
             thinking: ThinkingSchema.optional(),
           })
           .optional(),
+        wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
       })
-      .default({ provider: "faux" }),
+      .default({ provider: "faux", wait: DEFAULT_PROVIDER_WAIT_CONFIG }),
     tools: z
       .object({
         lazy_loading: z.boolean().default(false),

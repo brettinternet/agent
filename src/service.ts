@@ -78,6 +78,7 @@ import {
   type ActiveSubagentSummary,
   DEFAULT_SESSION_ID,
   type MessagePart,
+  type RunWaitState,
 } from "./events/types.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
@@ -91,6 +92,7 @@ import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
+import { ProviderWaitController, type ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import {
   type CreateQuestionInput,
   type QuestionRecord,
@@ -260,6 +262,7 @@ export interface OpenServiceOptions {
   scheduleMinIntervalMinutes?: number;
   eventRetention?: SessionEventRetentionOptions;
   artifactRetention?: ArtifactStoreOptions;
+  onWaitNotify?: (event: ProviderWaitNotifyEvent) => void | Promise<void>;
   now?: () => number;
 }
 
@@ -414,6 +417,13 @@ export interface AgentService {
   resumeSchedule(id: string): Promise<ScheduleRecord>;
   deleteSchedule(id: string): Promise<ScheduleRecord>;
   runScheduleNow(id: string): ReturnType<typeof runScheduleNow>;
+  getActiveWait(sessionId?: string): RunWaitState | null;
+  getActiveWaitEntries(): ReadonlyArray<{
+    sessionId: string;
+    runId?: string;
+    wait: RunWaitState;
+  }>;
+  retryWaitNow(runId?: string, sessionId?: string): boolean;
   stop(background?: boolean, sessionId?: string): Promise<void>;
   usage(): ReturnType<Harness["usage"]>;
   close(): Promise<void>;
@@ -1318,10 +1328,27 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const registry = createRegistry();
   registry.install(extension);
 
+  const waitController = new ProviderWaitController({
+    db: store.appDb,
+    bus: events,
+    config: config.model.wait,
+    sessionId: DEFAULT_SESSION_ID,
+    now: nowFn,
+    isClosing: () => closing,
+    getActiveRun: () => {
+      for (const [sid, bridge] of sessionBridges.entries()) {
+        const run = bridge.getCurrentRun();
+        if (run) return { sessionId: sid, runId: run.runId, trigger: run.trigger };
+      }
+      return undefined;
+    },
+    onWaitNotify: options.onWaitNotify,
+  });
+
   let harness: Harness;
   let models: Models;
   try {
-    models = options.buildModels(store.credentials);
+    models = waitController.wrapModels(options.buildModels(store.credentials));
     modelsRef = models;
     const selected = models.getModel(options.model.provider, options.model.modelId);
     if (!selected || !getSupportedThinkingLevels(selected).includes(currentThinkingLevel)) {
@@ -1347,7 +1374,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         now: options.now,
         settings: {
           extensions: [extension],
-          retry: { maxRetries: 1 },
+          retry: config.model.wait.enabled ? { enabled: false, maxRetries: 0 } : { maxRetries: 1 },
           compaction: {
             enabled: true,
             keepRecentTokens: config.context.keep_recent_tokens,
@@ -1360,6 +1387,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     );
     harnessRef = harness;
   } catch (error) {
+    waitController.dispose();
     await mcpBridge.close();
     await store.storage.close(context);
     await store.release();
@@ -1403,6 +1431,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         bus: events,
         artifacts,
         getModelRef: () => options.model,
+        getActiveWaitForRun: (runId) => waitController.getActiveWaitForRun(runId),
         sessionId,
         now: nowFn,
       });
@@ -2343,6 +2372,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resumeSchedule: (id) => resumeSchedule(root, scheduleTask, id, scheduleMutationOptions),
       deleteSchedule: (id) => deleteSchedule(root, id, scheduleMutationOptions),
       runScheduleNow: (id) => runScheduleNow(root, scheduleTask, id),
+      getActiveWait: (sessionId?: string) => waitController.getActiveWait(sessionId),
+      getActiveWaitEntries: () => waitController.getActiveWaitEntries(),
+      retryWaitNow: (runId?: string, sessionId?: string) =>
+        waitController.retryNow(runId, sessionId),
       stop: (background = false, sessionId = DEFAULT_SESSION_ID) =>
         stopSession(background, sessionId),
       usage: () => harness.usage(context),
@@ -2355,11 +2388,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
         sessionBridges.clear();
         await harness.close(context);
+        waitController.dispose();
         await mcpBridge.close();
         await store.release();
       },
     };
   } catch (error) {
+    closing = true;
     systemTools.controller.dispose();
     for (const bridge of sessionBridges.values()) {
       await bridge.stop().catch(() => {});
@@ -2367,6 +2402,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     sessionBridges.clear();
     await mcpBridge.close();
     await harness.close(context);
+    waitController.dispose();
     await store.release();
     throw error;
   }

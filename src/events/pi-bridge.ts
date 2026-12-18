@@ -6,6 +6,7 @@ import {
   type AgentEventStream,
   type ConversationId,
   type Harness,
+  LiveDoc,
   type ModelRef,
   watchEvents,
 } from "@earendil-works/pi-durable";
@@ -27,6 +28,7 @@ import {
   type MessageOrigin,
   type MessagePart,
   type RunTrigger,
+  type RunWaitState,
 } from "./types.ts";
 
 const PASSIVE_ENTRY_KINDS = new Set([
@@ -328,6 +330,7 @@ function extractVisualArtifactId(toolName: string, text: string): string | undef
 export interface PiEventBridge {
   getActiveRuns(): ActiveRunSummary[];
   getCurrentRunId(): string | undefined;
+  getCurrentRun(): { runId: string; trigger: RunTrigger } | undefined;
   recordPendingRequest(requestId: string): void;
   recordSubmissionRequest(submissionId: number, requestId: string): void;
   markCurrentRunStopped(): void;
@@ -340,6 +343,7 @@ export interface AttachPiEventBridgeOptions {
   readonly bus: SessionEventBus;
   readonly artifacts?: ArtifactStore;
   readonly getModelRef: () => ModelRef;
+  readonly getActiveWaitForRun?: (runId: string) => RunWaitState | null;
   readonly sessionId?: string;
   readonly now?: () => number;
 }
@@ -390,6 +394,54 @@ export async function attachPiEventBridge(
   let currentMessageId: string | null = null;
   const emittedLengths = new Map<number, number>();
   let runCounter = 0;
+
+  // Restore an in-progress run after process restart so resumed waits and completion
+  // continue under the original `runId`.
+  const initialLive = await options.harness.snapshot(LiveDoc, options.conversationId, context);
+  if (initialLive?.run) {
+    const replayed = options.bus.replay(sessionId, 0, 2_000);
+    const openRuns = new Map<
+      string,
+      {
+        runId: string;
+        trigger: RunTrigger;
+        model?: string;
+        startedAt: number;
+        requestIds: string[];
+      }
+    >();
+    for (const ev of replayed.events) {
+      if (ev.data.type === "run.started") {
+        openRuns.set(ev.data.runId, {
+          runId: ev.data.runId,
+          trigger: ev.data.trigger,
+          model: ev.data.model,
+          startedAt: ev.ts,
+          requestIds: [...(ev.data.requestIds ?? [])],
+        });
+      } else if (ev.data.type === "run.finished") {
+        openRuns.delete(ev.data.runId);
+      }
+    }
+    const resumed = [...openRuns.values()].at(-1);
+    if (resumed) {
+      const classified = classifyRequestIds(resumed.requestIds);
+      const ref = options.getModelRef();
+      activeRun = {
+        runId: resumed.runId,
+        trigger: resumed.trigger,
+        origin: classified.origin,
+        channel: classified.channel,
+        source: classified.source,
+        pushUrgency: classified.pushUrgency,
+        notificationTag: classified.notificationTag,
+        model: resumed.model ?? `${ref.provider}/${ref.modelId}`,
+        startedAt: resumed.startedAt,
+        requestIds: resumed.requestIds,
+        visualArtifactIds: [],
+      };
+    }
+  }
 
   const rememberSubmission = (
     id: number,
@@ -882,17 +934,22 @@ export async function attachPiEventBridge(
   return {
     getActiveRuns() {
       if (!activeRun) return [];
+      const wait = options.getActiveWaitForRun?.(activeRun.runId) ?? null;
       return [
         {
           runId: activeRun.runId,
           trigger: activeRun.trigger,
           model: activeRun.model,
           startedAt: activeRun.startedAt,
+          ...(wait ? { wait } : {}),
         },
       ];
     },
     getCurrentRunId() {
       return activeRun?.runId;
+    },
+    getCurrentRun() {
+      return activeRun ? { runId: activeRun.runId, trigger: activeRun.trigger } : undefined;
     },
     recordPendingRequest(requestId: string) {
       if (!requestId) return;
