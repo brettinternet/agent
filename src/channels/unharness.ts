@@ -4253,6 +4253,11 @@ export class UnharnessChannel {
               },
             },
             traceSink,
+            onActionRejected: (record) => {
+              console.warn(
+                `[unharness] live voice action rejected call=${callId} kind=${record.action.kind} reason=${record.reason}`,
+              );
+            },
             onMeter: (sample) => {
               this.service.liveVoiceUsage.recordSeconds(
                 provider.id,
