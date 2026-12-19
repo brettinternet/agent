@@ -86,10 +86,11 @@ How the plan's features reduce to them:
 **MCP is the capability transport.** The hand-written client is pinned to
 `2025-03-26` and `2024-11-05`, and the `2026-07-28` revision is breaking
 (stateless core, no handshake or sessions, `server/discover`, Tasks and Skills
-as extensions). `BL-79` stays in `draft` until `2026-07-28` exits RC, the split
-TypeScript SDK v2 packages (`@modelcontextprotocol/client` /
-`@modelcontextprotocol/server`) exit `@beta`, and `BL-68` lands; nothing in
-Waves 1–4 requires `2026-07-28`.
+as extensions). Upstream is ready: the revision has been final since July 2026
+and the split TypeScript SDK v2 packages (`@modelcontextprotocol/client` /
+`@modelcontextprotocol/server`) are the stable line. `BL-79` stays in `draft`
+anyway, until `BL-68` lands and a consumed server or a feature here needs
+`2026-07-28`; nothing in Waves 1–4 does.
 
 ## 4. Telemetry, Trace Spans & Spend Circuit Breakers (`BL-59`)
 
@@ -576,15 +577,17 @@ A wave is the earliest an item should start: its blockers sit in earlier waves,
 and hardware gates come first. Items in one wave can run in parallel across
 repositories.
 
-| Wave | `agent`                                                                                                                       | `../watch`                                              | `../unharness`                                                                   |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill                                              | `BL-41` spool and push                                  | `UNH-76` Live Voice gate · `UNH-97` call guide spike · `UNH-98` client fixtures  |
-| 2    | `BL-60` evals · `BL-67` labels (shadow + enforce toggle)                                                                      | `BL-38` modules · `BL-47` triage cutover gate           | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff (run sequentially) |
-| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-85` label enforce gate · `BL-65` traces · `BL-80` handoff | `BL-39` collectors · `BL-42` host tools                 | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate                             |
-| 4    | `BL-62` benchmark · `BL-75` domains · `BL-72` memory · `BL-77` reader · `BL-78` compute · `BL-69` browser                     | `BL-40` config                                          | `UNH-84` freeze · `UNH-70` publish                                               |
-| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66` · drafts (`BL-79` MCP when SDK v2 exits β) | drafts (`BL-45` MCP when SDK v2 exits β, `BL-43/44/46`) | `UNH-93` kit · `UNH-94` call guide                                               |
+| Wave | `agent`                                                                                                                            | `../watch`                                            | `../unharness`                                                                   |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill                                                   | `BL-41` spool and push                                | `UNH-76` Live Voice gate · `UNH-97` call guide spike · `UNH-98` client fixtures  |
+| 2    | `BL-60` evals · `BL-67` labels (shadow + enforce toggle)                                                                           | `BL-38` modules · `BL-47` triage cutover gate         | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff (run sequentially) |
+| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-85` label enforce gate · `BL-65` traces · `BL-80` handoff      | `BL-39` collectors · `BL-42` host tools · `BL-45` MCP | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate                             |
+| 4    | `BL-62` benchmark · `BL-75` domains · `BL-72` memory · `BL-77` reader · `BL-78` compute · `BL-69` browser                          | `BL-40` config                                        | `UNH-93` kit · `UNH-94` call guide (when a native client is chosen)              |
+| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66` · drafts (`BL-79` MCP when a consumer needs it) | drafts (`BL-43/44/46`)                                | `UNH-99` client readiness gate → `UNH-84` freeze → `UNH-70` publish              |
 
-The critical path to the public release is two hardware gates (`UNH-76`,
-`UNH-83`), then the freeze and publish. Nothing in this repository blocks it.
-The critical path to safe autonomy is `BL-59` → `BL-67` → `BL-68` → `BL-77`, and
-to measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
+The public release waits for clients worth publicizing, not for a date: the two
+hardware gates (`UNH-76`, `UNH-83`), the shared client fixtures (`UNH-98`), any
+native client chosen for the release, and the client-readiness gate (`UNH-99`)
+come before the freeze and publish. Nothing in this repository blocks it. The
+critical path to safe autonomy is `BL-59` → `BL-67` → `BL-68` → `BL-77`, and to
+measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
