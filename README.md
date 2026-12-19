@@ -109,7 +109,11 @@ herdr:
   memory or re-zoning stored schedules), `<copy>` draft hand-off metadata
   (`channel="email"|"sms"`, `to`, `subject` flowing into
   `artifact.created.draft`), native alert/tool cards
-  (`application/vnd.unharness.card+json`), and opt-in full-duplex **Live Voice**
+  (`application/vnd.unharness.card+json`), per-run execution traces
+  (`capabilities.run_traces`, `GET /usp/v1/sessions/:id/runs/:runId/trace` under
+  the `read` scope serving bounded metadata-only spans with restricted-host
+  redaction, plus enriched `RunUsage` on `run.finished` for main, deep-worker,
+  and Live Voice runs), and opt-in full-duplex **Live Voice**
   (`channels.unharness.live_voice`, off by default: realtime voice model
   fronting the durable session via `websocket` audio relay by default or
   explicitly opted-in `webrtc`, with `SOUL.md` persona only, screen-only

@@ -30,6 +30,7 @@ import {
   type MessageOrigin,
   type MessagePart,
   type RunTrigger,
+  type RunUsagePayload,
   type RunWaitState,
 } from "./types.ts";
 
@@ -346,6 +347,14 @@ export interface AttachPiEventBridgeOptions {
   readonly artifacts?: ArtifactStore;
   readonly getModelRef: () => ModelRef;
   readonly getActiveWaitForRun?: (runId: string) => RunWaitState | null;
+  readonly onRunStart?: (runId: string) => void;
+  readonly resolveRunUsage?: (input: {
+    sessionId: string;
+    runId: string;
+    startedAt: number;
+    status: "completed" | "stopped" | "failed" | "budget_exceeded";
+    error?: string;
+  }) => RunUsagePayload | undefined;
   readonly sessionId?: string;
   readonly now?: () => number;
 }
@@ -415,6 +424,7 @@ export async function attachPiEventBridge(
     >();
     for (const ev of replayed.events) {
       if (ev.data.type === "run.started") {
+        if (ev.data.runId.startsWith("run_deep_")) continue;
         openRuns.set(ev.data.runId, {
           runId: ev.data.runId,
           trigger: ev.data.trigger,
@@ -547,6 +557,7 @@ export async function attachPiEventBridge(
         };
         currentMessageId = null;
         emittedLengths.clear();
+        options.onRunStart?.(runId);
         options.bus.emitDurable(
           {
             type: "run.started",
@@ -925,11 +936,19 @@ export async function attachPiEventBridge(
               : status === "failed"
                 ? finished.failedError
                 : undefined;
+          const usage = options.resolveRunUsage?.({
+            sessionId,
+            runId: finished.runId,
+            startedAt: finished.startedAt,
+            status,
+            error: finishError,
+          });
           options.bus.emitDurable(
             {
               type: "run.finished",
               runId: finished.runId,
               status,
+              ...(usage ? { usage } : {}),
               ...(finishError ? { error: finishError } : {}),
             },
             sessionId,

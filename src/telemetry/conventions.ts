@@ -67,6 +67,9 @@ export const AGENT_ATTRS = {
   POLICY_CONFIDENTIALITY: "agent.policy.confidentiality",
   POLICY_RUN_MODE: "agent.policy.run_mode",
   POLICY_SOURCES: "agent.policy.sources",
+  THINKING_LEVEL: "agent.thinking_level",
+  BUDGET_REMAINING_USD: "agent.budget.remaining_usd",
+  RESTRICTED_HOST_TOUCHED: "agent.restricted_host_touched",
 } as const;
 
 const MAX_ATTRIBUTE_KEYS = 32;
