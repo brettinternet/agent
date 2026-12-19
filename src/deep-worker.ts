@@ -20,6 +20,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { isThinkingLevel } from "./models.ts";
+import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "./telemetry/spend-guard.ts";
 import type { ToolCatalog } from "./tool-groups.ts";
 
 export const MAX_CONCURRENT_DEEP_JOBS = 5;
@@ -68,7 +69,7 @@ export type DeepJobRecord = {
   toolGroups: string[];
   model: ModelRef;
   thinkingLevel: ModelThinkingLevel;
-  status: "queued" | "running" | "completed" | "failed" | "aborted";
+  status: "queued" | "running" | "completed" | "failed" | "aborted" | "budget_exceeded";
   createdAt: number;
   completedAt?: number;
   resultPreview?: string;
@@ -87,7 +88,7 @@ export type DeepWorkerInput = {
 export type DeepWorkerResult = {
   jobId: string;
   label: string;
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "budget_exceeded";
   text: string | null;
   error?: string;
 };
@@ -110,7 +111,7 @@ export interface DeepJobCompletion {
   goal: string;
   model: ModelRef;
   thinkingLevel: ModelThinkingLevel;
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "budget_exceeded";
   text: string | null;
   error?: string;
   parentConversationId: ConversationId;
@@ -131,7 +132,7 @@ type DeepWorkerCheckpoint =
   | {
       phase: "deliver";
       childConversationId: ConversationId;
-      status: "completed" | "failed";
+      status: "completed" | "failed" | "budget_exceeded";
       text: string | null;
       error?: string;
     };
@@ -165,7 +166,13 @@ function extractTextFromEntry(
 
 function pruneTerminalJobs(items: Record<string, DeepJobRecord>): void {
   const terminal = Object.values(items)
-    .filter((j) => j.status === "completed" || j.status === "failed" || j.status === "aborted")
+    .filter(
+      (j) =>
+        j.status === "completed" ||
+        j.status === "failed" ||
+        j.status === "aborted" ||
+        j.status === "budget_exceeded",
+    )
     .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt));
   if (terminal.length <= MAX_RETAINED_TERMINAL_JOBS) return;
   for (const old of terminal.slice(MAX_RETAINED_TERMINAL_JOBS)) {
@@ -221,7 +228,7 @@ export interface CreateDeepWorkerTaskOptions {
   readonly recordPassiveResult?: (input: {
     jobId: string;
     label: string;
-    status: "completed" | "failed";
+    status: "completed" | "failed" | "budget_exceeded";
     summary: string;
     timestamp: number;
     parentConversationId: ConversationId;
@@ -307,7 +314,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
           throw new Error("Deep worker child conversation unavailable");
         }
 
-        let status: "completed" | "failed" = "completed";
+        let status: "completed" | "failed" | "budget_exceeded" = "completed";
         let text: string | null = null;
         let errorMsg: string | undefined;
 
@@ -327,6 +334,14 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
               (entry) => entry.id === settled.answer && AssistantEntry.is(entry),
             );
             text = extractTextFromEntry(answerEntry);
+          } else if (
+            settled.status === "unanswered" &&
+            typeof settled.detail === "string" &&
+            isBudgetExceededMessage(settled.detail)
+          ) {
+            status = "budget_exceeded";
+            errorMsg = settled.detail;
+            text = stripBudgetExceededPrefix(settled.detail);
           } else {
             status = "failed";
             errorMsg = "Deep worker did not produce a completed answer.";

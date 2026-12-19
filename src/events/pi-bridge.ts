@@ -20,6 +20,7 @@ import {
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { parseDirectToolOutput } from "../direct-tool-format.ts";
 import { isNoReply } from "../inbox/store.ts";
+import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "../telemetry/spend-guard.ts";
 import type { SessionEventBus } from "./bus.ts";
 import {
   type ActiveRunSummary,
@@ -370,6 +371,7 @@ interface TrackedRun {
   requestIds: string[];
   visualArtifactIds: string[];
   failedError?: string;
+  budgetExceededError?: string;
   stopped?: boolean;
 }
 
@@ -623,6 +625,27 @@ export async function attachPiEventBridge(
         if (message.role === "assistant") {
           const runId = ensureRunId();
           const messageId = ensureMessageId();
+          if (message.stopReason === "error" && isBudgetExceededMessage(message.errorMessage)) {
+            const notice = stripBudgetExceededPrefix(message.errorMessage ?? "Budget exceeded.");
+            if (activeRun) {
+              activeRun.budgetExceededError = message.errorMessage;
+            }
+            options.bus.emitDurable(
+              {
+                type: "message.created",
+                messageId,
+                role: "assistant",
+                origin: activeRun?.origin ?? "user",
+                runId,
+                entryId: event.entry.id,
+                parts: [{ type: "text", text: notice }],
+              },
+              sessionId,
+            );
+            currentMessageId = null;
+            emittedLengths.clear();
+            break;
+          }
           for (const [idx, block] of message.content.entries()) {
             emitBlockDelta(runId, messageId, idx, block);
           }
@@ -889,19 +912,25 @@ export async function attachPiEventBridge(
               sessionId,
             );
           }
-          const status = finished.stopped
-            ? "stopped"
-            : finished.failedError
-              ? "failed"
-              : "completed";
+          const status = finished.budgetExceededError
+            ? "budget_exceeded"
+            : finished.stopped
+              ? "stopped"
+              : finished.failedError
+                ? "failed"
+                : "completed";
+          const finishError =
+            status === "budget_exceeded"
+              ? finished.budgetExceededError
+              : status === "failed"
+                ? finished.failedError
+                : undefined;
           options.bus.emitDurable(
             {
               type: "run.finished",
               runId: finished.runId,
               status,
-              ...(status === "failed" && finished.failedError
-                ? { error: finished.failedError }
-                : {}),
+              ...(finishError ? { error: finishError } : {}),
             },
             sessionId,
           );

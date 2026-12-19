@@ -14,6 +14,17 @@ import {
   type ModelRef,
 } from "@earendil-works/pi-durable";
 import { isSelfHistoryEntry } from "./memory/transcript-index.ts";
+import {
+  AGENT_ATTRS,
+  computeCacheHitRatio,
+  extractCacheMissReason,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeErrorMessage,
+  sanitizeSpanAttributes,
+} from "./telemetry/conventions.ts";
+import type { SpendGuard } from "./telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext, TraceSpanParentRef } from "./telemetry/sqlite-adapter.ts";
 
 const TOOL_RESULT_MAX_CHARS = 2_000;
 const MAX_TRANSCRIPT_ANCHORS = 16;
@@ -364,6 +375,10 @@ export interface CompactionHookOptions {
   readonly maxTokens?: number;
   readonly now?: () => number;
   readonly onCompacted?: (conversationId: ConversationId, summary: string) => void;
+  readonly telemetry?: SqliteTelemetryContext;
+  readonly spendGuard?: SpendGuard;
+  readonly getParentSpan?: (conversationId: ConversationId) => TraceSpanParentRef | undefined;
+  readonly resolveSessionId?: (conversationId: ConversationId) => string | undefined;
 }
 
 /**
@@ -410,25 +425,105 @@ export function createCompactionHook(options: CompactionHookOptions) {
         : timeoutSignal;
 
       try {
-        const response = await models.completeSimple(
-          model,
-          {
-            systemPrompt: COMPACTION_SYSTEM_PROMPT,
-            messages: [
+        const executeCompaction = async (
+          telemetryContext?: Parameters<Models["completeSimple"]>[2] extends infer O
+            ? O extends { telemetryContext?: infer T }
+              ? T
+              : never
+            : never,
+        ) =>
+          models.completeSimple(
+            model,
+            {
+              systemPrompt: COMPACTION_SYSTEM_PROMPT,
+              messages: [
+                {
+                  role: "user",
+                  content: [{ type: "text", text: prompt }],
+                  timestamp: now(),
+                },
+              ],
+            },
+            {
+              cacheRetention: "none",
+              maxTokens,
+              signal,
+              ...(telemetryContext ? { telemetryContext } : {}),
+              ...(reasoning ? { reasoning } : {}),
+            },
+          );
+
+        const parentRef = options.getParentSpan?.(api.conversationId);
+        const sessionId = options.resolveSessionId?.(api.conversationId);
+        const telemetryCtx = options.telemetry
+          ? parentRef
+            ? options.telemetry.createChildContext(parentRef)
+            : options.telemetry
+          : undefined;
+
+        const response = telemetryCtx
+          ? await telemetryCtx.startSpan(
               {
-                role: "user",
-                content: [{ type: "text", text: prompt }],
-                timestamp: now(),
+                name: "agent.compaction",
+                attributes: sanitizeSpanAttributes({
+                  [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+                  [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+                  [GEN_AI_ATTRS.SYSTEM]: model.provider,
+                  [GEN_AI_ATTRS.REQUEST_MODEL]: model.id,
+                  [AGENT_ATTRS.CALLER]: "compaction",
+                  [AGENT_ATTRS.CONVERSATION_ID]: String(api.conversationId),
+                  ...(sessionId ? { [AGENT_ATTRS.SESSION_ID]: sessionId } : {}),
+                }),
               },
-            ],
-          },
-          {
-            cacheRetention: "none",
-            maxTokens,
-            signal,
-            ...(reasoning ? { reasoning } : {}),
-          },
-        );
+              async (span) => {
+                const res = await executeCompaction(span);
+                const resolved = options.spendGuard
+                  ? options.spendGuard.recordModelUsage({
+                      caller: "compaction",
+                      provider: res.provider,
+                      modelId: res.responseModel ?? res.model,
+                      usage: res.usage,
+                    })
+                  : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
+                const cacheMissReason = extractCacheMissReason(res);
+                const cacheHitRatio = res.usage
+                  ? computeCacheHitRatio(res.usage.input, res.usage.cacheRead, res.usage.cacheWrite)
+                  : null;
+                span.setAttributes(
+                  sanitizeSpanAttributes({
+                    [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
+                    ...(res.responseId ? { [GEN_AI_ATTRS.RESPONSE_ID]: res.responseId } : {}),
+                    [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],
+                    [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,
+                    [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: res.usage?.output ?? 0,
+                    [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: res.usage?.cacheRead ?? 0,
+                    [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: res.usage?.cacheWrite ?? 0,
+                    ...(res.usage?.reasoning !== undefined
+                      ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: res.usage.reasoning }
+                      : {}),
+                    [AGENT_ATTRS.COST_USD]: resolved.costUsd,
+                    [AGENT_ATTRS.COST_SOURCE]: resolved.source,
+                    ...(cacheHitRatio !== null
+                      ? { [AGENT_ATTRS.CACHE_HIT_RATIO]: cacheHitRatio }
+                      : {}),
+                    ...(cacheMissReason
+                      ? { [AGENT_ATTRS.CACHE_MISS_REASON]: cacheMissReason }
+                      : {}),
+                  }),
+                );
+                if (res.stopReason === "error") {
+                  span.setStatus({
+                    status: "error",
+                    error: {
+                      name: "CompactionError",
+                      message: sanitizeErrorMessage(res.errorMessage ?? "Compaction failed"),
+                    },
+                  });
+                }
+                return res;
+              },
+            )
+          : await executeCompaction();
 
         if (context.abortSignal?.aborted) {
           throw context.abortSignal.reason ?? new DOMException("Aborted", "AbortError");

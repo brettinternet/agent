@@ -25,6 +25,18 @@ model:
   #   id: google/gemini-2.5-flash
   #   thinking: off
 
+# budgets:
+#   per_turn_usd: 0.5
+#   per_deep_job_usd: 1.5
+#   daily_usd: 10.0
+#   max_tool_steps_per_turn: 25
+#   live_voice_daily_minutes: 60
+
+# telemetry:
+#   retention_days: 30
+#   max_spans: 50000
+#   max_ledger_rows: 10000
+
 tools:
   lazy_loading: true
 

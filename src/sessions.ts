@@ -8,6 +8,14 @@ import type {
 import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import { isThinkingLevel } from "./models.ts";
+import {
+  AGENT_ATTRS,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeSpanAttributes,
+} from "./telemetry/conventions.ts";
+import type { SpendGuard } from "./telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext } from "./telemetry/sqlite-adapter.ts";
 
 export type SessionKind = "main" | "user" | "schedule";
 export type SessionTitleSource = "default" | "auto" | "user";
@@ -129,6 +137,9 @@ export interface GenerateSessionTitleOptions {
   readonly currentTitle?: string | null;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly telemetry?: SqliteTelemetryContext;
+  readonly spendGuard?: SpendGuard;
+  readonly sessionId?: string;
   readonly now?: () => number;
 }
 
@@ -189,20 +200,66 @@ export async function generateSessionTitle(
       : DEFAULT_TITLE_MAX_TOKENS;
 
   try {
-    const response: AssistantMessage = await options.models.completeSimple(
-      model,
-      {
-        systemPrompt,
-        messages: [
+    const callModel = (
+      telemetryContext?: Parameters<Models["completeSimple"]>[2] extends infer O
+        ? O extends { telemetryContext?: infer T }
+          ? T
+          : never
+        : never,
+    ) =>
+      options.models.completeSimple(
+        model,
+        {
+          systemPrompt,
+          messages: [
+            {
+              role: "user",
+              content: [{ type: "text", text: userPromptText }],
+              timestamp: (options.now ?? Date.now)(),
+            },
+          ],
+        },
+        { maxTokens, signal, ...(telemetryContext ? { telemetryContext } : {}) },
+      );
+
+    const response: AssistantMessage = options.telemetry
+      ? await options.telemetry.startSpan(
           {
-            role: "user",
-            content: [{ type: "text", text: userPromptText }],
-            timestamp: (options.now ?? Date.now)(),
+            name: "agent.auto_title",
+            attributes: sanitizeSpanAttributes({
+              [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+              [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+              [GEN_AI_ATTRS.SYSTEM]: model.provider,
+              [GEN_AI_ATTRS.REQUEST_MODEL]: model.id,
+              [AGENT_ATTRS.CALLER]: "auto_title",
+              ...(options.sessionId ? { [AGENT_ATTRS.SESSION_ID]: options.sessionId } : {}),
+            }),
           },
-        ],
-      },
-      { maxTokens, signal },
-    );
+          async (span) => {
+            const res = await callModel(span);
+            const resolved = options.spendGuard
+              ? options.spendGuard.recordModelUsage({
+                  caller: "auto_title",
+                  provider: res.provider,
+                  modelId: res.responseModel ?? res.model,
+                  usage: res.usage,
+                })
+              : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
+            span.setAttributes(
+              sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
+                [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,
+                [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: res.usage?.output ?? 0,
+                [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: res.usage?.cacheRead ?? 0,
+                [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: res.usage?.cacheWrite ?? 0,
+                [AGENT_ATTRS.COST_USD]: resolved.costUsd,
+                [AGENT_ATTRS.COST_SOURCE]: resolved.source,
+              }),
+            );
+            return res;
+          },
+        )
+      : await callModel();
     if (response.stopReason !== "stop" && response.stopReason !== "length") return null;
     if (response.content.some((block) => block.type === "toolCall")) return null;
     const text = response.content

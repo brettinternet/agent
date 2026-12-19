@@ -53,7 +53,7 @@ export type DurableEventPayload =
   | {
       type: "run.finished";
       runId: string;
-      status: "completed" | "stopped" | "failed";
+      status: "completed" | "stopped" | "failed" | "budget_exceeded";
       error?: string;
     }
   | {

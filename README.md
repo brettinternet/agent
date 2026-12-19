@@ -36,6 +36,7 @@ task chat                    # interactive local REPL (synthetic faux provider b
 task start                   # foreground daemon (Unharness / Telegram / Watch / Inbox / Herdr)
 task pair                    # mint a single-use 90s Unharness pairing URL
 task doctor                  # offline & live checks for config, env, trust profiles, and channels
+task traces -- --last 10     # inspect SQLite trace trees or export OTLP JSONL (--run|--session|--day|--export jsonl)
 task service:install         # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
 task service:bridge:install  # install Host MCP Bridge (macOS LaunchAgent or Linux systemd user unit)
 task ci                      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
@@ -130,10 +131,30 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                  |
 | `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness) |
 | `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
-| `/usage`                                                | Token, cost, and Live Voice call-time totals by model, tool, and provider                                |
+| `/usage`                                                | Today & retained USD spend, tokens, prompt-cache hit ratio, caller/model breakdown, and Live Voice time  |
 | `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                           |
 | `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
+
+### Telemetry, Trace Spans & Spend Guard (`telemetry`, `budgets`)
+
+Every model and tool caller (main turns, deep-worker jobs, Layer-1 triage,
+compaction, Live Voice delegations, and tool/MCP calls) writes secret-free,
+bounded parent/child spans to SQLite (`trace_spans` and `spend_ledger` in
+`.state/app.sqlite`) using the `@earendil-works/pi-telemetry` adapter contract
+and OpenTelemetry GenAI conventions (v0.1.0).
+
+- **Inspect & export:** Run `task traces -- --last 10` (or filter by
+  `--run <id>`, `--session <id>`, `--day YYYY-MM-DD`, and `--export jsonl` for
+  secret-free OTLP-compatible JSONL). `/usage` reads today and retained spend,
+  tokens, caller/model rollups, and prompt-cache hit ratio from `spend_ledger`.
+- **Spend circuit breakers (`budgets`):** Host-enforced caps checked before
+  every model request and tool step (`per_turn_usd`, `per_deep_job_usd`,
+  `daily_usd`, `max_tool_steps_per_turn`, `live_voice_daily_minutes`; `0`
+  disables an individual cap). A trip ends the run with status `budget_exceeded`
+  and a visible notice, without retrying.
+- **Retention (`telemetry`):** `retention_days`, `max_spans`, and
+  `max_ledger_rows` bound both tables on startup and daily.
 
 ### Live Voice (`channels.unharness.live_voice`)
 

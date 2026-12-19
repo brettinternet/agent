@@ -110,6 +110,38 @@ const DEFAULT_PROVIDER_WAIT_CONFIG: ProviderWaitConfig = {
   proactive_notify_threshold_ms: 15 * 60_000,
 };
 
+export const BudgetsConfigSchema = z.object({
+  per_turn_usd: z.number().min(0).max(1_000).default(0.5),
+  per_deep_job_usd: z.number().min(0).max(5_000).default(1.5),
+  daily_usd: z.number().min(0).max(10_000).default(10.0),
+  max_tool_steps_per_turn: z.number().int().min(0).max(500).default(25),
+  live_voice_daily_minutes: z.number().min(0).max(1_440).default(60),
+});
+
+export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
+
+const DEFAULT_BUDGETS_CONFIG: BudgetsConfig = {
+  per_turn_usd: 0.5,
+  per_deep_job_usd: 1.5,
+  daily_usd: 10.0,
+  max_tool_steps_per_turn: 25,
+  live_voice_daily_minutes: 60,
+};
+
+export const TelemetryConfigSchema = z.object({
+  retention_days: z.number().int().min(1).max(3_650).default(30),
+  max_spans: z.number().int().min(100).max(5_000_000).default(50_000),
+  max_ledger_rows: z.number().int().min(100).max(1_000_000).default(10_000),
+});
+
+export type TelemetryConfig = z.infer<typeof TelemetryConfigSchema>;
+
+const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
+  retention_days: 30,
+  max_spans: 50_000,
+  max_ledger_rows: 10_000,
+};
+
 export const TelegramVoiceConfigSchema = z.object({
   enabled: z.boolean().default(true),
   provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openrouter", "openai"]).default("auto"),
@@ -854,6 +886,8 @@ export const AgentConfigSchema = z
         wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
       })
       .default({ provider: "faux", wait: DEFAULT_PROVIDER_WAIT_CONFIG }),
+    budgets: BudgetsConfigSchema.default(DEFAULT_BUDGETS_CONFIG),
+    telemetry: TelemetryConfigSchema.default(DEFAULT_TELEMETRY_CONFIG),
     tools: z
       .object({
         lazy_loading: z.boolean().default(false),
