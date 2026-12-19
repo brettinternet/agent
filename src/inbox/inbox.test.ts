@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCardArtifact } from "@unharness/protocol";
+import { isSyntheticHarnessPromptText } from "../context.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import {
   isValidTopicSlug,
@@ -850,6 +851,8 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     });
     expect(llmCalls).toHaveLength(1);
     expect(llmCalls[0]?.requestId).toMatch(/^inbox:digest:/);
+    expect(isSyntheticHarnessPromptText(llmCalls[0]?.prompt ?? "")).toBe(true);
+    expect(llmCalls[0]?.prompt).toContain("Digest flushed at:");
     expect(llmCalls[0]?.prompt).toContain("NAS backup ok");
     expect(llmCalls[0]?.prompt).toContain("DB backup ok");
     expect(store.get(e1.event.id)?.status).toBe("triaged");

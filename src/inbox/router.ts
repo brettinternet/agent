@@ -820,13 +820,14 @@ export class InboxRouter {
 
       const digestId = randomBytes(4).toString("hex");
       const requestId = `inbox:digest:${digestId}`;
+      const flushedAtMs = this.now();
       const negativeFeedback = this.feedbackStore
         ? this.feedbackStore.listRecentNegative(
             MAX_DIGEST_FEEDBACK_ITEMS,
-            this.now() - DIGEST_FEEDBACK_WINDOW_MS,
+            flushedAtMs - DIGEST_FEEDBACK_WINDOW_MS,
           )
         : [];
-      const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback);
+      const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback, flushedAtMs);
 
       // If all queued events come from a single source, propagate sourceHost for trust policy;
       // for multi-source digests (or events referencing a restricted Herdr machine), pick any
