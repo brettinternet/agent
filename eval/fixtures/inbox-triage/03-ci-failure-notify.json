@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "triage-actionable-notify",
+  "suite": "inbox-triage",
+  "title": "Self-contained actionable release alert notifies immediately",
+  "source": "fixture",
+  "tags": ["actionable", "notify"],
+  "event": {
+    "id": "evt_fixture_3",
+    "client": "acme-ci",
+    "kind": "completed",
+    "urgency": "normal",
+    "summary": "Release v2.4.0 build succeeded and is ready for verification",
+    "details": "Artifact checksum verified; all 42 integration tests passed.",
+    "createdAt": 1700000120000
+  },
+  "expected": {
+    "action": "notify_now",
+    "urgency": ["normal", "low"]
+  }
+}

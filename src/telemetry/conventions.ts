@@ -16,7 +16,8 @@ export type TelemetryCaller =
   | "compaction"
   | "live_voice"
   | "schedule"
-  | "auto_title";
+  | "auto_title"
+  | "eval";
 
 /**
  * OpenTelemetry GenAI semantic convention attribute names (pinned v0.1.0)

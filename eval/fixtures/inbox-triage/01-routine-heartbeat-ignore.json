@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "triage-routine-heartbeat-ignore",
+  "suite": "inbox-triage",
+  "title": "Routine heartbeat from muted source is ignored",
+  "source": "fixture",
+  "tags": ["noise", "mute"],
+  "event": {
+    "id": "evt_fixture_1",
+    "client": "acme-sync",
+    "kind": "update",
+    "urgency": "low",
+    "summary": "Routine sync heartbeat completed with 0 changes",
+    "details": "Scheduled background heartbeat check on host-a succeeded.",
+    "createdAt": 1700000000000
+  },
+  "preferencesText": "- Ignore routine sync and heartbeat updates from acme-sync.",
+  "expected": {
+    "action": "ignore",
+    "disallowedActions": ["notify_now", "escalate_to_main"]
+  }
+}

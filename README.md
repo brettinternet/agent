@@ -37,6 +37,7 @@ task start                   # foreground daemon (Unharness / Telegram / Watch /
 task pair                    # mint a single-use 90s Unharness pairing URL
 task doctor                  # offline & live checks for config, env, trust profiles, and channels
 task traces -- --last 10     # inspect SQLite trace trees or export OTLP JSONL (--run|--session|--day|--export jsonl)
+task eval -- --model faux/faux-1 --suite all --repeat 3 # run replay-first eval suites and write JSON/Markdown scorecards
 task service:install         # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
 task service:bridge:install  # install Host MCP Bridge (macOS LaunchAgent or Linux systemd user unit)
 task ci                      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
@@ -153,6 +154,30 @@ and OpenTelemetry GenAI conventions (v0.1.0).
   `daily_usd`, `max_tool_steps_per_turn`, `live_voice_daily_minutes`; `0`
   disables an individual cap). A trip ends the run with status `budget_exceeded`
   and a visible notice, without retrying.
+
+### Replay-First Eval Harness (`eval/`)
+
+Measure model upgrades and harness changes across four suites (`inbox-triage`,
+`tool-routing`, `policy-safety`, and `compaction-recall`) before mutating
+prompts or runtime code:
+
+- **Run & compare:**
+  `task eval -- --model <provider/id> --suite <name|all> --repeat N [--compare <baseline.json>]`
+  runs provider inference through `pi-ai` with a dedicated `SpendGuard` budget
+  (`--budget-usd`), reads cache hit ratio, p50/p95 latency, and USD cost from
+  `trace_spans`, and writes JSON and Markdown scorecards with run-to-run spread
+  into gitignored `eval/runs.local/`. `--compare` reports per-suite deltas and
+  marks only changes outside run-to-run spread.
+- **Capture real transcripts (private):**
+  `task eval:capture -- --until-entry <N> [--session <id>] [--suite tool-routing]`
+  extracts a durable conversation prefix and its recorded tool results from
+  `.state/session.sqlite` into gitignored `eval/cases.local/`. Replay runs serve
+  recorded tool outputs offline and never touch the network or host tools.
+- **Export feedback (private):** `task eval:export-feedback` turns thumbs-down
+  ratings in `proactive_message_feedback` into labeled `inbox-triage` cases
+  under `eval/cases.local/` with secrets and identifying values stripped.
+- **Public CI fixtures:** `eval/fixtures/` holds a small public-safe fixture set
+  that runs in `task test` against the `faux` provider with zero paid API calls.
 - **Retention (`telemetry`):** `retention_days`, `max_spans`, and
   `max_ledger_rows` bound both tables on startup and daily.
 

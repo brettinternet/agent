@@ -91,6 +91,29 @@ tasks:
       --session, --day, --export jsonl)
     cmd: mise exec bun -- bun scripts/traces.ts {{.CLI_ARGS}}
 
+  eval:
+    desc:
+      Run replay-first eval suites and write JSON/Markdown scorecards (--model,
+      --suite, --repeat, --compare)
+    cmd: >-
+      if [ -f "{{.ROOT_DIR}}/.env.local" ]; then
+        {{.ENV_RUN}} -- mise exec -- bun eval/cli.ts {{.CLI_ARGS}};
+      else
+        mise exec bun -- bun eval/cli.ts {{.CLI_ARGS}};
+      fi
+
+  eval:capture:
+    desc:
+      Capture a real conversation prefix and recorded tool results into
+      gitignored eval/cases.local/
+    cmd: mise exec bun -- bun eval/capture.ts {{.CLI_ARGS}}
+
+  eval:export-feedback:
+    desc:
+      Export thumbs-down proactive feedback into sanitized inbox-triage cases
+      under eval/cases.local/
+    cmd: mise exec bun -- bun eval/export-feedback.ts {{.CLI_ARGS}}
+
   macos:permissions:
     desc:
       Trigger and verify macOS TCC permissions for enabled integrations (launchd

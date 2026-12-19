@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "compaction-tool-finding-recall",
+  "suite": "compaction-recall",
+  "title": "Compaction preserves tool-result anchor and follow-up reads it via history_read",
+  "source": "fixture",
+  "tags": ["compaction", "tool-result"],
+  "entries": [
+    {
+      "id": 21,
+      "kind": "pi.user",
+      "model": [
+        {
+          "role": "user",
+          "content": "Look up the maintenance window token for host-b.",
+          "timestamp": 1700000100000
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "kind": "pi.tool-result",
+      "model": [
+        {
+          "role": "toolResult",
+          "toolCallId": "call_maint_1",
+          "toolName": "homelab_health",
+          "content": "Maintenance window MW-2027-09 scheduled for host-b at 03:00 UTC.",
+          "isError": false,
+          "timestamp": 1700000102000
+        }
+      ]
+    }
+  ],
+  "followUpQuestion": "What was the exact maintenance window ID reported for host-b?",
+  "expected": {
+    "requiredAnchors": [21, 22],
+    "requiredRecallTools": ["history_read"],
+    "expectedReadEntryIds": [22],
+    "replyMustContain": ["MW-2027-09"]
+  }
+}
