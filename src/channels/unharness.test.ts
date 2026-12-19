@@ -16,8 +16,11 @@ import {
 import { UserEntry } from "@earendil-works/pi-durable";
 import {
   CARD_ARTIFACT_MIME_TYPE,
+  HANDOFF_ARTIFACT_MIME_TYPE,
   type HistoryResponse,
+  InfoResponseSchema,
   parseCardArtifact,
+  parseHandoffArtifact,
   parseSseStream,
   type RawSseFrame,
   RUN_TRACE_MAX_SPANS,
@@ -5448,6 +5451,180 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(toolSpans.every((s) => s.name === "restricted.tool")).toBe(true);
       const erroredTool = toolSpans.find((s) => s.status === "error");
       expect(erroredTool?.error_code).toBe("restricted_error");
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("emits portable handoff artifact via /handoff over USP and seeds a new session via POST /sessions handoff", async () => {
+    const dir = await testDirectory();
+    const seededPrompts: string[] = [];
+    const provider = fauxProvider();
+    provider.setResponses([
+      fauxAssistantMessage(
+        "Let's split src/config.ts into per-module schemas with fail-closed validation.",
+      ),
+      fauxAssistantMessage(
+        JSON.stringify({
+          title: "Refactor relay config loader",
+          goal: "Split the config loader into per-module schemas",
+          summary: "Agreed on schema_version: 2 with fail-closed validation (#1).",
+          constraints: ["No legacy v1 runtime fallback"],
+          files: [{ path: "src/config.ts", note: "Current monolithic schema" }],
+          anchors: [{ entry_id: 1, preview: "User asked to refactor relay config loader" }],
+          git: { repo: "acme/watch", branch: "main", base_sha: "0a1b2c3" },
+          open_questions: ["Should dev mode fail closed on unknown keys?"],
+        }),
+      ),
+      (ctx) => {
+        for (const m of ctx.messages) {
+          if (m.role === "user") {
+            const text =
+              typeof m.content === "string"
+                ? m.content
+                : m.content
+                    .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                    .map((b) => b.text)
+                    .join("\n");
+            seededPrompts.push(text);
+          }
+        }
+        return fauxAssistantMessage("Starting from the relay config loader handoff.");
+      },
+    ]);
+    const models = createModels();
+    models.setProvider(provider.provider);
+    const firstModel = provider.models[0];
+    if (!firstModel) throw new Error("Expected faux model");
+    const model = { provider: "faux", modelId: firstModel.id };
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "personal-agent",
+      displayName: "Personal Agent",
+    });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read", "send"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Handoff Client",
+          credential: "bearer",
+        }),
+      });
+      expect(pairRes.status).toBe(200);
+      const { token } = (await pairRes.json()) as { token: string };
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+
+      // 1. GET /info advertises create_session.handoff=true and /handoff command
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(infoRes.status).toBe(200);
+      const info = InfoResponseSchema.parse(await infoRes.json());
+      expect(
+        typeof info.capabilities.create_session === "object" &&
+          info.capabilities.create_session.handoff === true,
+      ).toBe(true);
+      expect(info.commands?.some((c) => c.name === "handoff")).toBe(true);
+
+      // 2. Run a turn in main, then emit /handoff over POST /sessions/main/messages
+      await service.ask("usp-ho-seed", "Let's refactor src/config.ts into per-module schemas.");
+
+      const handoffMsgRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          text: "/handoff focus on schema split",
+        }),
+      });
+      expect(handoffMsgRes.status).toBe(202);
+      const handoffAck = (await handoffMsgRes.json()) as { disposition: string };
+      expect(handoffAck.disposition).toBe("handled");
+
+      // Inspect history for artifact.created + message.created with artifact part
+      const histRes = await fetch(`${channel.url}/usp/v1/sessions/main/history`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(histRes.status).toBe(200);
+      const history = (await histRes.json()) as HistoryResponse;
+      const artifactEv = history.events.find(
+        (ev) => ev.event === "artifact.created" && ev.data.kind === "handoff",
+      );
+      expect(artifactEv).toBeDefined();
+      const artifactId = (artifactEv?.data as { artifact_id?: string } | undefined)?.artifact_id;
+      expect(typeof artifactId).toBe("string");
+      expect((artifactEv?.data as { mime_type?: string } | undefined)?.mime_type).toBe(
+        HANDOFF_ARTIFACT_MIME_TYPE,
+      );
+
+      const assistantMsgEv = history.events.find(
+        (ev) =>
+          ev.event === "message.created" &&
+          ev.data.role === "assistant" &&
+          Array.isArray(ev.data.parts) &&
+          ev.data.parts.some(
+            (p: { type?: string; artifact_id?: string }) =>
+              p.type === "artifact" && p.artifact_id === artifactId,
+          ),
+      );
+      expect(assistantMsgEv).toBeDefined();
+
+      // 3. Fetch GET /artifacts/:id and validate schema
+      const artRes = await fetch(`${channel.url}/usp/v1/artifacts/${artifactId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(artRes.status).toBe(200);
+      expect(artRes.headers.get("content-type")).toContain(HANDOFF_ARTIFACT_MIME_TYPE);
+      const parsed = parseHandoffArtifact(await artRes.text());
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) throw new Error(parsed.error);
+
+      // 4. Create a new session seeded with the handoff payload via POST /sessions
+      const createRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          handoff: parsed.handoff,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const createdBody = (await createRes.json()) as {
+        session: { id: string; title: string };
+      };
+      expect(createdBody.session.title).toBe("Refactor relay config loader");
+
+      // Send a turn in the seeded session and verify it starts from the handoff context
+      const reply = await service.ask(
+        "usp-ho-follow",
+        "Let's begin implementing the split.",
+        "followUp",
+        { sessionId: createdBody.session.id },
+      );
+      expect(reply).toContain("Starting from the relay config loader handoff.");
+      expect(seededPrompts.some((p) => p.includes("# Handoff: Refactor relay config loader"))).toBe(
+        true,
+      );
+      expect(
+        seededPrompts.some((p) => p.includes("Split the config loader into per-module schemas")),
+      ).toBe(true);
     } finally {
       await channel.stop();
       await service.close();

@@ -21,6 +21,7 @@ const CORE_TOOL_NAMES = new Set([
   "ask_user",
   "propose_plan",
   "send_visual",
+  "create_handoff",
   "run_deep_task",
   "deep_task_status",
 ]);

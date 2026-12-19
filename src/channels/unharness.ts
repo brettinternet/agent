@@ -107,6 +107,7 @@ import {
   type SessionEvent,
 } from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { formatHandoffReplyText } from "../handoff.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionRecord } from "../questions/store.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
@@ -222,6 +223,11 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     name: "new",
     description: "Start a fresh conversation thread",
     args_hint: "[handoff note]",
+  },
+  {
+    name: "handoff",
+    description: "Create a portable handoff artifact from this thread",
+    args_hint: "[focus or instructions]",
   },
   {
     name: "compact",
@@ -2667,7 +2673,11 @@ export class UnharnessChannel {
       scopes: [...scopes],
       commands: await this.buildCommands(),
       capabilities: {
-        create_session: true,
+        create_session: {
+          allow_title: true,
+          allow_initial_message: false,
+          handoff: true,
+        },
         rename_session: true,
         archive_session: true,
         delete_session: true,
@@ -2861,6 +2871,7 @@ export class UnharnessChannel {
       async () => {
         const created = await this.service.createSession({
           ...(trimmedTitle ? { title: trimmedTitle } : {}),
+          ...(req.handoff !== undefined ? { handoff: req.handoff } : {}),
         });
         const runtime = this.ensureSessionRuntime(created);
         return { session: runtime.log.getSummary() };
@@ -3394,6 +3405,31 @@ export class UnharnessChannel {
               },
               sessionId,
             );
+            if (slash.name === "handoff") {
+              const replyMessageId = `msg_ho_${randomBase64Url(8)}`;
+              const result = await this.service.createHandoff({
+                sessionId,
+                instructions: slash.args.trim() || undefined,
+                messageId: replyMessageId,
+              });
+              this.service.events.emitDurable(
+                {
+                  type: "message.created",
+                  messageId: replyMessageId,
+                  role: "assistant",
+                  origin: "user",
+                  parts: [
+                    {
+                      type: "text",
+                      text: formatHandoffReplyText(result.handoff, result.artifact.id),
+                    },
+                    { type: "artifact", artifactId: result.artifact.id },
+                  ],
+                },
+                sessionId,
+              );
+              return { message_id: messageId, disposition: "handled" };
+            }
             const reply = await handleSlashCommand(this.service, slash.name, slash.args, sessionId);
             this.service.events.emitDurable(
               {

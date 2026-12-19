@@ -152,6 +152,15 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `history_recall` queries a lazily synced, conversation-scoped `transcript_fts`
   (`porter unicode61`) index in `.state/app.sqlite` with BM25 ranking and
   automatic AND→OR→substring fallback across the full transcript.
+- **Portable handoffs (`src/handoff.ts`):** `/handoff [instructions]` and the
+  `create_handoff` tool emit a schema-valid
+  `application/vnd.unharness.handoff+json` artifact (`kind: "handoff"`)
+  containing goal, summary, constraints, file/git references, `(#N)` transcript
+  anchors, and open questions. Restricted-host entries and secrets are stripped
+  before prompting and deterministically redacted from the output. Unharness
+  advertises `capabilities.create_session.handoff: true`, and
+  `POST /usp/v1/sessions` with a `handoff` payload seeds the new session's
+  initial context via `reset(seed)`.
 - **Deep worker (`src/deep-worker.ts`):** `/deep <request>` and `run_deep_task`
   spawn a durable background task (`agent.deep_worker`) running `model.deep`
   (default thinking `high` on live providers), tracked via `deep_task_status`

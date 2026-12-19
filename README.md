@@ -138,6 +138,7 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
 | `/usage`                                                | Today & retained USD spend, tokens, prompt-cache hit ratio, caller/model breakdown, and Live Voice time  |
 | `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                           |
+| `/handoff [instructions]`                               | Emit a redacted portable handoff artifact (`application/vnd.unharness.handoff+json`) for another backend |
 | `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
 

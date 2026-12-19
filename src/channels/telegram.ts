@@ -74,6 +74,7 @@ const TELEGRAM_COMMANDS = [
     description: "Show or change root thinking effort (off/minimal/low/medium/high)",
   },
   { command: "new", description: "Start a fresh conversation thread" },
+  { command: "handoff", description: "Create a portable handoff artifact from this thread" },
   { command: "compact", description: "Summarize older turns to shrink active context" },
   { command: "usage", description: "Token usage and estimated spend" },
   { command: "schedules", description: "List, pause, resume, run, or delete recurring schedules" },

@@ -273,6 +273,7 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   enable_tools: { integrity: "trusted", confidentiality: "public" },
   ask_user: { integrity: "trusted", confidentiality: "private" },
   send_visual: { integrity: "trusted", confidentiality: "private" },
+  create_handoff: { integrity: "trusted", confidentiality: "private" },
   deep_task_status: { integrity: "trusted", confidentiality: "private" },
   run_deep_task: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   system_action: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
