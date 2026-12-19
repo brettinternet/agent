@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { Type } from "@earendil-works/pi-ai";
+import { defineTool } from "@earendil-works/pi-durable";
 import { formatApprovalsCommand } from "../channels/commands.ts";
 import { classifyMcpTool } from "../mcp/bridge.ts";
 import {
@@ -8,7 +10,9 @@ import {
   hashToolAction,
   hashToolInvocation,
   PolicyGate,
+  PROPOSE_PLAN_TOOL_NAME,
 } from "./gate.ts";
+import { createProposePlanTool, type PlanExecutionReport } from "./plan.ts";
 
 describe("PolicyGate 3-tier enforcement", () => {
   const basePolicy = {
@@ -1523,6 +1527,402 @@ describe("PolicyGate 3-tier enforcement", () => {
         pending.id,
       );
       expect(gate.consumeApproved("linkding_bookmarks_batch_update", batchArgs)).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("validates propose_plan steps up front and rejects denied, malformed, unknown, or nested plans before prompting", async () => {
+    const db = new Database(":memory:");
+    try {
+      const notified: ApprovalRecord[] = [];
+      const remindersAdd = defineTool({
+        name: "reminders_add",
+        description: "Add reminder",
+        parameters: Type.Object(
+          { title: Type.String({ minLength: 1 }), list: Type.Optional(Type.String()) },
+          { additionalProperties: false },
+        ),
+        async execute(args) {
+          return { content: [{ type: "text", text: `added:${args.title}` }] };
+        },
+      });
+      const dangerousTool = defineTool({
+        name: "dangerous_tool",
+        description: "Denied tool",
+        parameters: Type.Object({}, { additionalProperties: false }),
+        async execute() {
+          return { content: [{ type: "text", text: "nope" }] };
+        },
+      });
+      const haCallService = defineTool({
+        name: "ha_call_service",
+        description: "Home Assistant service call",
+        parameters: Type.Object(
+          {
+            domain: Type.String(),
+            service: Type.String(),
+            entity_id: Type.String(),
+          },
+          { additionalProperties: false },
+        ),
+        async execute() {
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      const runtimeOnlyTool = defineTool({
+        name: "ask_user",
+        description: "Interactive runtime-only tool",
+        parameters: Type.Object({ prompt: Type.String() }),
+        async execute(args, _api) {
+          return { content: [{ type: "text", text: args.prompt }] };
+        },
+      });
+
+      const gate = new PolicyGate(
+        db,
+        { ...basePolicy, approve: [] }, // even with empty policy.approve, propose_plan stays Tier-2
+        {
+          onApprovalRequested: (a) => {
+            notified.push(a);
+          },
+          homeAssistant: {
+            enabled: true,
+            base_url: "http://ha.local:8123",
+            allow_insecure_local: true,
+            token_env: "HOME_ASSISTANT_TOKEN",
+            timeout_ms: 5000,
+            max_output_chars: 16_000,
+            allowed_domains: ["light"],
+            allow_services: ["light.turn_on"],
+            allow_entities: ["light.office"],
+          },
+          hostTrustProfiles: new Map([["work-a", "restricted"]]),
+          mcpServers: {
+            work: {
+              enabled: true,
+              host: "work-a",
+              delegation: "approve",
+              command: ["echo"],
+              allow_tools: ["slack_post"],
+              approve_tools: ["slack_post"],
+            },
+          },
+        },
+      );
+      const mcpWorkPost = defineTool({
+        name: "mcp_work_slack_post",
+        description: "Post to work slack",
+        parameters: Type.Object({ text: Type.String() }),
+        async execute(args) {
+          return { content: [{ type: "text", text: args.text }] };
+        },
+      });
+      const planTool = createProposePlanTool(gate);
+      gate.setTools([
+        remindersAdd,
+        dangerousTool,
+        haCallService,
+        runtimeOnlyTool,
+        mcpWorkPost,
+        planTool,
+      ]);
+
+      const invalidPlans: Array<{ label: string; args: Record<string, unknown>; match: RegExp }> = [
+        { label: "empty steps", args: { steps: [] }, match: /non-empty array/i },
+        {
+          label: "extra top-level field",
+          args: { steps: [{ tool_name: "reminders_add", args: { title: "a" } }], extra: true },
+          match: /unexpected field "extra"/i,
+        },
+        {
+          label: "malformed step",
+          args: { steps: ["not-an-object"] },
+          match: /Step 1: malformed step/i,
+        },
+        {
+          label: "extra step field",
+          args: {
+            steps: [{ tool_name: "reminders_add", args: { title: "a" }, summary: "spoofed" }],
+          },
+          match: /Step 1: unexpected field "summary"/i,
+        },
+        {
+          label: "malformed args",
+          args: { steps: [{ tool_name: "reminders_add", args: "bad" }] },
+          match: /Step 1 \(reminders_add\): malformed args/i,
+        },
+        {
+          label: "unknown tool",
+          args: { steps: [{ tool_name: "nonexistent_tool", args: {} }] },
+          match: /Step 1: unknown tool "nonexistent_tool"/i,
+        },
+        {
+          label: "nested propose_plan",
+          args: {
+            steps: [
+              {
+                tool_name: PROPOSE_PLAN_TOOL_NAME,
+                args: { steps: [{ tool_name: "reminders_add", args: { title: "x" } }] },
+              },
+            ],
+          },
+          match: /nested propose_plan/i,
+        },
+        {
+          label: "schema violation on step args",
+          args: { steps: [{ tool_name: "reminders_add", args: { title: "" } }] },
+          match: /Step 1 \(reminders_add\): invalid arguments/i,
+        },
+        {
+          label: "denied by policy.deny",
+          args: {
+            steps: [
+              { tool_name: "reminders_add", args: { title: "valid first" } },
+              { tool_name: "dangerous_tool", args: {} },
+            ],
+          },
+          match: /Step 2 \(dangerous_tool\) denied by policy/i,
+        },
+        {
+          label: "denied by integration validateMutation",
+          args: {
+            steps: [
+              {
+                tool_name: "ha_call_service",
+                args: { domain: "lock", service: "unlock", entity_id: "lock.front_door" },
+              },
+            ],
+          },
+          match: /Step 1 \(ha_call_service\) denied by policy/i,
+        },
+        {
+          label: "runtime-only interactive tool",
+          args: { steps: [{ tool_name: "ask_user", args: { prompt: "hi?" } }] },
+          match: /requires interactive conversation runtime/i,
+        },
+      ];
+
+      for (const tc of invalidPlans) {
+        const res = await gate.checkToolCall({
+          type: "toolCall",
+          id: `call_${tc.label}`,
+          name: PROPOSE_PLAN_TOOL_NAME,
+          arguments: tc.args as never,
+        });
+        expect(res?.block).toMatch(tc.match);
+      }
+
+      // None of the rejected plans may prompt the operator or persist a pending approval.
+      expect(notified).toHaveLength(0);
+      expect(gate.listPending()).toHaveLength(0);
+
+      // A valid plan with a restricted/cross-host step prompts once and propagates warnings.
+      const validPlanArgs = {
+        steps: [
+          { tool_name: "reminders_add", args: { list: "Work", title: "Follow up" } },
+          { tool_name: "mcp_work_slack_post", args: { text: "Status update" } },
+        ],
+      };
+      const block = await gate.checkToolCall(
+        {
+          type: "toolCall",
+          id: "call_valid_plan",
+          name: PROPOSE_PLAN_TOOL_NAME,
+          arguments: validPlanArgs as never,
+        },
+        { sourceHosts: ["home-mac"] },
+      );
+      expect(block?.block).toContain("Approval required");
+      expect(notified).toHaveLength(1);
+      const pending = notified[0];
+      expect(pending).toBeDefined();
+      if (!pending) throw new Error("expected pending approval");
+      expect(pending.toolName).toBe(PROPOSE_PLAN_TOOL_NAME);
+      expect(pending.actionHash).toBe(hashToolAction(PROPOSE_PLAN_TOOL_NAME, validPlanArgs));
+      expect(pending.warnings).toContain("RESTRICTED");
+      expect(pending.warnings.some((w) => w.startsWith("CROSS-HOST WARNING"))).toBe(true);
+      expect(pending.summary).toContain("Plan (2 steps):");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("consumes propose_plan approval once, executes steps in order with revalidation, and halts at first failure", async () => {
+    const db = new Database(":memory:");
+    try {
+      const executionLog: string[] = [];
+      let failSecond = false;
+
+      const stepOneTool = defineTool({
+        name: "reminders_add",
+        description: "Add reminder",
+        parameters: Type.Object(
+          { title: Type.String({ minLength: 1 }), list: Type.Optional(Type.String()) },
+          { additionalProperties: false },
+        ),
+        async execute(args) {
+          executionLog.push(`reminders_add:${args.title}`);
+          return { content: [{ type: "text", text: `created:${args.title}` }] };
+        },
+      });
+      const stepTwoTool = defineTool({
+        name: "imessage_send",
+        description: "Send iMessage",
+        parameters: Type.Object(
+          { to: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1 }) },
+          { additionalProperties: false },
+        ),
+        async execute(args) {
+          executionLog.push(`imessage_send:${args.to}:${args.text}`);
+          if (failSecond) {
+            throw new Error("Messages.app unavailable");
+          }
+          return { content: [{ type: "text", text: `sent:${args.to}` }] };
+        },
+      });
+      const stepThreeTool = defineTool({
+        name: "notes_append",
+        description: "Append note",
+        parameters: Type.Object(
+          { title: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1 }) },
+          { additionalProperties: false },
+        ),
+        async execute(args) {
+          executionLog.push(`notes_append:${args.title}`);
+          return { content: [{ type: "text", text: `appended:${args.title}` }] };
+        },
+      });
+
+      const gate = new PolicyGate(db, basePolicy);
+      const planTool = createProposePlanTool(gate);
+      gate.setTools([stepOneTool, stepTwoTool, stepThreeTool, planTool]);
+
+      const planArgs = {
+        steps: [
+          { tool_name: "reminders_add", args: { list: "Work", title: "Step 1" } },
+          { tool_name: "imessage_send", args: { to: "+15550100", text: "Step 2" } },
+          { tool_name: "notes_append", args: { title: "Log", text: "Step 3" } },
+        ],
+      };
+
+      // 1. First call requests one approval over the ordered steps.
+      const firstBlock = await gate.checkToolCall({
+        type: "toolCall",
+        id: "plan_1",
+        name: PROPOSE_PLAN_TOOL_NAME,
+        arguments: planArgs as never,
+      });
+      expect(firstBlock?.block).toContain("Approval required");
+      const [pending] = gate.listPending();
+      expect(pending).toBeDefined();
+      if (!pending) throw new Error("expected pending plan approval");
+
+      // Reordered steps produce a different hash and fail expectedHash without consuming.
+      const reorderedHash = hashToolAction(PROPOSE_PLAN_TOOL_NAME, {
+        steps: [planArgs.steps[1], planArgs.steps[0], planArgs.steps[2]],
+      });
+      expect(
+        gate.resolveWithResult(pending.id, "approved", { expectedHash: reorderedHash }),
+      ).toEqual({ ok: false, error: "action_hash_mismatch" });
+
+      // Matching hash resolves cleanly.
+      const resolved = gate.resolveWithResult(pending.id, "approved", {
+        expectedHash: hashToolAction(PROPOSE_PLAN_TOOL_NAME, planArgs),
+      });
+      expect(resolved.ok).toBe(true);
+
+      // Approving the plan does NOT grant standalone approval to an inner Tier-2 tool.
+      expect(gate.consumeApproved("imessage_send", { to: "+15550100", text: "Step 2" })).toBeNull();
+
+      // Consumes hash once; second checkToolCall with identical args blocks again.
+      const allowed = await gate.checkToolCall({
+        type: "toolCall",
+        id: "plan_1_run",
+        name: PROPOSE_PLAN_TOOL_NAME,
+        arguments: planArgs as never,
+      });
+      expect(allowed).toBeUndefined();
+      expect(gate.get(pending.id)?.status).toBe("consumed");
+
+      const replayBlocked = await gate.checkToolCall({
+        type: "toolCall",
+        id: "plan_1_replay",
+        name: PROPOSE_PLAN_TOOL_NAME,
+        arguments: planArgs as never,
+      });
+      expect(replayBlocked?.block).toContain("Approval required");
+
+      // Execute happy path: all 3 steps run in exact order.
+      const okResult = await planTool.execute(
+        planArgs as never,
+        undefined as never,
+        undefined as never,
+      );
+      expect((okResult as { isError?: boolean }).isError).toBeUndefined();
+      const okReport = JSON.parse(
+        (okResult as { content: Array<{ text: string }> }).content[0]?.text ?? "{}",
+      ) as PlanExecutionReport;
+      expect(okReport).toEqual({
+        status: "completed",
+        total_steps: 3,
+        completed: [
+          { step: 1, tool_name: "reminders_add", output: "created:Step 1" },
+          { step: 2, tool_name: "imessage_send", output: "sent:+15550100" },
+          { step: 3, tool_name: "notes_append", output: "appended:Log" },
+        ],
+        failed: null,
+        unrun: [],
+      });
+      expect(executionLog).toEqual([
+        "reminders_add:Step 1",
+        "imessage_send:+15550100:Step 2",
+        "notes_append:Log",
+      ]);
+
+      // 2. Halt at first failure: step 2 throws, step 3 does not run.
+      executionLog.length = 0;
+      failSecond = true;
+      const failResult = await planTool.execute(
+        planArgs as never,
+        undefined as never,
+        undefined as never,
+      );
+      expect((failResult as { isError?: boolean }).isError).toBe(true);
+      const failReport = JSON.parse(
+        (failResult as { content: Array<{ text: string }> }).content[0]?.text ?? "{}",
+      ) as PlanExecutionReport;
+      expect(failReport).toEqual({
+        status: "failed",
+        total_steps: 3,
+        completed: [{ step: 1, tool_name: "reminders_add", output: "created:Step 1" }],
+        failed: { step: 2, tool_name: "imessage_send", error: "Messages.app unavailable" },
+        unrun: [{ step: 3, tool_name: "notes_append" }],
+      });
+      expect(executionLog).toEqual(["reminders_add:Step 1", "imessage_send:+15550100:Step 2"]);
+
+      // 3. Revalidation at execution: removing step 2's tool between approval and execution halts before step 2 runs.
+      executionLog.length = 0;
+      failSecond = false;
+      gate.setTools([stepOneTool, stepThreeTool, planTool]);
+      const revalResult = await planTool.execute(
+        planArgs as never,
+        undefined as never,
+        undefined as never,
+      );
+      expect((revalResult as { isError?: boolean }).isError).toBe(true);
+      const revalReport = JSON.parse(
+        (revalResult as { content: Array<{ text: string }> }).content[0]?.text ?? "{}",
+      ) as PlanExecutionReport;
+      expect(revalReport.status).toBe("failed");
+      expect(revalReport.completed).toEqual([
+        { step: 1, tool_name: "reminders_add", output: "created:Step 1" },
+      ]);
+      expect(revalReport.failed?.step).toBe(2);
+      expect(revalReport.failed?.tool_name).toBe("imessage_send");
+      expect(revalReport.failed?.error).toContain('unknown tool "imessage_send"');
+      expect(revalReport.unrun).toEqual([{ step: 3, tool_name: "notes_append" }]);
+      expect(executionLog).toEqual(["reminders_add:Step 1"]);
     } finally {
       db.close();
     }

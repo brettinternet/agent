@@ -607,6 +607,45 @@ function formatKnownToolJsonReply(
   if (toolName === "herdr_pane_close" && nonEmptyString(parsed.paneId)) {
     return `Closed Herdr pane \`${String(parsed.paneId)}\`.`;
   }
+  if (
+    toolName === "propose_plan" &&
+    (parsed.status === "completed" || parsed.status === "failed") &&
+    Array.isArray(parsed.completed) &&
+    Array.isArray(parsed.unrun)
+  ) {
+    const total =
+      typeof parsed.total_steps === "number" ? parsed.total_steps : parsed.completed.length;
+    const completed = parsed.completed as Array<{
+      step?: unknown;
+      tool_name?: unknown;
+      output?: unknown;
+    }>;
+    const failed = isPlainObject(parsed.failed)
+      ? (parsed.failed as { step?: unknown; tool_name?: unknown; error?: unknown })
+      : null;
+    const unrun = parsed.unrun as Array<{ step?: unknown; tool_name?: unknown }>;
+    const lines: string[] = [
+      parsed.status === "completed"
+        ? `Plan completed (${completed.length}/${total} steps).`
+        : `Plan halted at step ${String(failed?.step ?? "?")} of ${total} (${completed.length} completed, 1 failed, ${unrun.length} unrun).`,
+    ];
+    for (const item of completed) {
+      const out = typeof item.output === "string" ? item.output.trim() : "";
+      const preview = out.length > 140 ? `${out.slice(0, 139)}…` : out;
+      lines.push(
+        `- Step ${String(item.step ?? "?")} (${String(item.tool_name ?? "?")}): completed${preview ? ` — ${preview}` : ""}`,
+      );
+    }
+    if (failed) {
+      lines.push(
+        `- Step ${String(failed.step ?? "?")} (${String(failed.tool_name ?? "?")}): failed — ${String(failed.error ?? "unknown error")}`,
+      );
+    }
+    for (const item of unrun) {
+      lines.push(`- Step ${String(item.step ?? "?")} (${String(item.tool_name ?? "?")}): unrun`);
+    }
+    return lines.join("\n");
+  }
   return null;
 }
 

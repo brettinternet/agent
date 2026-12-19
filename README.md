@@ -169,7 +169,7 @@ and domain groups activate on demand via `enable_tools`:
 
 | Group            | Tier 1 — Auto                                                                                                                                                                                                                                 | Tier 2 — Approve                                                        |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `enable_tools`, `ask_user`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`                                     |
+| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `enable_tools`, `ask_user`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`, `propose_plan`                     |
 | `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`                                                                                                                                                                      | —                                                                       |
 | `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                                            | `reminders_complete`†                                                   |
 | `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                                   | `schedule_update`                                                       |
@@ -185,6 +185,13 @@ and domain groups activate on demand via `enable_tools`:
   `policy.allow_note_folders`, or `policy.allow_calendars` (applies to native
   macOS tools and non-restricted `macos_bridge: true` MCP servers;
   `calendar_delete` is always Tier-2).
+- **Batch plan approvals (`propose_plan`):** Multiple coordinated writes with
+  fixed `{ steps: [{ tool_name, args }] }` arguments can be reviewed and
+  approved once under the same `SHA-256("propose_plan" || 0x00 || JCS(args))`
+  action hash. Every step is validated up front through `PolicyGate` (rejecting
+  denied, unknown, malformed, or nested `propose_plan` steps before prompting),
+  revalidated at execution, and run in order, halting at the first failure with
+  a report of completed, failed, and unrun steps.
 - **Tier 3 — Deny:** Anything in `policy.deny`, unregistered tools (`bash`), and
   raw Herdr terminal injection (`pane send-text` / `pane run`).
 - **Skills (`skills.allow`):** Fail-closed read-only `SKILL.md` loading via

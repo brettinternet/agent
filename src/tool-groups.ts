@@ -19,6 +19,7 @@ const CORE_TOOL_NAMES = new Set([
   "skill_read",
   "enable_tools",
   "ask_user",
+  "propose_plan",
   "send_visual",
   "run_deep_task",
   "deep_task_status",

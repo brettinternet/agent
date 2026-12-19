@@ -102,6 +102,7 @@ import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
+import { createProposePlanTool } from "./policy/plan.ts";
 import { ProviderWaitController, type ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import {
   type CreateQuestionInput,
@@ -1041,6 +1042,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...createIntegrationTools({ config }),
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
+    createProposePlanTool(policy, { getContext: () => context }),
   ];
 
   const scheduleToolNames = [
@@ -1391,6 +1393,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const allTools = [...baseTools, ...scheduleTools, enableToolsTool, ...deepWorkerTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
+  policy.setTools(allToolsByName);
   const coreToolSet = new Set(catalog.coreTools);
   const rootTools = config.tools.lazy_loading
     ? allTools.filter((t) => coreToolSet.has(t.name))
@@ -1402,6 +1405,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "For complex, multi-step, cross-source synthesis, or deep research requests that benefit from heavier reasoning or multiple tool rounds, call `run_deep_task` with focused `tool_groups` and reply immediately with a brief acknowledgement while it runs in the background.",
       "When a message contains multiple independent complex requests, invoke `run_deep_task` multiple times in parallel (one per independent thread) so they execute concurrently, and tell the user briefly what is running. Never wait or poll for deep tasks; results are delivered automatically.",
       "Check your own live config, health, and recent inbox/alert routing via `system_info` (`service_config`/`service_health`/`inbox_recent`) and source via `git_inspect` (or bridged `*_git_inspect`).",
+      "When a task requires multiple coordinated approval-gated writes with fixed arguments, batch them into a single `propose_plan` call so the operator can review and approve them once.",
     ];
     if (config.tools.lazy_loading) {
       lines.push(
@@ -2371,6 +2375,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         );
         try {
           const result = await tool.execute(validatedArgs as never, undefined as never, context);
+          const toolErrored = Boolean(
+            typeof result === "object" &&
+              result !== null &&
+              (result as { isError?: unknown }).isError === true,
+          );
           const rawOutput = extractToolResultText(result);
           const formatted = formatDirectApprovalOutput(
             resolved.toolName,
@@ -2524,7 +2533,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               type: "tool.completed",
               toolCallId: resolved.id,
               name: resolved.toolName,
-              status: "ok",
+              status: toolErrored ? "error" : "ok",
               summary: truncateUtf8Bytes(reply, MAX_INLINE_PREVIEW_BYTES),
               approvalId: resolved.id,
               ...(artifactId ? { artifactId } : {}),
@@ -2560,8 +2569,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             context,
           );
           return {
-            ok: true,
-            message: `Approved ${id} (${resolved.toolName}).`,
+            ok: !toolErrored,
+            message: toolErrored
+              ? `Approved ${id} (${resolved.toolName}), but execution halted with an error.`
+              : `Approved ${id} (${resolved.toolName}).`,
             reply,
           };
         } catch (error) {
