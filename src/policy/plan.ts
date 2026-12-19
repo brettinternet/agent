@@ -1,7 +1,12 @@
 import type { Context } from "@earendil-works/chord";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import { MAX_PLAN_STEPS, type PolicyGate, PROPOSE_PLAN_TOOL_NAME } from "./gate.ts";
+import {
+  MAX_PLAN_STEPS,
+  type PolicyEvalContext,
+  type PolicyGate,
+  PROPOSE_PLAN_TOOL_NAME,
+} from "./gate.ts";
 
 export interface PlanStepCompleted {
   readonly step: number;
@@ -83,6 +88,7 @@ export function createProposePlanTool(
   policy: PolicyGate,
   options: {
     getContext?: () => Context | undefined;
+    getEvalContext?: () => Promise<PolicyEvalContext | undefined> | PolicyEvalContext | undefined;
   } = {},
 ) {
   return defineTool({
@@ -97,6 +103,7 @@ export function createProposePlanTool(
       let failed: PlanStepFailed | null = null;
       const unrun: PlanStepUnrun[] = [];
       const ctx = options.getContext?.();
+      const evalContext = await options.getEvalContext?.();
 
       for (let i = 0; i < steps.length; i += 1) {
         const rawStep = steps[i];
@@ -106,7 +113,7 @@ export function createProposePlanTool(
             ? rawStep.tool_name
             : "(unknown)";
 
-        const revalidation = policy.validatePlanStep(rawStep, stepNumber);
+        const revalidation = policy.validatePlanStep(rawStep, stepNumber, evalContext);
         if (!revalidation.ok) {
           failed = {
             step: stepNumber,

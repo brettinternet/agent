@@ -952,6 +952,11 @@ export const AgentConfigSchema = z
         allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
         allow_note_folders: z.array(z.string().min(1)).default([]),
         allow_calendars: z.array(z.string().min(1)).default([]),
+        labels: z
+          .object({
+            mode: z.enum(["shadow", "enforce"]).default("shadow"),
+          })
+          .default({ mode: "shadow" }),
       })
       .default(() => ({
         deny: [],
@@ -975,6 +980,7 @@ export const AgentConfigSchema = z
         allow_reminder_lists: ["Agent", "Watch"],
         allow_note_folders: [],
         allow_calendars: [],
+        labels: { mode: "shadow" as const },
       })),
     watch: z
       .object({

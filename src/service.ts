@@ -101,7 +101,14 @@ import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./
 import { MemoryStore } from "./memory/store.ts";
 import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
-import { type ApprovalRecord, type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
+import {
+  type ApprovalRecord,
+  type ApprovalRequestHandler,
+  type InboundEventSource,
+  PolicyGate,
+  type PolicyRunMode,
+} from "./policy/gate.ts";
+import { joinContentLabel } from "./policy/labels.ts";
 import { createProposePlanTool } from "./policy/plan.ts";
 import { ProviderWaitController, type ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import {
@@ -310,6 +317,8 @@ export interface SubmitOptions {
   receivedAt?: number;
   /** External source host/tenant that triggered this turn (watch delta or inbox event). */
   sourceHost?: string;
+  /** Hub-authenticated inbound event source (overrides payload inspection for information-flow labels). */
+  inboundSource?: InboundEventSource;
   /** Advisory per-turn client context (device, input, timezone); never stored as memory or shown as a user bubble. */
   clientContext?: NormalizedClientContext;
   /** Invoked after any idle context rollover and immediately before submitting the input to Pi Durable. */
@@ -669,6 +678,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ...mcpBridge.approvalTools,
     ]),
   ];
+  let telemetryHooksRef: TelemetryHookCoordinator | null = null;
   const policy = new PolicyGate(
     store.appDb,
     {
@@ -681,8 +691,32 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       hostTrustProfiles,
       herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
       integrations: config,
+      telemetry,
+      getParentSpan: (conversationId) => {
+        const numeric = Number(conversationId);
+        if (!Number.isSafeInteger(numeric)) return undefined;
+        return telemetryHooksRef?.getActiveRunParentRef(numeric as ConversationId);
+      },
     },
   );
+  const getSessionArtifactLabels = (
+    sessionId: string,
+    extra?: {
+      readonly integrity: "trusted" | "untrusted";
+      readonly confidentiality: "public" | "private" | "restricted";
+    },
+  ) => {
+    const conv = sessionConversations.get(sessionId);
+    const base = conv
+      ? policy.getConversationLabels(conv.id)
+      : { integrity: "trusted" as const, confidentiality: "private" as const };
+    const effectiveBase = {
+      integrity: base.integrity,
+      confidentiality:
+        base.confidentiality === "public" ? ("private" as const) : base.confidentiality,
+    };
+    return extra ? joinContentLabel(effectiveBase, extra) : effectiveBase;
+  };
   policy.addApprovalListener((approval) => {
     const targetSessionId = approval.sessionId || DEFAULT_SESSION_ID;
     const bridgeRunId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
@@ -1039,12 +1073,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...(options.onSendVisual || config.channels.unharness.enabled
       ? createVisualTools(options.onSendVisual, {
           saveArtifact: async ({ png, title, caption }) => {
+            const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
             const record = await artifacts.put({
               sessionId: DEFAULT_SESSION_ID,
               kind: "image",
               title,
               mimeType: "image/png",
               data: png,
+              integrity: artLabels.integrity,
+              confidentiality: artLabels.confidentiality,
               ...(caption ? { inlinePreview: caption } : {}),
             });
             events.emitDurable(
@@ -1342,6 +1379,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     resolveMcpServer,
   });
+  telemetryHooksRef = telemetryHooks;
 
   const deepWorkerTask = createDeepWorkerTask({
     deepModel,
@@ -1354,6 +1392,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     onStart: (started) => {
       const parentSessionId = resolveSessionIdForConversation(started.parentConversationId);
       transientConversationToSession.set(started.childConversationId, parentSessionId);
+      policy.inheritConversationLabels(started.parentConversationId, started.childConversationId);
       deepWorkerConversations.set(started.childConversationId, {
         jobId: started.id,
         sessionId: parentSessionId,
@@ -1535,6 +1574,65 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return [...hosts];
   };
 
+  const resolveTurnRunMode = async (
+    // biome-ignore lint/suspicious/noExplicitAny: Pi Durable ToolTask runtime
+    runtime: any,
+    toolContext: typeof context,
+  ): Promise<PolicyRunMode> => {
+    if (deepWorkerConversations.has(runtime.conversationId)) return "background";
+    const sid = resolveSessionIdForConversation(runtime.conversationId);
+    const sessionRec = sessions.get(sid);
+    if (sessionRec?.kind === "schedule") return "background";
+    const live = await runtime.snapshot(LiveDoc, runtime.conversationId, toolContext);
+    const inputIds = live?.run?.inputs;
+    if (!Array.isArray(inputIds) || inputIds.length === 0) return "interactive";
+    let isBackground = false;
+    await runtime.commit(
+      // biome-ignore lint/suspicious/noExplicitAny: Pi Durable Tx
+      async (tx: any) => {
+        for (const subId of inputIds) {
+          const sub = await tx.submission(subId);
+          if (sub?.requestId?.startsWith("watch:") || sub?.requestId?.startsWith("inbox:")) {
+            isBackground = true;
+            break;
+          }
+        }
+        return undefined;
+      },
+      toolContext,
+    );
+    return isBackground ? "background" : "interactive";
+  };
+
+  const resolveTurnOperatorInputText = async (
+    // biome-ignore lint/suspicious/noExplicitAny: Pi Durable ToolTask runtime
+    runtime: any,
+    toolContext: typeof context,
+  ): Promise<string | undefined> => {
+    const live = await runtime.snapshot(LiveDoc, runtime.conversationId, toolContext);
+    const inputIds = live?.run?.inputs;
+    if (!Array.isArray(inputIds) || inputIds.length === 0) return undefined;
+    const parts: string[] = [];
+    await runtime.commit(
+      // biome-ignore lint/suspicious/noExplicitAny: Pi Durable Tx
+      async (tx: any) => {
+        for (const subId of inputIds) {
+          const sub = await tx.submission(subId);
+          if (!sub) continue;
+          if (sub.requestId?.startsWith("watch:") || sub.requestId?.startsWith("inbox:")) {
+            continue;
+          }
+          const entry = sub.entry !== undefined ? await tx.entry(UserEntry, sub.entry) : undefined;
+          const text = extractUserEntryText(entry);
+          if (text) parts.push(text);
+        }
+        return undefined;
+      },
+      toolContext,
+    );
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  };
+
   let modelsRef: Models | null = null;
   let onSessionCompactedRef: ((conversationId: ConversationId, summary: string) => void) | null =
     null;
@@ -1586,6 +1684,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       policy.createHook({
         resolveSourceHosts: resolveTurnSourceHosts,
         resolveSessionId: (runtime) => resolveSessionIdForConversation(runtime.conversationId),
+        resolveRunMode: resolveTurnRunMode,
+        resolveOperatorInputText: resolveTurnOperatorInputText,
       }),
       telemetryHooks.createTelemetryToolHook(),
       clientContextHook,
@@ -2114,6 +2214,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const note = handoff?.trim();
       withdrawOpenQuestions(sessionId);
       await conv.reset(note || undefined, context);
+      policy.clearConversationLabels(conv.id);
       if (config.tools.lazy_loading) {
         await conv.configure({ tools: rootTools }, context);
       }
@@ -2318,6 +2419,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             const live = await harness.snapshot(LiveDoc, conv.id, context);
             if (live?.run === undefined) {
               await conv.reset(IDLE_ROLLOVER_HANDOFF, context);
+              policy.clearConversationLabels(conv.id);
               if (config.tools.lazy_loading) {
                 await conv.configure({ tools: rootTools }, context);
               }
@@ -2339,6 +2441,29 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       }
 
       submitOptions?.beforeSubmit?.();
+
+      // Record triggering input information-flow labels from hub-authenticated source.
+      if (submitOptions?.inboundSource) {
+        policy.recordInboundEvent(conv.id, submitOptions.inboundSource);
+      } else if (requestId.startsWith("watch:") || requestId.startsWith("inbox:")) {
+        const kind = requestId.startsWith("watch:") ? "watch" : "inbox";
+        const authSources = sourceHost
+          ? [sourceHost]
+          : extractSourceHostsFromTurn(
+              requestId,
+              extractPlainTextFromUserInput(content),
+              requestSourceHosts,
+            );
+        if (authSources.length > 0) {
+          for (const authSource of authSources) {
+            policy.recordInboundEvent(conv.id, { kind, authenticatedSource: authSource });
+          }
+        } else {
+          policy.recordInboundEvent(conv.id, { kind, authenticatedSource: "unknown" });
+        }
+      } else {
+        policy.recordContextLabel(conv.id, { integrity: "trusted", confidentiality: "private" });
+      }
 
       sessions.touch(sessionId, nowFn());
       bridge?.recordPendingRequest(requestId);
@@ -2503,6 +2628,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           const messageParts: MessagePart[] = [{ type: "text", text: reply }];
           let artifactId: string | undefined;
 
+          const approvedToolLabel = policy.getToolLabel(resolved.toolName, parsedArgs, rawOutput);
+          const labelTargetConv = sessionConversations.get(targetSessionId);
+          if (labelTargetConv) {
+            policy.recordContextLabel(
+              labelTargetConv.id,
+              approvedToolLabel.label,
+              approvedToolLabel.sourceTag,
+            );
+          }
+          const approvedArtLabels = getSessionArtifactLabels(
+            targetSessionId,
+            approvedToolLabel.label,
+          );
           if (formatted.mode === "card") {
             try {
               const cardInlinePreview =
@@ -2516,6 +2654,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 mimeType: CARD_ARTIFACT_MIME_TYPE,
                 data: formatted.cardJson,
                 inlinePreview: cardInlinePreview,
+                integrity: approvedArtLabels.integrity,
+                confidentiality: approvedArtLabels.confidentiality,
               });
               artifactId = cardRecord.id;
               events.emitDurable(
@@ -2552,6 +2692,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                   mimeType: "application/json; charset=utf-8",
                   data: formatted.rawJsonText,
                   inlinePreview: formatted.rawJsonText,
+                  integrity: approvedArtLabels.integrity,
+                  confidentiality: approvedArtLabels.confidentiality,
                 });
                 artifactId = rawRecord.id;
                 events.emitDurable(
@@ -2583,6 +2725,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 mimeType: "application/json; charset=utf-8",
                 data: formatted.rawJsonText,
                 inlinePreview: formatted.rawJsonText,
+                integrity: approvedArtLabels.integrity,
+                confidentiality: approvedArtLabels.confidentiality,
               });
               artifactId = jsonRecord.id;
               events.emitDurable(
@@ -2620,6 +2764,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 mimeType: isJson ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
                 data,
                 inlinePreview: data,
+                integrity: approvedArtLabels.integrity,
+                confidentiality: approvedArtLabels.confidentiality,
               });
               artifactId = record.id;
               events.emitDurable(

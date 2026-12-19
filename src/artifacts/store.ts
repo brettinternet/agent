@@ -5,6 +5,12 @@ import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { splitTelegramMessages } from "../channels/telegram-format.ts";
 import { type ArtifactDraft, type ArtifactKind, DEFAULT_SESSION_ID } from "../events/types.ts";
+import {
+  type ConfidentialityLabel,
+  type IntegrityLabel,
+  isConfidentialityLabel,
+  isIntegrityLabel,
+} from "../policy/labels.ts";
 
 export const MAX_INLINE_PREVIEW_BYTES = 4_096;
 export const DEFAULT_MAX_ARTIFACT_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -23,6 +29,8 @@ export interface ArtifactRecord {
   readonly sizeBytes: number;
   readonly etag: string;
   readonly inlinePreview: string | null;
+  readonly integrity: IntegrityLabel;
+  readonly confidentiality: ConfidentialityLabel;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
@@ -34,6 +42,8 @@ export interface PutArtifactInput {
   readonly mimeType: string;
   readonly data: Uint8Array | string;
   readonly inlinePreview?: string | null;
+  readonly integrity?: IntegrityLabel;
+  readonly confidentiality?: ConfidentialityLabel;
   readonly ttlMs?: number;
 }
 
@@ -78,6 +88,8 @@ interface ArtifactRow {
   size_bytes: number;
   etag: string;
   inline_preview: string | null;
+  integrity?: string | null;
+  confidentiality?: string | null;
   created_at: number;
   expires_at: number;
 }
@@ -92,6 +104,8 @@ function rowToRecord(row: ArtifactRow): ArtifactRecord {
     sizeBytes: row.size_bytes,
     etag: row.etag,
     inlinePreview: row.inline_preview,
+    integrity: isIntegrityLabel(row.integrity) ? row.integrity : "trusted",
+    confidentiality: isConfidentialityLabel(row.confidentiality) ? row.confidentiality : "private",
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   };
@@ -364,6 +378,8 @@ export class ArtifactStore {
         size_bytes INTEGER NOT NULL,
         etag TEXT NOT NULL,
         inline_preview TEXT,
+        integrity TEXT NOT NULL DEFAULT 'trusted',
+        confidentiality TEXT NOT NULL DEFAULT 'private',
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
@@ -374,6 +390,22 @@ export class ArtifactStore {
       CREATE INDEX IF NOT EXISTS idx_artifacts_expires
         ON artifacts (expires_at);
     `);
+
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(artifacts)").all() as Array<{
+          name: string;
+        }>
+      ).map((col) => col.name),
+    );
+    if (!columns.has("integrity")) {
+      this.db.exec("ALTER TABLE artifacts ADD COLUMN integrity TEXT NOT NULL DEFAULT 'trusted'");
+    }
+    if (!columns.has("confidentiality")) {
+      this.db.exec(
+        "ALTER TABLE artifacts ADD COLUMN confidentiality TEXT NOT NULL DEFAULT 'private'",
+      );
+    }
   }
 
   private assertSafeId(id: string): string {
@@ -426,6 +458,8 @@ export class ArtifactStore {
       input.inlinePreview != null
         ? truncateUtf8Bytes(input.inlinePreview, MAX_INLINE_PREVIEW_BYTES)
         : null;
+    const integrity: IntegrityLabel = input.integrity ?? "trusted";
+    const confidentiality: ConfidentialityLabel = input.confidentiality ?? "private";
     const createdAt = this.now();
     const ttlMs = Math.max(1, Math.floor(input.ttlMs ?? this.defaultTtlMs));
     const expiresAt = createdAt + ttlMs;
@@ -451,8 +485,9 @@ export class ArtifactStore {
       this.db
         .prepare(
           `INSERT INTO artifacts (
-             id, session_id, kind, title, mime_type, size_bytes, etag, inline_preview, created_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             id, session_id, kind, title, mime_type, size_bytes, etag, inline_preview,
+             integrity, confidentiality, created_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -463,6 +498,8 @@ export class ArtifactStore {
           bytes.byteLength,
           etag,
           inlinePreview,
+          integrity,
+          confidentiality,
           createdAt,
           expiresAt,
         );
@@ -486,6 +523,8 @@ export class ArtifactStore {
       sizeBytes: bytes.byteLength,
       etag,
       inlinePreview,
+      integrity,
+      confidentiality,
       createdAt,
       expiresAt,
     };

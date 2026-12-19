@@ -123,6 +123,10 @@ policy:
   allow_note_folders: []
   # Apple Calendar names where the assistant may create events without asking.
   allow_calendars: []
+  # Information-flow label enforcement (§9): "shadow" logs would-be escalations to
+  # trace_spans without enforcing; "enforce" applies Rule-of-Two escalations and blocks.
+  labels:
+    mode: shadow
 
 watch:
   # Optional path to a local ../watch checkout for fallback read-only state inspection.
