@@ -260,6 +260,7 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   skill_read: { integrity: "trusted", confidentiality: "private" },
   enable_tools: { integrity: "trusted", confidentiality: "public" },
   ask_user: { integrity: "trusted", confidentiality: "private" },
+  create_draft: { integrity: "trusted", confidentiality: "private" },
   send_visual: { integrity: "trusted", confidentiality: "private" },
   create_handoff: { integrity: "trusted", confidentiality: "private" },
   deep_task_status: { integrity: "trusted", confidentiality: "private" },

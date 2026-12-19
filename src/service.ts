@@ -27,11 +27,11 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { CARD_ARTIFACT_MIME_TYPE, HANDOFF_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
+import { createDraftTools, type DraftSender } from "./artifacts/draft-tool.ts";
 import {
   type ArtifactRecord,
   ArtifactStore,
   type ArtifactStoreOptions,
-  extractCopyDrafts,
   MAX_INLINE_PREVIEW_BYTES,
   truncateUtf8Bytes,
 } from "./artifacts/store.ts";
@@ -45,7 +45,7 @@ import {
   scheduleEscalation,
 } from "./channels/escalation.ts";
 import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
-import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
+import { validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
 import { createCompactionHook, extractTranscriptAnchors } from "./compaction.ts";
@@ -60,12 +60,11 @@ import {
   resolveNotesVaultDir,
 } from "./config.ts";
 import {
-  attachClientContextHintToMessages,
+  attachVolatileTurnEnvelopeToMessages,
   type ContextStats,
   estimateContextStats,
   extractAssistantText,
-  formatClientContextHint,
-  formatTimeHeader,
+  formatVolatileTurnEnvelope,
   IDLE_ROLLOVER_HANDOFF,
   type NormalizedClientContext,
   parseClientContext,
@@ -85,7 +84,6 @@ import { SessionEventBus, type SessionEventRetentionOptions } from "./events/bus
 import { attachPiEventBridge, type PiEventBridge } from "./events/pi-bridge.ts";
 import {
   type ActiveSubagentSummary,
-  type ArtifactDraft,
   DEFAULT_SESSION_ID,
   type MessagePart,
   type RunWaitState,
@@ -310,6 +308,7 @@ export interface OpenServiceOptions {
   onDeepJobComplete?: DeepJobCompleteHandler;
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
+  onSendDraft?: DraftSender;
   scheduleMinIntervalMinutes?: number;
   eventRetention?: SessionEventRetentionOptions;
   artifactRetention?: ArtifactStoreOptions;
@@ -341,6 +340,10 @@ export interface SubmitOptions {
   inboundSource?: InboundEventSource;
   /** Advisory per-turn client context (device, input, timezone); never stored as memory or shown as a user bubble. */
   clientContext?: NormalizedClientContext;
+  /** Optional volatile inbox hint carried only in the latest user turn envelope. */
+  inboxHint?: string;
+  /** Optional volatile presence hint carried only in the latest user turn envelope. */
+  presenceHint?: string;
   /** Invoked after any idle context rollover and immediately before submitting the input to Pi Durable. */
   beforeSubmit?: () => void;
 }
@@ -1130,6 +1133,46 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...systemTools.tools,
     ...createGitInspectTools(repoAllowedRoots, options.runner),
     ...createTellTools(tell),
+    ...createDraftTools({
+      saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
+        const targetSessionId = resolveSessionIdForConversation(conversationId);
+        const artLabels = getSessionArtifactLabels(targetSessionId);
+        const record = await artifacts.put({
+          sessionId: targetSessionId,
+          kind: "draft",
+          title,
+          mimeType: "text/plain; charset=utf-8",
+          data: body,
+          inlinePreview: body,
+          integrity: artLabels.integrity,
+          confidentiality: artLabels.confidentiality,
+        });
+        const runId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
+        events.emitDurable(
+          {
+            type: "artifact.created",
+            artifactId: record.id,
+            toolCallId: callId,
+            ...(runId ? { runId } : {}),
+            kind: record.kind,
+            title: record.title,
+            mimeType: record.mimeType,
+            byteSize: record.sizeBytes,
+            etag: record.etag,
+            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+            draft,
+          },
+          targetSessionId,
+        );
+        if (!conversationToSession.has(conversationId)) {
+          const list = childConversationArtifactIds.get(conversationId) ?? [];
+          list.push(record.id);
+          childConversationArtifactIds.set(conversationId, list);
+        }
+        return { artifactId: record.id };
+      },
+      sendDraft: options.onSendDraft,
+    }),
     ...(options.onSendVisual || config.channels.unharness.enabled
       ? createVisualTools(options.onSendVisual, {
           saveArtifact: async ({ png, title, caption }) => {
@@ -1222,31 +1265,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let createHandoffRef: ((input?: CreateHandoffInput) => Promise<CreateHandoffResult>) | null =
     null;
 
+  const childConversationArtifactIds = new Map<ConversationId, string[]>();
+
   const emitAssistantMessageWithDrafts = async (input: {
     messageId: string;
     origin: "proactive" | "schedule";
     source: string;
     text: string;
     sessionId?: string;
+    artifactIds?: readonly string[];
   }) => {
     const targetSessionId = input.sessionId ?? DEFAULT_SESSION_ID;
     const parts: MessagePart[] = [{ type: "text", text: input.text }];
-    const draftRecords: Array<{ record: ArtifactRecord; draft: ArtifactDraft }> = [];
-    for (const draft of extractCopyDrafts(input.text)) {
-      try {
-        const record = await artifacts.put({
-          sessionId: targetSessionId,
-          kind: "draft",
-          title: draft.title,
-          mimeType: "text/plain; charset=utf-8",
-          data: draft.text,
-          inlinePreview: draft.text,
-        });
-        draftRecords.push({ record, draft: draft.draft ?? { channel: "other" } });
-        parts.push({ type: "artifact", artifactId: record.id });
-      } catch {
-        // Do not block message emission if artifact persistence fails.
-      }
+    for (const artifactId of input.artifactIds ?? []) {
+      parts.push({ type: "artifact", artifactId });
     }
     events.emitDurable(
       {
@@ -1259,23 +1291,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       targetSessionId,
     );
-    for (const { record, draft } of draftRecords) {
-      events.emitDurable(
-        {
-          type: "artifact.created",
-          artifactId: record.id,
-          messageId: input.messageId,
-          kind: record.kind,
-          title: record.title,
-          mimeType: record.mimeType,
-          byteSize: record.sizeBytes,
-          etag: record.etag,
-          ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-          draft,
-        },
-        targetSessionId,
-      );
-    }
   };
 
   const scheduleTask = createScheduleTask({
@@ -1665,12 +1680,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         completion.status === "completed"
           ? `**${completion.label}**\n\n${completion.text ?? "(No output returned.)"}`
           : `**${completion.label}** failed: ${completion.error ?? "unknown error"}`;
+      const childArtifacts = childConversationArtifactIds.get(completion.childConversationId);
+      childConversationArtifactIds.delete(completion.childConversationId);
       await emitAssistantMessageWithDrafts({
         messageId: `msg_deep_${randomUUID().slice(0, 8)}`,
         origin: "proactive",
         source: `deep:${completion.id}`,
         text: messageBody,
         sessionId: parentSessionId,
+        artifactIds: childArtifacts,
       });
       if (options.onDeepJobComplete) {
         await options.onDeepJobComplete(completion);
@@ -1778,6 +1796,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);
   const requestSourceHosts = new Map<string, string>();
   const requestClientContexts = new Map<string, NormalizedClientContext>();
+  const requestVolatileEnvelopes = new Map<
+    string,
+    {
+      readonly nowMs: number;
+      readonly lastUserMs: number | null;
+      readonly inboxHint?: string;
+      readonly presenceHint?: string;
+    }
+  >();
   const resolveTurnSourceHosts = async (
     // biome-ignore lint/suspicious/noExplicitAny: Pi Durable ToolTask runtime
     runtime: any,
@@ -1882,7 +1909,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   });
 
-  const clientContextHook = hook(GenerationTask, {
+  const volatileEnvelopeHook = hook(GenerationTask, {
     beforeRequest: async (request, api, hookContext) => {
       const sessionId = conversationToSession.get(api.conversationId);
       if (!sessionId) return undefined;
@@ -1894,16 +1921,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (latestInputId === undefined) return undefined;
 
       const sub = await store.storage.submission(latestInputId, hookContext);
-      const activeClientContext = sub?.requestId
-        ? requestClientContexts.get(`${sessionId}\0${sub.requestId}`)
-        : undefined;
+      const key = sub?.requestId ? `${sessionId}\0${sub.requestId}` : undefined;
+      const activeClientContext = key ? requestClientContexts.get(key) : undefined;
+      const turnHints = key ? requestVolatileEnvelopes.get(key) : undefined;
 
-      const hint = formatClientContextHint(activeClientContext, {
-        nowMs: nowFn(),
+      const envelope = formatVolatileTurnEnvelope({
+        nowMs: turnHints?.nowMs ?? nowFn(),
         configuredTimezone,
+        lastUserMs: turnHints?.lastUserMs ?? null,
+        clientContext: activeClientContext,
+        inboxHint: turnHints?.inboxHint,
+        presenceHint: turnHints?.presenceHint,
       });
-      if (!hint) return undefined;
-      return { messages: attachClientContextHintToMessages(request.messages, hint) };
+      if (!envelope) return undefined;
+      return { messages: attachVolatileTurnEnvelopeToMessages(request.messages, envelope) };
     },
   });
 
@@ -1920,7 +1951,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         resolveOperatorInputText: resolveTurnOperatorInputText,
       }),
       telemetryHooks.createTelemetryToolHook(),
-      clientContextHook,
+      volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
       compactionHook,
     ],
@@ -2763,7 +2794,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }
       }
 
-      let finalContent: UserInput = content;
+      const finalContent: UserInput = content;
+      const envelopeKey = `${sessionId}\0${requestId}`;
       if (submitOptions?.conversational) {
         const existing = await conv.commit(
           (tx) => tx.submissionByRequest(conv.id, requestId),
@@ -2797,10 +2829,31 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
               );
             }
           }
-          const timeHeader = formatTimeHeader(nowMs, stats.lastUserTimestamp);
-          if (timeHeader) {
-            finalContent = prependTextToUserInput(timeHeader, content);
+          requestVolatileEnvelopes.set(envelopeKey, {
+            nowMs,
+            lastUserMs: stats.lastUserTimestamp,
+            ...(submitOptions.inboxHint ? { inboxHint: submitOptions.inboxHint } : {}),
+            ...(submitOptions.presenceHint ? { presenceHint: submitOptions.presenceHint } : {}),
+          });
+          if (requestVolatileEnvelopes.size > 256) {
+            const oldest = requestVolatileEnvelopes.keys().next().value;
+            if (oldest !== undefined) requestVolatileEnvelopes.delete(oldest);
           }
+        }
+      } else if (
+        submitOptions?.receivedAt !== undefined ||
+        submitOptions?.inboxHint ||
+        submitOptions?.presenceHint
+      ) {
+        requestVolatileEnvelopes.set(envelopeKey, {
+          nowMs: submitOptions.receivedAt ?? nowFn(),
+          lastUserMs: null,
+          ...(submitOptions.inboxHint ? { inboxHint: submitOptions.inboxHint } : {}),
+          ...(submitOptions.presenceHint ? { presenceHint: submitOptions.presenceHint } : {}),
+        });
+        if (requestVolatileEnvelopes.size > 256) {
+          const oldest = requestVolatileEnvelopes.keys().next().value;
+          if (oldest !== undefined) requestVolatileEnvelopes.delete(oldest);
         }
       }
 

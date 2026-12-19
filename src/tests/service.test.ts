@@ -779,9 +779,10 @@ describe("AgentService core durability, security, and approval gates", () => {
       const textsBefore = activeBefore.entries
         .filter(UserEntry.is)
         .map((e) => String(e.model?.[0]?.content ?? ""));
-      expect(textsBefore[0]).toMatch(/^\[.+\]\nMorning check$/);
+      // Timestamps are carried only in the volatile turn envelope, never persisted into UserEntry.
+      expect(textsBefore[0]).toBe("Morning check");
       expect(textsBefore[1]).toBe("Follow-up right away");
-      expect(textsBefore[2]).toMatch(/^\[.+ — 30m since last message\]\nHalf hour later$/);
+      expect(textsBefore[2]).toBe("Half hour later");
       expect(activeBefore.entries.some(ResetEntry.is)).toBe(false);
 
       // Trigger a pending Tier-2 approval, advance 9h: idle rollover MUST be deferred.
@@ -812,7 +813,7 @@ describe("AgentService core durability, security, and approval gates", () => {
         .filter(UserEntry.is)
         .map((e) => String(e.model?.[0]?.content ?? ""));
       expect(userAfter.length).toBe(1);
-      expect(userAfter[0]).toMatch(/^\[.+ — 9h since last message\]\nFresh morning message$/);
+      expect(userAfter[0]).toBe("Fresh morning message");
 
       // Idle rollover handoff (`pi.reset`) must never leak as a user chat bubble on SessionEventBus.
       const busEvents = service.events.history().events;
@@ -831,7 +832,7 @@ describe("AgentService core durability, security, and approval gates", () => {
   it("supports /new, /compact, and proactive background compaction above context.max_tokens", async () => {
     const directory = await testDirectory();
     const config = AgentConfigSchema.parse({
-      context: { max_tokens: 12_000, keep_recent_tokens: 9_000, idle_reset_hours: 0 },
+      context: { max_tokens: 14_000, keep_recent_tokens: 11_000, idle_reset_hours: 0 },
     });
     const f = fake(Array.from({ length: 20 }, answer));
     const service = await openService({
@@ -1116,8 +1117,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       if (Array.isArray(content)) {
         expect(content[0]?.type).toBe("text");
         if (content[0]?.type === "text") {
-          expect(content[0].text).toContain("What is in this image?");
-          expect(content[0].text).toMatch(/^\[.+\]\nWhat is in this image\?$/);
+          expect(content[0].text).toBe("What is in this image?");
         }
         expect(content[1]).toEqual({ type: "image", mimeType: "image/png", data: pngBase64 });
       }

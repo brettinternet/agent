@@ -118,6 +118,13 @@ async function main() {
           await telegram.sendPhoto(chatId, png, caption);
         }
       : undefined,
+    onSendDraft: config.channels.telegram.enabled
+      ? async (draft) => {
+          const chatId = telegram?.getLastChatId();
+          if (!telegram || !chatId) return;
+          await telegram.sendDraft(chatId, draft.body);
+        }
+      : undefined,
   });
 
   const report = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import type { CredentialStore, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { buildAgentModels, isThinkingLevel, SUPPORTED_PROVIDERS } from "../src/models.ts";
+import { RUNTIME_SAFETY_INSTRUCTIONS } from "../src/service.ts";
 import { createEvalFauxModels } from "./faux-model.ts";
 import { compareScorecards } from "./metrics.ts";
 import { loadEvalCasesFromDirs, runEvalSuites } from "./runner.ts";
@@ -274,6 +275,11 @@ export async function runEvalCli(
   const models =
     deps?.models ?? buildModelsForEval(opts.model, opts.judgeModel, deps?.env ?? process.env);
 
+  const soulPath = resolve("SOUL.md");
+  const soulPrompt = existsSync(soulPath)
+    ? `${(await readFile(soulPath, "utf8")).trim()}\n\n${RUNTIME_SAFETY_INSTRUCTIONS}`
+    : undefined;
+
   const scorecard = await runEvalSuites({
     models,
     modelRef: opts.model,
@@ -283,6 +289,7 @@ export async function runEvalCli(
     repeat: opts.repeat,
     budgetUsd: opts.budgetUsd,
     judgeModelRef: opts.judgeModel,
+    soulPrompt,
   });
 
   const comparison = baseline ? compareScorecards(baseline, scorecard) : undefined;

@@ -265,6 +265,72 @@ export function formatClientContextHint(
     : `${rendered.slice(0, MAX_CLIENT_CONTEXT_HINT_CHARS - 18)}\n</client_context>`;
 }
 
+export interface VolatileTurnEnvelopeOptions {
+  readonly nowMs: number;
+  readonly configuredTimezone: string;
+  readonly lastUserMs?: number | null;
+  readonly clientContext?: NormalizedClientContext;
+  readonly inboxHint?: string;
+  readonly presenceHint?: string;
+  readonly timeGapMs?: number;
+}
+
+/**
+ * Renders the ephemeral volatile envelope carried only in the latest user turn:
+ * current local timestamp (with elapsed gap when >= timeGapMs), optional `<client_context>`,
+ * and optional inbox/presence hints. Never persisted into conversation history or system sections.
+ */
+export function formatVolatileTurnEnvelope(options: VolatileTurnEnvelopeOptions): string {
+  const parts: string[] = [];
+  const timeHeader =
+    formatTimeHeader(options.nowMs, options.lastUserMs ?? null, {
+      timeZone: options.configuredTimezone,
+      gapMs: options.timeGapMs,
+    }) ?? `[${formatLocalTimestamp(options.nowMs, options.configuredTimezone)}]`;
+  parts.push(timeHeader);
+
+  const clientHint = formatClientContextHint(options.clientContext, {
+    nowMs: options.nowMs,
+    configuredTimezone: options.configuredTimezone,
+  });
+  if (clientHint) parts.push(clientHint);
+
+  const inboxHint = options.inboxHint?.trim();
+  if (inboxHint) {
+    parts.push(`<inbox_hint advisory="true">\n${inboxHint}\n</inbox_hint>`);
+  }
+
+  const presenceHint = options.presenceHint?.trim();
+  if (presenceHint) {
+    parts.push(`<presence_hint advisory="true">\n${presenceHint}\n</presence_hint>`);
+  }
+
+  return parts.join("\n");
+}
+
+/**
+ * Prepends an ephemeral volatile envelope to the latest user message in a request's message list
+ * without mutating the original messages or persisting the envelope into conversation history.
+ */
+export function attachVolatileTurnEnvelopeToMessages(
+  messages: readonly Message[],
+  envelope: string,
+): readonly Message[] {
+  if (!envelope.trim()) return messages;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg?.role !== "user") continue;
+    const updatedContent =
+      typeof msg.content === "string"
+        ? `${envelope}\n\n${msg.content}`
+        : [{ type: "text" as const, text: envelope }, ...msg.content];
+    const next = messages.slice();
+    next[i] = { ...msg, content: updatedContent };
+    return next;
+  }
+  return messages;
+}
+
 /**
  * Prepends an ephemeral harness hint to the latest user message in a request's message list
  * without mutating the original messages or persisting the hint into conversation history.
@@ -273,18 +339,7 @@ export function attachClientContextHintToMessages(
   messages: readonly Message[],
   hint: string,
 ): readonly Message[] {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg?.role !== "user") continue;
-    const updatedContent =
-      typeof msg.content === "string"
-        ? `${hint}\n\n${msg.content}`
-        : [{ type: "text" as const, text: hint }, ...msg.content];
-    const next = messages.slice();
-    next[i] = { ...msg, content: updatedContent };
-    return next;
-  }
-  return messages;
+  return attachVolatileTurnEnvelopeToMessages(messages, hint);
 }
 
 /** Extracts joined non-empty assistant text blocks from an AssistantEntry. */

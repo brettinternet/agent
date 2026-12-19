@@ -1886,7 +1886,7 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
-  test("delivers full deep-worker output with <copy> draft artifacts and Herdr alert Web Push when Telegram is disabled", async () => {
+  test("delivers full deep-worker output with create_draft artifacts and Herdr alert Web Push when Telegram is disabled", async () => {
     const dir = await testDirectory();
     const socketDir = await mkdtemp(join(tmpdir(), "agent-uh-sock-"));
     const herdrSocketPath = join(socketDir, "herdr.sock");
@@ -1921,8 +1921,20 @@ describe("UnharnessChannel (USP v0)", () => {
     });
     await new Promise<void>((resolve) => socketServer.listen(herdrSocketPath, resolve));
 
-    const longBody = `${"A".repeat(700)} TAIL_MARKER_END\n\n<copy>Ready-to-send summary for the team.</copy>`;
-    const { models, model } = fake([fauxAssistantMessage(longBody)]);
+    const longBody = `${"A".repeat(700)} TAIL_MARKER_END`;
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("create_draft", {
+            title: "Team Summary",
+            body: "Ready-to-send summary for the team.",
+            channel: "other",
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(longBody),
+    ]);
 
     const service = await openService({
       directory: dir,
@@ -4304,7 +4316,7 @@ describe("UnharnessChannel (USP v0)", () => {
     expect(originalMessages[0]?.content).toBe("What's at 3pm today?");
   });
 
-  test("client_context reaches turns per session as an ephemeral harness hint, never stores as memory or user bubble, preserves stored schedule timezones, and <copy> attributes flow into artifact.created.draft", async () => {
+  test("client_context reaches turns per session as an ephemeral harness hint, never stores as memory or user bubble, preserves stored schedule timezones, and create_draft flows into artifact.created.draft", async () => {
     const dir = await testDirectory();
     const nowMs = Date.UTC(2026, 11, 17, 22, 0, 0); // 17:00 EST / 14:00 PST
     const config = AgentConfigSchema.parse({
@@ -4328,20 +4340,35 @@ describe("UnharnessChannel (USP v0)", () => {
 
     const { models, model } = fake([
       // Turn 1 (main): mobile + voice + America/New_York (differs from configured America/Los_Angeles),
-      // replying with valid email, valid sms, and invalid email <copy> drafts.
+      // emitting valid email, valid sms, and invalid email create_draft tool calls.
       (ctx) => {
         observedUserMessages.push(extractLastUserText(ctx.messages));
         return fauxAssistantMessage(
-          fauxText(
-            [
-              "Using America/New_York, 6pm today is in one hour.",
-              '<copy title="Email Alex" channel="email" to="alex@example.com" subject="Q3 Update">Hi Alex, all set.</copy>',
-              '<copy title="Text Sam" channel="sms" to="+15550199">Running 5m late.</copy>',
-              '<copy title="Invalid Draft" channel="email" to="not-an-email">Fallback body.</copy>',
-            ].join("\n\n"),
-          ),
+          [
+            fauxToolCall("create_draft", {
+              title: "Email Alex",
+              body: "Hi Alex, all set.",
+              channel: "email",
+              to: "alex@example.com",
+              subject: "Q3 Update",
+            }),
+            fauxToolCall("create_draft", {
+              title: "Text Sam",
+              body: "Running 5m late.",
+              channel: "sms",
+              to: "+15550199",
+            }),
+            fauxToolCall("create_draft", {
+              title: "Invalid Draft",
+              body: "Fallback body.",
+              channel: "email",
+              to: "not-an-email",
+            }),
+          ],
+          { stopReason: "toolUse" },
         );
       },
+      () => fauxAssistantMessage(fauxText("Using America/New_York, 6pm today is in one hour.")),
       // Turn 2 (main): no client_context (hint must NOT leak from Turn 1).
       (ctx) => {
         observedUserMessages.push(extractLastUserText(ctx.messages));
@@ -4465,25 +4492,25 @@ describe("UnharnessChannel (USP v0)", () => {
         timezone: "America/Los_Angeles",
       });
 
-      // Verify <copy> draft hand-off metadata flowed into artifact.created.draft, with fallback to "other".
+      // Verify create_draft hand-off metadata flowed into artifact.created.draft, with fallback to "other".
       const draftEvents = history.events
         .filter((ev) => ev.event === "artifact.created" && ev.data.kind === "draft")
         .map((ev) => (ev.event === "artifact.created" ? ev.data : null))
         .filter((d): d is NonNullable<typeof d> => d !== null);
       expect(draftEvents).toHaveLength(3);
-      expect(draftEvents[0]?.title).toBe("Email Alex");
-      expect(draftEvents[0]?.draft).toEqual({
+      const emailDraft = draftEvents.find((d) => d.title === "Email Alex");
+      const smsDraft = draftEvents.find((d) => d.title === "Text Sam");
+      const invalidDraft = draftEvents.find((d) => d.title === "Invalid Draft");
+      expect(emailDraft?.draft).toEqual({
         channel: "email",
         to: "alex@example.com",
         subject: "Q3 Update",
       });
-      expect(draftEvents[1]?.title).toBe("Text Sam");
-      expect(draftEvents[1]?.draft).toEqual({
+      expect(smsDraft?.draft).toEqual({
         channel: "sms",
         to: "+15550199",
       });
-      expect(draftEvents[2]?.title).toBe("Invalid Draft");
-      expect(draftEvents[2]?.draft).toEqual({ channel: "other" });
+      expect(invalidDraft?.draft).toEqual({ channel: "other" });
 
       // Turn 2: absent client_context must NOT inherit Turn 1's hint.
       const res2 = await sendMessage({ text: "Follow up without context" });

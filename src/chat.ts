@@ -10,7 +10,6 @@ import {
   MAX_DOWNLOAD_BYTES,
   prepareImageAttachment,
 } from "./channels/media.ts";
-import { stripCopyTags } from "./channels/telegram-format.ts";
 import { loadConfig } from "./config.ts";
 import {
   buildAgentModels,
@@ -45,7 +44,7 @@ async function chat() {
     onScheduleRun: (event) => {
       const text =
         event.outcome === "delivered" && event.reply
-          ? stripCopyTags(event.reply)
+          ? event.reply
           : event.autoPaused
             ? `auto-paused after consecutive failures: ${event.error ?? "unknown error"}`
             : `failed: ${event.error ?? "unknown error"}`;
@@ -55,11 +54,12 @@ async function chat() {
     onDeepJobComplete: (completion) => {
       const text =
         completion.status === "completed"
-          ? completion.text
-            ? stripCopyTags(completion.text)
-            : "(no reply)"
+          ? completion.text || "(no reply)"
           : `failed: ${completion.error ?? "unknown error"}`;
       process.stdout.write(`\n[deep:${completion.label}] ${text}\n\n`);
+    },
+    onSendDraft: async (draft) => {
+      process.stdout.write(`\n[draft:${draft.title} (${draft.draft.channel})]\n${draft.body}\n\n`);
     },
     onApprovalRequested: (approval) => {
       process.stdout.write(
@@ -123,7 +123,7 @@ async function chat() {
             const reply = await service.ask(`cli:${Date.now()}`, input, "followUp", {
               conversational: true,
             });
-            process.stdout.write(`agent> ${reply ? stripCopyTags(reply) : "(no reply)"}\n\n`);
+            process.stdout.write(`agent> ${reply || "(no reply)"}\n\n`);
           } catch (error) {
             process.stdout.write(
               `Attachment failed: ${error instanceof Error ? error.message : String(error)}\n\n`,
@@ -141,7 +141,7 @@ async function chat() {
       const reply = await service.ask(`cli:${Date.now()}`, line, "followUp", {
         conversational: true,
       });
-      process.stdout.write(`agent> ${reply ? stripCopyTags(reply) : "(no reply)"}\n\n`);
+      process.stdout.write(`agent> ${reply || "(no reply)"}\n\n`);
     }
   } finally {
     rl.close();

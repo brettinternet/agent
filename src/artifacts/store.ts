@@ -3,7 +3,6 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
-import { splitTelegramMessages } from "../channels/telegram-format.ts";
 import { type ArtifactDraft, type ArtifactKind, DEFAULT_SESSION_ID } from "../events/types.ts";
 import {
   type ConfidentialityLabel,
@@ -167,12 +166,6 @@ export function matchesEtag(ifNoneMatch: string | null | undefined, etag: string
   return false;
 }
 
-export interface CopyDraft {
-  readonly title: string;
-  readonly text: string;
-  readonly draft?: ArtifactDraft;
-}
-
 const MAX_DRAFT_TITLE_CHARS = 60;
 const MAX_DRAFT_EMAIL_CHARS = 254;
 const MAX_DRAFT_PHONE_CHARS = 32;
@@ -191,7 +184,7 @@ function hasControlChars(value: string): boolean {
 }
 
 /**
- * Validates optional `<copy>` hand-off metadata (`channel`, `to`, `subject`) for `artifact.created.draft`.
+ * Validates optional draft hand-off metadata (`channel`, `to`, `subject`) for `artifact.created.draft`.
  * Any invalid channel, recipient, or subject falls back cleanly to `{ channel: "other" }`.
  */
 export function validateDraftMetadata(input: {
@@ -254,80 +247,11 @@ export function validateDraftMetadata(input: {
   };
 }
 
-function sanitizeDraftTitle(raw: string): string | undefined {
+export function sanitizeDraftTitle(raw: string): string | undefined {
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (!collapsed) return undefined;
   if (collapsed.length <= MAX_DRAFT_TITLE_CHARS) return collapsed;
   return `${collapsed.slice(0, MAX_DRAFT_TITLE_CHARS - 1).trimEnd()}…`;
-}
-
-function isStandaloneFencedCodeBlock(text: string): boolean {
-  const lines = text.trim().split("\n");
-  if (lines.length < 2) return false;
-  const openMatch = /^(`{3,}|~{3,})[a-zA-Z0-9_+-]*[ \t]*$/.exec(lines[0] ?? "");
-  if (!openMatch?.[1]) return false;
-  const fence = openMatch[1];
-  const closeRe = new RegExp(`^${fence[0]}{${fence.length},}[ \\t]*$`);
-  for (let i = 1; i < lines.length - 1; i += 1) {
-    if (closeRe.test(lines[i] ?? "")) return false;
-  }
-  return closeRe.test(lines[lines.length - 1] ?? "");
-}
-
-function inferDraftTitle(body: string, explicitTitle?: string): string | undefined {
-  const explicit = explicitTitle ? sanitizeDraftTitle(explicitTitle) : undefined;
-  if (explicit) return explicit;
-
-  const lines = body
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const firstLine = lines[0];
-  if (!firstLine) return undefined;
-
-  for (const line of lines.slice(0, 4)) {
-    const subjectMatch = /^subject:\s*(.+)$/i.exec(line);
-    if (subjectMatch?.[1]) {
-      const subjectTitle = sanitizeDraftTitle(subjectMatch[1]);
-      if (subjectTitle) return subjectTitle;
-    }
-    if (!/^(?:to|cc|bcc|from|reply-to):/i.test(line)) break;
-  }
-
-  const headingMatch = /^#{1,6}\s+(.+?)\s*#*$/.exec(firstLine);
-  if (headingMatch?.[1]) {
-    return sanitizeDraftTitle(headingMatch[1]);
-  }
-
-  return undefined;
-}
-
-/**
- * Extracts `<copy>...</copy>` draft artifacts from an assistant reply using the
- * same fenced-code-aware parser as Telegram delivery. Standalone fenced code or
- * Mermaid blocks are skipped because rich clients already render them inline
- * with copy controls.
- */
-export function extractCopyDrafts(text: string): CopyDraft[] {
-  const candidates = splitTelegramMessages(text).filter(
-    (segment) => segment.kind === "copy" && !isStandaloneFencedCodeBlock(segment.text),
-  );
-  return candidates.map((segment, idx) => {
-    const validated = validateDraftMetadata({
-      channel: segment.channel,
-      to: segment.to,
-      subject: segment.subject,
-    });
-    const titleHint =
-      segment.title ?? (validated.channel === "email" ? validated.subject : undefined);
-    return {
-      title:
-        inferDraftTitle(segment.text, titleHint) ??
-        (candidates.length === 1 ? "Draft" : `Draft ${idx + 1}`),
-      text: segment.text,
-      ...(validated.channel !== "other" ? { draft: validated } : {}),
-    };
-  });
 }
 
 /**

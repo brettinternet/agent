@@ -20,6 +20,7 @@ const CORE_TOOL_NAMES = new Set([
   "enable_tools",
   "ask_user",
   "propose_plan",
+  "create_draft",
   "send_visual",
   "create_handoff",
   "run_deep_task",

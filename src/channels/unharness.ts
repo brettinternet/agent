@@ -841,8 +841,6 @@ export function stripMarkdownForPreview(input: string): string {
     /<details(?:\s[^>]*)?>\s*(?:<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>)?[\s\S]*?<\/details\s*>/gi,
     (_m, summary: string | undefined) => (summary?.trim() ? ` ${summary.trim()} ` : " "),
   );
-  // Unwrap <copy ...>...</copy> tags while preserving inner text.
-  out = out.replace(/<\/?copy(?:\s[^>]*)?>/gi, " ");
   // Strip fenced code markers while keeping any brief body text.
   out = out.replace(/```[a-zA-Z0-9_+-]*\n?/g, " ");
   // Replace Markdown links `[label](url)` with `label`.
