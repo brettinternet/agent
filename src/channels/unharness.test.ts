@@ -4807,4 +4807,203 @@ describe("UnharnessChannel (USP v0)", () => {
       await service3.close();
     }
   });
+
+  test("approves propose_plan over USP with client-recomputed action_hash, executes ordered steps once, and reports partial failure", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([]);
+    const executedCommands: string[] = [];
+    let failNotesAppend = false;
+
+    const fakeRunner: CommandRunner = {
+      exec: async (argv) => {
+        const joined = argv.join(" ");
+        executedCommands.push(joined);
+        if (failNotesAppend && joined.includes("Append note")) {
+          return { exitCode: 1, stdout: "", stderr: "Notes.app write failed" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, id: `res_${executedCommands.length}` }),
+          stderr: "",
+        };
+      },
+    };
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        macos: { calendar: false, reminders: true, contacts: false, notes: true },
+      }),
+      runner: fakeRunner,
+      platform: "darwin",
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Plan Approval Test",
+          credential: "bearer",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+
+      const stream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
+      try {
+        await stream.waitForFrame((f) => f.event === "replay.complete", "replay.complete");
+
+        // 1. Happy path: 2-step plan approved via USP with client-recomputed action_hash.
+        const planArgs = {
+          steps: [
+            { tool_name: "reminders_add", args: { list: "Work", title: "Send slides" } },
+            {
+              tool_name: "notes_append",
+              args: { folder: "Notes", title: "Daily Log", text: "Sent slides" },
+            },
+          ],
+        };
+        const block = await service.policy.checkToolCall({
+          type: "toolCall",
+          id: "tc_plan_ok",
+          name: "propose_plan",
+          arguments: planArgs as never,
+        });
+        expect(block?.block).toContain("Approval required");
+
+        const requestedFrame = await stream.waitForFrame(
+          (f) => f.event === "approval.requested",
+          "plan approval.requested",
+        );
+        const requested = JSON.parse(requestedFrame.data) as {
+          approval_id: string;
+          tool_name: string;
+          args: Record<string, unknown>;
+          action_hash: string;
+        };
+        expect(requested.tool_name).toBe("propose_plan");
+        expect(requested.args).toEqual(planArgs);
+
+        // Client recomputes action_hash directly from rendered tool_name and args with no schema change.
+        const clientHash = await computeActionHash(requested.tool_name, requested.args);
+        expect(clientHash).toBe(requested.action_hash);
+
+        const resolveRes = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            resolutions: [
+              {
+                approval_id: requested.approval_id,
+                option_id: "approve",
+                action_hash: clientHash,
+              },
+            ],
+          }),
+        });
+        expect(resolveRes.status).toBe(200);
+        const resolveBody = (await resolveRes.json()) as { results: Array<{ status: string }> };
+        expect(resolveBody.results[0]?.status).toBe("resolved");
+
+        const completedFrame = await stream.waitForFrame((f) => {
+          if (f.event !== "tool.completed") return false;
+          const d = JSON.parse(f.data) as { approval_id?: string };
+          return d.approval_id === requested.approval_id;
+        }, "plan tool.completed");
+        const completedData = JSON.parse(completedFrame.data) as {
+          status: string;
+          summary?: string;
+        };
+        expect(completedData.status).toBe("ok");
+        expect(completedData.summary).toContain("Plan completed (2/2 steps)");
+        expect(service.policy.get(requested.approval_id)?.status).toBe("consumed");
+        expect(executedCommands).toHaveLength(2);
+
+        // 2. Partial failure: step 2 fails, step 3 does not run, report lists completed/failed/unrun.
+        executedCommands.length = 0;
+        failNotesAppend = true;
+        const partialPlanArgs = {
+          steps: [
+            { tool_name: "reminders_add", args: { list: "Work", title: "Step 1 ok" } },
+            {
+              tool_name: "notes_append",
+              args: { folder: "Notes", title: "Append note", text: "Step 2 fails" },
+            },
+            { tool_name: "reminders_add", args: { list: "Work", title: "Step 3 unrun" } },
+          ],
+        };
+        const block2 = await service.policy.checkToolCall({
+          type: "toolCall",
+          id: "tc_plan_fail",
+          name: "propose_plan",
+          arguments: partialPlanArgs as never,
+        });
+        expect(block2?.block).toContain("Approval required");
+
+        const reqFrame2 = await stream.waitForFrame((f) => {
+          if (f.event !== "approval.requested") return false;
+          const d = JSON.parse(f.data) as { approval_id?: string };
+          return d.approval_id !== requested.approval_id;
+        }, "second plan approval.requested");
+        const req2 = JSON.parse(reqFrame2.data) as {
+          approval_id: string;
+          tool_name: string;
+          args: Record<string, unknown>;
+          action_hash: string;
+        };
+        const clientHash2 = await computeActionHash(req2.tool_name, req2.args);
+        expect(clientHash2).toBe(req2.action_hash);
+
+        const resolveRes2 = await fetch(`${channel.url}/usp/v1/approvals/resolve`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            resolutions: [
+              {
+                approval_id: req2.approval_id,
+                option_id: "approve",
+                action_hash: clientHash2,
+              },
+            ],
+          }),
+        });
+        expect(resolveRes2.status).toBe(200);
+
+        const failCompletedFrame = await stream.waitForFrame((f) => {
+          if (f.event !== "tool.completed") return false;
+          const d = JSON.parse(f.data) as { approval_id?: string };
+          return d.approval_id === req2.approval_id;
+        }, "failed plan tool.completed");
+        const failCompletedData = JSON.parse(failCompletedFrame.data) as {
+          status: string;
+          summary?: string;
+        };
+        expect(failCompletedData.status).toBe("error");
+        expect(failCompletedData.summary).toContain("Plan halted at step 2 of 3");
+        expect(failCompletedData.summary).toContain("1 completed, 1 failed, 1 unrun");
+        expect(failCompletedData.summary).toContain("Step 3 (reminders_add): unrun");
+        expect(executedCommands).toHaveLength(2);
+      } finally {
+        stream.close();
+      }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
 });

@@ -82,6 +82,7 @@ policy:
     - ha_call_service
     - schedule_create
     - schedule_update
+    - propose_plan
     - mealie_mealplan_add
     - mealie_shopping_item_add
     - sparkyfitness_log_entry

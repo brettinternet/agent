@@ -182,7 +182,12 @@ structural boundaries enforce safety:
    `policy.allow_calendars`) optionally promote matching writes to Tier 1 for
    native macOS tools and explicitly configured non-restricted
    `macos_bridge: true` MCP servers (without weakening cross-host warnings or
-   `restricted` host rules).
+   `restricted` host rules). Coordinated multi-step writes can be batched under
+   `propose_plan` (`{ steps: [{ tool_name, args }] }`), which uses the same
+   single-use `action_hash`, validates every step up front through `PolicyGate`
+   (rejecting denied, unknown, malformed, or nested `propose_plan` steps before
+   prompting), revalidates each step at execution, and halts at the first
+   failure with a report of completed, failed, and unrun steps.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256

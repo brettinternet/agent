@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
-import type { ToolCall } from "@earendil-works/pi-ai";
-import { hook, ToolTask } from "@earendil-works/pi-durable";
+import { type ToolCall, validateToolArguments } from "@earendil-works/pi-ai";
+import { hook, type ToolRegistration, ToolTask } from "@earendil-works/pi-durable";
 import type {
   AgentConfig,
   GithubConfig,
@@ -79,6 +79,36 @@ export interface ResolveApprovalOptions {
   expectedHash?: string;
   now?: number;
 }
+
+export const PROPOSE_PLAN_TOOL_NAME = "propose_plan";
+export const MAX_PLAN_STEPS = 25;
+
+export interface PolicyToolValidator {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: ToolRegistration["parameters"];
+  readonly prepareArguments?: ToolRegistration["prepareArguments"];
+  readonly execute: ToolRegistration["execute"];
+}
+
+export interface PlanStep {
+  readonly tool_name: string;
+  readonly args: Record<string, unknown>;
+}
+
+export type PlanStepValidationResult =
+  | {
+      readonly ok: true;
+      readonly step: PlanStep;
+      readonly tool: PolicyToolValidator;
+      readonly validatedArgs: unknown;
+      readonly decision: Exclude<PolicyDecision, { tier: "deny" }>;
+      readonly summary: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
 
 export type ApprovalRequestHandler = (approval: ApprovalRecord) => Promise<void> | void;
 
@@ -265,6 +295,10 @@ function summarizeMcpCall(meta: McpResolvedToolPolicy, args: Record<string, unkn
   }
 
   return parts.join(" · ");
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function summarizeCall(
@@ -521,7 +555,46 @@ function buildApprovalPresentation(
   mcpMeta: McpResolvedToolPolicy | undefined,
   restrictedHosts: ReadonlySet<string>,
   evalContext?: PolicyEvalContext,
+  mcpToolPolicies?: ReadonlyMap<string, McpResolvedToolPolicy>,
 ): ApprovalPresentation {
+  if (toolName === PROPOSE_PLAN_TOOL_NAME) {
+    const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+    const stepWarnings: string[] = [];
+    const distinctHosts = new Set<string>();
+    for (const rawStep of rawSteps) {
+      if (!isPlainRecord(rawStep)) continue;
+      const stepToolName = typeof rawStep.tool_name === "string" ? rawStep.tool_name : "";
+      const stepArgs = isPlainRecord(rawStep.args) ? rawStep.args : {};
+      if (!stepToolName || stepToolName === PROPOSE_PLAN_TOOL_NAME) continue;
+      const stepMcpMeta = mcpToolPolicies?.get(stepToolName);
+      const stepSummary = summarizeCall(stepToolName, stepArgs, stepMcpMeta);
+      const stepPres = buildApprovalPresentation(
+        stepToolName,
+        stepArgs,
+        stepSummary,
+        stepMcpMeta,
+        restrictedHosts,
+        evalContext,
+        mcpToolPolicies,
+      );
+      stepWarnings.push(...stepPres.warnings);
+      if (stepPres.hostBadge) {
+        distinctHosts.add(stepPres.hostBadge);
+      }
+    }
+    if (stepWarnings.length === 0 && summary.startsWith("CROSS-HOST WARNING")) {
+      const firstLine = summary.split("\n", 1)[0]?.trim();
+      if (firstLine) stepWarnings.push(firstLine);
+    }
+    const count = rawSteps.length;
+    return {
+      title: `Approve plan (${count} step${count === 1 ? "" : "s"})`,
+      hostBadge: distinctHosts.size === 1 ? ([...distinctHosts][0] ?? null) : null,
+      warnings: dedupeWarnings(stepWarnings),
+      previewJson: buildBoundedPreview(args),
+    };
+  }
+
   const warnings: string[] = [];
   const crossHostSource = detectCrossHostSource(mcpMeta, evalContext);
   const integration = getIntegrationForMutatingTool(toolName);
@@ -871,6 +944,7 @@ export class PolicyGate {
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
   private readonly ttlMs: number;
+  private readonly tools = new Map<string, PolicyToolValidator>();
   private onRequest?: ApprovalRequestHandler;
   private readonly approvalListeners = new Set<ApprovalRequestHandler>();
 
@@ -886,6 +960,7 @@ export class PolicyGate {
       integrations?: Readonly<Record<string, unknown>>;
       homeAssistant?: HomeAssistantConfig;
       github?: GithubConfig;
+      tools?: ReadonlyMap<string, PolicyToolValidator> | readonly PolicyToolValidator[];
     } = {},
   ) {
     this.db = db;
@@ -926,7 +1001,11 @@ export class PolicyGate {
       ...policy.approve,
       ...mcpApprovals,
       ...getIntegrationMutatingToolNames(),
+      PROPOSE_PLAN_TOOL_NAME,
     ]);
+    if (options.tools) {
+      this.setTools(options.tools);
+    }
     this.allowReminderLists = new Set(
       policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
     );
@@ -937,6 +1016,19 @@ export class PolicyGate {
     this.ttlMs = options.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
     this.onRequest = options.onApprovalRequested;
     this.initSchema();
+  }
+
+  setTools(tools: ReadonlyMap<string, PolicyToolValidator> | readonly PolicyToolValidator[]): void {
+    this.tools.clear();
+    if (tools instanceof Map) {
+      for (const [name, tool] of tools.entries()) {
+        this.tools.set(name, tool);
+      }
+      return;
+    }
+    for (const tool of tools as readonly PolicyToolValidator[]) {
+      this.tools.set(tool.name, tool);
+    }
   }
 
   setApprovalRequestHandler(handler: ApprovalRequestHandler | undefined): void {
@@ -999,6 +1091,121 @@ export class PolicyGate {
     );
   }
 
+  /**
+   * Validates a single `propose_plan` step against structure, tool registry,
+   * TypeBox argument schema, and `PolicyGate.evaluate`. Used both up front
+   * before prompting the operator and at execution time before each step runs.
+   */
+  validatePlanStep(
+    rawStep: unknown,
+    stepNumber: number,
+    evalContext?: PolicyEvalContext,
+  ): PlanStepValidationResult {
+    if (!isPlainRecord(rawStep)) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber}: malformed step (expected object with tool_name and args).`,
+      };
+    }
+    for (const key of Object.keys(rawStep)) {
+      if (key !== "tool_name" && key !== "args") {
+        return {
+          ok: false,
+          reason: `Step ${stepNumber}: unexpected field "${key}" (only tool_name and args are allowed).`,
+        };
+      }
+    }
+    const rawToolName = rawStep.tool_name;
+    if (typeof rawToolName !== "string" || rawToolName.length === 0) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber}: malformed tool_name (expected non-empty string).`,
+      };
+    }
+    if (rawToolName !== rawToolName.trim()) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber}: malformed tool_name (leading or trailing whitespace is not allowed).`,
+      };
+    }
+    if (rawToolName === PROPOSE_PLAN_TOOL_NAME) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber}: nested ${PROPOSE_PLAN_TOOL_NAME} steps are not allowed.`,
+      };
+    }
+    const rawStepArgs = rawStep.args;
+    if (!isPlainRecord(rawStepArgs)) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber} (${rawToolName}): malformed args (expected JSON object).`,
+      };
+    }
+    try {
+      canonicalJson(rawStepArgs);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        reason: `Step ${stepNumber} (${rawToolName}): non-canonicalizable args (${msg}).`,
+      };
+    }
+
+    const tool = this.tools.get(rawToolName);
+    if (!tool) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber}: unknown tool "${rawToolName}".`,
+      };
+    }
+    if (tool.execute.length > 1) {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber} (${rawToolName}): tool requires interactive conversation runtime and cannot run in a batch plan.`,
+      };
+    }
+
+    let validatedArgs: unknown;
+    try {
+      const argsCopy = { ...rawStepArgs };
+      const prepared = tool.prepareArguments ? tool.prepareArguments(argsCopy) : argsCopy;
+      validatedArgs = validateToolArguments(tool, {
+        type: "toolCall",
+        id: `plan_step_${stepNumber}`,
+        name: tool.name,
+        arguments: prepared as never,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        reason: `Step ${stepNumber} (${rawToolName}): invalid arguments: ${msg}`,
+      };
+    }
+
+    const decision = this.evaluate(rawToolName, rawStepArgs, evalContext);
+    if (decision.tier === "deny") {
+      return {
+        ok: false,
+        reason: `Step ${stepNumber} (${rawToolName}) denied by policy: ${decision.reason}`,
+      };
+    }
+
+    const summary =
+      decision.tier === "approve"
+        ? decision.summary
+        : summarizeCall(rawToolName, rawStepArgs, this.mcpToolPolicies.get(rawToolName));
+
+    return {
+      ok: true,
+      step: { tool_name: rawToolName, args: rawStepArgs },
+      tool,
+      validatedArgs,
+      decision,
+      summary,
+    };
+  }
+
   evaluate(
     toolName: string,
     rawArgs: Record<string, unknown> = {},
@@ -1006,6 +1213,70 @@ export class PolicyGate {
   ): PolicyDecision {
     if (this.denySet.has(toolName)) {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
+    }
+
+    if (toolName === PROPOSE_PLAN_TOOL_NAME) {
+      if (!isPlainRecord(rawArgs)) {
+        return {
+          tier: "deny",
+          reason: `Invalid ${PROPOSE_PLAN_TOOL_NAME} arguments: expected JSON object with steps.`,
+        };
+      }
+      for (const key of Object.keys(rawArgs)) {
+        if (key !== "steps") {
+          return {
+            tier: "deny",
+            reason: `Invalid ${PROPOSE_PLAN_TOOL_NAME} arguments: unexpected field "${key}".`,
+          };
+        }
+      }
+      if (!Array.isArray(rawArgs.steps) || rawArgs.steps.length === 0) {
+        return {
+          tier: "deny",
+          reason: `Invalid ${PROPOSE_PLAN_TOOL_NAME} arguments: steps must be a non-empty array.`,
+        };
+      }
+      if (rawArgs.steps.length > MAX_PLAN_STEPS) {
+        return {
+          tier: "deny",
+          reason: `Invalid ${PROPOSE_PLAN_TOOL_NAME} arguments: at most ${MAX_PLAN_STEPS} steps are allowed per plan.`,
+        };
+      }
+      try {
+        canonicalJson(rawArgs);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return {
+          tier: "deny",
+          reason: `Invalid ${PROPOSE_PLAN_TOOL_NAME} arguments: ${msg}`,
+        };
+      }
+
+      const stepLines: string[] = [];
+      const crossHostBanners: string[] = [];
+      for (let i = 0; i < rawArgs.steps.length; i += 1) {
+        const check = this.validatePlanStep(rawArgs.steps[i], i + 1, evalContext);
+        if (!check.ok) {
+          return { tier: "deny", reason: check.reason };
+        }
+        const firstLine = check.summary.split("\n", 1)[0]?.trim() ?? "";
+        if (firstLine.startsWith("CROSS-HOST WARNING")) {
+          crossHostBanners.push(firstLine);
+          const rest = check.summary.slice(firstLine.length).trim();
+          stepLines.push(`${i + 1}. ${rest || firstLine}`);
+        } else {
+          stepLines.push(`${i + 1}. ${check.summary}`);
+        }
+      }
+
+      const count = rawArgs.steps.length;
+      const header = `Plan (${count} step${count === 1 ? "" : "s"}):`;
+      const body = [header, ...stepLines].join("\n");
+      const uniqueBanners = dedupeWarnings(crossHostBanners);
+      return {
+        tier: "approve",
+        summary: uniqueBanners.length > 0 ? `${uniqueBanners.join("\n")}\n${body}` : body,
+      };
     }
 
     // Restricted Herdr machine guard: hard-deny herdr_read when no non-sensitive
@@ -1227,6 +1498,7 @@ export class PolicyGate {
       mcpMeta,
       this.restrictedHosts,
       options.evalContext,
+      this.mcpToolPolicies,
     );
     const presentation: ApprovalPresentation = {
       title: options.presentation?.title ?? derived.title,
