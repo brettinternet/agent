@@ -51,9 +51,9 @@ Hardening baked into `Dockerfile`:
   keys, `config`, and `known_hosts`.
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
-  `agent watch-pull`, `agent migrate-state`, `agent reset-history`,
-  `agent version`, `agent help`), using `exec bun` so the daemon stays PID 1
-  with zero wrapper overhead.
+  `agent watch-pull`, `agent migrate-state`, `agent backup`,
+  `agent reset-history`, `agent version`, `agent help`), using `exec bun` so the
+  daemon stays PID 1 with zero wrapper overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
@@ -1062,48 +1062,85 @@ curl -X POST https://homelab.example.ts.net:8766/pushover/1/messages.json \
   -d "priority=1"
 ```
 
-### 4. Take consistent SQLite backups (`app.sqlite` and `session.sqlite`)
+### 4. Take consistent state snapshots and run restore drills
 
 Both `app.sqlite` and `session.sqlite` run in WAL mode (`journal_mode = WAL`).
 Never back up live SQLite files with raw `cp` or `tar` alone, which can capture
 inconsistent `-wal` / `-shm` frames.
 
-Use SQLite's online backup API (`VACUUM INTO` or `sqlite3 ... ".backup ..."`) so
-every backup snapshot is transactionally consistent even while the daemon is
-running:
+Use the built-in snapshot command (`task backup:snapshot` on a host checkout, or
+`agent backup snapshot` inside a container). It uses SQLite's online
+`VACUUM INTO` to write crash-consistent copies of `app.sqlite` and
+`session.sqlite` alongside `memory/`, `skills/`, and selected non-expired
+`artifacts/` into a private `0700` directory with a SHA-256 `manifest.json`
+while the daemon is running. All staging stays inside the configured snapshot
+directory so no plaintext snapshot files are written elsewhere.
+
+Device and VAPID secrets (`usp-vapid.json` plus `usp_devices`,
+`usp_pairing_codes`, and `usp_push_subscriptions` in `app.sqlite`) are excluded
+by default so backups can be restored onto a fresh host without replaying old
+device tokens. Pass `--include-device-keys` only when you intentionally want to
+preserve paired devices and Web Push keys.
 
 ```sh
-BACKUP_DIR="/var/backups/agent-member-a/$(date -u +%Y%m%dT%H%M%SZ)"
-install -d -m 0700 "$BACKUP_DIR"
+# Host checkout (writes .backups/<timestamp>/ by default, or --output-dir <dir>)
+SNAP_DIR="/var/backups/agent-member-a/$(date -u +%Y%m%dT%H%M%SZ)"
+task backup:snapshot -- --output-dir "$SNAP_DIR"
 
-# Consistent online snapshots of both SQLite databases inside the container
+# Or inside a running container (mount a private 0700 backup directory)
 docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
-  bun -e '
-    import { Database } from "bun:sqlite";
-    for (const name of ["app.sqlite", "session.sqlite"]) {
-      const db = new Database(`/app/.state/${name}`);
-      db.exec("PRAGMA busy_timeout = 5000;");
-      db.exec(`VACUUM INTO '\''/tmp/backup-${name}'\''`);
-      db.close();
-    }
-  '
-
-docker compose -f /srv/agent/docker-compose.yaml cp \
-  agent-member-a:/tmp/backup-app.sqlite "$BACKUP_DIR/app.sqlite"
-docker compose -f /srv/agent/docker-compose.yaml cp \
-  agent-member-a:/tmp/backup-session.sqlite "$BACKUP_DIR/session.sqlite"
-docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
-  rm -f /tmp/backup-app.sqlite /tmp/backup-session.sqlite
-
-# Also copy private JSON credentials, VAPID keys, and curated Markdown memory
-docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
-  tar -C /app/.state -cf - memory mcp-auth.json usp-vapid.json 2>/dev/null \
-  | tar -C "$BACKUP_DIR" -xf -
-chmod 0600 "$BACKUP_DIR"/*.sqlite "$BACKUP_DIR"/*.json 2>/dev/null || true
+  agent backup snapshot --output-dir /var/backups/agent/latest
 ```
 
-Store backup archives encrypted at rest (for example with `restic` or `borg`),
-because `mcp-auth.json` and `usp-vapid.json` contain private credentials.
+**Encryption and retention belong to the backup tool.** `agent` deliberately
+adds no custom archive format or encryption layer. Pair the snapshot directory
+with a standard backup tool:
+
+- **Restic** (256-bit symmetric encryption, post-quantum safe; handles
+  deduplication and retention):
+
+  ```sh
+  restic -r "$RESTIC_REPOSITORY" backup "$SNAP_DIR" --tag agent
+  restic -r "$RESTIC_REPOSITORY" forget --keep-daily 14 --keep-weekly 8 --prune
+  ```
+
+- **Kopia** (256-bit symmetric encryption, post-quantum safe; handles
+  deduplication and retention):
+
+  ```sh
+  kopia snapshot create "$SNAP_DIR" --tags=app:agent
+  ```
+
+- **Standalone encrypted archive with `age` post-quantum recipients**
+  (`age-keygen -pq` generates a hybrid ML-KEM-768 + X25519 recipient):
+
+  ```sh
+  # Generate a post-quantum age identity once and store it offline:
+  # age-keygen -pq -o ~/.config/age/agent-pq.txt
+
+  tar -C "$SNAP_DIR" -cf - . \
+    | age -r "$AGE_PQ_RECIPIENT" -o "${SNAP_DIR}.tar.age"
+  ```
+
+Remove the local plaintext snapshot directory once your backup tool has ingested
+it (or keep only the latest snapshot inside the configured `0700` backup
+directory).
+
+**Prove backups are restorable with a restore drill.**
+`task backup:restore-drill` (or `agent backup restore-drill`) verifies every
+SHA-256 entry in `manifest.json` (failing closed on any mismatch or unlisted
+file), restores into a clean ephemeral `0700`/`0600` directory, runs
+`PRAGMA integrity_check` and `PRAGMA foreign_key_check`, boots the agent offline
+against the restored state, and deletes the temporary directory before exiting:
+
+```sh
+# Host checkout (auto-selects latest under .backups/ if --snapshot is omitted)
+task backup:restore-drill -- --snapshot "$SNAP_DIR"
+
+# Inside a container
+docker compose -f /srv/agent/docker-compose.yaml exec -T agent-member-a \
+  agent backup restore-drill --snapshot /var/backups/agent/latest
+```
 
 ### 5. Verify container readiness before decommissioning macOS
 

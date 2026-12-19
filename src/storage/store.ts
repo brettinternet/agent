@@ -6,7 +6,7 @@ import { credentialsForOwnedStore } from "../credentials.ts";
 import { type McpAuthStore, openMcpAuthStore } from "../mcp/auth.ts";
 import { openBunSqliteDatabase } from "./bun-sqlite.ts";
 
-async function assertPrivateTree(dir: string, depth = 0): Promise<void> {
+async function assertPrivateTree(dir: string, depth = 0, rootSubdir?: string): Promise<void> {
   if (depth > 3) throw new Error("State directory nesting exceeded");
   const uid = process.getuid?.();
   for (const name of await readdir(dir)) {
@@ -22,13 +22,20 @@ async function assertPrivateTree(dir: string, depth = 0): Promise<void> {
       throw new Error("State files must be private regular files with one link");
     }
     if (stat.isDirectory()) {
-      // Only allow the managed memory and artifacts subdirectories inside the state root.
-      if (depth === 0 && (name === "memory" || name === "daily" || name === "artifacts")) {
-        await assertPrivateTree(full, depth + 1);
+      // Only allow the managed memory, artifacts, and skills subdirectories inside the state root.
+      if (
+        depth === 0 &&
+        (name === "memory" || name === "daily" || name === "artifacts" || name === "skills")
+      ) {
+        await assertPrivateTree(full, depth + 1, name);
         continue;
       }
       if (depth === 1 && name === "daily") {
-        await assertPrivateTree(full, depth + 1);
+        await assertPrivateTree(full, depth + 1, rootSubdir);
+        continue;
+      }
+      if (rootSubdir === "skills") {
+        await assertPrivateTree(full, depth + 1, rootSubdir);
         continue;
       }
       throw new Error("Unexpected subdirectory in private state directory");

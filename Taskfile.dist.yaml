@@ -50,6 +50,19 @@ tasks:
       without overwriting usp_devices, usp-vapid.json, or session.sqlite
     cmd: mise exec bun -- bun scripts/migrate-state.ts import {{.CLI_ARGS}}
 
+  backup:snapshot:
+    desc:
+      Write crash-consistent SQLite snapshots plus memory, skills, and selected
+      artifacts with a SHA-256 manifest (excludes device and VAPID secrets by
+      default)
+    cmd: mise exec bun -- bun scripts/backup.ts snapshot {{.CLI_ARGS}}
+
+  backup:restore-drill:
+    desc:
+      Verify a snapshot manifest, restore into a clean owner-only directory,
+      boot the agent, and run integrity checks
+    cmd: mise exec bun -- bun scripts/backup.ts restore-drill {{.CLI_ARGS}}
+
   mcp:login:
     desc:
       Authenticate a configured MCP server (OAuth 2.1 PKCE, bearer, headers, or

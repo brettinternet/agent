@@ -1,5 +1,6 @@
 # Private local state, credentials, and personal overrides (never commit)
 /.state/
+/.backups/
 /.local/
 /.pi-data/
 .env
