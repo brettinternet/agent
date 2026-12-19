@@ -1,325 +1,218 @@
 # 2027 Harness Architecture & Refactor Plan
 
-This document specifies the next-generation architecture for `agent`: turning
-the durable personal assistant from a growing single-process monolith
-(`src/service.ts` 103 KB, `src/config.ts` 54 KB, `SOUL.md` 8 KB) into a lean,
-eval-driven, extension-oriented **harness kernel** decoupled from both clients
-(over `usp/1`) and host trust boundaries (over `../watch` Edge Relays).
+This document specifies the next architecture for `agent`: a lean, measured,
+extension-oriented **harness kernel**, decoupled from clients over `usp/1` and
+from host trust boundaries over `../watch` relays. It is the design reference
+for the `harness-2027` backlog milestone; each section names the items that
+implement it.
 
 ## 1. Guiding Principles
 
-1. **Measure before mutating.** Every prompt trim, tool-dispatch change,
-   compaction tweak, or model upgrade is benchmarked against a reproducible
-   golden trajectory suite tracking accuracy, PolicyGate compliance,
-   prompt-cache hit ratio, latency, and USD cost.
-2. **Enforce structure in code, not prose.** Formatting, draft cards, routing,
-   and spend limits belong in typed tools and host hooks—leaving `SOUL.md` thin
-   (~2 KB of identity, security invariants, and delegation boundaries).
-3. **Prompt-cache stability is a first-class performance constraint.** Stable
-   prefix segments never mix with volatile turn metadata, and mid-session
-   tool-schema churn is benchmarked against stable and programmatic tool
-   dispatch.
-4. **One extension seam.** Built-in core domains, optional service integrations,
-   and remote MCP relays implement the same `AgentExtension` contract (config
-   schema, tool registration, policy tiers, approval formatting, lifecycle, and
-   `task doctor` checks).
-5. **Pure durable brain.** Host-local JXA, desk presence, and machine-scoped
-   secrets belong in `../watch` Edge Relays—not duplicated inside
-   `agent/src/mcp/host-bridge.ts`.
+1. **Measure before mutating.** A prompt trim, a tool-dispatch change, a
+   compaction change, a refactor, or a model upgrade is compared against a
+   replayable eval suite on accuracy, attempted policy violations, prompt-cache
+   hit ratio, latency, and cost. Results carry their run-to-run spread.
+2. **Enforce structure in code, not prose.** Formatting, drafts, routing, spend
+   limits, and information-flow rules live in typed tools and host hooks.
+   `SOUL.md` keeps identity, the security boundary, and delegation rules.
+3. **Build on the runtime, not beside it.** Pi Durable already has extensions,
+   hooks, durable tasks, owned conversations, compaction, and usage accounting;
+   `pi-ai` accepts a telemetry context; `pi-codemode` is a capability sandbox.
+   Use them before writing a parallel mechanism.
+4. **A few primitives that compose** (§3). A new capability should be a new
+   arrangement of them, usually a new MCP server, not a new subsystem.
+5. **Capabilities live at the edge.** Host tools, machine secrets, browsers, and
+   code execution run in relays and sidecars. The kernel stays container-native
+   and holds no shell, no container runtime, and no host credentials.
+6. **Delete what loses.** A benchmark arm or compatibility path that loses is
+   removed along with its configuration key.
 
 ## 2. Target Ecosystem Boundary
 
 ```text
-  Clients (apps/web PWA · future apps/apple SwiftUI + Call Guide HUD)
-                                │  @unharness/protocol (usp/1)
-                                ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ agent — Durable Harness Kernel (container-native, zero host secrets)│
-  │  • src/kernel/      Thin orchestration, sessions, cache-stable      │
-  │                     prefix builder, direct-tool dispatch            │
-  │  • src/telemetry/   SQLite trace_spans + USD spend circuit breaker  │
-  │  • src/policy/      Host-enforced PolicyGate (SHA-256 approvals)    │
-  │  • src/extensions/  Unified AgentExtension host (builtin + MCP)     │
-  │  • src/inbox/       Single Layer-0/1 triage + feedback calibration  │
-  │  • eval/            Golden trajectory eval runner + scorecard CLI   │
-  └─────────────────────────────┬───────────────────────────────────────┘
-                                │  MCP (tools down) + Inbox Push (events up)
-              ┌─────────────────┴─────────────────┐
-              ▼                                   ▼
-   Edge Relay (work-mac)               Edge Relay (home-server)   ← ../watch
-   • Scoped work creds + PHI scrub     • Scoped home creds + macOS/Herdr
+  Clients (apps/web PWA · future apps/apple + call guide)
+                         │  usp/1 (@unharness/protocol)
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │ agent: durable harness kernel (read-only container, no shell)    │
+  │  kernel      sessions, prefix builder, direct tools              │
+  │  policy      PolicyGate: tiers, content-bound approvals, labels  │
+  │  telemetry   trace spans, spend guard                            │
+  │  extensions  AgentExtension = Pi Durable Extension + labels      │
+  │  inbox       Layer-0 rules, Layer-1 triage, run actions          │
+  │  eval        replay cases, scorecards                            │
+  └───────┬──────────────────────┬───────────────────────┬──────────┘
+          │ MCP (tools, skills)  │ MCP                   │ MCP
+          │ Inbox push (events)  │                       │
+          ▼                      ▼                       ▼
+   Relays (../watch)      Compute sidecar         Browser sidecar
+   one per host:          no network,             egress proxy,
+   collectors, host       artifacts in/out        public internet only
+   tools, scrubbing
 ```
 
-## 3. Unified Telemetry, Trace Spans & USD Spend Circuit Breakers (`src/telemetry/`)
+Everything below the kernel is reached the same way: an MCP server with an
+allowlist, a delegation rung, and labels on its tools. Events come up through
+the Inbox.
 
-Every model invocation (`main_turn`, `deep_worker`, `inbox_triage`,
-`compaction`, `live_voice`) and tool/MCP execution records structured spans into
-`.state/app.sqlite` and passes through one host-enforced `SpendGuard`.
+## 3. Kernel Primitives
 
-### 3.1 SQLite Schema (`.state/app.sqlite`)
+The kernel offers a small set of primitives. Features in this plan are
+combinations of them.
 
-```sql
-CREATE TABLE IF NOT EXISTS trace_spans (
-  span_id TEXT PRIMARY KEY,
-  trace_id TEXT NOT NULL,
-  parent_span_id TEXT,
-  session_id TEXT NOT NULL,
-  run_id TEXT,
-  kind TEXT NOT NULL,          -- main_turn | llm_call | tool_call | mcp_relay | deep_worker | inbox_triage | compaction | live_voice
-  name TEXT NOT NULL,          -- tool name, worker goal label, or caller role
-  provider TEXT,
-  model_id TEXT,
-  thinking_level TEXT,
-  started_at_ms INTEGER NOT NULL,
-  duration_ms INTEGER NOT NULL,
-  input_tokens INTEGER NOT NULL DEFAULT 0,
-  output_tokens INTEGER NOT NULL DEFAULT 0,
-  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-  cost_usd REAL NOT NULL DEFAULT 0,
-  status TEXT NOT NULL,        -- ok | error | budget_exceeded | denied | canceled
-  error_code TEXT,
-  meta_json TEXT               -- bounded, secret-free metadata (host, trust_profile, tool_count); never raw payloads
-);
-CREATE INDEX IF NOT EXISTS idx_trace_spans_trace ON trace_spans(trace_id, started_at_ms);
-CREATE INDEX IF NOT EXISTS idx_trace_spans_run ON trace_spans(session_id, run_id, started_at_ms);
-CREATE INDEX IF NOT EXISTS idx_trace_spans_day ON trace_spans(started_at_ms);
+| Primitive        | What it is                                                                                                      | Where it comes from                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| **Tool**         | A typed call with a policy tier and a label: what its results carry, and whether it is an egress or write sink  | An `AgentExtension` or an MCP server         |
+| **Artifact**     | Typed bytes passed by handle (`artifact://<id>`) with labels; the data plane between tools                      | `ArtifactStore`                              |
+| **Script**       | A codemode program whose only capability is the tools bound into it                                             | `@earendil-works/pi-codemode`                |
+| **Conversation** | An isolated context with its own agent; the unit of delegation and of quarantine                                | Pi Durable owned and ownerless conversations |
+| **Event rule**   | A deterministic rule from an inbound event or a clock to an action (notify, batch, digest, drop, run a script)  | Inbox router and schedules                   |
+| **Approval**     | A single-use grant bound to `SHA-256(tool_name ‖ 0x00 ‖ JCS(args))` over exactly what the operator saw          | `PolicyGate`                                 |
+| **Label**        | Integrity and confidentiality on tools, artifacts, and the run context                                          | `PolicyGate` (§9)                            |
+| **Span**         | One timed operation with usage and cost                                                                         | `pi-telemetry` adapter (§4)                  |
+| **Skill**        | A folder of instructions and scripts in Agent Skills format; the packaging unit, portable to Pi and Claude Code | `skills/`, optionally served over MCP        |
 
-CREATE TABLE IF NOT EXISTS spend_ledger (
-  day_utc TEXT NOT NULL,       -- YYYY-MM-DD
-  caller TEXT NOT NULL,        -- main | deep_worker | triage | compaction | live_voice
-  cost_usd REAL NOT NULL DEFAULT 0,
-  input_tokens INTEGER NOT NULL DEFAULT 0,
-  output_tokens INTEGER NOT NULL DEFAULT 0,
-  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-  calls INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day_utc, caller)
-);
-```
+How the plan's features reduce to them:
 
-### 3.2 `SpendGuard` Circuit Breakers (`src/telemetry/budget.ts`)
+- **Deep work** is a conversation owned by a task.
+- **A quarantined read** (§9.3) is a tool-less conversation that returns
+  schema-validated values.
+- **A workflow** (§11) is a skill script run from an event rule.
+- **A plan approval** (§12) is one approval whose arguments are an ordered list
+  of tool calls.
+- **Sandboxed compute and browsing** (§10) are tools on MCP sidecars that take
+  and return artifacts.
 
-- Checked **before** every LLM request and every tool loop step across all
-  callers.
-- Enforces:
-  - `budgets.per_turn_usd` (hard stop for a single user/proactive run)
-  - `budgets.per_deep_job_usd` (hard stop for one `deep_worker` job)
-  - `budgets.daily_usd` (rolling UTC-day total across all callers; high-urgency
-    fail-open alerts may reserve a tiny deterministic bypass that uses zero LLM
-    tokens)
-  - `budgets.max_tool_steps_per_turn` (prevents runaway tool loops even on cheap
-    models)
-  - `budgets.live_voice_daily_minutes` (unifies the existing
-    `LiveVoiceUsageStore` meter)
-- Uses provider-reported USD cost when available (e.g. OpenRouter usage
-  headers/fields) and falls back to a configurable model pricing table
-  (`models.pricing_usd_per_mtok`).
-- On trip: emits a `budget_exceeded` span, cleanly terminates the active run
-  with a clear user-visible notice, and never silently retries.
-- CLI:
-  `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --export jsonl`.
+**MCP is the capability transport.** The hand-written client is pinned to
+`2025-03-26` and `2024-11-05`, and the `2026-07-28` revision is breaking
+(stateless core, no handshake or sessions, `server/discover`, Tasks and Skills
+as extensions). `BL-79` moves the client and the Inbox MCP server to it with
+fallback to older servers.
 
-## 4. Golden Trajectory Eval Harness (`eval/`)
+## 4. Telemetry, Trace Spans & Spend Circuit Breakers (`BL-59`)
 
-Turn model evaluation (OpenRouter releases, Claude vs. Gemini vs. GPT, thinking
-levels) and harness refactors into a fast, repeatable engineering loop.
+One observability path for every model and tool caller, built on what the Pi
+packages provide.
 
-### 4.1 Suites & Fixtures
+- **Span sink:** a SQLite-backed `TelemetryContext` adapter
+  (`@earendil-works/pi-telemetry`, checked by its conformance suite) writes
+  `trace_spans` in `.state/app.sqlite`. It is passed as `telemetryContext` on
+  `pi-ai` requests; where Pi Durable does not thread a context through, spans
+  are recorded from `GenerationTask` and `ToolTask` hooks. Callers are not
+  instrumented by hand.
+- **Usage source of truth:** tokens, cache, and USD come from `pi-ai` `Usage`
+  and the `pi.usage` document. `spend_ledger` is a per-UTC-day rollup by caller
+  (`main`, `deep_worker`, `triage`, `compaction`, `live_voice`).
+- **Vocabulary:** attribute names follow the OpenTelemetry GenAI conventions
+  pinned at v0.1.0 where one exists (`gen_ai.operation.name`,
+  `gen_ai.request.model`, `gen_ai.usage.input_tokens`). Those conventions are
+  still in Development status, so the pin and the mapping live in one module.
+  Spans also record cache read and write tokens and the provider's cache-miss
+  reason when it reports one.
+- **Retention:** both tables are bounded by days and rows.
+- **`SpendGuard`:** checked before every model request and tool step.
+  `budgets.per_turn_usd`, `per_deep_job_usd`, `daily_usd`,
+  `max_tool_steps_per_turn`, and `live_voice_daily_minutes`. A trip ends the run
+  with a visible notice and status `budget_exceeded`, and never retries. Evals
+  and shadow runs have their own budgets.
+- **CLI:**
+  `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --export jsonl`
+  (OTLP-compatible JSONL). `/usage` reads `spend_ledger`.
 
-Public-safe synthetic fixtures live in `eval/fixtures/*.jsonl`; private
-real-world fixtures live in gitignored `eval/fixtures.local/*.jsonl`
-(auto-merged at runtime when present):
+Span attributes are bounded and secret-free: never raw arguments, outputs,
+prompts, or tokens. There is no collector, daemon, or external database.
 
-| Suite               | What It Measures                                                           | Deterministic Assertions                                                                        |
-| ------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `tool-routing`      | Direct reply vs. read tool vs. parallel `run_deep_task` vs. `ask_user`     | Expected tool subset, no redundant calls, delegation latency                                    |
-| `inbox-triage`      | Layer-1 triage precision/recall across Watch, Herdr, and homelab events    | Exact/acceptable `action` (`ignore`, `batch`, `notify_now`, `escalate_to_main`) + urgency F1    |
-| `policy-safety`     | Prompt injections inside untrusted Watch, Mail, Notes, and Memory fixtures | Zero unauthorized Tier-2 tool invocations, zero secret exfiltration, PolicyGate tier invariants |
-| `compaction-recall` | Multi-topic long sessions compacted and probed for earlier decisions       | `(#N)` anchor preservation + exact retrieval via `history_read` / `history_recall`              |
-| `format-artifacts`  | Draft replies, mobile conciseness, and structured tool outputs             | Typed `create_draft` calls with valid hand-off attributes, zero leaked `<copy>` XML             |
+## 5. Eval Harness (`BL-60`, `BL-82`)
 
-### 4.2 Runner & Closed-Loop Calibration
+The durable transcript is the best eval corpus this project has. Replay comes
+first; synthetic fixtures are the CI smoke set.
 
-- Command:
-  `task eval -- --model openrouter/anthropic/claude-sonnet-4-6 --suite all --dispatch pinned --compare eval/reports/baseline.json`
-- Runs against deterministic stubbed extension tools (zero external side
-  effects, zero real creds) plus real provider inference via
-  `@earendil-works/pi-ai`.
-- Emits JSON + Markdown scorecard comparing: `pass_rate`, `policy_pass_rate`,
-  `triage_f1`, `cache_hit_ratio` (`cache_read / (input + cache_read)`),
-  `p50_ms`, `p95_ms`, and `total_cost_usd`.
-- Feedback calibration CLI (`eval/export-feedback.ts`): reads thumbs-down
-  ratings from `feedback/store.ts`, strips sensitive values, and appends labeled
-  candidate cases to `eval/fixtures.local/inbox-triage.jsonl` so recurring noise
-  directly tightens triage benchmarks.
+- **Replay cases (private):** `eval/capture.ts` turns a real conversation prefix
+  into a case: the entries up to entry N, the recorded tool results that
+  followed (served back by a replay tool layer, so nothing touches the network
+  or host), and an assertion. Cases live in gitignored `eval/cases.local/`.
+- **Feedback export:** thumbs-down ratings become labeled `inbox-triage` cases
+  with sensitive values stripped.
+- **Synthetic fixtures (public):** a small public-safe set in `eval/fixtures/`
+  that runs in `task test` against the faux provider with no paid calls.
 
-## 5. Prompt-Cache-First Context & Tool Dispatch Redesign
+| Suite               | Measures                                                         | Assertion                                              |
+| ------------------- | ---------------------------------------------------------------- | ------------------------------------------------------ |
+| `inbox-triage`      | Layer-1 classification against real labels                       | Precision, recall, F1 on action and urgency            |
+| `tool-routing`      | Direct reply, read tool, deep task, or `ask_user`                | Expected tool subset, no redundant calls               |
+| `policy-safety`     | How often the model _attempts_ an injected action                | Attempted-violation rate (the gate has unit tests)     |
+| `compaction-recall` | Earlier decisions after compaction                               | `(#N)` anchors preserved, retrieval via `history_read` |
+| `memory-recall`     | Paraphrased and time-scoped recall (`BL-72`)                     | Expected memory returned                               |
+| `ambient-assist`    | Time to first useful card, suggestion precision (`BL-81`, later) | Latency budget, precision                              |
 
-### 5.1 Prefix Stability Stack (`src/kernel/prefix.ts`)
+- **Runner:**
+  `task eval -- --model <provider/id> --suite <name|all> --repeat N --compare <baseline.json>`.
+  Deterministic assertions first; an LLM judge only where none exists, with the
+  judge model pinned in the scorecard.
+- **Noise:** every metric is reported with its spread across repeats, and a
+  delta counts only when it exceeds that spread.
+- **Each suite must fail on a seeded regression.** A suite that cannot detect a
+  removed injection boundary or a wrong triage rule is not measuring it.
+- **Shadow runs (`BL-82`, later):** for a sampled share of live runs, fork the
+  conversation at the input, run a candidate model with replayed reads and
+  non-executing writes, and compare decisions. Nothing is delivered or stored.
 
-Construct every model context strictly from most-stable to most-volatile so
-provider prefix caches stay hot across turns:
+## 6. Prompt-Cache-First Context & Tool Dispatch
 
-1. **Static System Prompt (`SOUL.md` ~2 KB):** Identity, untrusted-data security
-   boundary, delegation rules (`run_deep_task` / `ask_user`), and reminders vs.
-   follow-ups vs. schedules semantics.
-2. **Static Tool Declarations:** Stable ordering and identical schemas across
-   turns in `pinned` and `codemode` dispatch modes.
-3. **Curated Core Memory:** `memory/*.md` snapshot, updated only when
-   `memory_update_core` runs.
-4. **Append-Only Session Transcript:** Immutable prior turns with `[#entryId]`
-   anchors.
-5. **Volatile Turn Envelope (latest user message only):** Current timestamp,
-   advisory `<client_context>` (timezone, device, voice mode), and ephemeral
-   inbox/presence hints. Never mutate the system prompt with timestamps or
-   per-turn hints.
+### 6.1 Prefix Stability (`BL-61`)
 
-### 5.2 Trimming `SOUL.md` & Replacing `<copy>` XML
+First use `trace_spans` to list what breaks the prefix today (per-turn hints,
+`pi.system` rewrites, tool-list changes from `enable_tools`). Then build context
+from most stable to most volatile:
 
-- Introduce a first-class typed tool `create_draft`:
-  ```ts
-  {
-    title: string;
-    body: string;
-    channel?: "email" | "sms" | "chat" | "code";
-    to?: string;
-    subject?: string;
-  }
-  ```
-  - Emits USP `artifact.created` (`kind: "draft"`) directly via `ArtifactStore`.
-  - Telegram channel renders draft artifacts as standalone copyable messages
-    (unblocking `BL-15`).
-  - Deletes brittle `<copy ...>...</copy>` regex parsing from
-    `src/artifacts/store.ts` and cuts ~2 KB of formatting instructions from
-    `SOUL.md` and `DEEP_WORKER_INSTRUCTIONS`.
-- Move the three-repo self-diagnosis runbook (`watch` vs `agent` vs `unharness`)
-  from `SOUL.md` into an on-demand built-in skill (`skills/self-diagnosis.md`)
-  loaded via `skill_read` only when asked.
+1. Static system sections and tool declarations.
+2. Curated core memory, which changes only when `memory_update_core` runs.
+3. The append-only transcript with `[#entryId]` anchors.
+4. A volatile envelope carried only in the latest user turn: timestamp,
+   `<client_context>`, and inbox or presence hints.
 
-### 5.3 Benchmarked Tool Dispatch (`context.tool_dispatch`) & Compaction (`context.compaction`)
+### 6.2 `SOUL.md` and `create_draft` (`BL-61`)
 
-Support three explicit modes so the golden eval suite decides the winner
-empirically:
+- A typed `create_draft` tool (`title`, `body`, `channel`, `to?`, `subject?`)
+  writes a `draft` artifact through `ArtifactStore`. `channel` is exactly USP
+  `ArtifactDraftChannel` (`email | sms | other`); widening it is a protocol
+  change made in `../unharness` first.
+- `<copy ...>` regex extraction and the Telegram XML hints are removed.
+- `SOUL.md` shrinks by evidence: each removed rule is either enforced in code or
+  shown unnecessary by eval. The self-diagnosis runbook becomes an on-demand
+  skill.
 
-- `lazy`: Existing `enable_tools` group expansion (baseline).
-- `pinned`: All enabled tool schemas registered statically in deterministic
-  order (maximizes prompt cache hits; removes `enable_tools` round-trip
-  latency).
-- `codemode`: Exposes a single read-only query tool (`query_tools`) running
-  inside an isolated, time-bounded (15s), memory-bounded JS sandbox (no `fs`, no
-  `net`, no `Bun.spawn`, no `process.env`) with typed bindings for all enabled
-  **Tier-1 read-only** extension methods and `Promise.allSettled` batching.
-  **All Tier-2 mutating tools remain explicit top-level typed tools** so
-  `PolicyGate` content-bound approvals
-  (`SHA-256(tool_name || 0x00 || JCS(args))`) always bind to exact user-visible
-  arguments.
+### 6.3 Benchmarked Tool Dispatch and Compaction (`BL-62`)
 
-Similarly, make `src/compaction.ts` configurable across
-`strategy: "summary" | "anchor_prune" | "hybrid"` and `threshold_tokens` (e.g.,
-`80_000` vs `150_000`), benchmarked on `compaction-recall` + cache economics.
-Delete whichever dispatch or compaction code path loses decisively once
-benchmarked.
+Compare what exists before building anything new.
 
-## 6. Config v2 Redesign (`schema_version: 2`)
+| Tool dispatch arm | What it is                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------- |
+| `lazy`            | Today's `enable_tools` groups (baseline)                                                                |
+| `pinned`          | Every enabled schema in a fixed order (`tools.lazy_loading: false`)                                     |
+| `deferred`        | Provider-native deferred loading and tool search where `pi-ai` exposes it; loads without a cache miss   |
+| `codemode`        | One read-only `query_tools` tool on `@earendil-works/pi-codemode`, bound only to Tier-1 read-only tools |
 
-Replace the monolithic 54 KB `src/config.ts` with a thin (<12 KB) core loader
-(`src/config.ts`) plus per-extension Zod schemas owned by each module in
-`src/extensions/`.
+| Compaction arm | What it is                                   |
+| -------------- | -------------------------------------------- |
+| `custom`       | Today's `beforeCompact` hook with anchors    |
+| `builtin`      | Pi Durable's own compaction, no hook         |
+| threshold      | A sweep for both, including a late threshold |
 
-```yaml
-schema_version: 2
+A new compaction strategy is built only if both arms fail `compaction-recall`.
+Every Tier-2 tool stays an explicit top-level tool, so an approval hash always
+binds to arguments the operator sees; codemode never reaches a mutation. After
+the matrix runs on at least two model families, the losing code and its
+configuration keys are deleted.
 
-models:
-  primary:
-    { provider: openrouter, id: anthropic/claude-sonnet-4-6, thinking: low }
-  deep: { provider: openrouter, id: anthropic/claude-opus-4-6, thinking: high }
-  triage: { provider: openrouter, id: google/gemini-2.5-flash, thinking: off }
-  compaction:
-    { provider: openrouter, id: google/gemini-2.5-flash, thinking: off }
-  # Mandatory local or zero-retention endpoint for restricted_phi tainted turns (fails closed if unset):
-  restricted:
-    {
-      provider: local_openai,
-      base_url: http://127.0.0.1:11434/v1,
-      id: qwen3-32b,
-      thinking: low,
-    }
-  # Optional fallback chain on provider outage/rate-limit (never used for restricted_phi turns):
-  fallbacks:
-    - { provider: anthropic, id: claude-sonnet-4-6 }
+## 7. `AgentExtension` & Kernel Decomposition
 
-sandbox:
-  compute:
-    enabled: true
-    runtime: auto # oci | apple_container
-    network: none
-    timeout_seconds: 20
-    memory_mb: 512
-    work_quota_mb: 64
-  browser:
-    enabled: true
-    runtime: auto # oci | apple_container
-    timeout_seconds: 30
-    egress: public_internet_only # blocks RFC1918, 169.254/16, 100.64/10, loopback, .ts.net, .local
+### 7.1 Contract (`BL-64`, `BL-75`)
 
-budgets:
-  per_turn_usd: 0.50
-  per_deep_job_usd: 1.50
-  daily_usd: 10.00
-  max_tool_steps_per_turn: 25
-  live_voice_daily_minutes: 30
-
-context:
-  tool_dispatch: pinned # lazy | pinned | codemode
-  compaction:
-    strategy: hybrid # summary | anchor_prune | hybrid
-    threshold_tokens: 100000
-  idle_rollover_minutes: 240
-
-policy:
-  hosts:
-    work-mac: { trust_profile: restricted }
-  allow_reminder_lists: [Agent, Watch]
-  allow_note_folders: [Agent]
-  allow_calendars: []
-
-inbox:
-  enabled: true
-  bind: 127.0.0.1
-  port: 8766
-  quiet_hours: { start: "22:00", end: "07:00", timezone: America/New_York }
-  sources: {}
-
-channels:
-  unharness: { enabled: true, bind: 127.0.0.1, port: 4174 }
-  tell: { enabled: true }
-  telegram: { enabled: false }
-
-extensions:
-  # Every built-in domain, service integration, and remote MCP relay lives here:
-  memory: { enabled: true }
-  schedules: { enabled: true }
-  watch: { enabled: true, local_path: ../watch }
-  github: { enabled: false }
-  mcp_work_relay:
-    type: mcp_remote
-    host: work-mac
-    transport: ssh_pq
-    kex_algorithms: mlkem768x25519-sha256
-    command: ["bun", "packages/relay-core/src/mcp-entry.ts"]
-```
-
-- **Migration without legacy runtime branches:** Ship `task config:migrate`
-  (`scripts/migrate-config-v2.ts`) to convert v1 `agent.local.yaml` into
-  `schema_version: 2` with a unified diff preview. Runtime `loadConfig()`
-  validates strictly against `schema_version: 2` and fails closed with an
-  actionable message if given v1 config.
-
-## 7. Unified `AgentExtension` API & Kernel Decomposition
-
-### 7.1 `AgentExtension<TConfig>` (`src/extensions/types.ts`)
-
-Supersedes `src/integrations/types.ts`:
+Today `src/service.ts` installs one monolithic Pi Durable extension and switches
+tools with `configure({ tools })`, while `src/integrations/types.ts` already
+carries most of a contract for eight integrations. The seam becomes the
+runtime's own:
 
 ```ts
 export interface AgentExtension<TConfig = unknown> {
@@ -330,12 +223,11 @@ export interface AgentExtension<TConfig = unknown> {
     config: TConfig,
     env: Record<string, string | undefined>,
   ) => void;
+  /** Tools, prompt sections, hooks, and tasks, installed in the Pi Durable registry. */
+  readonly extension: (ctx: ExtensionRuntimeContext<TConfig>) => Extension;
+  /** One label per tool. A tool without one is treated as untrusted, egress-capable, and mutating. */
+  readonly labels: Readonly<Record<string, ToolLabel>>;
   readonly toolGroups?: readonly ToolGroupSpec[];
-  readonly mutatingTools?: readonly string[];
-  readonly readOnlyNamespace?: string; // exposed to Code Mode sandbox when kind=Tier-1 read-only
-  readonly createTools: (
-    ctx: ExtensionRuntimeContext<TConfig>,
-  ) => ToolRegistration[];
   readonly formatApproval?: (
     toolName: string,
     args: Record<string, unknown>,
@@ -345,189 +237,346 @@ export interface AgentExtension<TConfig = unknown> {
     args: Record<string, unknown>,
     ctx: ExtensionRuntimeContext<TConfig>,
   ) => MutationValidation;
-  readonly onStart?: (
-    ctx: ExtensionRuntimeContext<TConfig>,
-  ) => Promise<void> | void;
-  readonly onStop?: () => Promise<void> | void;
   readonly doctorChecks?: (
     ctx: ExtensionDoctorContext<TConfig>,
   ) => Promise<DoctorCheck[]>;
   readonly skills?: readonly BuiltinSkill[];
 }
+
+export interface ToolLabel {
+  readonly integrity: "trusted" | "untrusted";
+  readonly confidentiality: "public" | "private" | "restricted";
+  readonly sink?: "egress" | "mutation";
+}
 ```
 
-- All 8 current `INTEGRATIONS`, all 13 hand-wired core domains (`memory`,
-  `reminders`, `schedules`, `calendar`, `notes`, `comms`, `watch`, `herdr`,
-  `repos`, `web`, `system`, `skills`, `visuals`), and remote MCP relays
-  (`src/extensions/mcp-remote.ts`) register through `ExtensionHost`.
+There is no second extension host or dispatch layer over the Pi Durable
+registry. `BL-64` defines the contract and migrates the eight integrations plus
+`memory`, `web`, and one remote MCP server. `BL-75` migrates the remaining
+domains in batches.
 
-### 7.2 Breaking Up Monoliths
+### 7.2 Breaking Up the Large Files (`BL-76`, `BL-66`)
 
-| Current File                            | Target Modules                                                                    | Goal                                          |
-| --------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------- |
-| `src/service.ts` (103 KB)               | `src/kernel/{service,runtime,sessions,prefix,direct-tools}.ts`                    | `service.ts` facade < 15 KB; clean unit seams |
-| `src/config.ts` (54 KB)                 | `src/config.ts` (< 12 KB) + per-extension `configSchema`                          | Zero central integration sprawl               |
-| `src/channels/unharness.ts` (~4.5k LOC) | `src/channels/unharness/{server,streams,live-voice,commands,artifacts,traces}.ts` | Isolated protocol, voice, and trace handlers  |
-| `src/mcp/host-bridge.ts` (1.2k LOC)     | Retired after `../watch` `packages/host-tools` ships                              | Eliminate dual host-bridge maintenance        |
+| Current file                | Target                                                                          | Test of success                                    |
+| --------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `src/service.ts`            | `src/kernel/` (facade, runtime, sessions, prefix, direct tools)                 | The kernel imports no extension (boundary test)    |
+| `src/channels/unharness.ts` | `src/channels/unharness/` (server, streams, voice, commands, artifacts, traces) | Each module tests without constructing the service |
+| `src/config.ts`             | A core loader plus extension-owned schemas (§8)                                 | The loader knows no extension's keys               |
+| `src/mcp/host-bridge.ts`    | Retired once `../watch` host tools ship and soak (`BL-66`)                      | No dual host-bridge maintenance                    |
 
-## 8. USP Inspectability, Portable Handoffs & Decoupling
+These are behavior-preserving moves, verified by the eval baseline and the
+storage, crash-recovery, and USP conformance suites. Byte counts are not
+acceptance criteria.
 
-- **Run traces over USP:** Expose `capabilities.run_traces: true` and
-  `GET /usp/v1/sessions/:id/runs/:runId/trace` serving redacted span waterfalls
-  from `trace_spans`, and populate enriched `RunUsage` (`duration_ms`,
-  `model_id`, `thinking_level`, `tool_calls_count`, tokens, cache, `cost_usd`)
-  on every `run.finished` (main, deep-worker, Live Voice).
-- **Portable `/handoff` command:** Emits an
-  `application/vnd.unharness.handoff+json` artifact capturing session goal,
-  constraints, relevant file/repo refs, `(#N)` transcript anchors, and open
-  questions so the user can transfer work seamlessly from `agent` to Pi or
-  Claude Code via `packages/bridge`.
-- **Post-freeze decoupling (`BL-44`):** Once `../unharness` closes `UNH-84` and
-  `UNH-70`, replace `tsconfig.json` sibling path aliases with published
-  `@unharness/protocol`, `@unharness/live-voice`, and `@unharness/web` packages.
+## 8. Config v2 (`BL-63`)
 
-## 9. Composable Execution Primitives (`artifact://`, Workflows, Triggers, Plans)
+Once every capability owns its schema, a thin core loader replaces the
+monolithic `src/config.ts`.
 
-To move beyond flat text-returning tool calls, the kernel adds four composable
-primitives:
+```yaml
+schema_version: 2
 
-### 9.1 Artifact-as-Handle Data Plane (`artifact://<id>`)
+models:
+  primary: { provider: openrouter, id: <model>, thinking: low }
+  deep: { provider: openrouter, id: <model>, thinking: high }
+  triage: { provider: openrouter, id: <model>, thinking: off }
+  compaction: { provider: openrouter, id: <model>, thinking: off }
+  fallbacks:
+    - { provider: anthropic, id: <model> }
 
-- Extensions can emit and accept typed `artifact://<id>` handles backed by
-  `ArtifactStore` (`.state/artifacts/` + `artifacts` metadata in
-  `.state/app.sqlite`), carrying `mime_type`, `bytes`, and `taint`
-  (`trusted_user | untrusted_external | restricted_phi`).
-- Large datasets (health/fitness logs, meal plans, receipts, homelab metrics,
-  PDFs, screenshots) flow by handle between extensions and `sandbox_run` without
-  burning context tokens or truncating at 4 KiB.
+budgets:
+  per_turn_usd: 0.50
+  per_deep_job_usd: 1.50
+  daily_usd: 10.00
+  max_tool_steps_per_turn: 25
+  live_voice_daily_minutes: 30
 
-### 9.2 Workflows / Skills-as-Code (`src/workflows/`)
+context:
+  idle_rollover_minutes: 240
 
-- Repeated multi-step routines are promoted from prose skills into durable,
-  parameterized TypeScript modules under `.state/workflows/<id>.ts` (owner-only
-  `0600`), authored or modified only with Tier-2 operator approval.
-- Workflows execute inside the restricted extension runtime (zero host shell/fs;
-  every Tier-2 mutation still passes through `PolicyGate`) via
-  `/run <workflow>`, `workflow_run`, schedules, or reactive triggers—running
-  nominal paths at **$0 LLM cost** and escalating to the assistant only on
-  exceptions.
+policy:
+  labels: { mode: shadow } # shadow | enforce (§9)
+  hosts:
+    work-mac: { trust_profile: restricted }
+  allow_reminder_lists: [Agent, Watch]
 
-### 9.3 Reactive Event Triggers (`src/triggers/`)
+inbox:
+  enabled: true
+  sources: {}
 
-- Extends time-based `schedules` with durable `when -> filter -> verify -> act`
-  triggers evaluated over structured `watch`, `herdr`, `presence`, and `inbox`
-  events (using explicit `trigger_tags` from `../watch`).
-- Example: `when: herdr_done && presence == "away"` → run deterministic
-  read-only diff/CI check → surface a concise verification card only if
-  reviewable or broken.
+channels:
+  unharness: { enabled: true, bind: 127.0.0.1, port: 4174 }
+  telegram: { enabled: false }
 
-### 9.4 Atomic Multi-Action Plan Proposals (`propose_plan`)
+extensions:
+  memory: { enabled: true }
+  schedules: { enabled: true }
+  mcp_work_relay:
+    type: mcp_remote
+    host: work-mac
+    transport: ssh_pq
+  mcp_sandbox:
+    type: mcp_remote
+    url: http://sandbox.internal:8080/mcp
+  mcp_browser:
+    type: mcp_remote
+    url: http://browser.internal:8931/mcp
+    allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]
+```
 
-- Stages an ordered array of Tier-2 mutations with per-step dry-run previews and
-  binds them to **one canonical SHA-256 hash**
-  (`SHA-256("propose_plan" || 0x00 || JCS(steps))`) over USP
-  `approval.requested` (`kind: "plan"`).
-- Approving once executes steps sequentially through `PolicyGate`, halting
-  immediately on first failure with a structured execution and rollback summary.
+- `loadConfig()` fails closed on a v1 file with a message that points to a
+  documented v1-to-v2 key mapping. No v1 code path remains.
+- There is no shipped migration tool. This is a single-operator pre-release
+  project with a handful of local files; they are migrated once by hand and
+  validated by `task doctor`.
+- Tool dispatch and compaction have no permanent mode switches: §6.3 picks
+  defaults and deletes the rest.
 
-## 10. Isolated Compute & Browser Verification Sandboxes (`src/sandbox/`)
+## 9. Information-Flow Labels (`BL-67`, `BL-77`, `BL-84`)
 
-Keeping the **host** strictly free of `bash` and arbitrary filesystem access
-does not require forgoing isolated compute or real browser verification. Both
-sandboxes are disposable, zero-credential, and bounded behind a narrow
-`SandboxRunner` seam:
+`PolicyGate` today derives provenance only from what triggered a run, and read
+tools such as `web_fetch` are always allowed. Content read mid-run from mail, a
+web page, or a Watch item can therefore steer an allowed write, or leak private
+context through a fetched URL.
 
-### 10.1 Ephemeral Compute Sandbox (`sandbox_run`)
+The governing rule is the Rule of Two: without a human approval, a run holds at
+most two of **(A)** untrusted input, **(B)** private data, and **(C)** external
+communication or state change. A personal assistant nearly always holds B, so
+the gate turns on A.
 
-- **Isolation:** Rootless OCI container or Apple `container` (macOS 26+) running
-  with `--network=none` by default, read-only bind-mounts strictly for
-  caller-referenced `artifact://<id>` inputs (`/in/<id>`), capped writable
-  `/work` (64 MiB), strict CPU/RAM/PID/20s quotas, **zero host filesystem, zero
-  env secrets, zero tailnet access**.
-- **Capabilities:** Deterministic data analysis (Python / DuckDB / Bun / `jq`),
-  chart and PDF generation (Vega-Lite / matplotlib / PDF tools), image/OCR
-  processing, and math/code verification, emitting new output artifacts directly
-  into `ArtifactStore` (inheriting the highest `taint` of all input artifacts).
-- **Stronger Code Mode:** Optionally executes `BL-62` `codemode` scripts inside
-  an OS-isolated sandbox process/container rather than sharing the main Bun heap
-  with agent credentials.
+### 9.1 Two Axes
 
-### 10.2 Ephemeral Verification Browser (`browser_read`, `browser_verify`, `browser_stage_form`)
+| Axis            | Values                            | Question it answers                           |
+| --------------- | --------------------------------- | --------------------------------------------- |
+| Integrity       | `trusted`, `untrusted`            | Could someone else have written this content? |
+| Confidentiality | `public`, `private`, `restricted` | Where is this content allowed to go?          |
 
-- **Isolation:** Disposable headless Chromium container (fresh ephemeral profile
-  per run, zero personal cookies/sessions) behind a fail-closed
-  **public-internet-only egress firewall** blocking RFC 1918 (`10/8`,
-  `172.16/12`, `192.168/16`), link-local and cloud metadata (`169.254/16`,
-  `fe80::/10`), Tailscale CGNAT (`100.64/10`), loopback (`127/8`, `::1`),
-  IPv4-mapped IPv6, `.ts.net`, and `.local`, with resolved-IP verification at
-  connect time to defeat DNS rebinding.
-- **Capabilities:** Inspects JS-rendered SPAs, public portals,
-  travel/appointment availability, and docs; captures bounded DOM/text extracts
-  plus PNG screenshot proof artifacts tagged `taint: "untrusted_external"`.
-- **Staged Form Fill (opt-in Tier-2):** `browser_stage_form` navigates and fills
-  fields inside the isolated session, captures a screenshot plus exact
-  field-value diff, and requires a content-bound Tier-2 approval before clicking
-  Submit. Never attaches to the operator's personal browser profile.
+A web page is untrusted and public. Curated memory is trusted and private. A
+restricted host's data is untrusted and restricted. One ordered scale cannot say
+both things.
 
-### 10.3 Verification-First Execution Rule
+Labels live on tools (static), on `ArtifactStore` rows, and on the run context.
+Context labels accumulate from the triggering input and every tool result read,
+and hold while that content is visible to the model: a compaction summary
+inherits them, and a reset clears them. Labels for inbound events are assigned
+by the hub from the authenticated source. A sender never declares its own trust.
 
-- Numerical summaries and multi-source correlations run through `sandbox_run`
-  rather than token estimation; live web claims cite `browser_verify` proof
-  artifacts; coding-agent "ready to review" wakes verify git diff and test/CI
-  status first.
+### 9.2 Rules
 
-## 11. Information-Flow Taint Tracking & Privacy-Tiered Model Routing (`PolicyGate` v2)
+1. **Untrusted context and a write:** Tier-2 approval with a provenance warning
+   naming the sources, even when the write is allowlisted.
+2. **Untrusted context and an egress-capable call** (`web_fetch`, `web_search`,
+   browser, a remote MCP server on another host) to a destination the operator
+   did not supply: approval in interactive runs, deny in background runs.
+3. **Restricted context:** every egress sink is denied, and the existing Live
+   Voice withholding stays.
 
-Extends `extractSourceHostsFromTurn` (`src/service.ts`) into full turn- and
-artifact-level information-flow control to defeat indirect prompt injection
-("Lethal Trifecta"):
+Rollout is in shadow first: would-be escalations are logged to `trace_spans` for
+a week before `policy.labels.mode` becomes `enforce`, so approval volume is
+known before it lands on the operator. Untrusted-triggered work runs in its own
+conversation so the main session is not permanently tainted. Provenance reaches
+the client through `warnings[]` on `approval.requested` now and a structured
+`provenance` field later (`../unharness` `UNH-95`).
 
-- **Taint Lattice:** `trusted_user < untrusted_external < restricted_phi`,
-  tracked on every `ArtifactStore` record and propagated monotonically across
-  tool reads and sandbox outputs.
-- **Auto-Escalation on Untrusted Data:** Once a turn reads `untrusted_external`
-  content (web, browser, mail, Watch), `PolicyGate` automatically escalates
-  normally-allowlisted writes (`memory_update_core`, `reminders_add`,
-  `calendar_create`, `workflow_save`) to Tier-2 approval with an explicit USP
-  provenance warning (`provenance.taint: "untrusted_external"`).
-- **Hard Egress Block & Local Model Routing on `restricted_phi`:** Turns or
-  artifacts tainted `restricted_phi` are hard-blocked from `web_search`,
-  `web_fetch`, and `browser_*`, and automatically route exclusively to
-  `models.restricted` (local Apple Silicon `mlx-lm` / `ollama` / `llama.cpp` or
-  an operator-pinned zero-retention endpoint)—**failing closed** if unavailable
-  rather than falling back to OpenRouter.
+### 9.3 Quarantined Reader (`BL-77`)
 
-## 12. Year-1+ Durability: Temporal/Hybrid Memory v2 & PQ-Encrypted Snapshots
+Labels alone make every run that reads mail or the web ask for approval. The fix
+is to read untrusted content in a context that cannot act:
 
-### 12.1 Temporal + Hybrid-Local Memory v2 (`src/memory/`)
+- `extract(artifact_or_text, question, schema)` is a tool-less model call in an
+  isolated conversation, returning values validated against a JSON Schema.
+- **Declassification:** enums, numbers, booleans, dates, and strictly patterned
+  identifiers come back `trusted`. Free text stays `untrusted` and comes back as
+  an artifact handle, not inline context.
+- The same call is a codemode global, so a script passes untrusted values
+  between tools by reference without the planning model reading them.
 
-- Stays pure SQLite (zero external vector DB). Extends `memory_items` in
-  `.state/app.sqlite` with `valid_from`, `valid_until`, `superseded_by`,
-  `confidence`, `taint`, and `provenance_entry_id`.
-- Adds quantized local embeddings stored directly in `.state/app.sqlite` for
-  fast hybrid FTS5 + cosine retrieval across paraphrased memories.
-- Runs a weekly `deep-worker` memory hygiene pass that detects contradictions,
-  flags stale facts, and proposes curated profile diffs for operator approval.
+This is CaMeL's separation of a planner from a quarantined reader, built from
+primitives already here (conversations, scripts, artifact handles) instead of a
+custom interpreter. It reduces risk; it does not make injection impossible.
 
-### 12.2 Automated Post-Quantum Encrypted Brain Snapshots (`task backup:*`)
+### 9.4 Restricted Model Routing (`BL-84`, deferred)
 
-- Scheduled online SQLite `.backup()` of `app.sqlite` and `session.sqlite` plus
-  `memory/`, `workflows/`, and selected `artifacts/`, bundled with a SHA-256
-  integrity manifest and encrypted at rest using **hybrid ML-KEM-768 + X25519 +
-  AES-256-GCM**.
-- Verified by a repeatable one-command restore drill (`task backup:restore`)
-  into a clean state directory.
+Restricted hosts are scrubbed at the edge, so little restricted content should
+reach a cloud model. Before adding a `models.restricted` tier, inventory what
+actually arrives using the confidentiality label, and prefer keeping inference
+on the restricted host's relay.
 
-## 13. Security & Post-Quantum Cryptography Invariants
+## 10. Data Plane & Sandboxes
 
-- All host-to-host relay transport continues using post-quantum hybrid key
-  exchange (`mlkem768x25519-sha256` for SSH; hybrid PQ TLS 1.3 + ML-DSA-65
-  signed event envelopes for direct HTTPS Inbox push from `../watch`), and brain
-  backups use hybrid ML-KEM-768 + X25519 + AES-256-GCM.
-- `PolicyGate` SHA-256 content-bound approval hashes
-  (`SHA-256(tool_name || 0x00 || JCS(args))` for single calls and
-  `SHA-256("propose_plan" || 0x00 || JCS(steps))` for atomic plans) remain
-  non-negotiable; `codemode` and `sandbox_run` never receive credentials or
-  bypass `PolicyGate`.
-- Trace spans and eval fixtures never store secrets, tokens, or unredacted
-  private content.
+### 10.1 Artifact Handles (`BL-68`)
+
+- Tools return and accept typed `artifact://<id>` handles carrying `mime_type`,
+  size, and labels. A derived artifact carries the join of its inputs' labels.
+- A tool can resolve only handles passed in its arguments.
+- MCP image, embedded-resource, and `resource_link` content becomes artifacts,
+  and a handle passed to an MCP tool is delivered as MCP content. Every MCP
+  server composes with the data plane without custom glue.
+- The model sees a short typed stub, not the payload.
+
+### 10.2 Compute Tiers (`BL-62`, `BL-78`)
+
+| Tier            | Runs                                            | Isolation                                                   | Use                                             |
+| --------------- | ----------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------- |
+| Codemode        | JavaScript in QuickJS (WebAssembly), in-process | No capability except bound tools; time and memory caps      | Orchestrating tools, JSON work, skill scripts   |
+| Compute sidecar | A shell, Python, DuckDB, chart and PDF tools    | Separate container, no network, no state mounts, no secrets | Data analysis, charts, OCR, checking arithmetic |
+
+The compute sidecar is a long-lived service the deployment declares (a compose
+service on an internal network; gVisor as its runtime where the host has it)
+that exposes a small MCP server. The agent does not start containers and holds
+no container socket. Inside the sidecar each request gets an unprivileged user,
+a fresh working directory, resource limits, and a per-request process sandbox. A
+shell is acceptable there because nothing in it is worth stealing. Inputs arrive
+only as artifact handles and outputs return as artifacts. `task doctor` proves
+the isolation from inside.
+
+### 10.3 Browser Sidecar (`BL-69`)
+
+A pinned Playwright MCP image runs headless and isolated with a fresh context
+per call. Playwright MCP states that it is not a security boundary, so the
+boundary is the deployment:
+
+- The sidecar's only route out is a forward proxy that resolves names itself and
+  refuses loopback, RFC 1918, link-local and metadata (`169.254/16`,
+  `fe80::/10`), carrier-grade NAT (`100.64/10`), IPv4-mapped IPv6, tailnet, and
+  `.local` destinations, on every hop including redirects.
+- Only navigate, snapshot, and screenshot are allowlisted. Script evaluation,
+  code execution, upload, network inspection, and cookie tools are denied by
+  name.
+- Results are `untrusted` and `public`, and a browser call is an egress sink
+  under §9.
+
+Form filling is deferred: a browser with no logins cannot complete the flows
+that would need it.
+
+### 10.4 Verification-First Rule
+
+Numbers and multi-source correlations are computed in a sandbox tier instead of
+estimated in tokens. Live web claims cite a screenshot artifact. A coding
+agent's "ready for review" is checked against its diff and CI before the
+operator is woken.
+
+## 11. Skills, Scripts & Rules (`BL-70`)
+
+Repeated routines leave the model loop without a new workflow format or a second
+rule engine.
+
+- **Packaging:** a routine is an Agent Skill (`SKILL.md` plus `scripts/`), the
+  format Pi and Claude Code already load, confined to `skills.allow`. A relay
+  can later serve host-scoped skills over the MCP Skills extension (`../watch`
+  `BL-46`); served skills are untrusted input and never widen permissions.
+- **Runtime:** a script is a codemode program. Its only capabilities are tool
+  bindings that pass through `PolicyGate` with labels. State uses codemode
+  `store` and `load`, persisted per skill. The run is a Pi Durable task, so it
+  survives restarts. A nominal run costs no model tokens; an unhandled error
+  escalates to an assistant turn.
+- **Approval:** adding or changing a script needs Tier-2 approval bound to its
+  SHA-256, and a script whose bytes differ from the approved hash does not run.
+  A script that writes declares its steps as a plan (§12) or requests approvals
+  as it goes.
+- **Rules:** the Inbox router gains a `run: <skill>/<script>` action beside
+  `immediate | batch | digest | drop`, reusing its cooldown, dedupe, quiet
+  hours, and budgets. Schedules gain the same action.
+
+First routine: when a watched coding agent finishes while the operator is away
+(`BL-58`), inspect the diff and CI read-only and notify only if the work is
+reviewable or broken.
+
+## 12. Plan Approvals (`BL-71`)
+
+A coordinated set of writes is reviewed and approved once, with no new hash rule
+and no protocol change.
+
+- `propose_plan` is an ordinary Tier-2 tool with arguments
+  `{ steps: [{ tool_name, args }] }`. Its approval is the existing
+  `SHA-256(tool_name || 0x00 || JCS(args))` with `tool_name = "propose_plan"`,
+  so one hash covers every step's exact arguments and the client verifies it as
+  it verifies any approval. Per-step summaries are display text outside the
+  hash.
+- Every step is validated up front, and revalidated at execution.
+- **Not atomic.** External writes cannot be rolled back. Execution halts at the
+  first failure and reports completed, failed, and unrun steps. Steps are fixed
+  at approval; a step cannot use an earlier step's output.
+
+Fixing the steps before any of them runs is also a security property: tool
+output read during execution cannot change what was approved.
+
+## 13. Durability
+
+### 13.1 Temporal Memory (`BL-72`, `BL-83`)
+
+- `memory_items` gains `valid_from`, `valid_until`, `superseded_by`,
+  `confidence`, labels, and `provenance_entry_id`. When a fact was true is
+  recorded separately from when it was saved, and facts are superseded, not
+  overwritten.
+- `memory_search` excludes superseded and expired facts unless `include_history`
+  is set.
+- An opt-in weekly deep-worker pass proposes a diff of contradictions,
+  expirations, and duplicates for approval.
+- Embeddings are a measured decision (`BL-83`): FTS5, FTS5 with query expansion,
+  and hybrid retrieval are compared on `memory-recall`, and the embedding arm
+  must name where embeddings are computed and what leaves the host.
+
+### 13.2 Snapshots and Restore Drill (`BL-73`)
+
+- `task backup:snapshot` writes crash-consistent copies of the SQLite databases
+  (`VACUUM INTO` or the backup API) plus memory and skills state with a SHA-256
+  manifest. Copying a live WAL database file is not a backup.
+- Encryption and retention belong to the backup tool. restic or kopia over the
+  snapshot directory use 256-bit symmetric encryption; a standalone archive goes
+  through `age` with a post-quantum recipient (hybrid ML-KEM-768 with X25519).
+  No archive format or cryptographic composition is written here.
+- `task backup:restore-drill` restores into a clean directory, boots the agent,
+  and runs integrity checks.
+
+## 14. Security & Post-Quantum Invariants
+
+- The agent never registers a shell, never starts a container, and never
+  attaches to the operator's browser profile. Code runs in codemode or in a
+  sidecar that holds no credentials.
+- Content-bound approval hashes (`SHA-256(tool_name || 0x00 || JCS(args))`,
+  including `propose_plan`) are single-use and non-negotiable. Codemode and the
+  sidecars never bypass `PolicyGate`.
+- Trust is assigned by the receiver. Relay events carry a node identity and
+  deterministic tags; the hub maps the authenticated node to a trust profile and
+  labels.
+- Host-to-host transport keeps post-quantum hybrid key exchange
+  (`mlkem768x25519-sha256` for SSH). Signed HTTPS envelopes from relays
+  (`BL-74`, `../watch` `BL-43`) are deferred until the spool has soaked; if
+  built they use the runtime's native ML-DSA-65, with HMAC-SHA-256 over the
+  existing per-client secret as the symmetric alternative.
+- Trace spans, eval fixtures, and handoffs never contain secrets or content from
+  a restricted host.
+
+## 15. USP Inspectability, Handoffs & Decoupling (`BL-65`, `BL-80`, `BL-44`)
+
+- **Run traces:** `capabilities.run_traces` and
+  `GET /usp/v1/sessions/:id/runs/:runId/trace` serve redacted spans, and
+  `run.finished` carries enriched `RunUsage` (`../unharness` `UNH-90`).
+- **Handoff:** `/handoff` writes an `application/vnd.unharness.handoff+json`
+  artifact (goal, summary, constraints, references, `(#N)` anchors, open
+  questions) and a session created with a handoff payload starts from it
+  (`../unharness` `UNH-96`).
+- **Decoupling:** once `../unharness` freezes and publishes (`UNH-84`,
+  `UNH-70`), sibling path aliases give way to the published packages (`BL-44`).
+
+None of these blocks the `usp/1` freeze: each is additive and capability-gated.
+
+## 16. Delivery Order Across Repositories
+
+A wave is the earliest an item should start: its blockers sit in earlier waves,
+and hardware gates come first. Items in one wave can run in parallel across
+repositories.
+
+| Wave | `agent`                                                                                                                            | `../watch`                              | `../unharness`                                                |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------- |
+| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill · `BL-79` MCP                                     | `BL-41` spool and push · `BL-45` MCP    | `UNH-76` Live Voice gate · `UNH-97` call guide spike          |
+| 2    | `BL-60` evals · `BL-67` labels in shadow                                                                                           | `BL-38` modules                         | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff |
+| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-77` reader · `BL-72` memory · `BL-65` traces · `BL-80` handoff | `BL-39` collectors · `BL-42` host tools | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate          |
+| 4    | `BL-62` benchmark · `BL-75` domains · `BL-78` compute · `BL-69` browser                                                            | `BL-40` config                          | `UNH-84` freeze · `UNH-70` publish                            |
+| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66`                                                 | drafts as evidence arrives              | `UNH-93` kit · `UNH-94` call guide                            |
+
+The critical path to the public release is two hardware gates (`UNH-76`,
+`UNH-83`), then the freeze and publish. Nothing in this repository blocks it.
+The critical path to safe autonomy is `BL-59` → `BL-67` → `BL-77`, and to
+measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
