@@ -236,9 +236,31 @@ models:
   triage: { provider: openrouter, id: google/gemini-2.5-flash, thinking: off }
   compaction:
     { provider: openrouter, id: google/gemini-2.5-flash, thinking: off }
-  # Optional fallback chain on provider outage/rate-limit:
+  # Mandatory local or zero-retention endpoint for restricted_phi tainted turns (fails closed if unset):
+  restricted:
+    {
+      provider: local_openai,
+      base_url: http://127.0.0.1:11434/v1,
+      id: qwen3-32b,
+      thinking: low,
+    }
+  # Optional fallback chain on provider outage/rate-limit (never used for restricted_phi turns):
   fallbacks:
     - { provider: anthropic, id: claude-sonnet-4-6 }
+
+sandbox:
+  compute:
+    enabled: true
+    runtime: auto # oci | apple_container
+    network: none
+    timeout_seconds: 20
+    memory_mb: 512
+    work_quota_mb: 64
+  browser:
+    enabled: true
+    runtime: auto # oci | apple_container
+    timeout_seconds: 30
+    egress: public_internet_only # blocks RFC1918, 169.254/16, 100.64/10, loopback, .ts.net, .local
 
 budgets:
   per_turn_usd: 0.50
@@ -364,13 +386,148 @@ export interface AgentExtension<TConfig = unknown> {
   `UNH-70`, replace `tsconfig.json` sibling path aliases with published
   `@unharness/protocol`, `@unharness/live-voice`, and `@unharness/web` packages.
 
-## 9. Security & Post-Quantum Cryptography Invariants
+## 9. Composable Execution Primitives (`artifact://`, Workflows, Triggers, Plans)
+
+To move beyond flat text-returning tool calls, the kernel adds four composable
+primitives:
+
+### 9.1 Artifact-as-Handle Data Plane (`artifact://<id>`)
+
+- Extensions can emit and accept typed `artifact://<id>` handles backed by
+  `ArtifactStore` (`.state/artifacts/` + `artifacts` metadata in
+  `.state/app.sqlite`), carrying `mime_type`, `bytes`, and `taint`
+  (`trusted_user | untrusted_external | restricted_phi`).
+- Large datasets (health/fitness logs, meal plans, receipts, homelab metrics,
+  PDFs, screenshots) flow by handle between extensions and `sandbox_run` without
+  burning context tokens or truncating at 4 KiB.
+
+### 9.2 Workflows / Skills-as-Code (`src/workflows/`)
+
+- Repeated multi-step routines are promoted from prose skills into durable,
+  parameterized TypeScript modules under `.state/workflows/<id>.ts` (owner-only
+  `0600`), authored or modified only with Tier-2 operator approval.
+- Workflows execute inside the restricted extension runtime (zero host shell/fs;
+  every Tier-2 mutation still passes through `PolicyGate`) via
+  `/run <workflow>`, `workflow_run`, schedules, or reactive triggers—running
+  nominal paths at **$0 LLM cost** and escalating to the assistant only on
+  exceptions.
+
+### 9.3 Reactive Event Triggers (`src/triggers/`)
+
+- Extends time-based `schedules` with durable `when -> filter -> verify -> act`
+  triggers evaluated over structured `watch`, `herdr`, `presence`, and `inbox`
+  events (using explicit `trigger_tags` from `../watch`).
+- Example: `when: herdr_done && presence == "away"` → run deterministic
+  read-only diff/CI check → surface a concise verification card only if
+  reviewable or broken.
+
+### 9.4 Atomic Multi-Action Plan Proposals (`propose_plan`)
+
+- Stages an ordered array of Tier-2 mutations with per-step dry-run previews and
+  binds them to **one canonical SHA-256 hash**
+  (`SHA-256("propose_plan" || 0x00 || JCS(steps))`) over USP
+  `approval.requested` (`kind: "plan"`).
+- Approving once executes steps sequentially through `PolicyGate`, halting
+  immediately on first failure with a structured execution and rollback summary.
+
+## 10. Isolated Compute & Browser Verification Sandboxes (`src/sandbox/`)
+
+Keeping the **host** strictly free of `bash` and arbitrary filesystem access
+does not require forgoing isolated compute or real browser verification. Both
+sandboxes are disposable, zero-credential, and bounded behind a narrow
+`SandboxRunner` seam:
+
+### 10.1 Ephemeral Compute Sandbox (`sandbox_run`)
+
+- **Isolation:** Rootless OCI container or Apple `container` (macOS 26+) running
+  with `--network=none` by default, read-only bind-mounts strictly for
+  caller-referenced `artifact://<id>` inputs (`/in/<id>`), capped writable
+  `/work` (64 MiB), strict CPU/RAM/PID/20s quotas, **zero host filesystem, zero
+  env secrets, zero tailnet access**.
+- **Capabilities:** Deterministic data analysis (Python / DuckDB / Bun / `jq`),
+  chart and PDF generation (Vega-Lite / matplotlib / PDF tools), image/OCR
+  processing, and math/code verification, emitting new output artifacts directly
+  into `ArtifactStore` (inheriting the highest `taint` of all input artifacts).
+- **Stronger Code Mode:** Optionally executes `BL-62` `codemode` scripts inside
+  an OS-isolated sandbox process/container rather than sharing the main Bun heap
+  with agent credentials.
+
+### 10.2 Ephemeral Verification Browser (`browser_read`, `browser_verify`, `browser_stage_form`)
+
+- **Isolation:** Disposable headless Chromium container (fresh ephemeral profile
+  per run, zero personal cookies/sessions) behind a fail-closed
+  **public-internet-only egress firewall** blocking RFC 1918 (`10/8`,
+  `172.16/12`, `192.168/16`), link-local and cloud metadata (`169.254/16`,
+  `fe80::/10`), Tailscale CGNAT (`100.64/10`), loopback (`127/8`, `::1`),
+  IPv4-mapped IPv6, `.ts.net`, and `.local`, with resolved-IP verification at
+  connect time to defeat DNS rebinding.
+- **Capabilities:** Inspects JS-rendered SPAs, public portals,
+  travel/appointment availability, and docs; captures bounded DOM/text extracts
+  plus PNG screenshot proof artifacts tagged `taint: "untrusted_external"`.
+- **Staged Form Fill (opt-in Tier-2):** `browser_stage_form` navigates and fills
+  fields inside the isolated session, captures a screenshot plus exact
+  field-value diff, and requires a content-bound Tier-2 approval before clicking
+  Submit. Never attaches to the operator's personal browser profile.
+
+### 10.3 Verification-First Execution Rule
+
+- Numerical summaries and multi-source correlations run through `sandbox_run`
+  rather than token estimation; live web claims cite `browser_verify` proof
+  artifacts; coding-agent "ready to review" wakes verify git diff and test/CI
+  status first.
+
+## 11. Information-Flow Taint Tracking & Privacy-Tiered Model Routing (`PolicyGate` v2)
+
+Extends `extractSourceHostsFromTurn` (`src/service.ts`) into full turn- and
+artifact-level information-flow control to defeat indirect prompt injection
+("Lethal Trifecta"):
+
+- **Taint Lattice:** `trusted_user < untrusted_external < restricted_phi`,
+  tracked on every `ArtifactStore` record and propagated monotonically across
+  tool reads and sandbox outputs.
+- **Auto-Escalation on Untrusted Data:** Once a turn reads `untrusted_external`
+  content (web, browser, mail, Watch), `PolicyGate` automatically escalates
+  normally-allowlisted writes (`memory_update_core`, `reminders_add`,
+  `calendar_create`, `workflow_save`) to Tier-2 approval with an explicit USP
+  provenance warning (`provenance.taint: "untrusted_external"`).
+- **Hard Egress Block & Local Model Routing on `restricted_phi`:** Turns or
+  artifacts tainted `restricted_phi` are hard-blocked from `web_search`,
+  `web_fetch`, and `browser_*`, and automatically route exclusively to
+  `models.restricted` (local Apple Silicon `mlx-lm` / `ollama` / `llama.cpp` or
+  an operator-pinned zero-retention endpoint)—**failing closed** if unavailable
+  rather than falling back to OpenRouter.
+
+## 12. Year-1+ Durability: Temporal/Hybrid Memory v2 & PQ-Encrypted Snapshots
+
+### 12.1 Temporal + Hybrid-Local Memory v2 (`src/memory/`)
+
+- Stays pure SQLite (zero external vector DB). Extends `memory_items` in
+  `.state/app.sqlite` with `valid_from`, `valid_until`, `superseded_by`,
+  `confidence`, `taint`, and `provenance_entry_id`.
+- Adds quantized local embeddings stored directly in `.state/app.sqlite` for
+  fast hybrid FTS5 + cosine retrieval across paraphrased memories.
+- Runs a weekly `deep-worker` memory hygiene pass that detects contradictions,
+  flags stale facts, and proposes curated profile diffs for operator approval.
+
+### 12.2 Automated Post-Quantum Encrypted Brain Snapshots (`task backup:*`)
+
+- Scheduled online SQLite `.backup()` of `app.sqlite` and `session.sqlite` plus
+  `memory/`, `workflows/`, and selected `artifacts/`, bundled with a SHA-256
+  integrity manifest and encrypted at rest using **hybrid ML-KEM-768 + X25519 +
+  AES-256-GCM**.
+- Verified by a repeatable one-command restore drill (`task backup:restore`)
+  into a clean state directory.
+
+## 13. Security & Post-Quantum Cryptography Invariants
 
 - All host-to-host relay transport continues using post-quantum hybrid key
   exchange (`mlkem768x25519-sha256` for SSH; hybrid PQ TLS 1.3 + ML-DSA-65
-  signed event envelopes for direct HTTPS Inbox push from `../watch`).
+  signed event envelopes for direct HTTPS Inbox push from `../watch`), and brain
+  backups use hybrid ML-KEM-768 + X25519 + AES-256-GCM.
 - `PolicyGate` SHA-256 content-bound approval hashes
-  (`SHA-256(tool_name || 0x00 || JCS(args))`) remain non-negotiable; `codemode`
-  execution is strictly read-only and never bypasses `PolicyGate`.
+  (`SHA-256(tool_name || 0x00 || JCS(args))` for single calls and
+  `SHA-256("propose_plan" || 0x00 || JCS(steps))` for atomic plans) remain
+  non-negotiable; `codemode` and `sandbox_run` never receive credentials or
+  bypass `PolicyGate`.
 - Trace spans and eval fixtures never store secrets, tokens, or unredacted
   private content.
