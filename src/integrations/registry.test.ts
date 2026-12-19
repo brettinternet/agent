@@ -33,21 +33,22 @@ describe("declarative integrations registry parity", () => {
     expect(INTEGRATIONS.length).toBeGreaterThanOrEqual(8);
 
     for (const mod of INTEGRATIONS) {
+      const key = mod.configKey ?? mod.id;
       expect(ids.has(mod.id)).toBe(false);
       ids.add(mod.id);
 
-      expect(configKeys.has(mod.configKey)).toBe(false);
-      configKeys.add(mod.configKey);
+      expect(configKeys.has(key)).toBe(false);
+      configKeys.add(key);
 
-      expect(Object.hasOwn(agentYaml, mod.configKey)).toBe(true);
-      expect(Object.hasOwn(exampleYaml, mod.configKey)).toBe(true);
-      expect(Object.hasOwn(parsedConfig, mod.configKey)).toBe(true);
-      expect(() => mod.configSchema.parse(exampleYaml[mod.configKey])).not.toThrow();
+      expect(Object.hasOwn(agentYaml, key)).toBe(true);
+      expect(Object.hasOwn(exampleYaml, key)).toBe(true);
+      expect(Object.hasOwn(parsedConfig, key)).toBe(true);
+      expect(() => mod.configSchema.parse(exampleYaml[key])).not.toThrow();
 
       // Default config parses fail-closed (disabled) with zero tools registered.
       const defaultCfg = mod.configSchema.parse({});
       expect((defaultCfg as { enabled?: boolean }).enabled).toBe(false);
-      expect(mod.createTools({ config: defaultCfg })).toEqual([]);
+      expect(mod.extension({ config: defaultCfg }).tools ?? []).toEqual([]);
     }
   });
 
@@ -139,10 +140,10 @@ describe("declarative integrations registry parity", () => {
     ]);
   });
 
-  test("registry helpers produce disabled defaults cleanly for tools, doctor checks, and status summaries", () => {
+  test("registry helpers produce disabled defaults cleanly for tools, doctor checks, and status summaries", async () => {
     const config = AgentConfigSchema.parse({});
     expect(createIntegrationTools({ config })).toEqual([]);
-    expect(runIntegrationDoctorChecks({ config, env: {}, rootDir: REPO_ROOT })).toEqual([]);
+    expect(await runIntegrationDoctorChecks({ config, env: {}, rootDir: REPO_ROOT })).toEqual([]);
 
     const status = getIntegrationStatusSummary(config);
     expect(Object.keys(status).sort()).toEqual([

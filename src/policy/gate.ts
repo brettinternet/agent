@@ -12,11 +12,17 @@ import type {
   TrustProfile,
 } from "../config.ts";
 import {
-  formatIntegrationApproval,
-  getIntegrationForMutatingTool,
-  getIntegrationMutatingToolNames,
-} from "../integrations/registry.ts";
+  AGENT_EXTENSIONS,
+  collectExtensionLabels,
+  formatExtensionApproval,
+  getExtensionConfigKey,
+  getExtensionForMutatingTool,
+  getExtensionForTool,
+  getExtensionMutatingToolNames,
+} from "../extensions/registry.ts";
+import type { AgentExtension } from "../extensions/types.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
+import { findRestrictedHostInMemoryArgs } from "../memory/extension.ts";
 import {
   AGENT_ATTRS,
   GEN_AI_ATTRS,
@@ -29,6 +35,7 @@ import {
   type ContextLabelState,
   ContextLabelStore,
   evaluateLabelRules,
+  hasMutationSink,
   type InboundEventSource,
   type LabelEscalationOutcome,
   labelForInboundEvent,
@@ -258,61 +265,7 @@ function readStringField(args: Record<string, unknown>, keys: readonly string[])
   return null;
 }
 
-/**
- * Detects whether a `memory_save` payload (or its triggering turn's source hosts)
- * references a `restricted` host via `tenant`, `tags`, `source_ref`, or `sourceHosts`.
- */
-export function findRestrictedHostInMemoryArgs(
-  args: Record<string, unknown>,
-  restrictedHosts: ReadonlySet<string>,
-  sourceHosts?: readonly string[],
-): string | null {
-  if (restrictedHosts.size === 0) return null;
-
-  const tenant = typeof args.tenant === "string" ? args.tenant.trim() : "";
-  if (tenant && restrictedHosts.has(tenant.toLowerCase())) {
-    return tenant;
-  }
-
-  if (Array.isArray(args.tags)) {
-    for (const tag of args.tags) {
-      if (typeof tag === "string") {
-        const trimmed = tag.trim();
-        if (trimmed && restrictedHosts.has(trimmed.toLowerCase())) {
-          return trimmed;
-        }
-      }
-    }
-  }
-
-  const sourceRef = typeof args.source_ref === "string" ? args.source_ref.trim().toLowerCase() : "";
-  if (sourceRef) {
-    for (const host of restrictedHosts) {
-      if (
-        sourceRef === host ||
-        sourceRef.startsWith(`${host}:`) ||
-        sourceRef.startsWith(`${host}/`) ||
-        sourceRef.endsWith(`:${host}`) ||
-        sourceRef.includes(`:${host}:`) ||
-        sourceRef.includes(`:${host}/`) ||
-        sourceRef.includes(`host=${host}`)
-      ) {
-        return host;
-      }
-    }
-  }
-
-  if (sourceHosts) {
-    for (const host of sourceHosts) {
-      const trimmed = host.trim();
-      if (trimmed && restrictedHosts.has(trimmed.toLowerCase())) {
-        return trimmed;
-      }
-    }
-  }
-
-  return null;
-}
+export { findRestrictedHostInMemoryArgs };
 
 function summarizeMcpCall(meta: McpResolvedToolPolicy, args: Record<string, unknown>): string {
   const hostBadge =
@@ -356,6 +309,7 @@ function summarizeCall(
   toolName: string,
   args: Record<string, unknown>,
   mcpMeta?: McpResolvedToolPolicy,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
 ): string {
   if (mcpMeta) {
     return summarizeMcpCall(mcpMeta, args);
@@ -499,7 +453,7 @@ function summarizeCall(
       return `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
     }
     default: {
-      const formatted = formatIntegrationApproval(toolName, args);
+      const formatted = formatExtensionApproval(toolName, args, extensions);
       if (formatted) return formatted.summary;
       return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
     }
@@ -640,6 +594,7 @@ function buildApprovalPresentation(
   restrictedHosts: ReadonlySet<string>,
   evalContext?: PolicyEvalContext,
   mcpToolPolicies?: ReadonlyMap<string, McpResolvedToolPolicy>,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
 ): ApprovalPresentation {
   if (toolName === PROPOSE_PLAN_TOOL_NAME) {
     const rawSteps = Array.isArray(args.steps) ? args.steps : [];
@@ -651,7 +606,7 @@ function buildApprovalPresentation(
       const stepArgs = isPlainRecord(rawStep.args) ? rawStep.args : {};
       if (!stepToolName || stepToolName === PROPOSE_PLAN_TOOL_NAME) continue;
       const stepMcpMeta = mcpToolPolicies?.get(stepToolName);
-      const stepSummary = summarizeCall(stepToolName, stepArgs, stepMcpMeta);
+      const stepSummary = summarizeCall(stepToolName, stepArgs, stepMcpMeta, extensions);
       const stepPres = buildApprovalPresentation(
         stepToolName,
         stepArgs,
@@ -660,6 +615,7 @@ function buildApprovalPresentation(
         restrictedHosts,
         evalContext,
         mcpToolPolicies,
+        extensions,
       );
       stepWarnings.push(...stepPres.warnings);
       if (stepPres.hostBadge) {
@@ -677,17 +633,14 @@ function buildApprovalPresentation(
 
   const warnings: string[] = [];
   const crossHostSource = detectCrossHostSource(mcpMeta, evalContext);
-  const integration = getIntegrationForMutatingTool(toolName);
+  const ext = getExtensionForMutatingTool(toolName, extensions);
   if (crossHostSource && mcpMeta) {
     warnings.push(`CROSS-HOST WARNING (source: ${crossHostSource} -> target: ${mcpMeta.host})`);
-  } else if (integration?.crossHostTarget) {
-    const targetCrossHost = detectCrossHostSourceForTarget(
-      integration.crossHostTarget,
-      evalContext,
-    );
+  } else if (ext?.crossHostTarget) {
+    const targetCrossHost = detectCrossHostSourceForTarget(ext.crossHostTarget, evalContext);
     if (targetCrossHost) {
       warnings.push(
-        `CROSS-HOST WARNING (source: ${targetCrossHost} -> target: ${integration.crossHostTarget})`,
+        `CROSS-HOST WARNING (source: ${targetCrossHost} -> target: ${ext.crossHostTarget})`,
       );
     }
   }
@@ -707,16 +660,16 @@ function buildApprovalPresentation(
     };
   }
 
-  const integrationApproval = formatIntegrationApproval(toolName, args);
-  if (integrationApproval) {
-    if (integrationApproval.warnings) {
-      warnings.push(...integrationApproval.warnings);
+  const extApproval = formatExtensionApproval(toolName, args, extensions);
+  if (extApproval) {
+    if (extApproval.warnings) {
+      warnings.push(...extApproval.warnings);
     }
     return {
-      title: integrationApproval.title ?? integrationApproval.summary,
-      hostBadge: integrationApproval.hostBadge,
+      title: extApproval.title ?? extApproval.summary,
+      hostBadge: extApproval.hostBadge,
       warnings: dedupeWarnings(warnings),
-      previewJson: buildBoundedPreview(integrationApproval.previewArgs ?? args),
+      previewJson: buildBoundedPreview(extApproval.previewArgs ?? args),
     };
   }
 
@@ -852,7 +805,7 @@ function buildApprovalPresentation(
       };
     case "system_action":
       return {
-        title: summarizeCall(toolName, args),
+        title: summarizeCall(toolName, args, undefined, extensions),
         hostBadge: "local",
         warnings: dedupeWarnings(warnings),
         previewJson: buildBoundedPreview({
@@ -1019,6 +972,8 @@ export class PolicyGate {
   private readonly restrictedHosts: ReadonlySet<string>;
   private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
   private readonly integrationConfigs: Readonly<Record<string, unknown>>;
+  private readonly extensions: readonly AgentExtension[];
+  private readonly extensionLabels: Readonly<Record<string, ToolLabel>>;
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
@@ -1041,6 +996,7 @@ export class PolicyGate {
       hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
       herdrRestrictedReadRoots?: Readonly<Record<string, readonly string[]>>;
       integrations?: Readonly<Record<string, unknown>>;
+      extensions?: readonly AgentExtension[];
       homeAssistant?: HomeAssistantConfig;
       github?: GithubConfig;
       tools?: ReadonlyMap<string, PolicyToolValidator> | readonly PolicyToolValidator[];
@@ -1059,6 +1015,8 @@ export class PolicyGate {
       ...(options.homeAssistant !== undefined ? { home_assistant: options.homeAssistant } : {}),
       ...(options.github !== undefined ? { github: options.github } : {}),
     };
+    this.extensions = options.extensions ?? AGENT_EXTENSIONS;
+    this.extensionLabels = collectExtensionLabels(this.extensions);
     this.mcpToolPolicies = options.mcpServers
       ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
@@ -1089,7 +1047,7 @@ export class PolicyGate {
     this.approveSet = new Set([
       ...policy.approve,
       ...mcpApprovals,
-      ...getIntegrationMutatingToolNames(),
+      ...getExtensionMutatingToolNames(this.extensions),
       PROPOSE_PLAN_TOOL_NAME,
     ]);
     if (options.tools) {
@@ -1137,6 +1095,7 @@ export class PolicyGate {
       mcpMeta: this.mcpToolPolicies.get(toolName),
       restrictedHosts: this.restrictedHosts,
       resultText,
+      extensionLabels: this.extensionLabels,
     });
   }
 
@@ -1333,7 +1292,12 @@ export class PolicyGate {
     const summary =
       decision.tier === "approve"
         ? decision.summary
-        : summarizeCall(rawToolName, rawStepArgs, this.mcpToolPolicies.get(rawToolName));
+        : summarizeCall(
+            rawToolName,
+            rawStepArgs,
+            this.mcpToolPolicies.get(rawToolName),
+            this.extensions,
+          );
 
     return {
       ok: true,
@@ -1433,58 +1397,70 @@ export class PolicyGate {
       }
     }
 
-    // Restricted memory guard: block auto-persisting external_observed memories from restricted hosts.
-    if (toolName === "memory_save" && rawArgs.provenance === "external_observed") {
-      const sourceHosts: string[] = [];
-      if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
-      if (evalContext?.sourceHosts) {
-        for (const host of evalContext.sourceHosts) {
-          if (host.trim()) sourceHosts.push(host.trim());
-        }
-      }
-      const restrictedHost = findRestrictedHostInMemoryArgs(
-        rawArgs,
-        this.restrictedHosts,
-        sourceHosts,
-      );
-      if (restrictedHost) {
-        return {
-          tier: "deny",
-          reason: `Saving external_observed memory from restricted host "${restrictedHost}" is blocked by host trust policy. Only user_stated memories may be persisted for restricted hosts.`,
-        };
+    // Registered AgentExtension validation and mandatory Tier-2 mutating tool policy
+    // (remote MCP servers continue through the MCP delegation/cross-host/allowlist path below).
+    const sourceHosts: string[] = [];
+    if (evalContext?.sourceHost?.trim()) sourceHosts.push(evalContext.sourceHost.trim());
+    if (evalContext?.sourceHosts) {
+      for (const host of evalContext.sourceHosts) {
+        if (host.trim()) sourceHosts.push(host.trim());
       }
     }
 
-    // Optional service integration mutating tools: enforce module scope validation,
-    // cross-host mutation warnings, and mandatory Tier-2 approval.
-    const integration = getIntegrationForMutatingTool(toolName);
-    if (integration) {
-      const modConfig = this.integrationConfigs[integration.configKey];
-      if (integration.requireConfiguredForMutation && modConfig === undefined) {
-        const label = integration.id === "home_assistant" ? "Home Assistant" : integration.id;
+    const mutatingExt = getExtensionForMutatingTool(toolName, this.extensions);
+    if (mutatingExt && mutatingExt.kind !== "mcp_remote") {
+      const cfgKey = getExtensionConfigKey(mutatingExt);
+      const modConfig = this.integrationConfigs[cfgKey];
+      if (mutatingExt.requireConfiguredForMutation && modConfig === undefined) {
+        const label = mutatingExt.id === "home_assistant" ? "Home Assistant" : mutatingExt.id;
         return {
           tier: "deny",
           reason: `${label} integration is not configured on this host.`,
         };
       }
-      if (integration.validateMutation && modConfig !== undefined) {
-        const validation = integration.validateMutation(modConfig, rawArgs, toolName);
+      if (mutatingExt.validateMutation) {
+        const validation = mutatingExt.validateMutation(toolName, rawArgs, {
+          config: modConfig,
+          restrictedHosts: this.restrictedHosts,
+          sourceHosts,
+        });
         if (!validation.ok) {
           return { tier: "deny", reason: validation.reason };
         }
       }
-      const baseSummary = summarizeCall(toolName, rawArgs);
-      if (integration.crossHostTarget) {
+      const baseSummary = summarizeCall(toolName, rawArgs, undefined, this.extensions);
+      if (mutatingExt.crossHostTarget) {
         const mismatchSource = detectCrossHostSourceForTarget(
-          integration.crossHostTarget,
+          mutatingExt.crossHostTarget,
           evalContext,
         );
         if (mismatchSource) {
-          const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${integration.crossHostTarget})`;
+          const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${mutatingExt.crossHostTarget})`;
           return { tier: "approve", summary: `${banner}\n${baseSummary}` };
         }
       }
       return { tier: "approve", summary: baseSummary };
+    }
+
+    const ownerExt = getExtensionForTool(toolName, this.extensions);
+    const ownerLabel = ownerExt?.labels[toolName];
+    if (
+      ownerExt &&
+      ownerExt.kind !== "mcp_remote" &&
+      ownerExt.validateMutation &&
+      ownerLabel &&
+      hasMutationSink(ownerLabel)
+    ) {
+      const cfgKey = getExtensionConfigKey(ownerExt);
+      const modConfig = this.integrationConfigs[cfgKey];
+      const validation = ownerExt.validateMutation(toolName, rawArgs, {
+        config: modConfig,
+        restrictedHosts: this.restrictedHosts,
+        sourceHosts,
+      });
+      if (!validation.ok) {
+        return { tier: "deny", reason: validation.reason };
+      }
     }
 
     const mcpMeta = this.mcpToolPolicies.get(toolName);
@@ -1503,7 +1479,7 @@ export class PolicyGate {
       const banner = `CROSS-HOST WARNING (source: ${mismatchSource} -> target: ${mcpMeta.host})`;
       return {
         tier: "approve",
-        summary: `${banner}\n${summarizeCall(toolName, rawArgs, mcpMeta)}`,
+        summary: `${banner}\n${summarizeCall(toolName, rawArgs, mcpMeta, this.extensions)}`,
       };
     }
 
@@ -1566,7 +1542,10 @@ export class PolicyGate {
         return { tier: "allow" };
       }
     }
-    return { tier: "approve", summary: summarizeCall(toolName, rawArgs, mcpMeta) };
+    return {
+      tier: "approve",
+      summary: summarizeCall(toolName, rawArgs, mcpMeta, this.extensions),
+    };
   }
 
   evaluateDetailed(
@@ -1617,7 +1596,7 @@ export class PolicyGate {
     const baseSummary =
       baseDecision.tier === "approve"
         ? baseDecision.summary
-        : summarizeCall(toolName, rawArgs, mcpMeta);
+        : summarizeCall(toolName, rawArgs, mcpMeta, this.extensions);
     const warning = labelOutcome.warning;
     const summary =
       warning && !baseSummary.includes(warning) ? `${warning}\n${baseSummary}` : baseSummary;
@@ -1740,6 +1719,7 @@ export class PolicyGate {
       this.restrictedHosts,
       options.evalContext,
       this.mcpToolPolicies,
+      this.extensions,
     );
     const presentation: ApprovalPresentation = {
       title: options.presentation?.title ?? derived.title,

@@ -1,7 +1,8 @@
+import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { ENV_NAME_RE, trimApprovalText } from "../integrations/helpers.ts";
 import { validateHomelabEndpointUrl } from "../integrations/http.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import { createMediaTools, MEDIA_SUBSYSTEMS, SEERR_MUTATING_TOOLS } from "./tools.ts";
 
 const MediaHttpEndpointSchema = z.object({
@@ -76,7 +77,7 @@ export type MediaConfig = z.infer<typeof MediaConfigSchema>;
 function formatMediaApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   switch (toolName) {
     case "seerr_request_create": {
       const mediaType = String(args.media_type ?? "media");
@@ -135,10 +136,26 @@ function formatMediaApproval(
   }
 }
 
-export const mediaIntegration: IntegrationModule<MediaConfig> = {
+export const mediaIntegration: AgentExtension<MediaConfig> = {
   id: "media",
+  kind: "builtin",
   configKey: "media",
   configSchema: MediaConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "media",
+      tools: createMediaTools(config),
+    });
+  },
+  labels: {
+    plex_library_search: { integrity: "trusted", confidentiality: "private" },
+    plex_recently_added: { integrity: "trusted", confidentiality: "private" },
+    tautulli_activity: { integrity: "trusted", confidentiality: "private" },
+    seerr_requests_list: { integrity: "trusted", confidentiality: "private" },
+    seerr_search: { integrity: "untrusted", confidentiality: "public" },
+    seerr_request_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    seerr_request_modify: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+  },
   toolGroups: [
     {
       id: "media",
@@ -157,10 +174,7 @@ export const mediaIntegration: IntegrationModule<MediaConfig> = {
   ],
   mutatingTools: SEERR_MUTATING_TOOLS,
   formatApproval: formatMediaApproval,
-  createTools({ config }) {
-    return createMediaTools(config);
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     if (!config.enabled) return [];
     const enabledSubs: string[] = [];
     const missingTokens: string[] = [];

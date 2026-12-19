@@ -1,5 +1,6 @@
+import { defineExtension } from "@earendil-works/pi-durable";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import { validateGithubMutationScope } from "./client.ts";
 import { type GithubConfig, GithubConfigSchema } from "./config.ts";
 import { createGithubTools, GITHUB_MUTATING_TOOLS } from "./tools.ts";
@@ -7,7 +8,7 @@ import { createGithubTools, GITHUB_MUTATING_TOOLS } from "./tools.ts";
 function formatGithubApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   switch (toolName) {
     case "github_comment_create": {
       const repo = trimApprovalText(String(args.repo ?? "?"), 96);
@@ -144,10 +145,63 @@ function formatGithubApproval(
   }
 }
 
-export const githubIntegration: IntegrationModule<GithubConfig> = {
+export const githubIntegration: AgentExtension<GithubConfig> = {
   id: "github",
+  kind: "builtin",
   configKey: "github",
   configSchema: GithubConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "github",
+      tools: createGithubTools(config),
+    });
+  },
+  labels: {
+    github_repos_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
+    github_issues_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
+    github_prs_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
+    github_checks_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
+    github_notifications_list: {
+      integrity: "untrusted",
+      confidentiality: "private",
+      sink: "egress",
+    },
+    github_comment_create: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_issue_create: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_issue_edit: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_pr_create: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_pr_edit: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_labels_add: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+    github_reaction_add: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: ["egress", "mutation"],
+    },
+  },
   toolGroups: [
     {
       id: "github",
@@ -172,13 +226,13 @@ export const githubIntegration: IntegrationModule<GithubConfig> = {
   mutatingTools: GITHUB_MUTATING_TOOLS,
   formatApproval: formatGithubApproval,
   crossHostTarget: "github",
-  validateMutation(config, args) {
+  validateMutation(toolName, args, { config }) {
+    if (!(GITHUB_MUTATING_TOOLS as readonly string[]).includes(toolName) || !config) {
+      return { ok: true };
+    }
     return validateGithubMutationScope(config, args);
   },
-  createTools({ config }) {
-    return createGithubTools(config);
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     if (!config.enabled) return [];
     const hasScope = config.allowed_owners.length > 0 || config.allowed_repos.length > 0;
     const hasToken = Boolean(env[config.token_env]?.trim());

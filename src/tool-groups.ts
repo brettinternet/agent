@@ -1,7 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import { getIntegrationToolGroups } from "./integrations/registry.ts";
-import type { ToolGroupSpec } from "./integrations/types.ts";
+import { AGENT_EXTENSIONS, getExtensionToolGroups } from "./extensions/registry.ts";
+import type { AgentExtension, ToolGroupSpec } from "./extensions/types.ts";
 
 export type { ToolGroupSpec };
 
@@ -31,11 +31,6 @@ const STATIC_GROUPS: ReadonlyArray<{
   readonly summary: string;
   readonly tools: readonly string[];
 }> = [
-  {
-    id: "memory_admin",
-    summary: "Save/forget durable memories and read/edit core profile files",
-    tools: ["memory_save", "memory_forget", "memory_read_core", "memory_update_core"],
-  },
   {
     id: "reminders",
     summary: "List/cancel durable agent follow-ups and complete Apple Reminders",
@@ -136,6 +131,7 @@ export interface ToolCatalog {
 export function buildToolCatalog(
   registeredToolNames: readonly string[],
   mcpServerNames: readonly string[] = [],
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
 ): ToolCatalog {
   const uniqueNames = [...new Set(registeredToolNames)];
   const registeredSet = new Set(uniqueNames);
@@ -148,7 +144,7 @@ export function buildToolCatalog(
     }
   }
 
-  for (const spec of [...STATIC_GROUPS, ...getIntegrationToolGroups()]) {
+  for (const spec of [...STATIC_GROUPS, ...getExtensionToolGroups(extensions)]) {
     const present = spec.tools.filter((name) => registeredSet.has(name));
     if (present.length === 0) continue;
     for (const name of present) assigned.add(name);

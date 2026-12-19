@@ -1,9 +1,9 @@
 import { Type } from "@earendil-works/pi-ai";
-import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { checkHttpIntegration, trimApprovalText } from "../integrations/helpers.ts";
 import type { DnsResolver, FetchFn } from "../integrations/http.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import {
   assertPositiveInt,
   assertSafeReadingUrl,
@@ -1042,7 +1042,7 @@ export function createLinkdingTools(options: LinkdingToolsOptions): ToolRegistra
 function formatLinkdingApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   switch (toolName) {
     case "linkding_bookmark_create": {
       const url = trimApprovalText(String(args.url ?? "?"), 100);
@@ -1124,10 +1124,42 @@ function formatLinkdingApproval(
   }
 }
 
-export const linkdingIntegration: IntegrationModule<LinkdingConfig> = {
+export const linkdingIntegration: AgentExtension<LinkdingConfig> = {
   id: "linkding",
+  kind: "builtin",
   configKey: "linkding",
   configSchema: LinkdingConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "linkding",
+      tools: createLinkdingTools({ config }),
+    });
+  },
+  labels: {
+    linkding_bookmarks: { integrity: "untrusted", confidentiality: "private" },
+    linkding_tags: { integrity: "untrusted", confidentiality: "private" },
+    linkding_bookmark_get: { integrity: "untrusted", confidentiality: "private" },
+    linkding_bookmark_create: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+    linkding_bookmark_update: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+    linkding_bookmark_archive: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+    linkding_bookmarks_batch_update: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+  },
   toolGroups: [
     {
       id: "reading",
@@ -1142,10 +1174,7 @@ export const linkdingIntegration: IntegrationModule<LinkdingConfig> = {
   ],
   mutatingTools: LINKDING_MUTATING_TOOLS,
   formatApproval: formatLinkdingApproval,
-  createTools({ config }) {
-    return createLinkdingTools({ config });
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     return checkHttpIntegration({
       name: "linkding",
       enabled: config.enabled,

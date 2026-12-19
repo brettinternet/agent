@@ -14,8 +14,9 @@ import {
   resolveLocalPath,
   resolveNotesVaultDir,
 } from "./config.ts";
+import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
+import type { AgentExtension } from "./extensions/types.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
-import { runIntegrationDoctorChecks } from "./integrations/registry.ts";
 import { inspectMcpAuthStore } from "./mcp/auth.ts";
 import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import {
@@ -38,6 +39,7 @@ export interface DoctorOptions {
   rootDir?: string;
   env?: Record<string, string | undefined>;
   platform?: NodeJS.Platform;
+  extensions?: readonly AgentExtension[];
   offline?: boolean;
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
 }
@@ -888,8 +890,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
-  // 8b. Optional service integrations (registered in src/integrations/registry.ts)
-  checks.push(...runIntegrationDoctorChecks({ config, env, rootDir }));
+  // 8b. Registered AgentExtensions (src/extensions/registry.ts)
+  checks.push(
+    ...(await runExtensionDoctorChecks(
+      { config, env, rootDir },
+      options.extensions ?? AGENT_EXTENSIONS,
+    )),
+  );
 
   // 9. Service
   checks.push(checkLaunchdService(platform));

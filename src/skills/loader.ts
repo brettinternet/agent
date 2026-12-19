@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { resolveLocalPath, type SkillsConfig } from "../config.ts";
+import type { BuiltinSkill } from "../extensions/types.ts";
 
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 const SAFE_SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -72,10 +73,27 @@ function isRegularFile(path: string): boolean {
  */
 export class SkillCatalog {
   private readonly skills = new Map<string, SkillSummary>();
+  private readonly builtinContents = new Map<string, string>();
   private readonly maxChars: number;
 
-  constructor(rootDir: string, config: SkillsConfig) {
+  constructor(rootDir: string, config: SkillsConfig, builtinSkills: readonly BuiltinSkill[] = []) {
     this.maxChars = config.max_chars;
+
+    for (const skill of builtinSkills) {
+      if (!SAFE_SKILL_NAME_RE.test(skill.id) || skill.id.includes("..")) continue;
+      if (this.skills.has(skill.id)) continue;
+      const description =
+        skill.description.length > MAX_DESCRIPTION_CHARS
+          ? `${skill.description.slice(0, MAX_DESCRIPTION_CHARS - 1).trimEnd()}…`
+          : skill.description;
+      this.skills.set(skill.id, {
+        id: skill.id,
+        name: skill.name,
+        description,
+        path: `builtin:${skill.id}`,
+      });
+      this.builtinContents.set(skill.id, skill.content);
+    }
 
     const dirs: string[] = [];
     for (const rawDir of config.dirs) {
@@ -122,6 +140,23 @@ export class SkillCatalog {
   read(name: string): SkillDocument | null {
     const entry = this.skills.get(name.trim());
     if (!entry) return null;
+
+    const builtinBody = this.builtinContents.get(entry.id);
+    if (builtinBody !== undefined) {
+      const trimmed = builtinBody.trim();
+      const truncated = trimmed.length > this.maxChars;
+      const content = truncated
+        ? `${trimmed.slice(0, this.maxChars).trimEnd()}\n\n[Truncated at ${this.maxChars} chars]`
+        : trimmed;
+      return {
+        id: entry.id,
+        name: entry.name,
+        description: entry.description,
+        content,
+        truncated,
+      };
+    }
+
     if (!isRegularFile(entry.path)) return null;
 
     const raw = readFileSync(entry.path, "utf8");

@@ -1,11 +1,12 @@
+import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import {
   checkHttpIntegration,
   ENV_NAME_RE,
   trimApprovalText,
   validateIntegrationHttpUrl,
 } from "../integrations/helpers.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import { createMealieTools, MEALIE_MUTATING_TOOLS } from "./tools.ts";
 
 export function validateMealieBaseUrl(rawUrl: string, allowInsecureLocal: boolean): string | null {
@@ -39,7 +40,7 @@ export type MealieConfig = z.infer<typeof MealieConfigSchema>;
 function formatMealieApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   switch (toolName) {
     case "mealie_mealplan_add": {
       const date = String(args.date ?? "?");
@@ -81,8 +82,9 @@ function formatMealieApproval(
   }
 }
 
-export const mealieIntegration: IntegrationModule<MealieConfig> = {
+export const mealieIntegration: AgentExtension<MealieConfig> = {
   id: "mealie",
+  kind: "builtin",
   configKey: "mealie",
   configSchema: MealieConfigSchema,
   applyEnvOverrides(config, env) {
@@ -94,6 +96,24 @@ export const mealieIntegration: IntegrationModule<MealieConfig> = {
       }
       config.base_url = mealieUrl;
     }
+  },
+  extension({ config }) {
+    return defineExtension({
+      name: "mealie",
+      tools: createMealieTools(config),
+    });
+  },
+  labels: {
+    mealie_recipes_search: { integrity: "trusted", confidentiality: "private" },
+    mealie_recipe_get: { integrity: "trusted", confidentiality: "private" },
+    mealie_mealplans_list: { integrity: "trusted", confidentiality: "private" },
+    mealie_shopping_lists: { integrity: "trusted", confidentiality: "private" },
+    mealie_mealplan_add: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    mealie_shopping_item_add: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
   },
   toolGroups: [
     {
@@ -112,10 +132,7 @@ export const mealieIntegration: IntegrationModule<MealieConfig> = {
   ],
   mutatingTools: MEALIE_MUTATING_TOOLS,
   formatApproval: formatMealieApproval,
-  createTools({ config }) {
-    return createMealieTools(config);
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     return checkHttpIntegration({
       name: "mealie",
       enabled: config.enabled,

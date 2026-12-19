@@ -7,7 +7,7 @@ import {
   LiveDoc,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { findRestrictedHostInMemoryArgs } from "../policy/gate.ts";
+import { findRestrictedHostInMemoryArgs } from "./extension.ts";
 import { MEMORY_KINDS, MEMORY_PROVENANCES, type MemoryStore } from "./store.ts";
 import {
   buildExcerpt,

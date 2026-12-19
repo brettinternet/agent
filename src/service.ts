@@ -91,6 +91,12 @@ import {
   type RunWaitState,
 } from "./events/types.ts";
 import {
+  AGENT_EXTENSIONS,
+  collectExtensionSkills,
+  getExtensionStatusSummary,
+  instantiateAgentExtensions,
+} from "./extensions/registry.ts";
+import {
   buildHandoffFromContext,
   createHandoffTool,
   filterEntriesForHandoff,
@@ -103,13 +109,12 @@ import {
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
-import { createIntegrationTools, getIntegrationStatusSummary } from "./integrations/registry.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
+import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import { MemoryStore } from "./memory/store.ts";
-import { createMemoryTools } from "./memory/tools.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import {
   type ApprovalRecord,
@@ -178,7 +183,6 @@ import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./w
 import { createStandupTool, resolveStandupSources } from "./watch/standup.ts";
 import { WatchStore } from "./watch/store.ts";
 import { createWatchTools } from "./watch/tools.ts";
-import { createWebTools } from "./web/tools.ts";
 
 export const RUNTIME_SAFETY_INSTRUCTIONS = [
   "You are running locally on the host with only the explicitly registered tools.",
@@ -535,7 +539,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const compactionThinkingLevel: ModelThinkingLevel = options.compactionThinkingLevel ?? "off";
   const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
-  const skills = new SkillCatalog(rootDir, config.skills);
+  const skills = new SkillCatalog(rootDir, config.skills, collectExtensionSkills(AGENT_EXTENSIONS));
 
   const store = await openStore(options.directory);
   const telemetry = new SqliteTelemetryContext(store.appDb, nowFn);
@@ -704,6 +708,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     { authStore: store.mcpAuth, hostTrustProfiles },
   );
+  const runtimeExtensions = [
+    ...AGENT_EXTENSIONS,
+    ...createMcpRemoteExtensions({
+      servers: config.mcp.servers,
+      bridge: mcpBridge,
+      hostTrustProfiles,
+    }),
+  ];
 
   const effectiveApproveTools = [
     ...new Set([
@@ -725,6 +737,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       hostTrustProfiles,
       herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
       integrations: config,
+      extensions: runtimeExtensions,
       telemetry,
       getParentSpan: (conversationId) => {
         const numeric = Number(conversationId);
@@ -805,7 +818,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let rootRef: Conversation | null = null;
   let harnessRef: Harness | null = null;
   let closing = false;
-  let extensionRef: ReturnType<typeof defineExtension> | null = null;
+  let allExtensionsRef: readonly ReturnType<typeof defineExtension>[] = [];
   let allToolsRef: readonly ToolRegistration[] = [];
   let catalogRef: ToolCatalog | null = null;
 
@@ -946,7 +959,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           outdatedPackages: config.system.outdated_packages,
           allowedLaunchdLabels: config.system.allowed_launchd_labels,
         },
-        ...getIntegrationStatusSummary(config),
+        ...getExtensionStatusSummary(config, runtimeExtensions),
         mcpServers: Object.entries(config.mcp.servers)
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => {
@@ -1075,8 +1088,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     mcpBridge,
   );
 
+  const installedAgentExtensions = instantiateAgentExtensions(
+    {
+      config,
+      rootDir,
+      env: process.env,
+      memory,
+      transcriptIndex,
+      restrictedHosts,
+      mcpBridge,
+    },
+    runtimeExtensions,
+  );
+  const extensionTools = installedAgentExtensions.flatMap((ext) => [...(ext.tools ?? [])]);
+
   const baseTools = [
-    ...createMemoryTools(memory, { restrictedHosts, transcriptIndex }),
     ...createReminderTools(reminderTask, {
       abortTask: (taskId, ctx) => {
         if (!harnessRef) throw new Error("Agent harness not initialized");
@@ -1151,9 +1177,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }),
       { now: nowFn },
     ),
-    ...createWebTools(config.web),
-    ...createIntegrationTools({ config }),
-    ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
     createProposePlanTool(policy, { getContext: () => context }),
     createHandoffTool(async (draft, conversationId) => {
@@ -1182,12 +1205,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const catalog = buildToolCatalog(
     [
       ...baseTools.map((t) => t.name),
+      ...extensionTools.map((t) => t.name),
       ...scheduleToolNames,
       "enable_tools",
       "run_deep_task",
       "deep_task_status",
     ],
     Object.keys(config.mcp.servers),
+    runtimeExtensions,
   );
   catalogRef = catalog;
 
@@ -1262,8 +1287,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     deepThinkingLevel,
     catalog,
     getAgentBindings: () => {
-      if (!extensionRef) throw new Error("Agent extension not initialized");
-      return { extension: extensionRef, tools: allToolsRef };
+      if (allExtensionsRef.length === 0) throw new Error("Agent extensions not initialized");
+      return { extensions: allExtensionsRef, tools: allToolsRef };
     },
     onRunStart: async ({ scheduleId, label, runSeq, childConversationId, surfaceSession }) => {
       if (!surfaceSession || !ensureScheduleSessionRef) return;
@@ -1537,8 +1562,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     deepThinkingLevel,
     catalog,
     getAgentBindings: () => {
-      if (!extensionRef) throw new Error("Agent extension not initialized");
-      return { extension: extensionRef, tools: allToolsRef };
+      if (allExtensionsRef.length === 0) throw new Error("Agent extensions not initialized");
+      return { extensions: allExtensionsRef, tools: allToolsRef };
     },
     onStart: (started) => {
       const parentSessionId = resolveSessionIdForConversation(started.parentConversationId);
@@ -1720,7 +1745,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     thinkingLevel: deepThinkingLevel,
     now: nowFn,
   });
-  const allTools = [...baseTools, ...scheduleTools, enableToolsTool, ...deepWorkerTools];
+  const coreTools = [...baseTools, ...scheduleTools, enableToolsTool, ...deepWorkerTools];
+  const allTools = [...coreTools, ...extensionTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
@@ -1881,9 +1907,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   });
 
-  const extension = defineExtension({
+  const coreExtension = defineExtension({
     name: "agent",
-    tools: allTools,
+    tools: coreTools,
     tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
     hooks: [
       telemetryHooks.createSpendGuardToolHook(),
@@ -1903,13 +1929,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
       section("routing", () => routingInstructions),
       section("skills", () => skills.renderPromptSection()),
-      section("memory", () => memory.renderCoreContext()),
     ],
   });
-  extensionRef = extension;
 
   const registry = createRegistry();
-  registry.install(extension);
+  registry.install(coreExtension);
+  for (const ext of installedAgentExtensions) {
+    registry.install(ext);
+  }
+  const allExtensions = registry.snapshot().installed();
+  allExtensionsRef = allExtensions;
 
   const waitController = new ProviderWaitController({
     db: store.appDb,
@@ -1961,7 +1990,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         registry,
         now: options.now,
         settings: {
-          extensions: [extension],
+          extensions: allExtensions,
           retry: config.model.wait.enabled ? { enabled: false, maxRetries: 0 } : { maxRetries: 1 },
           compaction: {
             enabled: true,
@@ -2010,7 +2039,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       agent: {
         model: options.model,
         thinkingLevel: mainThinkingLevel,
-        extensions: [extension],
+        extensions: allExtensions,
         tools: rootTools,
       },
     });
@@ -2019,7 +2048,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       {
         model: options.model,
         thinkingLevel: mainThinkingLevel,
-        extensions: [extension],
+        extensions: allExtensions,
         tools: rootTools,
       },
       context,
@@ -2083,7 +2112,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           {
             model: options.model,
             thinkingLevel: effectiveThinking,
-            extensions: [extension],
+            extensions: allExtensions,
             tools: rootTools,
           },
           context,
@@ -2142,7 +2171,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           agent: {
             model: options.model,
             thinkingLevel: effectiveThinking,
-            extensions: [extension],
+            extensions: allExtensions,
             tools: rootTools,
           },
         },
@@ -2398,7 +2427,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             {
               model: options.model,
               thinkingLevel: getThinkingLevel(sessionId),
-              extensions: [extension],
+              extensions: allExtensions,
               tools: rootTools,
             },
             context,

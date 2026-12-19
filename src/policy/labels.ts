@@ -184,23 +184,11 @@ export function labelForInboundEvent(
 }
 
 /**
- * Static tool label table (lives beside PolicyGate's tool classification until BL-64
- * moves labels onto individual AgentExtension definitions).
+ * Static tool label table for unmigrated core domains (BL-75 will move the remaining
+ * domains onto AgentExtension definitions). Migrated extensions (the eight integrations,
+ * memory, web, and mcp_remote servers) own their labels on `AgentExtension.labels`.
  */
 export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
-  // Memory & History
-  memory_search: { integrity: "trusted", confidentiality: "private" },
-  memory_read_core: { integrity: "trusted", confidentiality: "private" },
-  memory_save: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  memory_forget: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  memory_update_core: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  history_recall: { integrity: "trusted", confidentiality: "private" },
-  history_read: { integrity: "trusted", confidentiality: "private" },
-
-  // Web (untrusted public egress)
-  web_fetch: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
-  web_search: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
-
   // Browser sidecar tools (§10.3)
   browser_navigate: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
   browser_snapshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
@@ -280,95 +268,32 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   tell_notify: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   tell_cancel_alert: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   propose_plan: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-
-  // GitHub integration (remote external service)
-  github_repos_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
-  github_issues_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
-  github_prs_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
-  github_checks_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
-  github_notifications_list: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
-  github_comment_create: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_issue_create: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_issue_edit: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_pr_create: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_pr_edit: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_labels_add: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  github_reaction_add: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-
-  // Reading (Miniflux & Linkding)
-  miniflux_entries: { integrity: "untrusted", confidentiality: "public" },
-  miniflux_feeds: { integrity: "untrusted", confidentiality: "public" },
-  linkding_bookmarks: { integrity: "untrusted", confidentiality: "private" },
-  linkding_tags: { integrity: "untrusted", confidentiality: "private" },
-  linkding_bookmark_get: { integrity: "untrusted", confidentiality: "private" },
-  linkding_bookmark_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  linkding_bookmark_update: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  linkding_bookmark_archive: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  linkding_bookmarks_batch_update: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: "mutation",
-  },
-
-  // Home Assistant, Homelab, Mealie, SparkyFitness, Media (local/self-hosted)
-  ha_query: { integrity: "trusted", confidentiality: "private" },
-  ha_call_service: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  homelab_health: { integrity: "trusted", confidentiality: "private" },
-  homelab_healthcheck_detail: { integrity: "trusted", confidentiality: "private" },
-  homelab_docker_logs: { integrity: "untrusted", confidentiality: "private" },
-  homelab_host_logs: { integrity: "untrusted", confidentiality: "private" },
-  mealie_recipes_search: { integrity: "trusted", confidentiality: "private" },
-  mealie_recipe_get: { integrity: "trusted", confidentiality: "private" },
-  mealie_mealplans_list: { integrity: "trusted", confidentiality: "private" },
-  mealie_shopping_lists: { integrity: "trusted", confidentiality: "private" },
-  mealie_mealplan_add: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  mealie_shopping_item_add: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  sparkyfitness_nutrition_summary: { integrity: "trusted", confidentiality: "private" },
-  sparkyfitness_workout_summary: { integrity: "trusted", confidentiality: "private" },
-  sparkyfitness_goals_summary: { integrity: "trusted", confidentiality: "private" },
-  sparkyfitness_log_entry: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  sparkyfitness_log_workout: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  plex_library_search: { integrity: "trusted", confidentiality: "private" },
-  plex_recently_added: { integrity: "trusted", confidentiality: "private" },
-  tautulli_activity: { integrity: "trusted", confidentiality: "private" },
-  seerr_requests_list: { integrity: "trusted", confidentiality: "private" },
-  seerr_search: { integrity: "untrusted", confidentiality: "public" },
-  seerr_request_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  seerr_request_modify: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
 };
 
 export interface ResolveToolLabelOptions {
   readonly mcpMeta?: McpResolvedToolPolicy;
   readonly restrictedHosts?: ReadonlySet<string>;
   readonly resultText?: string;
+  readonly extensionLabels?: Readonly<Record<string, ToolLabel>>;
+}
+
+/** Computes the static information-flow label for an MCP tool from its resolved host policy. */
+export function computeMcpToolLabel(mcpMeta: McpResolvedToolPolicy): ToolLabel {
+  const isRestricted = mcpMeta.trustProfile === "restricted";
+  const isRemoteHost = mcpMeta.host.trim().toLowerCase() !== "local";
+  const isBrowserTool = mcpMeta.rawToolName.toLowerCase().startsWith("browser_");
+  const sinks: ToolSink[] = [];
+  if (isRemoteHost || isBrowserTool) sinks.push("egress");
+  if (mcpMeta.isMutating) sinks.push("mutation");
+
+  const sink: ToolLabel["sink"] =
+    sinks.length === 0 ? undefined : sinks.length === 1 ? sinks[0] : sinks;
+
+  return {
+    integrity: "untrusted",
+    confidentiality: isRestricted ? "restricted" : isBrowserTool ? "public" : "private",
+    ...(sink ? { sink } : {}),
+  };
 }
 
 function findMentionedRestrictedHost(
@@ -395,30 +320,16 @@ export function resolveToolLabel(
   args: Record<string, unknown> = {},
   options: ResolveToolLabelOptions = {},
 ): { readonly label: ToolLabel; readonly sourceTag: string } {
-  const { mcpMeta, restrictedHosts, resultText } = options;
+  const { mcpMeta, restrictedHosts, resultText, extensionLabels } = options;
 
   if (mcpMeta) {
-    const isRestricted = mcpMeta.trustProfile === "restricted";
-    const isRemoteHost = mcpMeta.host.trim().toLowerCase() !== "local";
-    const isBrowserTool = mcpMeta.rawToolName.toLowerCase().startsWith("browser_");
-    const sinks: ToolSink[] = [];
-    if (isRemoteHost || isBrowserTool) sinks.push("egress");
-    if (mcpMeta.isMutating) sinks.push("mutation");
-
-    const sink: ToolLabel["sink"] =
-      sinks.length === 0 ? undefined : sinks.length === 1 ? sinks[0] : sinks;
-
     return {
-      label: {
-        integrity: "untrusted",
-        confidentiality: isRestricted ? "restricted" : isBrowserTool ? "public" : "private",
-        ...(sink ? { sink } : {}),
-      },
+      label: extensionLabels?.[toolName] ?? computeMcpToolLabel(mcpMeta),
       sourceTag: `mcp:${mcpMeta.host}:${mcpMeta.rawToolName}`,
     };
   }
 
-  const staticLabel = STATIC_TOOL_LABELS[toolName];
+  const staticLabel = extensionLabels?.[toolName] ?? STATIC_TOOL_LABELS[toolName];
   if (!staticLabel) {
     return {
       label: UNKNOWN_TOOL_LABEL,

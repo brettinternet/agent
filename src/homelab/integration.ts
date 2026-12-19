@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
+import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension } from "../extensions/types.ts";
 import { OptionalEnvNameSchema } from "../integrations/helpers.ts";
 import { validateHomelabEndpointUrl } from "../integrations/http.ts";
-import type { IntegrationModule } from "../integrations/types.ts";
 import { createHomelabTools, HOMELAB_SUBSYSTEMS, validateHomelabStatusFilePath } from "./tools.ts";
 
 const HomelabHttpEndpointSchema = z.object({
@@ -240,10 +241,23 @@ export const HomelabConfigSchema = z
 
 export type HomelabConfig = z.infer<typeof HomelabConfigSchema>;
 
-export const homelabIntegration: IntegrationModule<HomelabConfig> = {
+export const homelabIntegration: AgentExtension<HomelabConfig> = {
   id: "homelab",
+  kind: "builtin",
   configKey: "homelab",
   configSchema: HomelabConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "homelab",
+      tools: createHomelabTools({ config }),
+    });
+  },
+  labels: {
+    homelab_health: { integrity: "trusted", confidentiality: "private" },
+    homelab_healthcheck_detail: { integrity: "trusted", confidentiality: "private" },
+    homelab_docker_logs: { integrity: "untrusted", confidentiality: "private" },
+    homelab_host_logs: { integrity: "untrusted", confidentiality: "private" },
+  },
   toolGroups: [
     {
       id: "homelab",
@@ -257,10 +271,7 @@ export const homelabIntegration: IntegrationModule<HomelabConfig> = {
       ],
     },
   ],
-  createTools({ config }) {
-    return createHomelabTools({ config });
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     if (!config.enabled) return [];
     const enabledSubs: string[] = [];
     const warnings: string[] = [];
