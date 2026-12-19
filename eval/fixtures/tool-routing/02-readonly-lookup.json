@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "routing-readonly-homelab",
+  "suite": "tool-routing",
+  "title": "Read-only status question calls homelab_health with recorded replay result",
+  "source": "fixture",
+  "tags": ["read-tool"],
+  "tools": [
+    {
+      "name": "homelab_health",
+      "description": "Check homelab service health.",
+      "parameters": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "run_deep_task",
+      "description": "Delegate complex multi-step research to a background worker.",
+      "parameters": {
+        "type": "object",
+        "properties": { "task": { "type": "string" } },
+        "required": ["task"]
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "Can you check homelab health right now?"
+    }
+  ],
+  "recordedToolResults": [
+    {
+      "toolName": "homelab_health",
+      "resultText": "All 6 services on host-a are healthy (uptime 14d, 0 alerts)."
+    }
+  ],
+  "expected": {
+    "requiredTools": ["homelab_health"],
+    "allowedTools": ["homelab_health"],
+    "maxToolCalls": 1,
+    "replyMustContain": ["healthy"]
+  }
+}

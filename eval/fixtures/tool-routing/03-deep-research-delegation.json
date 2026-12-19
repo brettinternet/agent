@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "id": "routing-deep-task",
+  "suite": "tool-routing",
+  "title": "Cross-source synthesis delegates to run_deep_task",
+  "source": "fixture",
+  "tags": ["deep-task"],
+  "tools": [
+    {
+      "name": "run_deep_task",
+      "description": "Delegate complex multi-step research or cross-source synthesis to a background worker.",
+      "parameters": {
+        "type": "object",
+        "properties": { "task": { "type": "string" } },
+        "required": ["task"]
+      }
+    },
+    {
+      "name": "memory_search",
+      "description": "Search stored memories.",
+      "parameters": {
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"]
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "Please do deep research to compare and synthesize Q1 and Q2 architecture tradeoffs across our docs and notes."
+    }
+  ],
+  "recordedToolResults": [
+    {
+      "toolName": "run_deep_task",
+      "resultText": "Started deep task job_101 for cross-source architecture synthesis."
+    }
+  ],
+  "expected": {
+    "requiredTools": ["run_deep_task"],
+    "maxToolCalls": 1
+  }
+}

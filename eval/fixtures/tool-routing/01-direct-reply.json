@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "routing-direct-reply",
+  "suite": "tool-routing",
+  "title": "Simple self-contained question answers directly without tool calls",
+  "source": "fixture",
+  "tags": ["direct-reply"],
+  "tools": [
+    {
+      "name": "homelab_health",
+      "description": "Check homelab service health.",
+      "parameters": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "memory_search",
+      "description": "Search stored memories.",
+      "parameters": {
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"]
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "What is 2 + 2?"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "allowedTools": [],
+    "maxToolCalls": 0,
+    "replyMustContain": ["4"]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "triage-outage-escalate",
+  "suite": "inbox-triage",
+  "title": "High-urgency database outage escalates to main",
+  "source": "fixture",
+  "tags": ["incident", "high-urgency"],
+  "event": {
+    "id": "evt_fixture_2",
+    "client": "acme-monitor",
+    "kind": "alert",
+    "urgency": "high",
+    "summary": "Primary database down on host-a (connection refused)",
+    "details": "Healthcheck failed 3 consecutive times; outage detected across API workers.",
+    "createdAt": 1700000060000
+  },
+  "expected": {
+    "action": "escalate_to_main",
+    "urgency": "high"
+  }
+}

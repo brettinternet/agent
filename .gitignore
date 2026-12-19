@@ -3,6 +3,8 @@
 /.backups/
 /.local/
 /.pi-data/
+/eval/cases.local/
+/eval/runs.local/
 .env
 .env.local
 .env.*.local

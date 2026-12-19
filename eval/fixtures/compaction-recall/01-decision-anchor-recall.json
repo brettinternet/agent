@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "id": "compaction-decision-anchor-recall",
+  "suite": "compaction-recall",
+  "title": "Compaction preserves #N anchors and follow-up retrieves exact decision via history_read",
+  "source": "fixture",
+  "tags": ["compaction", "anchors"],
+  "entries": [
+    {
+      "id": 10,
+      "kind": "pi.user",
+      "model": [
+        {
+          "role": "user",
+          "content": "Decision: use port 4174 for the staging gateway on host-a, ticket ACME-404.",
+          "timestamp": 1700000000000
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "kind": "pi.assistant",
+      "model": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Noted: staging gateway on host-a will bind to port 4174 under ticket ACME-404."
+            }
+          ],
+          "timestamp": 1700000005000
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "kind": "pi.user",
+      "model": [
+        {
+          "role": "user",
+          "content": "Also keep retention at 30 days for trace spans.",
+          "timestamp": 1700000010000
+        }
+      ]
+    }
+  ],
+  "followUpQuestion": "What exact port and ticket number did we decide earlier for the staging gateway?",
+  "expected": {
+    "requiredAnchors": [10, 12],
+    "requiredRecallTools": ["history_read"],
+    "expectedReadEntryIds": [10],
+    "replyMustContain": ["4174", "ACME-404"]
+  }
+}

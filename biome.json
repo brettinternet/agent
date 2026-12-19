@@ -8,7 +8,14 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["src/**/*.ts", "scripts/**/*.ts", "*.json", ".mcp.json", "!**/.worktrees"]
+    "includes": [
+      "src/**/*.ts",
+      "scripts/**/*.ts",
+      "eval/**/*.ts",
+      "*.json",
+      ".mcp.json",
+      "!**/.worktrees"
+    ]
   },
   "formatter": {
     "enabled": true,
