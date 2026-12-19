@@ -2,6 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
+  applyExtensionEnvOverrides,
+  getExtensionMutatingToolNames,
+} from "./extensions/registry.ts";
+import {
   type GithubConfig,
   GithubConfigSchema,
   validateGithubApiBaseUrl,
@@ -21,10 +25,6 @@ import {
   HomelabResticConfigSchema,
 } from "./homelab/integration.ts";
 import {
-  applyIntegrationEnvOverrides,
-  getIntegrationMutatingToolNames,
-} from "./integrations/registry.ts";
-import {
   type MealieConfig,
   MealieConfigSchema,
   validateMealieBaseUrl,
@@ -34,6 +34,7 @@ import {
   MediaConfigSchema,
   MediaSeerrConfigSchema,
 } from "./media/integration.ts";
+import { type MemoryConfig, MemoryConfigSchema } from "./memory/extension.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 import { type LinkdingConfig, LinkdingConfigSchema } from "./reading/linkding.ts";
 import { type MinifluxConfig, MinifluxConfigSchema } from "./reading/miniflux.ts";
@@ -48,6 +49,7 @@ import {
   SparkyFitnessConfigSchema,
   validateSparkyFitnessBaseUrl,
 } from "./sparkyfitness/integration.ts";
+import { type WebConfig, WebConfigSchema } from "./web/extension.ts";
 
 export {
   type GithubConfig,
@@ -67,6 +69,8 @@ export {
   type MediaConfig,
   MediaConfigSchema,
   MediaSeerrConfigSchema,
+  type MemoryConfig,
+  MemoryConfigSchema,
   type MinifluxConfig,
   MinifluxConfigSchema,
   type SparkyFitnessConfig,
@@ -76,6 +80,8 @@ export {
   validateGithubRepoRef,
   validateMealieBaseUrl,
   validateSparkyFitnessBaseUrl,
+  type WebConfig,
+  WebConfigSchema,
 };
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -161,14 +167,6 @@ export const TelegramMediaConfigSchema = z.object({
 });
 
 export type TelegramMediaConfig = z.infer<typeof TelegramMediaConfigSchema>;
-
-export const WebConfigSchema = z.object({
-  search_enabled: z.boolean().default(true),
-  fetch_enabled: z.boolean().default(true),
-  search_model: z.string().min(1).default("openai/gpt-4o-mini"),
-});
-
-export type WebConfig = z.infer<typeof WebConfigSchema>;
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MCP_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -904,29 +902,7 @@ export const AgentConfigSchema = z
         keep_recent_tokens: 12_000,
         idle_reset_hours: 8,
       }),
-    memory: z
-      .object({
-        core_files: z
-          .array(z.string().regex(/^[a-zA-Z0-9._-]+\.md$/))
-          .default([
-            "profile.md",
-            "preferences.md",
-            "projects.md",
-            "people.md",
-            "notifications.md",
-          ]),
-        max_core_chars: z.number().int().positive().max(32_000).default(4000),
-      })
-      .default({
-        core_files: [
-          "profile.md",
-          "preferences.md",
-          "projects.md",
-          "people.md",
-          "notifications.md",
-        ],
-        max_core_chars: 4000,
-      }),
+    memory: MemoryConfigSchema.default(() => MemoryConfigSchema.parse({})),
     policy: z
       .object({
         deny: z.array(z.string().min(1)).default([]),
@@ -947,7 +923,7 @@ export const AgentConfigSchema = z
             "schedule_create",
             "schedule_update",
             "propose_plan",
-            ...getIntegrationMutatingToolNames(),
+            ...getExtensionMutatingToolNames(),
           ]),
         allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
         allow_note_folders: z.array(z.string().min(1)).default([]),
@@ -975,7 +951,7 @@ export const AgentConfigSchema = z
           "schedule_create",
           "schedule_update",
           "propose_plan",
-          ...getIntegrationMutatingToolNames(),
+          ...getExtensionMutatingToolNames(),
         ],
         allow_reminder_lists: ["Agent", "Watch"],
         allow_note_folders: [],
@@ -1613,7 +1589,7 @@ export function loadConfig(
   if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
     parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
   }
-  applyIntegrationEnvOverrides(parsed, env);
+  applyExtensionEnvOverrides(parsed, env);
 
   return parsed;
 }

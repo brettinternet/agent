@@ -1,9 +1,9 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
-import { defineTool } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension } from "../extensions/types.ts";
 import { checkHttpIntegration } from "../integrations/helpers.ts";
 import type { DnsResolver, FetchFn } from "../integrations/http.ts";
-import type { IntegrationModule } from "../integrations/types.ts";
 import {
   assertPositiveInt,
   assertValidReadingPagination,
@@ -456,10 +456,21 @@ export function createMinifluxTools(options: MinifluxToolsOptions) {
   ];
 }
 
-export const minifluxIntegration: IntegrationModule<MinifluxConfig> = {
+export const minifluxIntegration: AgentExtension<MinifluxConfig> = {
   id: "miniflux",
+  kind: "builtin",
   configKey: "miniflux",
   configSchema: MinifluxConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "miniflux",
+      tools: createMinifluxTools({ config }),
+    });
+  },
+  labels: {
+    miniflux_entries: { integrity: "untrusted", confidentiality: "public" },
+    miniflux_feeds: { integrity: "untrusted", confidentiality: "public" },
+  },
   toolGroups: [
     {
       id: "reading",
@@ -467,10 +478,7 @@ export const minifluxIntegration: IntegrationModule<MinifluxConfig> = {
       tools: ["miniflux_entries", "miniflux_feeds"],
     },
   ],
-  createTools({ config }) {
-    return createMinifluxTools({ config });
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     return checkHttpIntegration({
       name: "miniflux",
       enabled: config.enabled,

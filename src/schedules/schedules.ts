@@ -270,7 +270,7 @@ export interface CreateScheduleTaskOptions {
   readonly deepThinkingLevel: ModelThinkingLevel;
   readonly catalog: ToolCatalog;
   readonly getAgentBindings: () => {
-    readonly extension: Extension;
+    readonly extensions: readonly Extension[];
     readonly tools: readonly ToolRegistration[];
   };
   readonly onRunStart?: (info: {
@@ -443,7 +443,8 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
         const workerToolNames = new Set(
           buildScheduleWorkerToolNames(options.catalog, item.toolGroups),
         );
-        const { extension, tools: allRegisteredTools } = options.getAgentBindings();
+        const { extensions: agentExtensions, tools: allRegisteredTools } =
+          options.getAgentBindings();
         const workerTools = allRegisteredTools.filter((t) => workerToolNames.has(t.name));
 
         await runtime.commit(async (tx) => {
@@ -457,7 +458,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
           await configure(tx, child.id, {
             model: selectedModel,
             thinkingLevel: effectiveThinking,
-            extensions: [extension],
+            extensions: agentExtensions,
             tools: workerTools,
             instructions: SCHEDULE_WORKER_INSTRUCTIONS,
           });

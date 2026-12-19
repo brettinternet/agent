@@ -1,7 +1,8 @@
+import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { checkHttpIntegration, ENV_NAME_RE } from "../integrations/helpers.ts";
 import { validateHomelabEndpointUrl } from "../integrations/http.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import {
   createHomeAssistantTools,
   HA_DOMAIN_RE,
@@ -61,7 +62,7 @@ export type HomeAssistantConfig = z.infer<typeof HomeAssistantConfigSchema>;
 function formatHomeAssistantApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   if (toolName !== "ha_call_service") return null;
   const domain = typeof args.domain === "string" ? args.domain.trim() : "?";
   const service = typeof args.service === "string" ? args.service.trim() : "?";
@@ -95,11 +96,22 @@ function formatHomeAssistantApproval(
   };
 }
 
-export const homeAssistantIntegration: IntegrationModule<HomeAssistantConfig> = {
+export const homeAssistantIntegration: AgentExtension<HomeAssistantConfig> = {
   id: "home_assistant",
+  kind: "builtin",
   configKey: "home_assistant",
   statusKey: "homeAssistant",
   configSchema: HomeAssistantConfigSchema,
+  extension({ config }) {
+    return defineExtension({
+      name: "home_assistant",
+      tools: createHomeAssistantTools({ config }),
+    });
+  },
+  labels: {
+    ha_query: { integrity: "trusted", confidentiality: "private" },
+    ha_call_service: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+  },
   toolGroups: [
     {
       id: "home_assistant",
@@ -111,13 +123,11 @@ export const homeAssistantIntegration: IntegrationModule<HomeAssistantConfig> = 
   mutatingTools: ["ha_call_service"],
   formatApproval: formatHomeAssistantApproval,
   requireConfiguredForMutation: true,
-  validateMutation(config, args) {
+  validateMutation(toolName, args, { config }) {
+    if (toolName !== "ha_call_service" || !config) return { ok: true };
     return validateHomeAssistantServiceCall(config, args);
   },
-  createTools({ config }) {
-    return createHomeAssistantTools({ config });
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     if (!config.enabled) return [];
     let origin = config.base_url;
     try {

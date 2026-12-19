@@ -1,11 +1,12 @@
+import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import {
   checkHttpIntegration,
   ENV_NAME_RE,
   trimApprovalText,
   validateIntegrationHttpUrl,
 } from "../integrations/helpers.ts";
-import type { IntegrationApprovalFormatting, IntegrationModule } from "../integrations/types.ts";
 import { createSparkyFitnessTools, SPARKYFITNESS_MUTATING_TOOLS } from "./tools.ts";
 
 export function validateSparkyFitnessBaseUrl(
@@ -42,7 +43,7 @@ export type SparkyFitnessConfig = z.infer<typeof SparkyFitnessConfigSchema>;
 function formatSparkyFitnessApproval(
   toolName: string,
   args: Record<string, unknown>,
-): IntegrationApprovalFormatting | null {
+): ApprovalFormatting | null {
   switch (toolName) {
     case "sparkyfitness_log_entry": {
       const type = trimApprovalText(String(args.type ?? "?"), 32);
@@ -83,8 +84,9 @@ function formatSparkyFitnessApproval(
   }
 }
 
-export const sparkyFitnessIntegration: IntegrationModule<SparkyFitnessConfig> = {
+export const sparkyFitnessIntegration: AgentExtension<SparkyFitnessConfig> = {
   id: "sparkyfitness",
+  kind: "builtin",
   configKey: "sparkyfitness",
   configSchema: SparkyFitnessConfigSchema,
   applyEnvOverrides(config, env) {
@@ -96,6 +98,23 @@ export const sparkyFitnessIntegration: IntegrationModule<SparkyFitnessConfig> = 
       }
       config.base_url = sparkyUrl;
     }
+  },
+  extension({ config }) {
+    return defineExtension({
+      name: "sparkyfitness",
+      tools: createSparkyFitnessTools(config),
+    });
+  },
+  labels: {
+    sparkyfitness_nutrition_summary: { integrity: "trusted", confidentiality: "private" },
+    sparkyfitness_workout_summary: { integrity: "trusted", confidentiality: "private" },
+    sparkyfitness_goals_summary: { integrity: "trusted", confidentiality: "private" },
+    sparkyfitness_log_entry: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    sparkyfitness_log_workout: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
   },
   toolGroups: [
     {
@@ -113,10 +132,7 @@ export const sparkyFitnessIntegration: IntegrationModule<SparkyFitnessConfig> = 
   ],
   mutatingTools: SPARKYFITNESS_MUTATING_TOOLS,
   formatApproval: formatSparkyFitnessApproval,
-  createTools({ config }) {
-    return createSparkyFitnessTools(config);
-  },
-  doctorCheck({ config, env }) {
+  doctorChecks({ config, env }) {
     return checkHttpIntegration({
       name: "sparkyfitness",
       enabled: config.enabled,

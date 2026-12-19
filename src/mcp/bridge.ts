@@ -1130,6 +1130,8 @@ class StaleSessionError extends Error {
 export interface McpBridgeHandle {
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   tools: Array<ReturnType<typeof defineTool<any, any>>>;
+  // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
+  toolsByServer: ReadonlyMap<string, Array<ReturnType<typeof defineTool<any, any>>>>;
   approvalTools: string[];
   hasTool(serverName: string, rawToolName: string): boolean;
   callTool(
@@ -1154,6 +1156,8 @@ export async function openMcpBridge(
   const serverClients = new Map<string, { client: McpClient; allowedTools: Set<string> }>();
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const tools: Array<ReturnType<typeof defineTool<any, any>>> = [];
+  // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
+  const toolsByServer = new Map<string, Array<ReturnType<typeof defineTool<any, any>>>>();
   const approvalTools: string[] = [];
 
   for (const [serverName, rawCfg] of Object.entries(servers)) {
@@ -1183,6 +1187,8 @@ export async function openMcpBridge(
     const hostKey = (cfg.host ?? serverName).trim().toLowerCase();
     const hostTrust = options.hostTrustProfiles?.get(hostKey);
 
+    // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
+    const serverTools: Array<ReturnType<typeof defineTool<any, any>>> = [];
     const registerTool = (desc: McpToolDescriptor) => {
       const resolved = resolveMcpToolPolicy(serverName, cfg, desc.name, hostTrust);
       const toolName = resolved.normalizedName;
@@ -1193,22 +1199,20 @@ export async function openMcpBridge(
           ? desc.inputSchema
           : { type: "object", properties: {}, additionalProperties: true };
 
-      tools.push(
-        defineTool({
-          name: toolName,
-          description: `${labelPrefix} ${desc.description ?? desc.name}`,
-          parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
-          replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
-          async execute(args) {
-            const output = await client.callTool(desc.name, args ?? {});
-            return {
-              content: [
-                { type: "text", text: formatProvenanceOutput(serverName, cfg.host, output) },
-              ],
-            };
-          },
-        }),
-      );
+      const registered = defineTool({
+        name: toolName,
+        description: `${labelPrefix} ${desc.description ?? desc.name}`,
+        parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
+        replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
+        async execute(args) {
+          const output = await client.callTool(desc.name, args ?? {});
+          return {
+            content: [{ type: "text", text: formatProvenanceOutput(serverName, cfg.host, output) }],
+          };
+        },
+      });
+      tools.push(registered);
+      serverTools.push(registered);
     };
 
     if (cfg.lazy) {
@@ -1218,6 +1222,7 @@ export async function openMcpBridge(
       for (const allowedName of allowedTools) {
         registerTool({ name: allowedName });
       }
+      toolsByServer.set(serverName, serverTools);
       continue;
     }
 
@@ -1233,6 +1238,7 @@ export async function openMcpBridge(
         registerTool(desc);
       }
       serverClients.set(serverName, { client, allowedTools: registeredTools });
+      toolsByServer.set(serverName, serverTools);
     } catch (error) {
       await client.close();
       onWarn?.(
@@ -1243,6 +1249,7 @@ export async function openMcpBridge(
 
   return {
     tools,
+    toolsByServer,
     approvalTools,
     hasTool(serverName: string, rawToolName: string): boolean {
       return serverClients.get(serverName)?.allowedTools.has(rawToolName) ?? false;
