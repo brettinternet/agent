@@ -89,11 +89,15 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function buildRestrictedMatchers(options: RestrictedTraceRedactorOptions): {
-  hostMatchers: RegExp[];
-  rootMatchers: RegExp[];
-  restrictedServersLower: Set<string>;
-} {
+export interface CompiledRestrictedMatchers {
+  readonly hostMatchers: readonly RegExp[];
+  readonly rootMatchers: readonly RegExp[];
+  readonly restrictedServersLower: ReadonlySet<string>;
+}
+
+export function buildRestrictedMatchers(
+  options: RestrictedTraceRedactorOptions,
+): CompiledRestrictedMatchers {
   const hostMatchers: RegExp[] = [];
   const restrictedServersLower = new Set<string>();
   const tokens = new Set<string>();
@@ -134,12 +138,16 @@ function buildRestrictedMatchers(options: RestrictedTraceRedactorOptions): {
   return { hostMatchers, rootMatchers, restrictedServersLower };
 }
 
-function matchesAny(value: string, matchers: readonly RegExp[]): boolean {
+export function matchesAnyRestrictedMatcher(value: string, matchers: readonly RegExp[]): boolean {
   for (const re of matchers) {
     re.lastIndex = 0;
     if (re.test(value)) return true;
   }
   return false;
+}
+
+function matchesAny(value: string, matchers: readonly RegExp[]): boolean {
+  return matchesAnyRestrictedMatcher(value, matchers);
 }
 
 function containsFilesystemPath(value: string): boolean {

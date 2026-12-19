@@ -16,7 +16,8 @@ export type ArtifactKind =
   | "json"
   | "text"
   | "draft"
-  | "card";
+  | "card"
+  | "handoff";
 
 export interface ArtifactDraft {
   readonly channel: "email" | "sms" | "other";

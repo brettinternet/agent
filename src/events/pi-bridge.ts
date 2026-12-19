@@ -318,8 +318,8 @@ export function prepareToolOutputForEvent(
   };
 }
 
-function extractVisualArtifactId(toolName: string, text: string): string | undefined {
-  if (toolName !== "send_visual") return undefined;
+function extractInlineArtifactId(toolName: string, text: string): string | undefined {
+  if (toolName !== "send_visual" && toolName !== "create_handoff") return undefined;
   try {
     const parsed = JSON.parse(text) as { artifact_id?: unknown };
     return typeof parsed.artifact_id === "string" && parsed.artifact_id
@@ -834,16 +834,16 @@ export async function attachPiEventBridge(
         } else {
           status = "ok";
         }
-        const visualArtifactId = extractVisualArtifactId(event.toolName, info.text);
+        const inlineArtifactId = extractInlineArtifactId(event.toolName, info.text);
         if (
-          visualArtifactId &&
+          inlineArtifactId &&
           activeRun &&
-          !activeRun.visualArtifactIds.includes(visualArtifactId)
+          !activeRun.visualArtifactIds.includes(inlineArtifactId)
         ) {
-          activeRun.visualArtifactIds.push(visualArtifactId);
+          activeRun.visualArtifactIds.push(inlineArtifactId);
         }
         const prepared = prepareToolOutputForEvent(event.toolName, info.text, status);
-        let artifactId = visualArtifactId;
+        let artifactId = inlineArtifactId;
         let createdOverflowArtifact = false;
         if (!artifactId && options.artifacts && prepared.isOverflow) {
           try {

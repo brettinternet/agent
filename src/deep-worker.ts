@@ -42,6 +42,7 @@ export const DEEP_WORKER_INSTRUCTIONS = [
 
 const WORKER_EXCLUDED_TOOLS = new Set([
   "ask_user",
+  "create_handoff",
   "run_deep_task",
   "deep_task_status",
   "schedule_create",

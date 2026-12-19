@@ -4,6 +4,7 @@ import { formatCallDuration } from "@unharness/live-voice";
 import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
+import { formatHandoffReplyText } from "../handoff.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import { isThinkingLevel } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
@@ -573,6 +574,14 @@ export async function handleSlashCommand(
       return note
         ? `Started a fresh thread with note: ${note}`
         : "Started a fresh thread. Earlier messages stay searchable via history recall and durable memory.";
+    }
+    case "handoff": {
+      const instructions = args.trim();
+      const result = await service.createHandoff({
+        sessionId,
+        instructions: instructions || undefined,
+      });
+      return formatHandoffReplyText(result.handoff, result.artifact.id);
     }
     case "compact": {
       const res = await service.compactContext(args.trim() || undefined, sessionId);

@@ -26,7 +26,7 @@ import {
   UserEntry,
   type UserInput,
 } from "@earendil-works/pi-durable";
-import { CARD_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
+import { CARD_ARTIFACT_MIME_TYPE, HANDOFF_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
 import {
   type ArtifactRecord,
   ArtifactStore,
@@ -48,7 +48,7 @@ import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
 import { prependTextToUserInput, validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
 import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
-import { createCompactionHook } from "./compaction.ts";
+import { createCompactionHook, extractTranscriptAnchors } from "./compaction.ts";
 import {
   type AgentConfig,
   AgentConfigSchema,
@@ -90,6 +90,16 @@ import {
   type MessagePart,
   type RunWaitState,
 } from "./events/types.ts";
+import {
+  buildHandoffFromContext,
+  createHandoffTool,
+  filterEntriesForHandoff,
+  formatHandoffSeed,
+  type HandoffArtifact,
+  HandoffArtifactSchema,
+  type HandoffDraftInput,
+  redactHandoffArtifact,
+} from "./handoff.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -337,6 +347,21 @@ export interface CreateAgentSessionInput {
   kind?: "user" | "schedule";
   scheduleId?: string;
   thinkingLevel?: ModelThinkingLevel;
+  handoff?: HandoffArtifact;
+}
+
+export interface CreateHandoffInput {
+  sessionId?: string;
+  instructions?: string;
+  draft?: HandoffDraftInput;
+  messageId?: string;
+  runId?: string;
+  toolCallId?: string;
+}
+
+export interface CreateHandoffResult {
+  readonly artifact: ArtifactRecord;
+  readonly handoff: HandoffArtifact;
 }
 
 export interface SetThinkingLevelMeta {
@@ -460,6 +485,7 @@ export interface AgentService {
   contextStats(sessionId?: string): Promise<ContextStats>;
   resetContext(handoff?: string, sessionId?: string): Promise<void>;
   compactContext(instructions?: string, sessionId?: string): Promise<CompactResult>;
+  createHandoff(input?: CreateHandoffInput): Promise<CreateHandoffResult>;
   resolveApproval(id: string, decision: "approved" | "denied"): Promise<ResolveApprovalResult>;
   executeApproved(approval: ApprovalRecord): Promise<ResolveApprovalResult>;
   resolveAllApprovals(
@@ -1130,6 +1156,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...mcpBridge.tools,
     ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
     createProposePlanTool(policy, { getContext: () => context }),
+    createHandoffTool(async (draft, conversationId) => {
+      if (!createHandoffRef) {
+        throw new Error("Handoff service is not ready");
+      }
+      const targetSessionId = resolveSessionIdForConversation(conversationId);
+      const res = await createHandoffRef({
+        sessionId: targetSessionId,
+        draft,
+        runId: sessionBridges.get(targetSessionId)?.getCurrentRunId(),
+      });
+      return { artifactId: res.artifact.id, handoff: res.handoff };
+    }),
   ];
 
   const scheduleToolNames = [
@@ -1156,6 +1194,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let ensureScheduleSessionRef:
     | ((scheduleId: string, label: string) => Promise<AgentSessionRecord>)
     | null = null;
+  let createHandoffRef: ((input?: CreateHandoffInput) => Promise<CreateHandoffResult>) | null =
+    null;
 
   const emitAssistantMessageWithDrafts = async (input: {
     messageId: string;
@@ -1696,6 +1736,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "When a message contains multiple independent complex requests, invoke `run_deep_task` multiple times in parallel (one per independent thread) so they execute concurrently, and tell the user briefly what is running. Never wait or poll for deep tasks; results are delivered automatically.",
       "Check your own live config, health, and recent inbox/alert routing via `system_info` (`service_config`/`service_health`/`inbox_recent`) and source via `git_inspect` (or bridged `*_git_inspect`).",
       "When a task requires multiple coordinated approval-gated writes with fixed arguments, batch them into a single `propose_plan` call so the operator can review and approve them once.",
+      "Use `create_handoff` when asked to hand off a thread to another coding backend.",
     ];
     if (config.tools.lazy_loading) {
       lines.push(
@@ -2076,7 +2117,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (sessions.get(id)) {
         throw new Error(`Session "${id}" already exists`);
       }
-      const rawTitle = input.title?.trim() ?? "";
+      const validatedHandoff =
+        input.handoff !== undefined ? HandoffArtifactSchema.parse(input.handoff) : undefined;
+      const rawTitle =
+        input.title?.trim() ||
+        (validatedHandoff ? validatedHandoff.title.trim().slice(0, 200) : "");
       if (rawTitle.length > 200) {
         throw new Error("Session title must be at most 200 characters");
       }
@@ -2116,6 +2161,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       sessionConversations.set(record.id, conv);
       conversationToSession.set(conv.id, record.id);
       await attachSessionBridge(record.id, conv.id);
+      if (validatedHandoff) {
+        const seedText = formatHandoffSeed(validatedHandoff);
+        await conv.reset(seedText, context);
+        events.emitDurable(
+          {
+            type: "marker.created",
+            markerId: `mk_${randomUUID().slice(0, 8)}`,
+            kind: "context_reset",
+            label: `Handoff: ${validatedHandoff.title}`,
+          },
+          record.id,
+        );
+      }
       emitSessionChange({ type: "created", session: record });
       return record;
     }
@@ -2407,6 +2465,104 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         sessionId,
       );
     }
+
+    async function createHandoff(input: CreateHandoffInput = {}): Promise<CreateHandoffResult> {
+      const sessionId = input.sessionId ?? DEFAULT_SESSION_ID;
+      const conv = getSessionConversation(sessionId);
+      const view = await conv.context(context);
+      const labels = policy.getConversationLabels(conv.id);
+      const redactor = {
+        restrictedHosts,
+        restrictedMcpServers,
+        restrictedReadRoots,
+      };
+      const filtered = filterEntriesForHandoff(view.entries, redactor, labels.restrictedSources);
+      const sessionTouchedRestricted =
+        telemetry.sessionTouchedRestrictedHost(sessionId) ||
+        labels.confidentiality === "restricted" ||
+        labels.restrictedSources.length > 0 ||
+        filtered.touchedRestricted;
+      const sourceBackendId = config.channels.unharness.backend_id;
+
+      let handoff: HandoffArtifact;
+      if (input.draft && !sessionTouchedRestricted) {
+        const fallbackAnchors = extractTranscriptAnchors(filtered.safeEntries).map((a) => ({
+          entry_id: a.entryId,
+          preview: a.preview,
+        }));
+        const draftAnchors =
+          input.draft.anchors && input.draft.anchors.length > 0
+            ? input.draft.anchors.map((a) =>
+                a.preview !== undefined
+                  ? { entry_id: a.entry_id, preview: a.preview }
+                  : { entry_id: a.entry_id },
+              )
+            : fallbackAnchors;
+        const candidate: HandoffArtifact = {
+          version: 1,
+          source_backend_id: sourceBackendId,
+          source_session_id: sessionId,
+          title: input.draft.title,
+          goal: input.draft.goal,
+          summary: input.draft.summary,
+          constraints: [...(input.draft.constraints ?? [])],
+          files: (input.draft.files ?? []).map((f) =>
+            f.note !== undefined ? { path: f.path, note: f.note } : { path: f.path },
+          ),
+          anchors: draftAnchors,
+          ...(input.draft.git ? { git: { ...input.draft.git } } : {}),
+          open_questions: [...(input.draft.open_questions ?? [])],
+        };
+        handoff = redactHandoffArtifact(candidate, {
+          redactor,
+          restrictedSources: labels.restrictedSources,
+          restrictedEntryIds: filtered.restrictedEntryIds,
+        });
+      } else {
+        handoff = await buildHandoffFromContext({
+          entries: view.entries,
+          sourceBackendId,
+          sourceSessionId: sessionId,
+          models,
+          modelRef: options.model,
+          redactor,
+          restrictedSources: labels.restrictedSources,
+          sessionTouchedRestricted,
+          instructions: input.instructions,
+          now: nowFn,
+        });
+      }
+
+      const body = JSON.stringify(handoff, null, 2);
+      const record = await artifacts.put({
+        sessionId,
+        kind: "handoff",
+        title: handoff.title,
+        mimeType: HANDOFF_ARTIFACT_MIME_TYPE,
+        data: body,
+        inlinePreview: body,
+        integrity: "trusted",
+        confidentiality: "private",
+      });
+      events.emitDurable(
+        {
+          type: "artifact.created",
+          artifactId: record.id,
+          ...(input.messageId ? { messageId: input.messageId } : {}),
+          ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
+          ...(input.runId ? { runId: input.runId } : {}),
+          kind: record.kind,
+          title: record.title,
+          mimeType: record.mimeType,
+          byteSize: record.sizeBytes,
+          etag: record.etag,
+          ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+        },
+        sessionId,
+      );
+      return { artifact: record, handoff };
+    }
+    createHandoffRef = createHandoff;
 
     async function setThinkingLevel(
       level: ModelThinkingLevel,
@@ -3254,6 +3410,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       contextStats,
       resetContext,
       compactContext,
+      createHandoff,
       resolveApproval,
       executeApproved,
       resolveAllApprovals,
