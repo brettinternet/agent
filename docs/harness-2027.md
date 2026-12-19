@@ -86,8 +86,10 @@ How the plan's features reduce to them:
 **MCP is the capability transport.** The hand-written client is pinned to
 `2025-03-26` and `2024-11-05`, and the `2026-07-28` revision is breaking
 (stateless core, no handshake or sessions, `server/discover`, Tasks and Skills
-as extensions). `BL-79` moves the client and the Inbox MCP server to it with
-fallback to older servers.
+as extensions). `BL-79` stays in `draft` until `2026-07-28` exits RC, the split
+TypeScript SDK v2 packages (`@modelcontextprotocol/client` /
+`@modelcontextprotocol/server`) exit `@beta`, and `BL-68` lands; nothing in
+Waves 1–4 requires `2026-07-28`.
 
 ## 4. Telemetry, Trace Spans & Spend Circuit Breakers (`BL-59`)
 
@@ -202,8 +204,10 @@ Compare what exists before building anything new.
 A new compaction strategy is built only if both arms fail `compaction-recall`.
 Every Tier-2 tool stays an explicit top-level tool, so an approval hash always
 binds to arguments the operator sees; codemode never reaches a mutation. After
-the matrix runs on at least two model families, the losing code and its
-configuration keys are deleted.
+the matrix runs on at least two model families, the losing interactive dispatch
+and compaction code paths and their configuration keys are deleted, while the
+shared `@earendil-works/pi-codemode` worker and `PolicyGate` binding utility
+remains as the Script kernel primitive for `BL-70`.
 
 ## 7. `AgentExtension` & Kernel Decomposition
 
@@ -371,12 +375,14 @@ by the hub from the authenticated source. A sender never declares its own trust.
 3. **Restricted context:** every egress sink is denied, and the existing Live
    Voice withholding stays.
 
-Rollout is in shadow first: would-be escalations are logged to `trace_spans` for
-a week before `policy.labels.mode` becomes `enforce`, so approval volume is
-known before it lands on the operator. Untrusted-triggered work runs in its own
-conversation so the main session is not permanently tainted. Provenance reaches
-the client through `warnings[]` on `approval.requested` now and a structured
-`provenance` field later (`../unharness` `UNH-95`).
+Rollout is in shadow first (`BL-67` ships both `shadow` and `enforce` modes):
+would-be escalations are logged to `trace_spans` for a week before a dedicated
+cutover gate (`BL-85`) flips `policy.labels.mode` to `enforce` and records the
+`policy-safety` eval delta, so downstream implementation items do not wait on a
+live soak. Untrusted-triggered work runs in its own conversation so the main
+session is not permanently tainted. Provenance reaches the client through
+`warnings[]` on `approval.requested` now and a structured `provenance` field
+later (`../unharness` `UNH-95`, enforcing high-risk hold-to-approve).
 
 ### 9.3 Quarantined Reader (`BL-77`)
 
@@ -387,8 +393,9 @@ is to read untrusted content in a context that cannot act:
   isolated conversation, returning values validated against a JSON Schema.
 - **Declassification:** enums, numbers, booleans, dates, and strictly patterned
   identifiers come back `trusted`. Free text stays `untrusted` and comes back as
-  an artifact handle, not inline context.
-- The same call is a codemode global, so a script passes untrusted values
+  an artifact handle (`BL-68`), not inline context.
+- `BL-77` exposes `extract` as a reusable kernel function and tool; `BL-70`
+  binds the same helper as a codemode global so scripts pass untrusted values
   between tools by reference without the planning model reading them.
 
 This is CaMeL's separation of a planner from a quarantined reader, built from
@@ -493,7 +500,8 @@ and no protocol change.
   so one hash covers every step's exact arguments and the client verifies it as
   it verifies any approval. Per-step summaries are display text outside the
   hash.
-- Every step is validated up front, and revalidated at execution.
+- Every step is validated up front through `PolicyGate` (and nested
+  `propose_plan` steps are rejected), then revalidated at execution.
 - **Not atomic.** External writes cannot be rolled back. Execution halts at the
   first failure and reports completed, failed, and unrun steps. Steps are fixed
   at approval; a step cannot use an earlier step's output.
@@ -568,15 +576,15 @@ A wave is the earliest an item should start: its blockers sit in earlier waves,
 and hardware gates come first. Items in one wave can run in parallel across
 repositories.
 
-| Wave | `agent`                                                                                                                            | `../watch`                              | `../unharness`                                                |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------- |
-| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill · `BL-79` MCP                                     | `BL-41` spool and push · `BL-45` MCP    | `UNH-76` Live Voice gate · `UNH-97` call guide spike          |
-| 2    | `BL-60` evals · `BL-67` labels in shadow                                                                                           | `BL-38` modules                         | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff |
-| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-77` reader · `BL-72` memory · `BL-65` traces · `BL-80` handoff | `BL-39` collectors · `BL-42` host tools | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate          |
-| 4    | `BL-62` benchmark · `BL-75` domains · `BL-78` compute · `BL-69` browser                                                            | `BL-40` config                          | `UNH-84` freeze · `UNH-70` publish                            |
-| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66`                                                 | drafts as evidence arrives              | `UNH-93` kit · `UNH-94` call guide                            |
+| Wave | `agent`                                                                                                                       | `../watch`                                              | `../unharness`                                                                   |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill                                              | `BL-41` spool and push                                  | `UNH-76` Live Voice gate · `UNH-97` call guide spike · `UNH-98` client fixtures  |
+| 2    | `BL-60` evals · `BL-67` labels (shadow + enforce toggle)                                                                      | `BL-38` modules · `BL-47` triage cutover gate           | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff (run sequentially) |
+| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-85` label enforce gate · `BL-65` traces · `BL-80` handoff | `BL-39` collectors · `BL-42` host tools                 | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate                             |
+| 4    | `BL-62` benchmark · `BL-75` domains · `BL-72` memory · `BL-77` reader · `BL-78` compute · `BL-69` browser                     | `BL-40` config                                          | `UNH-84` freeze · `UNH-70` publish                                               |
+| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66` · drafts (`BL-79` MCP when SDK v2 exits β) | drafts (`BL-45` MCP when SDK v2 exits β, `BL-43/44/46`) | `UNH-93` kit · `UNH-94` call guide                                               |
 
 The critical path to the public release is two hardware gates (`UNH-76`,
 `UNH-83`), then the freeze and publish. Nothing in this repository blocks it.
-The critical path to safe autonomy is `BL-59` → `BL-67` → `BL-77`, and to
-measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
+The critical path to safe autonomy is `BL-59` → `BL-67` → `BL-68` → `BL-77`, and
+to measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
