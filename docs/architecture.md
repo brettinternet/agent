@@ -1,9 +1,9 @@
 # Architecture & Operations
 
 > **2027 Evolution Plan:** See [`docs/harness-2027.md`](./harness-2027.md) for
-> the planned refactor into a lean harness kernel, unified `AgentExtension` API,
-> Config v2, SQLite trace spans, USD spend circuit breakers, and golden
-> trajectory eval suite.
+> the planned kernel primitives, `AgentExtension` on Pi Durable extensions,
+> trace spans and spend circuit breakers, the replay-first eval suite,
+> information-flow labels, and sandbox sidecars.
 
 ## Runtime Overview
 
