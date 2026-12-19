@@ -18,6 +18,7 @@ Commands:
   healthcheck    Probe daemon health (container HEALTHCHECK)
   watch-pull     Pull Watch snapshots over SSH on demand
   migrate-state  Export/import memory_items, memory files, and mcp-auth.json
+  backup         Create consistent state snapshots and run restore drills
   reset-history  Permanently clear conversation history (preserves devices & memory)
   version        Show build version / Git SHA
   help           Show this help message
@@ -62,6 +63,9 @@ case "$cmd" in
     ;;
   migrate-state)
     exec bun scripts/migrate-state.ts "$@"
+    ;;
+  backup)
+    exec bun scripts/backup.ts "$@"
     ;;
   reset-history)
     exec bun scripts/reset-history.ts "$@"

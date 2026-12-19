@@ -368,5 +368,7 @@ consolidate LAN machines:
   [docker-compose.example.yaml](docker-compose.example.yaml) — hardened Linux
   containers, household isolation, Traefik + Cloudflare Tunnel / Tailscale
   Serve, Mac & Linux Host MCP Bridges, outbound PQ SSH templates, selective
-  state migration, all 8 service integrations, notification-proxy hardening, and
+  state migration, consistent state snapshots (`task backup:snapshot`) and
+  restore drills (`task backup:restore-drill`) paired with restic/kopia/age-pq,
+  all 8 service integrations, notification-proxy hardening, and
   macOS-to-container cutover.
