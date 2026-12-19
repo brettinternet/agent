@@ -11,9 +11,7 @@ import {
   watchEvents,
 } from "@earendil-works/pi-durable";
 import {
-  type ArtifactRecord,
   type ArtifactStore,
-  extractCopyDrafts,
   MAX_INLINE_PREVIEW_BYTES,
   truncateUtf8Bytes,
 } from "../artifacts/store.ts";
@@ -24,7 +22,6 @@ import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "../telemetry
 import type { SessionEventBus } from "./bus.ts";
 import {
   type ActiveRunSummary,
-  type ArtifactDraft,
   type ArtifactKind,
   DEFAULT_SESSION_ID,
   type MessageOrigin,
@@ -319,7 +316,9 @@ export function prepareToolOutputForEvent(
 }
 
 function extractInlineArtifactId(toolName: string, text: string): string | undefined {
-  if (toolName !== "send_visual" && toolName !== "create_handoff") return undefined;
+  if (toolName !== "send_visual" && toolName !== "create_handoff" && toolName !== "create_draft") {
+    return undefined;
+  }
   try {
     const parsed = JSON.parse(text) as { artifact_id?: unknown };
     return typeof parsed.artifact_id === "string" && parsed.artifact_id
@@ -676,27 +675,6 @@ export async function attachPiEventBridge(
           }
 
           if (!suppressedProactive && parts.length > 0) {
-            const draftRecords: Array<{ record: ArtifactRecord; draft: ArtifactDraft }> = [];
-            if (options.artifacts) {
-              const drafts = extractCopyDrafts(plainText);
-              for (const draft of drafts) {
-                try {
-                  const record = await options.artifacts.put({
-                    sessionId,
-                    kind: "draft",
-                    title: draft.title,
-                    mimeType: "text/plain; charset=utf-8",
-                    data: draft.text,
-                    inlinePreview: draft.text,
-                  });
-                  draftRecords.push({ record, draft: draft.draft ?? { channel: "other" } });
-                  parts.push({ type: "artifact", artifactId: record.id });
-                } catch {
-                  // Do not block message delivery if artifact persistence fails.
-                }
-              }
-            }
-
             options.bus.emitDurable(
               {
                 type: "message.created",
@@ -714,25 +692,6 @@ export async function attachPiEventBridge(
               },
               sessionId,
             );
-
-            for (const { record, draft } of draftRecords) {
-              options.bus.emitDurable(
-                {
-                  type: "artifact.created",
-                  artifactId: record.id,
-                  messageId,
-                  ...(activeRun ? { runId: activeRun.runId } : {}),
-                  kind: record.kind,
-                  title: record.title,
-                  mimeType: record.mimeType,
-                  byteSize: record.sizeBytes,
-                  etag: record.etag,
-                  ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-                  draft,
-                },
-                sessionId,
-              );
-            }
           }
 
           currentMessageId = null;

@@ -106,9 +106,10 @@ herdr:
   active model's supported levels alongside `/think`), advisory per-turn
   `client_context` hints (`device`, `input`, `timezone` — concise mobile/voice
   replies and device-timezone relative-time interpretation without storing
-  memory or re-zoning stored schedules), `<copy>` draft hand-off metadata
-  (`channel="email"|"sms"`, `to`, `subject` flowing into
-  `artifact.created.draft`), native alert/tool cards
+  memory or re-zoning stored schedules), typed `create_draft` artifacts
+  (`channel: "email" | "sms" | "other"`, optional `to`/`subject` flowing into
+  `artifact.created.draft` and delivered as standalone copyable messages on
+  Telegram when enabled), native alert/tool cards
   (`application/vnd.unharness.card+json`), per-run execution traces
   (`capabilities.run_traces`, `GET /usp/v1/sessions/:id/runs/:runId/trace` under
   the `read` scope serving bounded metadata-only spans with restricted-host

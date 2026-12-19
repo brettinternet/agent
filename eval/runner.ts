@@ -679,8 +679,12 @@ async function runCompactionRecallCase(
   const anchors = extractTranscriptAnchors(entryRecords);
 
   const compactionPrompt = `<conversation>\n${serialized}\n</conversation>\n\n${COMPACTION_USER_PROMPT}`;
+  const compactionCtx: InstrumentedCallContext = {
+    ...ctx,
+    sessionId: `${ctx.sessionId}:compaction`,
+  };
   const summaryResponse = await callInstrumentedModel(
-    ctx,
+    compactionCtx,
     "eval.compaction_summarize",
     {
       systemPrompt: COMPACTION_SYSTEM_PROMPT,

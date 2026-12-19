@@ -2,7 +2,6 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { AgentConfig } from "../config.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
-import { stripCopyTags } from "./telegram-format.ts";
 
 export const TELL_LEVELS = ["low", "normal", "high", "critical"] as const;
 export type TellLevel = (typeof TELL_LEVELS)[number];
@@ -129,7 +128,7 @@ export class TellNotifier {
 
   async notify(options: TellAlertOptions): Promise<TellNotifyResult> {
     if (!this.enabled) return { delivered: false, reason: "tell disabled" };
-    const body = stripCopyTags(options.body).trim().slice(0, 1000);
+    const body = options.body.trim().slice(0, 1000);
     if (!body) return { delivered: false, reason: "empty message" };
 
     if (options.type !== undefined && !TELL_NOTIFICATION_TYPES.includes(options.type)) {

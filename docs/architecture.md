@@ -50,15 +50,16 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   fallback), and `artifacts` (channel-neutral Artifact Store metadata with
   SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
-  (rendered PNG visuals, `<copy>` drafts with validated `channel`/`to`/`subject`
-  hand-off metadata on `artifact.created.draft`, round-tripped Unharness user
-  message attachments stored via the shared `src/channels/media.ts` pipeline,
-  declarative `card` artifacts `application/vnd.unharness.card+json` for native
-  inbox alerts and structured direct-executed tools such as `herdr_snapshot`,
-  untruncated `json` artifacts for generic direct-executed JSON tool outputs
-  including `[host=... server=...]` MCP-prefixed payloads, and oversized
-  `>4 KiB` tool outputs) read and written with canonical path containment and
-  `O_NOFOLLOW`, served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
+  (rendered PNG visuals, typed `create_draft` drafts with validated
+  `channel`/`to`/`subject` hand-off metadata on `artifact.created.draft`,
+  round-tripped Unharness user message attachments stored via the shared
+  `src/channels/media.ts` pipeline, declarative `card` artifacts
+  `application/vnd.unharness.card+json` for native inbox alerts and structured
+  direct-executed tools such as `herdr_snapshot`, untruncated `json` artifacts
+  for generic direct-executed JSON tool outputs including
+  `[host=... server=...]` MCP-prefixed payloads, and oversized `>4 KiB` tool
+  outputs) read and written with canonical path containment and `O_NOFOLLOW`,
+  served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
   `304 Not Modified` and `X-Content-Type-Options: nosniff`.
 - Multi-session runtime (`src/sessions.ts`, `src/service.ts`): `main` stays
   pinned as `default: true` (non-archivable), while users and opt-in
@@ -80,7 +81,7 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
   `usp/1` under `/usp/v1` and acts as a complete primary delivery and Web Push
   channel even when `channels.telegram.enabled` is `false` (displaying full
-  deep-worker results with `<copy>` draft artifacts, proactive Watch triage
+  deep-worker results with `create_draft` artifacts, proactive Watch triage
   replies, native inbox alert cards, and proactive Herdr watcher alerts with Web
   Push doorbells). It persists hashed device tokens (`usp_devices`), single-use
   pairing code hashes (`usp_pairing_codes`), and push subscriptions
@@ -164,8 +165,46 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
 - **Deep worker (`src/deep-worker.ts`):** `/deep <request>` and `run_deep_task`
   spawn a durable background task (`agent.deep_worker`) running `model.deep`
   (default thinking `high` on live providers), tracked via `deep_task_status`
-  and delivering final results plus `<copy>` artifacts to Unharness and
+  and delivering final results plus `create_draft` artifacts to Unharness and
   Telegram.
+- **Cache-stable prefix & volatile turn envelope (`src/context.ts`,
+  `src/service.ts`):** Every model request orders context from most stable to
+  most volatile: static system sections (`identity`, `safety`, `routing`,
+  `skills`) and tool declarations, then curated core memory (`memory`, changing
+  only when `memory_update_core` runs), then the append-only transcript, then an
+  ephemeral volatile envelope (`formatVolatileTurnEnvelope`) carried only in the
+  latest user turn (timestamp, `<client_context>`, inbox and presence hints).
+  Prior transcript entries never persist timestamps or volatile hints, so
+  consecutive turns keep the system/tool/memory prefix byte-identical with zero
+  `pi.system` rewrites. Known cache-miss sources audited via `trace_spans`:
+  persisted timestamps in `UserEntry` (fixed), split per-turn hints (fixed),
+  compaction summarizer sharing the main eval session cache (fixed), and
+  on-demand `enable_tools` tool-list mutations (retained until BL-62 benchmarks
+  dispatch arms).
+- **Evidence-based `SOUL.md` slimming & on-demand skills (`SOUL.md`,
+  `skills/self-diagnosis/SKILL.md`):** `SOUL.md` is kept compact (~2 KB) by
+  retaining identity, the untrusted-data security boundary, approval/`ask_user`
+  rules, and delegation/draft/visual rules. Removed rules are recorded below:
+  - _Schedule mechanics (15m minimum, isolated session, coalescing, Tier-2
+    gate)_: enforced in code (`src/schedules/schedules.ts`, `agent.yaml`
+    `policy.approve`).
+  - _Notification volume control (`notifications.md`, Layer-0/Layer-1 triage,
+    `<recent_negative_feedback>` framing)_: enforced in code
+    (`src/inbox/router.ts`, `src/inbox/triage.ts`) and shown unnecessary by
+    `inbox-triage` eval (100% P/R/F1).
+  - _Herdr coding-agent supervision & alert-triage tool lists_: enforced in code
+    (`src/herdr/tools.ts`, `src/policy/gate.ts`, tool catalog) and shown
+    unnecessary by `tool-routing` eval (100% pass).
+  - _Three-repo self-diagnosis runbook (`watch`/`agent`/`unharness`)_: moved to
+    on-demand Agent Skill `skills/self-diagnosis/SKILL.md` (allowlisted in
+    `agent.yaml`, loaded via `skill_read`).
+  - _`<copy ...>` XML syntax, attributes, Telegram copy rules, and `tel:`/
+    `mailto:`/`sms:` link formatting_: replaced by typed `create_draft` tool
+    enforced in code (`src/artifacts/draft-tool.ts`, `src/artifacts/store.ts`,
+    `src/channels/telegram.ts`).
+  - _`<client_context>` advisory hint rules_: emitted directly inside the
+    volatile `<client_context advisory="true">` envelope by `src/context.ts` and
+    enforced in `src/service.ts`.
 - **Lazy tool loading (`src/tool-groups.ts`):** With `tools.lazy_loading: true`,
   only core tools load on every turn; domain groups (`memory_admin`,
   `reminders`, `schedules`, `calendar`, `notes`, `comms`, `watch`, `herdr`,

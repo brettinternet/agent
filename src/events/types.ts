@@ -19,8 +19,11 @@ export type ArtifactKind =
   | "card"
   | "handoff";
 
+export const ARTIFACT_DRAFT_CHANNELS = ["email", "sms", "other"] as const;
+export type ArtifactDraftChannel = (typeof ARTIFACT_DRAFT_CHANNELS)[number];
+
 export interface ArtifactDraft {
-  readonly channel: "email" | "sms" | "other";
+  readonly channel: ArtifactDraftChannel;
   readonly to?: string;
   readonly subject?: string;
 }

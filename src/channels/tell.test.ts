@@ -64,7 +64,7 @@ describe("TellNotifier.notify", () => {
     const notifier = new TellNotifier({ enabled: true, default_level: "normal" }, runner);
     const res = await notifier.notify({
       title: "Build failed",
-      body: "<copy>Check CI logs</copy>",
+      body: "Check CI logs",
       level: "urgent",
       type: "failure",
       url: "https://example.com/builds/42",

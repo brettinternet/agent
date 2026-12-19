@@ -6,19 +6,19 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { CARD_ARTIFACT_MIME_TYPE, parseCardArtifact } from "@unharness/protocol";
-import { splitTelegramMessages } from "../channels/telegram-format.ts";
 import { AgentConfigSchema } from "../config.ts";
 import { prepareToolOutputForEvent } from "../events/pi-bridge.ts";
 import type { DurableSessionEvent, SessionEvent } from "../events/types.ts";
 import { openService } from "../service.ts";
 import { openStore } from "../storage/store.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
+import type { DeliveredDraft } from "./draft-tool.ts";
 import {
   ArtifactStore,
-  extractCopyDrafts,
   formatHttpEtag,
   MAX_INLINE_PREVIEW_BYTES,
   matchesEtag,
+  sanitizeDraftTitle,
   truncateUtf8Bytes,
   validateDraftMetadata,
 } from "./store.ts";
@@ -309,14 +309,15 @@ describe("ArtifactStore security, ETag retrieval, and retention", () => {
   });
 });
 
-describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool results", () => {
-  test("routes visuals, <copy> drafts, and >4 KiB tool outputs while preserving Telegram delivery", async () => {
+describe("Artifact Store routing for visuals, create_draft artifacts, and oversized tool results", () => {
+  test("routes visuals, create_draft artifacts, and >4 KiB tool outputs while preserving Telegram delivery", async () => {
     const dir = await testDirectory();
     const sentPhotos: Array<{ png: Uint8Array; caption?: string }> = [];
+    const sentDrafts: DeliveredDraft[] = [];
     const hugeNoteContent = "A".repeat(5_500);
 
     const model = fake([
-      // Turn 1: agent calls send_visual, then replies with a <copy> draft.
+      // Turn 1: agent calls send_visual and create_draft, then replies concisely.
       fauxAssistantMessage(
         [
           fauxToolCall("send_visual", {
@@ -328,11 +329,20 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
               { label: "API", value: 18 },
             ],
           }),
+          fauxToolCall("create_draft", {
+            title: "Team Update",
+            body: "Hi team, shipping BL-61 today.",
+            channel: "email",
+            to: "team@example.com",
+            subject: "Shipping BL-61",
+          }),
         ],
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage([
-        fauxText("Here is the draft you asked for:\n<copy>Hi team, shipping BL-9 today.</copy>"),
+        fauxText(
+          "Rendered the chart and created your draft. Literal <copy>tags</copy> stay plain text.",
+        ),
       ]),
       // Turn 2: agent calls memory_update_core + memory_read_core returning >4 KiB JSON output.
       fauxAssistantMessage(
@@ -376,26 +386,35 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
       onSendVisual: async (png, caption) => {
         sentPhotos.push({ png, caption });
       },
+      onSendDraft: async (draft) => {
+        sentDrafts.push(draft);
+      },
     });
 
     const observed: SessionEvent[] = [];
     const unsubscribe = service.events.subscribe((ev) => observed.push(ev));
 
     try {
-      // Turn 1: visual + <copy> draft.
+      // Turn 1: visual + create_draft.
       const reply1 = await service.ask("tg:1001", "Render chart and draft a note");
 
-      // Telegram backward compatibility: photo was sent unchanged and reply keeps <copy> tags.
+      // Telegram delivery callbacks received both the photo and standalone draft.
       expect(sentPhotos).toHaveLength(1);
       expect(sentPhotos[0]?.caption).toBe("Spend chart caption");
       expect(Buffer.from(sentPhotos[0]?.png.slice(0, 8) ?? []).toString("hex")).toBe(
         "89504e470d0a1a0a",
       );
-      expect(reply1).toContain("<copy>Hi team, shipping BL-9 today.</copy>");
-      expect(splitTelegramMessages(reply1 ?? "")).toEqual([
-        { kind: "markdown", text: "Here is the draft you asked for:" },
-        { kind: "copy", text: "Hi team, shipping BL-9 today." },
-      ]);
+      expect(sentDrafts).toHaveLength(1);
+      expect(sentDrafts[0]).toMatchObject({
+        title: "Team Update",
+        body: "Hi team, shipping BL-61 today.",
+        draft: {
+          channel: "email",
+          to: "team@example.com",
+          subject: "Shipping BL-61",
+        },
+      });
+      expect(reply1).toContain("Literal <copy>tags</copy> stay plain text.");
 
       // Verify image artifact.created + linked tool.completed.
       const imageArtifactEv = await waitFor(() =>
@@ -419,27 +438,39 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
       if (visualToolCompleted.data.type !== "tool.completed") throw new Error("unexpected");
       expect(visualToolCompleted.data.artifactId).toBe(imageArtifactEv.data.artifactId);
 
-      // Verify <copy> draft artifact.created linked to message.created.
-      const draftArtifactEv = await waitFor(() =>
-        observed.find(
-          (ev): ev is DurableSessionEvent =>
-            ev.kind === "durable" && ev.type === "artifact.created" && ev.data.kind === "draft",
-        ),
+      // Verify only ONE draft artifact.created (from create_draft; <copy> regex parsing is removed).
+      const draftArtifactEvents = observed.filter(
+        (ev): ev is DurableSessionEvent =>
+          ev.kind === "durable" && ev.type === "artifact.created" && ev.data.kind === "draft",
       );
-      if (draftArtifactEv.data.type !== "artifact.created") throw new Error("unexpected");
+      expect(draftArtifactEvents).toHaveLength(1);
+      const draftArtifactEv = draftArtifactEvents[0];
+      if (draftArtifactEv?.data.type !== "artifact.created") {
+        throw new Error("unexpected");
+      }
       const draftData = draftArtifactEv.data;
-      expect(draftData.messageId).toBeTruthy();
-      expect(draftData.inlinePreview).toBe("Hi team, shipping BL-9 today.");
+      expect(draftData.title).toBe("Team Update");
+      expect(draftData.inlinePreview).toBe("Hi team, shipping BL-61 today.");
+      expect(draftData.draft).toEqual({
+        channel: "email",
+        to: "team@example.com",
+        subject: "Shipping BL-61",
+      });
       const draftRead = await service.artifacts.read(draftData.artifactId);
       expect(
         draftRead && !draftRead.notModified ? Buffer.from(draftRead.data).toString("utf8") : "",
-      ).toBe("Hi team, shipping BL-9 today.");
+      ).toBe("Hi team, shipping BL-61 today.");
 
-      const assistantMsgEv = observed.find(
-        (ev): ev is DurableSessionEvent =>
-          ev.kind === "durable" &&
-          ev.type === "message.created" &&
-          ev.data.messageId === draftData.messageId,
+      const assistantMsgEv = await waitFor(() =>
+        observed.find(
+          (ev): ev is DurableSessionEvent =>
+            ev.kind === "durable" &&
+            ev.type === "message.created" &&
+            ev.data.role === "assistant" &&
+            ev.data.parts.some(
+              (p) => p.type === "artifact" && p.artifactId === draftData.artifactId,
+            ),
+        ),
       );
       const imageArtifactId =
         imageArtifactEv.data.type === "artifact.created" ? imageArtifactEv.data.artifactId : "";
@@ -501,37 +532,16 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
     }
   });
 
-  test("extractCopyDrafts skips standalone fenced code/mermaid blocks and infers clean titles", () => {
-    const reply = [
-      "Here is the diagram:",
-      "<copy>",
-      "```mermaid",
-      "graph TD",
-      "  A --> B",
-      "```",
-      "</copy>",
-      '<copy title="Reply to Pat">Sounds good, see you Tuesday.</copy>',
-      "<copy>To: team@example.com\nSubject: Q3 Launch Update\n\nAll green.</copy>",
-      "<copy># Release Notes\n\n- Shipped USP</copy>",
-      "<copy>Quick note with code:\n```ts\nconst ok = true;\n```</copy>",
-    ].join("\n\n");
-
-    expect(extractCopyDrafts(reply)).toEqual([
-      { title: "Reply to Pat", text: "Sounds good, see you Tuesday." },
-      {
-        title: "Q3 Launch Update",
-        text: "To: team@example.com\nSubject: Q3 Launch Update\n\nAll green.",
-      },
-      { title: "Release Notes", text: "# Release Notes\n\n- Shipped USP" },
-      { title: "Draft 4", text: "Quick note with code:\n```ts\nconst ok = true;\n```" },
-    ]);
-
-    expect(extractCopyDrafts("<copy>Single unnamed draft.</copy>")).toEqual([
-      { title: "Draft", text: "Single unnamed draft." },
-    ]);
+  test("sanitizeDraftTitle collapses whitespace and truncates long titles", () => {
+    expect(sanitizeDraftTitle("  Reply   to   Pat  ")).toBe("Reply to Pat");
+    expect(sanitizeDraftTitle("   ")).toBeUndefined();
+    const long = "A".repeat(80);
+    const sanitized = sanitizeDraftTitle(long);
+    expect(sanitized?.length).toBe(60);
+    expect(sanitized?.endsWith("…")).toBe(true);
   });
 
-  test("validateDraftMetadata and extractCopyDrafts validate channel/to/subject and fall back to other on invalid values", () => {
+  test("validateDraftMetadata validates channel/to/subject and falls back to other on invalid values", () => {
     expect(
       validateDraftMetadata({
         channel: "email",
@@ -587,29 +597,6 @@ describe("Artifact Store routing for visuals, <copy> drafts, and oversized tool 
     expect(validateDraftMetadata({ channel: "sms", to: "+1234567890123456" })).toEqual({
       channel: "other",
     });
-
-    const reply = [
-      '<copy channel="email" to="alex@example.com" subject="Project Sync">See you at 2pm.</copy>',
-      '<copy title="Text Sam" channel="sms" to="+15550199">Running 5m late.</copy>',
-      '<copy title="Bad Recipient" channel="email" to="not-an-email">Fallback body.</copy>',
-    ].join("\n\n");
-
-    expect(extractCopyDrafts(reply)).toEqual([
-      {
-        title: "Project Sync",
-        text: "See you at 2pm.",
-        draft: { channel: "email", to: "alex@example.com", subject: "Project Sync" },
-      },
-      {
-        title: "Text Sam",
-        text: "Running 5m late.",
-        draft: { channel: "sms", to: "+15550199" },
-      },
-      {
-        title: "Bad Recipient",
-        text: "Fallback body.",
-      },
-    ]);
   });
 
   test("persists and reads kind: card artifacts with CARD_ARTIFACT_MIME_TYPE", async () => {

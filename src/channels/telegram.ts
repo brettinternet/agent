@@ -17,7 +17,7 @@ import {
   prepareAttachment,
   prepareImageAttachment,
 } from "./media.ts";
-import { markdownToTelegramHtml, splitTelegramMessages } from "./telegram-format.ts";
+import { markdownToTelegramHtml } from "./telegram-format.ts";
 import type {
   Channel,
   ChannelHandlers,
@@ -564,76 +564,80 @@ export class TelegramChannel implements Channel {
       }
     };
 
-    const segments = splitTelegramMessages(text);
-    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
-      const segment = segments[segIdx];
-      if (!segment) continue;
-      const isLastSegment = segIdx === segments.length - 1;
-      const chunks = chunkTelegramText(segment.text);
-      if (segment.kind === "copy") {
-        const useCopyButton =
-          chunks.length === 1 &&
-          (chunks[0]?.length ?? 0) > 0 &&
-          (chunks[0]?.length ?? 0) <= MAX_TELEGRAM_COPY_BUTTON;
-        for (const chunk of chunks) {
-          if (useCopyButton) {
-            try {
-              const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
-                chat_id: chatId,
-                text: chunk,
-                disable_web_page_preview: true,
-                reply_markup: {
-                  inline_keyboard: [[{ text: "Copy", copy_text: { text: chunk } }]],
-                },
-              });
-              recordEntry(sent);
-              continue;
-            } catch {
-              // Fall back to plain message without inline copy button if Telegram rejects copy_text.
-            }
-          }
+    const chunks = chunkTelegramText(text);
+    for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+      const chunk = chunks[chunkIdx];
+      if (!chunk) continue;
+      const replyMarkup =
+        inlineKeyboard && chunkIdx === chunks.length - 1
+          ? { inline_keyboard: inlineKeyboard }
+          : undefined;
+      let sent: { message_id?: number } | undefined;
+      const html = markdownToTelegramHtml(chunk);
+      if (html && html.length <= MAX_TELEGRAM_HTML) {
+        try {
+          sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+            chat_id: chatId,
+            text: html,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          });
+          recordEntry(sent);
+          continue;
+        } catch {
+          // Fall back to plain text if Telegram rejects HTML entities/tags.
+        }
+      }
+      sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+        chat_id: chatId,
+        text: chunk,
+        disable_web_page_preview: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+      recordEntry(sent);
+    }
+  }
+
+  /** Delivers a `create_draft` artifact as a standalone copyable plain-text message. */
+  async sendDraft(chatId: string, body: string, options?: { entryId?: number }): Promise<void> {
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    const entryId = options?.entryId;
+    const recordEntry = (sent: { message_id?: number } | undefined) => {
+      if (typeof entryId === "number" && typeof sent?.message_id === "number") {
+        this.recordMessageEntry(chatId, sent.message_id, entryId);
+      }
+    };
+
+    const chunks = chunkTelegramText(trimmed);
+    const useCopyButton =
+      chunks.length === 1 &&
+      (chunks[0]?.length ?? 0) > 0 &&
+      (chunks[0]?.length ?? 0) <= MAX_TELEGRAM_COPY_BUTTON;
+    for (const chunk of chunks) {
+      if (useCopyButton) {
+        try {
           const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
             chat_id: chatId,
             text: chunk,
             disable_web_page_preview: true,
+            reply_markup: {
+              inline_keyboard: [[{ text: "Copy", copy_text: { text: chunk } }]],
+            },
           });
           recordEntry(sent);
+          continue;
+        } catch {
+          // Fall back to plain message without inline copy button if Telegram rejects copy_text.
         }
-        continue;
       }
-
-      for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
-        const chunk = chunks[chunkIdx];
-        if (!chunk) continue;
-        const replyMarkup =
-          inlineKeyboard && isLastSegment && chunkIdx === chunks.length - 1
-            ? { inline_keyboard: inlineKeyboard }
-            : undefined;
-        let sent: { message_id?: number } | undefined;
-        const html = markdownToTelegramHtml(chunk);
-        if (html && html.length <= MAX_TELEGRAM_HTML) {
-          try {
-            sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
-              chat_id: chatId,
-              text: html,
-              parse_mode: "HTML",
-              disable_web_page_preview: true,
-              ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-            });
-            recordEntry(sent);
-            continue;
-          } catch {
-            // Fall back to plain text if Telegram rejects HTML entities/tags.
-          }
-        }
-        sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
-          chat_id: chatId,
-          text: chunk,
-          disable_web_page_preview: true,
-          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-        });
-        recordEntry(sent);
-      }
+      const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+        chat_id: chatId,
+        text: chunk,
+        disable_web_page_preview: true,
+      });
+      recordEntry(sent);
     }
   }
 

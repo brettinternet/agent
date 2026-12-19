@@ -403,10 +403,12 @@ repos:
   allowed_roots: []
 
 skills:
-  # Opt-in fail-closed read-only `SKILL.md` loader exposed via `skill_read`.
+  # Fail-closed read-only `SKILL.md` loader exposed via `skill_read`.
   # Only directory names explicitly listed in `allow` are discovered or readable.
-  dirs: []
-  allow: []
+  dirs:
+    - ./skills
+  allow:
+    - self-diagnosis
   max_chars: 12000
 
 home_assistant:
