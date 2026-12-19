@@ -12,6 +12,7 @@ import {
   validateGithubOwner,
   validateGithubRepoRef,
 } from "./github/config.ts";
+import { type HerdrConfig, HerdrConfigSchema } from "./herdr/extension.ts";
 import {
   type HomeAssistantConfig,
   HomeAssistantConfigSchema,
@@ -38,17 +39,25 @@ import { type MemoryConfig, MemoryConfigSchema } from "./memory/extension.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 import { type LinkdingConfig, LinkdingConfigSchema } from "./reading/linkding.ts";
 import { type MinifluxConfig, MinifluxConfigSchema } from "./reading/miniflux.ts";
+import { type ReposConfig, ReposConfigSchema } from "./repos/extension.ts";
 import {
   isValidTimezone,
   parseScheduleInput,
   type ScheduleSpec,
   validateScheduleSpec,
 } from "./schedules/cron.ts";
+import { type SkillsConfig, SkillsConfigSchema } from "./skills/extension.ts";
 import {
   type SparkyFitnessConfig,
   SparkyFitnessConfigSchema,
   validateSparkyFitnessBaseUrl,
 } from "./sparkyfitness/integration.ts";
+import {
+  type WatchConfig,
+  WatchConfigSchema,
+  type WatchPullSourceConfig,
+  WatchPullSourceSchema,
+} from "./watch/extension.ts";
 import { type WebConfig, WebConfigSchema } from "./web/extension.ts";
 
 export {
@@ -620,67 +629,18 @@ export const SystemConfigSchema = z.object({
 
 export type SystemConfig = z.infer<typeof SystemConfigSchema>;
 
-export const ReposConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  allowed_roots: z.array(z.string().min(1).max(256)).max(32).default([]),
-});
-
-export type ReposConfig = z.infer<typeof ReposConfigSchema>;
-
-const SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-
-export const SkillsConfigSchema = z.object({
-  dirs: z.array(z.string().min(1).max(256)).max(16).default([]),
-  allow: z
-    .array(
-      z
-        .string()
-        .regex(SKILL_NAME_RE, "invalid skill name")
-        .refine((name) => !name.includes(".."), "skill name must not contain '..'"),
-    )
-    .max(64)
-    .default([]),
-  max_chars: z.number().int().min(500).max(50_000).default(12_000),
-});
-
-export type SkillsConfig = z.infer<typeof SkillsConfigSchema>;
-
-export const WatchPullSourceSchema = z.object({
-  host: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(/^[a-zA-Z0-9._-]+$/),
-  ssh: z
-    .string()
-    .min(1)
-    .max(128)
-    .regex(/^[a-zA-Z0-9][a-zA-Z0-9@._-]*$/),
-  path: z
-    .string()
-    .min(1)
-    .max(256)
-    .regex(/^(?:~\/|\/)[a-zA-Z0-9/._-]+$/)
-    .refine((p) => !p.includes(".."), "path must not contain '..'"),
-  lease_ttl_seconds: z.number().int().min(0).max(86_400).default(0),
-  passthrough_priority: z.enum(["none", "low", "normal", "high", "emergency"]).default("emergency"),
-  bun_bin: z
-    .string()
-    .min(1)
-    .max(256)
-    .regex(/^(?:~\/|\/)?[a-zA-Z0-9][a-zA-Z0-9/._-]*$/, "invalid bun_bin path")
-    .refine((p) => !p.includes(".."), "bun_bin must not contain '..'")
-    .optional(),
-  kex_algorithms: z
-    .string()
-    .min(1)
-    .max(256)
-    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._@+,-]{0,255}$/, "invalid SSH KexAlgorithms value")
-    .optional(),
-  trust_profile: TrustProfileSchema.optional(),
-});
-
-export type WatchPullSourceConfig = z.infer<typeof WatchPullSourceSchema>;
+export {
+  type HerdrConfig,
+  HerdrConfigSchema,
+  type ReposConfig,
+  ReposConfigSchema,
+  type SkillsConfig,
+  SkillsConfigSchema,
+  type WatchConfig,
+  WatchConfigSchema,
+  type WatchPullSourceConfig,
+  WatchPullSourceSchema,
+};
 
 export const TellEscalationConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -850,6 +810,32 @@ export const UnharnessChannelConfigSchema = z.object({
 
 export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
 
+export const NotesConfigSchema = z.object({
+  vault_dir: z.string().default(""),
+});
+
+export type NotesConfig = z.infer<typeof NotesConfigSchema>;
+
+export const MacosConfigSchema = z.object({
+  app_name: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
+    .refine((name) => !name.includes(".."), "app_name must not contain '..'")
+    .default("Personal Agent"),
+  calendar: z.boolean().default(true),
+  reminders: z.boolean().default(true),
+  contacts: z.boolean().default(true),
+  notes: z.boolean().default(true),
+  mail: z.boolean().default(false),
+  imessage_read: z.boolean().default(false),
+  imessage_send: z.boolean().default(false),
+  notes_vault_dir: z.string().default(""),
+});
+
+export type MacosConfig = z.infer<typeof MacosConfigSchema>;
+
 export const AgentConfigSchema = z
   .object({
     hosts: z
@@ -958,33 +944,7 @@ export const AgentConfigSchema = z
         allow_calendars: [],
         labels: { mode: "shadow" as const },
       })),
-    watch: z
-      .object({
-        local_path: z.string().default(""),
-        ingest_enabled: z.boolean().default(false),
-        ingest_bind: z.string().min(1).default("127.0.0.1"),
-        ingest_port: z.number().int().min(1).max(65535).default(8765),
-        retention_days: z.number().int().min(1).max(365).default(14),
-        restricted_retention_days: z.number().int().min(1).max(365).default(2),
-        proactive_triage: z.boolean().default(false),
-        proactive_min_priority: z
-          .enum(["none", "low", "normal", "high", "emergency"])
-          .default("normal"),
-        pull_interval_seconds: z.number().int().min(0).max(86_400).default(0),
-        pull_sources: z.array(WatchPullSourceSchema).default([]),
-      })
-      .default({
-        local_path: "",
-        ingest_enabled: false,
-        ingest_bind: "127.0.0.1",
-        ingest_port: 8765,
-        retention_days: 14,
-        restricted_retention_days: 2,
-        proactive_triage: false,
-        proactive_min_priority: "normal",
-        pull_interval_seconds: 0,
-        pull_sources: [],
-      }),
+    watch: WatchConfigSchema.default(() => WatchConfigSchema.parse({})),
     channels: z
       .object({
         telegram: z
@@ -1123,100 +1083,9 @@ export const AgentConfigSchema = z
           },
         },
       }),
-    notes: z
-      .object({
-        vault_dir: z.string().default(""),
-      })
-      .default({
-        vault_dir: "",
-      }),
-    macos: z
-      .object({
-        app_name: z
-          .string()
-          .min(1)
-          .max(64)
-          .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
-          .refine((name) => !name.includes(".."), "app_name must not contain '..'")
-          .default("Personal Agent"),
-        calendar: z.boolean().default(true),
-        reminders: z.boolean().default(true),
-        contacts: z.boolean().default(true),
-        notes: z.boolean().default(true),
-        mail: z.boolean().default(false),
-        imessage_read: z.boolean().default(false),
-        imessage_send: z.boolean().default(false),
-        notes_vault_dir: z.string().default(""),
-      })
-      .default({
-        app_name: "Personal Agent",
-        calendar: true,
-        reminders: true,
-        contacts: true,
-        notes: true,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-        notes_vault_dir: "",
-      }),
-    herdr: z
-      .object({
-        enabled: z.boolean().default(false),
-        session: z
-          .string()
-          .min(1)
-          .max(64)
-          .regex(/^[a-zA-Z0-9._-]+$/)
-          .default("default"),
-        allowed_machines: z.array(z.string().min(1).max(64)).default([]),
-        machine_trust_profiles: z
-          .record(z.string().regex(MCP_HOST_RE, "invalid Herdr machine label"), TrustProfileSchema)
-          .default({}),
-        restricted_read_roots: z
-          .record(
-            z.string().regex(MCP_HOST_RE, "invalid Herdr machine label"),
-            z
-              .array(
-                z
-                  .string()
-                  .min(1)
-                  .max(256)
-                  .regex(
-                    /^(?:~\/|\/)[^\0]*$/,
-                    "restricted_read_roots entry must be an absolute or ~/ path",
-                  )
-                  .refine(
-                    (p) => !p.includes(".."),
-                    "restricted_read_roots entry must not contain '..'",
-                  ),
-              )
-              .max(32),
-          )
-          .default({}),
-        allowed_roots: z.array(z.string().min(1)).default([]),
-        allowed_kinds: z
-          .array(z.enum(["pi", "claude", "codex"]))
-          .default(["pi", "claude", "codex"]),
-        default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
-        default_worktree: z.boolean().default(true),
-        ignore_focused: z.boolean().default(true),
-        auto_watch_blocked: z.boolean().default(false),
-        auto_watch_dwell_seconds: z.number().int().min(0).max(3_600).default(60),
-      })
-      .default({
-        enabled: false,
-        session: "default",
-        allowed_machines: [],
-        machine_trust_profiles: {},
-        restricted_read_roots: {},
-        allowed_roots: [],
-        allowed_kinds: ["pi", "claude", "codex"],
-        default_kind: "pi",
-        default_worktree: true,
-        ignore_focused: true,
-        auto_watch_blocked: false,
-        auto_watch_dwell_seconds: 60,
-      }),
+    notes: NotesConfigSchema.default(() => NotesConfigSchema.parse({})),
+    macos: MacosConfigSchema.default(() => MacosConfigSchema.parse({})),
+    herdr: HerdrConfigSchema.default(() => HerdrConfigSchema.parse({})),
     web: WebConfigSchema.default({
       search_enabled: true,
       fetch_enabled: true,

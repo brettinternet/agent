@@ -25,7 +25,6 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
-import { resolveWatchIngestCredentials } from "./watch/ingest.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -62,29 +61,6 @@ function isOwnerLockHeld(ownerDbPath: string): boolean {
     return false;
   } catch {
     return true;
-  } finally {
-    db?.close();
-  }
-}
-
-function readWatchHostsSummary(appDbPath: string): string | null {
-  if (!existsSync(appDbPath)) return null;
-  let db: Database | null = null;
-  try {
-    db = new Database(appDbPath, { readonly: true });
-    const rows = db
-      .prepare("SELECT host, last_seen_at FROM watch_hosts ORDER BY last_seen_at DESC")
-      .all() as Array<{ host: string; last_seen_at: number }>;
-    if (rows.length === 0) return "no ingested hosts yet";
-    const now = Date.now();
-    return rows
-      .map((r) => {
-        const ageMin = Math.max(0, Math.round((now - r.last_seen_at) / 60_000));
-        return `${r.host} (${ageMin}m ago)`;
-      })
-      .join(", ");
-  } catch {
-    return null;
   } finally {
     db?.close();
   }
@@ -484,83 +460,6 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     checks.push({ name: "unharness:live_voice", status: "info", detail: "disabled" });
   }
 
-  // 6. Watch (local + ingest + pull_sources)
-  const localWatch = resolveLocalPath(rootDir, config.watch.local_path);
-  if (localWatch) {
-    const hasState = existsSync(join(localWatch, ".state"));
-    checks.push({
-      name: "watch:local",
-      status: hasState ? "pass" : "warn",
-      detail: hasState
-        ? `${config.watch.local_path} (.state present)`
-        : `${config.watch.local_path} missing .state directory`,
-    });
-  }
-
-  if (config.watch.ingest_enabled) {
-    const bind = config.watch.ingest_bind;
-    const port = config.watch.ingest_port;
-    let credentialsError: string | null = null;
-    try {
-      resolveWatchIngestCredentials(env);
-    } catch (error) {
-      credentialsError = error instanceof Error ? error.message : String(error);
-    }
-    if (credentialsError) {
-      checks.push({
-        name: "watch:ingest",
-        status: "fail",
-        detail: `ingest_enabled=true: ${credentialsError}`,
-      });
-    } else if (bind === "0.0.0.0" || bind === "::") {
-      checks.push({
-        name: "watch:ingest",
-        status: "warn",
-        detail: `bound to ${bind}:${port} — bind to 127.0.0.1 or a private interface instead`,
-      });
-    } else {
-      let health = "offline";
-      if (!offline) {
-        try {
-          const res = await fetchImpl(`http://${bind}:${port}/healthz`, {
-            signal: AbortSignal.timeout(2_000),
-          });
-          health = res.ok ? "listening" : `HTTP ${res.status}`;
-        } catch {
-          health = "not listening";
-        }
-      }
-      const hostsSummary = readWatchHostsSummary(join(stateDir, "app.sqlite"));
-      checks.push({
-        name: "watch:ingest",
-        status: "pass",
-        detail: `${bind}:${port} (${health}; token set${hostsSummary ? `; hosts: ${hostsSummary}` : ""})`,
-      });
-    }
-  } else {
-    checks.push({ name: "watch:ingest", status: "info", detail: "disabled" });
-  }
-
-  if (config.watch.pull_sources.length > 0) {
-    const labels = config.watch.pull_sources
-      .map((s) =>
-        resolveHostTrustProfile(config, s.host) === "restricted"
-          ? `${s.host} [restricted]`
-          : s.host,
-      )
-      .join(", ");
-    const periodic = config.watch.pull_interval_seconds > 0;
-    const active = config.watch.ingest_enabled || periodic;
-    const scheduleNote = periodic ? ` (every ${config.watch.pull_interval_seconds}s)` : "";
-    checks.push({
-      name: "watch:pull",
-      status: active ? "pass" : "warn",
-      detail: active
-        ? `${config.watch.pull_sources.length} SSH pull source(s)${scheduleNote}: ${labels}`
-        : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false and pull_interval_seconds=0`,
-    });
-  }
-
   // 6b. Agent Inbox & notification-proxy checks
   if (config.inbox.enabled) {
     const enabledAdapters = (["gotify", "ntfy", "pushover"] as const).filter(
@@ -663,30 +562,6 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         ? "tell CLI found on PATH"
         : "channels.tell.enabled=true but `tell` not on PATH",
     });
-  }
-
-  if (config.herdr.enabled) {
-    const herdrBin = Bun.which("herdr");
-    const restrictedMachines = config.herdr.allowed_machines.filter(
-      (m) => resolveHostTrustProfile(config, m) === "restricted",
-    );
-    const restrictedNote =
-      restrictedMachines.length > 0 ? `, restricted=${restrictedMachines.join(",")}` : "";
-    if (!herdrBin) {
-      checks.push({ name: "herdr", status: "fail", detail: "enabled but `herdr` not on PATH" });
-    } else if (config.herdr.allowed_roots.length === 0) {
-      checks.push({
-        name: "herdr",
-        status: "warn",
-        detail: `enabled with empty allowed_roots (write/open tools fail-closed${restrictedNote})`,
-      });
-    } else {
-      checks.push({
-        name: "herdr",
-        status: "pass",
-        detail: `CLI ready (session=${config.herdr.session}, ${config.herdr.allowed_roots.length} root(s)${restrictedNote})`,
-      });
-    }
   }
 
   if (platform !== "darwin") {
@@ -893,7 +768,17 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   // 8b. Registered AgentExtensions (src/extensions/registry.ts)
   checks.push(
     ...(await runExtensionDoctorChecks(
-      { config, env, rootDir },
+      {
+        config,
+        fullConfig: config,
+        env,
+        rootDir,
+        stateDir,
+        platform,
+        offline,
+        fetchImpl: fetchImpl as typeof fetch,
+        hostTrustProfiles,
+      },
       options.extensions ?? AGENT_EXTENSIONS,
     )),
   );

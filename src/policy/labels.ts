@@ -237,31 +237,13 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   schedule_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   schedule_run_now: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
 
-  // Watch (external host snapshots; dynamically upgraded to restricted for restricted hosts)
-  watch_sources: { integrity: "untrusted", confidentiality: "private" },
-  watch_inbox: { integrity: "untrusted", confidentiality: "private" },
-  watch_followups: { integrity: "untrusted", confidentiality: "private" },
-  watch_standup: { integrity: "untrusted", confidentiality: "private" },
-
-  // Herdr & Repos
-  herdr_snapshot: { integrity: "untrusted", confidentiality: "private" },
-  herdr_read: { integrity: "untrusted", confidentiality: "private" },
-  herdr_open: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  herdr_agent_start: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  herdr_agent_prompt: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  herdr_pane_close: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  herdr_watch: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  git_inspect: { integrity: "untrusted", confidentiality: "private" },
-
-  // System, Skills, Meta, Planning, Deep Worker
+  // System, Meta, Planning, Deep Worker
   host_time: { integrity: "trusted", confidentiality: "public" },
   system_info: { integrity: "trusted", confidentiality: "private" },
   agent_logs: { integrity: "trusted", confidentiality: "private" },
-  skill_read: { integrity: "trusted", confidentiality: "private" },
   enable_tools: { integrity: "trusted", confidentiality: "public" },
   ask_user: { integrity: "trusted", confidentiality: "private" },
   create_draft: { integrity: "trusted", confidentiality: "private" },
-  send_visual: { integrity: "trusted", confidentiality: "private" },
   create_handoff: { integrity: "trusted", confidentiality: "private" },
   deep_task_status: { integrity: "trusted", confidentiality: "private" },
   run_deep_task: { integrity: "trusted", confidentiality: "private", sink: "mutation" },

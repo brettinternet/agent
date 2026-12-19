@@ -47,7 +47,7 @@ import {
 import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
 import { validateUserInput } from "./channels/media.ts";
 import { createTellTools, TellNotifier } from "./channels/tell.ts";
-import { createVisualTools, type VisualSender } from "./channels/visuals.ts";
+import type { VisualSender } from "./channels/visuals.ts";
 import { createCompactionHook, extractTranscriptAnchors } from "./compaction.ts";
 import {
   type AgentConfig,
@@ -105,7 +105,6 @@ import {
   redactHandoffArtifact,
 } from "./handoff.ts";
 import { HerdrClient } from "./herdr/client.ts";
-import { createHerdrTools } from "./herdr/tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
 import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
@@ -143,7 +142,7 @@ import {
   type ReminderNotifyFn,
   scheduleReminder,
 } from "./reminders.ts";
-import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
+import { resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
 import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
 import {
   type CreateScheduleInput,
@@ -166,7 +165,7 @@ import {
   generateSessionTitle,
   SessionRegistry,
 } from "./sessions.ts";
-import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
+import { SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
 import type { PerMillionTokenRates, TelemetryCaller } from "./telemetry/conventions.ts";
@@ -185,9 +184,7 @@ import {
 } from "./telemetry/usp-traces.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
-import { createStandupTool, resolveStandupSources } from "./watch/standup.ts";
 import { WatchStore } from "./watch/store.ts";
-import { createWatchTools } from "./watch/tools.ts";
 
 export const RUNTIME_SAFETY_INSTRUCTIONS = [
   "You are running locally on the host with only the explicitly registered tools.",
@@ -1119,22 +1116,58 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           mcpBridge,
         );
 
-  const standupSources = resolveStandupSources(
-    config.mcp.servers,
-    config.policy.deny,
-    hostTrustProfiles,
-    mcpBridge,
-  );
-
   const installedAgentExtensions = instantiateAgentExtensions(
     {
       config,
+      fullConfig: config,
       rootDir,
       env: process.env,
+      platform,
+      runner: options.runner,
+      now: nowFn,
       memory,
       transcriptIndex,
       restrictedHosts,
+      hostTrustProfiles,
       mcpBridge,
+      watch,
+      localWatchPath,
+      herdr,
+      skills,
+      visuals: {
+        enabled: Boolean(options.onSendVisual || config.channels.unharness.enabled),
+        sender: options.onSendVisual,
+        saveArtifact: async ({ png, title, caption }) => {
+          const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
+          const record = await artifacts.put({
+            sessionId: DEFAULT_SESSION_ID,
+            kind: "image",
+            title,
+            mimeType: "image/png",
+            data: png,
+            integrity: artLabels.integrity,
+            confidentiality: artLabels.confidentiality,
+            ...(caption ? { inlinePreview: caption } : {}),
+          });
+          events.emitDurable(
+            {
+              type: "artifact.created",
+              artifactId: record.id,
+              ...(sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
+                ? { runId: sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
+                : {}),
+              kind: record.kind,
+              title: record.title,
+              mimeType: record.mimeType,
+              byteSize: record.sizeBytes,
+              etag: record.etag,
+              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+            },
+            DEFAULT_SESSION_ID,
+          );
+          return { artifactId: record.id };
+        },
+      },
     },
     runtimeExtensions,
   );
@@ -1147,8 +1180,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         return harnessRef.abortTask(taskId, ctx);
       },
     }),
-    ...createWatchTools(watch),
-    ...createStandupTool(standupSources),
     ...createCalendarAgendaTool({
       macosCalendarEnabled: isDarwin && config.macos.calendar,
       bridgedAppleCalendar,
@@ -1166,7 +1197,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       runner: options.runner,
     }),
     ...systemTools.tools,
-    ...createGitInspectTools(repoAllowedRoots, options.runner),
     ...createTellTools(tell),
     ...createDraftTools({
       saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
@@ -1208,42 +1238,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       sendDraft: options.onSendDraft,
     }),
-    ...(options.onSendVisual || config.channels.unharness.enabled
-      ? createVisualTools(options.onSendVisual, {
-          saveArtifact: async ({ png, title, caption }) => {
-            const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
-            const record = await artifacts.put({
-              sessionId: DEFAULT_SESSION_ID,
-              kind: "image",
-              title,
-              mimeType: "image/png",
-              data: png,
-              integrity: artLabels.integrity,
-              confidentiality: artLabels.confidentiality,
-              ...(caption ? { inlinePreview: caption } : {}),
-            });
-            events.emitDurable(
-              {
-                type: "artifact.created",
-                artifactId: record.id,
-                ...(sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
-                  ? { runId: sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
-                  : {}),
-                kind: record.kind,
-                title: record.title,
-                mimeType: record.mimeType,
-                byteSize: record.sizeBytes,
-                etag: record.etag,
-                ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-              },
-              DEFAULT_SESSION_ID,
-            );
-            return { artifactId: record.id };
-          },
-        })
-      : []),
     ...createLogTools(join(rootDir, ".local", "logs")),
-    ...createSkillTools(skills),
     ...createQuestionTools(
       (params) =>
         askQuestion({
@@ -1255,7 +1250,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }),
       { now: nowFn },
     ),
-    ...(herdr ? createHerdrTools(herdr.client, herdr.watcher) : []),
     createProposePlanTool(policy, { getContext: () => context }),
     createHandoffTool(async (draft, conversationId) => {
       if (!createHandoffRef) {
@@ -1994,7 +1988,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       section("identity", () => soul),
       section("safety", () => RUNTIME_SAFETY_INSTRUCTIONS),
       section("routing", () => routingInstructions),
-      section("skills", () => skills.renderPromptSection()),
     ],
   });
 

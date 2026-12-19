@@ -74,29 +74,6 @@ const STATIC_GROUPS: ReadonlyArray<{
     tools: ["contacts_search", "mail_list", "mail_read", "imessage_recent", "imessage_send"],
   },
   {
-    id: "watch",
-    summary: "Inspect local Watch sources, inbox items, and open follow-ups",
-    tools: ["watch_sources", "watch_inbox", "watch_followups", "watch_standup"],
-  },
-  {
-    id: "herdr",
-    summary: "Inspect, open, prompt, watch, or close Herdr workspaces and coding agents",
-    tools: [
-      "herdr_snapshot",
-      "herdr_read",
-      "herdr_open",
-      "herdr_agent_start",
-      "herdr_agent_prompt",
-      "herdr_pane_close",
-      "herdr_watch",
-    ],
-  },
-  {
-    id: "repos",
-    summary: "Read-only brokered Git repository inspection inside allowed roots",
-    tools: ["git_inspect"],
-  },
-  {
     id: "system",
     summary:
       "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",

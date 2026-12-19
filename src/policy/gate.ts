@@ -39,7 +39,6 @@ import {
   ContextLabelStore,
   EMPTY_CONTEXT_LABELS,
   evaluateLabelRules,
-  hasMutationSink,
   type InboundEventSource,
   type LabelEscalationOutcome,
   labelForInboundEvent,
@@ -400,18 +399,6 @@ function summarizeCall(
       return `Complete reminder ${String(args.id ?? "?")} in "${String(args.list ?? "default")}"`;
     case "notes_append":
       return `Append to Apple Note "${String(args.title ?? "?")}" in folder "${String(args.folder ?? "Notes")}"`;
-    case "herdr_agent_start": {
-      const wt =
-        args.use_primary_checkout === true
-          ? "primary checkout"
-          : `worktree ${String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`)}`;
-      const promptPreview = args.prompt ? ` — "${String(args.prompt).slice(0, 140)}"` : "";
-      return `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${promptPreview}`;
-    }
-    case "herdr_agent_prompt":
-      return `Prompt Herdr agent "${String(args.target ?? "?")}": "${String(args.prompt ?? "").slice(0, 160)}"`;
-    case "herdr_pane_close":
-      return `Close Herdr pane/agent "${String(args.target ?? "?")}"`;
     case "system_action": {
       const action = String(args.action ?? "?");
       switch (action) {
@@ -664,7 +651,7 @@ function buildApprovalPresentation(
     };
   }
 
-  const extApproval = formatExtensionApproval(toolName, args, extensions);
+  const extApproval = formatExtensionApproval(toolName, args, extensions, { restrictedHosts });
   if (extApproval) {
     if (extApproval.warnings) {
       warnings.push(...extApproval.warnings);
@@ -820,63 +807,6 @@ function buildApprovalPresentation(
           muted: args.muted,
         }),
       };
-    case "herdr_agent_start": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      const worktree =
-        args.use_primary_checkout === true
-          ? "primary checkout"
-          : String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`);
-      return {
-        title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimBounded(String(args.name ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          name: args.name,
-          kind: args.kind ?? "pi",
-          machine: machine === "local" ? undefined : machine,
-          cwd: args.cwd,
-          worktree,
-          prompt: args.prompt,
-        }),
-      };
-    }
-    case "herdr_agent_prompt": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      return {
-        title: `Prompt Herdr agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          target: args.target,
-          machine: machine === "local" ? undefined : machine,
-          prompt: args.prompt,
-        }),
-      };
-    }
-    case "herdr_pane_close": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      return {
-        title: `Close Herdr pane/agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          target: args.target,
-          machine: machine === "local" ? undefined : machine,
-        }),
-      };
-    }
     case "schedule_create":
       return {
         title: `Create schedule "${trimBounded(String(args.label ?? "?"), 64)}"`,
@@ -974,7 +904,6 @@ export class PolicyGate {
   private readonly approveSet: ReadonlySet<string>;
   private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
   private readonly restrictedHosts: ReadonlySet<string>;
-  private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
   private readonly integrationConfigs: Readonly<Record<string, unknown>>;
   private readonly extensions: readonly AgentExtension[];
   private readonly extensionLabels: Readonly<Record<string, ToolLabel>>;
@@ -1017,10 +946,21 @@ export class PolicyGate {
     this.artifacts = options.artifacts;
     this.telemetry = options.telemetry;
     this.getParentSpan = options.getParentSpan;
+    const existingHerdr = isPlainRecord(options.integrations?.herdr)
+      ? options.integrations.herdr
+      : undefined;
     this.integrationConfigs = {
       ...options.integrations,
       ...(options.homeAssistant !== undefined ? { home_assistant: options.homeAssistant } : {}),
       ...(options.github !== undefined ? { github: options.github } : {}),
+      ...(options.herdrRestrictedReadRoots !== undefined
+        ? {
+            herdr: {
+              ...existingHerdr,
+              restricted_read_roots: options.herdrRestrictedReadRoots,
+            },
+          }
+        : {}),
     };
     this.extensions = options.extensions ?? AGENT_EXTENSIONS;
     this.extensionLabels = collectExtensionLabels(this.extensions);
@@ -1040,11 +980,6 @@ export class PolicyGate {
       }
     }
     this.restrictedHosts = restricted;
-    const readRoots = new Map<string, readonly string[]>();
-    for (const [machine, roots] of Object.entries(options.herdrRestrictedReadRoots ?? {})) {
-      readRoots.set(machine.trim().toLowerCase(), roots);
-    }
-    this.herdrRestrictedReadRoots = readRoots;
     const mcpApprovals: string[] = [];
     for (const mcpPolicy of this.mcpToolPolicies.values()) {
       if (mcpPolicy.tier === "approve") {
@@ -1389,21 +1324,6 @@ export class PolicyGate {
       };
     }
 
-    // Restricted Herdr machine guard: hard-deny herdr_read when no non-sensitive
-    // restricted_read_roots allowlist is configured for the target machine.
-    if (toolName === "herdr_read") {
-      const machine = typeof rawArgs.machine === "string" ? rawArgs.machine.trim() : "";
-      if (machine && this.restrictedHosts.has(machine.toLowerCase())) {
-        const roots = this.herdrRestrictedReadRoots.get(machine.toLowerCase()) ?? [];
-        if (roots.length === 0) {
-          return {
-            tier: "deny",
-            reason: `herdr_read is hard-denied on restricted machine "${machine}" (no herdr.restricted_read_roots allowlist configured).`,
-          };
-        }
-      }
-    }
-
     // Registered AgentExtension validation and mandatory Tier-2 mutating tool policy
     // (remote MCP servers continue through the MCP delegation/cross-host/allowlist path below).
     const sourceHosts: string[] = [];
@@ -1450,14 +1370,7 @@ export class PolicyGate {
     }
 
     const ownerExt = getExtensionForTool(toolName, this.extensions);
-    const ownerLabel = ownerExt?.labels[toolName];
-    if (
-      ownerExt &&
-      ownerExt.kind !== "mcp_remote" &&
-      ownerExt.validateMutation &&
-      ownerLabel &&
-      hasMutationSink(ownerLabel)
-    ) {
+    if (ownerExt && ownerExt.kind !== "mcp_remote" && ownerExt.validateMutation) {
       const cfgKey = getExtensionConfigKey(ownerExt);
       const modConfig = this.integrationConfigs[cfgKey];
       const validation = ownerExt.validateMutation(toolName, rawArgs, {
