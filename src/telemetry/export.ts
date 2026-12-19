@@ -1,0 +1,269 @@
+import type { AttributeValue, SpanAttributes } from "@earendil-works/pi-telemetry";
+import {
+  computeCacheHitRatio,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeErrorMessage,
+  sanitizeSpanAttributes,
+} from "./conventions.ts";
+import type { StoredTraceSpan } from "./sqlite-adapter.ts";
+
+interface OtlpAnyValue {
+  stringValue?: string;
+  intValue?: string;
+  doubleValue?: number;
+  boolValue?: boolean;
+  arrayValue?: { values: OtlpAnyValue[] };
+}
+
+interface OtlpKeyValue {
+  key: string;
+  value: OtlpAnyValue;
+}
+
+function toOtlpValue(value: AttributeValue): OtlpAnyValue {
+  if (typeof value === "string") return { stringValue: value };
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value };
+  }
+  if (Array.isArray(value)) {
+    return { arrayValue: { values: value.map((item) => toOtlpValue(item as AttributeValue)) } };
+  }
+  return { stringValue: String(value) };
+}
+
+function toOtlpAttributes(attrs: Readonly<SpanAttributes>): OtlpKeyValue[] {
+  const sanitized = sanitizeSpanAttributes(attrs);
+  return Object.entries(sanitized).map(([key, value]) => ({
+    key,
+    value: toOtlpValue(value),
+  }));
+}
+
+function msToUnixNanoString(ms: number): string {
+  return (BigInt(Math.max(0, Math.trunc(ms))) * 1_000_000n).toString();
+}
+
+function otlpSpanKind(kind: string): number {
+  switch (kind) {
+    case "server":
+      return 2;
+    case "client":
+      return 3;
+    case "producer":
+      return 4;
+    case "consumer":
+      return 5;
+    default:
+      return 1; // SPAN_KIND_INTERNAL
+  }
+}
+
+/**
+ * Exports stored spans as secret-free OTLP-compatible JSONL (one OTLP
+ * `ExportTraceServiceRequest` JSON object per traceId).
+ */
+export function exportOtlpJsonl(spans: readonly StoredTraceSpan[]): string {
+  if (spans.length === 0) return "";
+
+  const byTrace = new Map<string, StoredTraceSpan[]>();
+  for (const span of spans) {
+    const list = byTrace.get(span.traceId) ?? [];
+    list.push(span);
+    byTrace.set(span.traceId, list);
+  }
+
+  const lines: string[] = [];
+  for (const traceSpans of byTrace.values()) {
+    const otlpSpans = traceSpans.map((span) => {
+      const startMs = span.startedAt;
+      const endMs = span.endedAt ?? span.startedAt;
+      const isError = span.status.status === "error";
+      const errorMsg =
+        isError && span.status.error
+          ? sanitizeErrorMessage(`${span.status.error.name}: ${span.status.error.message}`)
+          : undefined;
+
+      return {
+        traceId: span.traceId,
+        spanId: span.spanId,
+        ...(span.parentSpanId ? { parentSpanId: span.parentSpanId } : {}),
+        name: span.name,
+        kind: otlpSpanKind(span.kind),
+        startTimeUnixNano: msToUnixNanoString(startMs),
+        endTimeUnixNano: msToUnixNanoString(endMs),
+        attributes: toOtlpAttributes(span.attributes),
+        events: span.events.map((ev) => ({
+          name: ev.name,
+          timeUnixNano: msToUnixNanoString(startMs),
+          attributes: toOtlpAttributes(ev.attributes),
+        })),
+        status: {
+          code: isError ? 2 : 1,
+          ...(errorMsg ? { message: errorMsg } : {}),
+        },
+      };
+    });
+
+    const record = {
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: "service.name", value: { stringValue: "agent" } },
+              {
+                key: "gen_ai.convention.version",
+                value: { stringValue: OTEL_GENAI_CONVENTION_VERSION },
+              },
+            ],
+          },
+          scopeSpans: [
+            {
+              scope: {
+                name: "agent.telemetry",
+                version: OTEL_GENAI_CONVENTION_VERSION,
+              },
+              spans: otlpSpans,
+            },
+          ],
+        },
+      ],
+    };
+
+    lines.push(JSON.stringify(record));
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+
+function formatUsdShort(usd: number): string {
+  if (usd <= 0) return "$0.00";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+function formatSpanSummary(span: StoredTraceSpan): string {
+  const parts: string[] = [span.name];
+  if (span.caller) parts.push(`[${span.caller}]`);
+  if (span.model) {
+    parts.push(span.provider ? `${span.provider}/${span.model}` : span.model);
+  } else if (span.toolName) {
+    parts.push(`tool=${span.toolName}`);
+  }
+  if (span.durationMs !== null) {
+    parts.push(`${span.durationMs}ms`);
+  } else if (!span.settled) {
+    parts.push("running");
+  }
+
+  const totalTok =
+    span.inputTokens + span.outputTokens + span.cacheReadTokens + span.cacheWriteTokens;
+  if (totalTok > 0) {
+    let tokStr = `in=${formatCompactTokens(span.inputTokens)} out=${formatCompactTokens(span.outputTokens)}`;
+    if (span.cacheReadTokens > 0 || span.cacheWriteTokens > 0) {
+      tokStr += ` cacheR=${formatCompactTokens(span.cacheReadTokens)} cacheW=${formatCompactTokens(span.cacheWriteTokens)}`;
+      const hit = computeCacheHitRatio(
+        span.inputTokens,
+        span.cacheReadTokens,
+        span.cacheWriteTokens,
+      );
+      if (hit !== null) {
+        tokStr += ` (${(hit * 100).toFixed(0)}% hit)`;
+      }
+    }
+    parts.push(tokStr);
+  }
+
+  if (span.costUsd > 0) {
+    parts.push(formatUsdShort(span.costUsd));
+  }
+
+  if (span.cacheMissReason) {
+    parts.push(`cache_miss=${span.cacheMissReason}`);
+  }
+
+  if (span.status.status === "error") {
+    const errMsg = span.status.error?.message
+      ? sanitizeErrorMessage(span.status.error.message, 80)
+      : "error";
+    parts.push(`ERROR(${errMsg})`);
+  }
+
+  return parts.join(" · ");
+}
+
+/**
+ * Renders stored trace spans as linked parent/child ASCII trees grouped by traceId.
+ */
+export function renderTraceTree(spans: readonly StoredTraceSpan[]): string {
+  if (spans.length === 0) {
+    return "No trace spans found.";
+  }
+
+  const byTrace = new Map<string, StoredTraceSpan[]>();
+  for (const span of spans) {
+    const list = byTrace.get(span.traceId) ?? [];
+    list.push(span);
+    byTrace.set(span.traceId, list);
+  }
+
+  const blocks: string[] = [];
+  for (const [traceId, traceSpans] of byTrace.entries()) {
+    const byId = new Map<number, StoredTraceSpan>();
+    const children = new Map<number, StoredTraceSpan[]>();
+    for (const s of traceSpans) {
+      byId.set(s.id, s);
+    }
+    const roots: StoredTraceSpan[] = [];
+    for (const s of traceSpans) {
+      if (s.parentId !== null && byId.has(s.parentId)) {
+        const list = children.get(s.parentId) ?? [];
+        list.push(s);
+        children.set(s.parentId, list);
+      } else {
+        roots.push(s);
+      }
+    }
+
+    const first = roots[0] ?? traceSpans[0];
+    const headerParts = [`Trace ${traceId.slice(0, 12)}`];
+    if (first?.utcDay) headerParts.push(new Date(first.startedAt).toISOString());
+    if (first?.sessionId) headerParts.push(`session=${first.sessionId}`);
+    if (first?.runId) headerParts.push(`run=${first.runId}`);
+
+    const lines: string[] = [headerParts.join("  ")];
+
+    const renderNode = (
+      node: StoredTraceSpan,
+      prefix: string,
+      isLast: boolean,
+      isRoot: boolean,
+    ) => {
+      const connector = isRoot ? "" : isLast ? "└─ " : "├─ ";
+      lines.push(`${prefix}${connector}${formatSpanSummary(node)}`);
+      const kids = children.get(node.id) ?? [];
+      const childPrefix = isRoot ? "  " : `${prefix}${isLast ? "   " : "│  "}`;
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (!kid) continue;
+        renderNode(kid, childPrefix, i === kids.length - 1, false);
+      }
+    };
+
+    for (let i = 0; i < roots.length; i++) {
+      const root = roots[i];
+      if (!root) continue;
+      renderNode(root, "", i === roots.length - 1, true);
+    }
+
+    blocks.push(lines.join("\n"));
+  }
+
+  return blocks.join("\n\n");
+}

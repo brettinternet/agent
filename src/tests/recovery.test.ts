@@ -123,6 +123,7 @@ describe("SIGKILL crash recovery and exclusive SQLite lock", () => {
           { id: "main", title: "Personal Assistant" },
           { id: "sess_crash_alpha", title: "Alpha Project" },
         ]);
+        expect(Number(doneMsg?.traceSpanCount ?? 0)).toBeGreaterThanOrEqual(4);
       } finally {
         second.proc.kill("SIGKILL");
       }

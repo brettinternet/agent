@@ -85,6 +85,12 @@ tasks:
       service health
     cmd: "{{.ENV_RUN}} -- mise exec -- bun src/doctor.ts {{.CLI_ARGS}}"
 
+  traces:
+    desc:
+      Inspect SQLite trace trees or export OTLP-compatible JSONL (--last, --run,
+      --session, --day, --export jsonl)
+    cmd: mise exec bun -- bun scripts/traces.ts {{.CLI_ARGS}}
+
   macos:permissions:
     desc:
       Trigger and verify macOS TCC permissions for enabled integrations (launchd

@@ -633,6 +633,12 @@ export class LiveVoiceUsageStore {
   constructor(
     private readonly db: Database,
     private readonly now: () => number = Date.now,
+    private readonly onRecordSeconds?: (
+      provider: string,
+      transport: string,
+      deltaSeconds: number,
+      nowMs: number,
+    ) => void,
   ) {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS live_voice_usage (
@@ -677,6 +683,7 @@ export class LiveVoiceUsageStore {
            updated_at = excluded.updated_at`,
       )
       .run(day, provider, transport, deltaSeconds, nowMs);
+    this.onRecordSeconds?.(provider, transport, deltaSeconds, nowMs);
   }
 
   getDailySeconds(nowMs = this.now()): number {

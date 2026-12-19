@@ -4,6 +4,17 @@ import { z } from "zod";
 import type { InboxTriageConfig } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
 import {
+  AGENT_ATTRS,
+  computeCacheHitRatio,
+  extractCacheMissReason,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeErrorMessage,
+  sanitizeSpanAttributes,
+} from "../telemetry/conventions.ts";
+import type { SpendGuard } from "../telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
+import {
   buildHerdrFocusUrl,
   escapeClosingTag,
   escapeXmlAttr,
@@ -269,6 +280,8 @@ export interface InboxTriageRunnerOptions {
   >;
   readonly feedbackStore?: ProactiveFeedbackStore;
   readonly loadPreferences?: (maxChars: number) => Promise<string>;
+  readonly telemetry?: SqliteTelemetryContext;
+  readonly spendGuard?: SpendGuard;
   readonly now?: () => number;
 }
 
@@ -285,6 +298,8 @@ export class InboxTriageRunner {
   private readonly config: InboxTriageRunnerOptions["config"];
   private readonly feedbackStore?: ProactiveFeedbackStore;
   private readonly loadPreferences?: (maxChars: number) => Promise<string>;
+  private readonly telemetry?: SqliteTelemetryContext;
+  private readonly spendGuard?: SpendGuard;
   private readonly now: () => number;
 
   constructor(options: InboxTriageRunnerOptions) {
@@ -295,6 +310,8 @@ export class InboxTriageRunner {
     this.config = options.config;
     this.feedbackStore = options.feedbackStore;
     this.loadPreferences = options.loadPreferences;
+    this.telemetry = options.telemetry;
+    this.spendGuard = options.spendGuard;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -381,15 +398,87 @@ export class InboxTriageRunner {
     });
 
     try {
-      const completionPromise = this.models.completeSimple(model, context, {
-        signal: controller.signal,
-        maxTokens: 512,
-        ...(this.thinkingLevel !== "off" ? { reasoning: this.thinkingLevel } : {}),
-      });
-      // Prevent late aborts after timeoutPromise wins the race from emitting unhandled rejections.
-      completionPromise.catch(() => {});
+      const runCompletion = async () => {
+        const callModel = (
+          telemetryContext?: Parameters<Models["completeSimple"]>[2] extends infer O
+            ? O extends { telemetryContext?: infer T }
+              ? T
+              : never
+            : never,
+        ) => {
+          const completionPromise = this.models.completeSimple(model, context, {
+            signal: controller.signal,
+            maxTokens: 512,
+            ...(telemetryContext ? { telemetryContext } : {}),
+            ...(this.thinkingLevel !== "off" ? { reasoning: this.thinkingLevel } : {}),
+          });
+          // Prevent late aborts after timeoutPromise wins the race from emitting unhandled rejections.
+          completionPromise.catch(() => {});
+          return Promise.race([completionPromise, timeoutPromise]);
+        };
 
-      const response = await Promise.race([completionPromise, timeoutPromise]);
+        if (!this.telemetry) {
+          return callModel();
+        }
+
+        return this.telemetry.startSpan(
+          {
+            name: "agent.triage",
+            attributes: sanitizeSpanAttributes({
+              [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+              [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+              [GEN_AI_ATTRS.SYSTEM]: model.provider,
+              [GEN_AI_ATTRS.REQUEST_MODEL]: model.id,
+              [AGENT_ATTRS.CALLER]: "triage",
+            }),
+          },
+          async (span) => {
+            const res = await callModel(span);
+            const resolved = this.spendGuard
+              ? this.spendGuard.recordModelUsage({
+                  caller: "triage",
+                  provider: res.provider,
+                  modelId: res.responseModel ?? res.model,
+                  usage: res.usage,
+                })
+              : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
+            const cacheMissReason = extractCacheMissReason(res);
+            const cacheHitRatio = res.usage
+              ? computeCacheHitRatio(res.usage.input, res.usage.cacheRead, res.usage.cacheWrite)
+              : null;
+            span.setAttributes(
+              sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
+                ...(res.responseId ? { [GEN_AI_ATTRS.RESPONSE_ID]: res.responseId } : {}),
+                [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],
+                [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,
+                [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: res.usage?.output ?? 0,
+                [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: res.usage?.cacheRead ?? 0,
+                [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: res.usage?.cacheWrite ?? 0,
+                ...(res.usage?.reasoning !== undefined
+                  ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: res.usage.reasoning }
+                  : {}),
+                [AGENT_ATTRS.COST_USD]: resolved.costUsd,
+                [AGENT_ATTRS.COST_SOURCE]: resolved.source,
+                ...(cacheHitRatio !== null ? { [AGENT_ATTRS.CACHE_HIT_RATIO]: cacheHitRatio } : {}),
+                ...(cacheMissReason ? { [AGENT_ATTRS.CACHE_MISS_REASON]: cacheMissReason } : {}),
+              }),
+            );
+            if (res.stopReason === "error" || res.stopReason === "aborted") {
+              span.setStatus({
+                status: "error",
+                error: {
+                  name: "TriageError",
+                  message: sanitizeErrorMessage(res.errorMessage ?? `triage ${res.stopReason}`),
+                },
+              });
+            }
+            return res;
+          },
+        );
+      };
+
+      const response = await runCompletion();
 
       if (response.stopReason === "aborted" || timedOut) {
         return {

@@ -142,6 +142,14 @@ import {
 import { createSkillTools, SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
 import { createSystemTools } from "./system/tools.ts";
+import type { PerMillionTokenRates, TelemetryCaller } from "./telemetry/conventions.ts";
+import { TelemetryHookCoordinator } from "./telemetry/hooks.ts";
+import {
+  isBudgetExceededMessage,
+  SpendGuard,
+  stripBudgetExceededPrefix,
+} from "./telemetry/spend-guard.ts";
+import { SqliteTelemetryContext, type TraceSpanParentRef } from "./telemetry/sqlite-adapter.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
 import { createStandupTool, resolveStandupSources } from "./watch/standup.ts";
@@ -281,6 +289,8 @@ export interface OpenServiceOptions {
   onWaitNotify?: (event: ProviderWaitNotifyEvent) => void | Promise<void>;
   /** Override configured/host baseline IANA timezone (defaults to inbox config or host timezone). */
   configuredTimezone?: string;
+  /** Optional per-MTok fallback pricing overrides for SpendGuard (primarily for deterministic tests). */
+  fallbackRates?: Readonly<Record<string, PerMillionTokenRates>>;
   now?: () => number;
 }
 
@@ -288,6 +298,7 @@ export interface ReplyResult {
   entryId: number;
   answerId: number;
   text: string | null;
+  status?: "completed" | "budget_exceeded";
 }
 
 export interface SubmitOptions {
@@ -376,6 +387,9 @@ export interface AgentService {
   readonly policy: PolicyGate;
   readonly questions: QuestionStore;
   readonly liveVoiceUsage: LiveVoiceUsageStore;
+  readonly telemetry: SqliteTelemetryContext;
+  readonly spendGuard: SpendGuard;
+  registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
   readonly soulPrompt: string;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly tell: TellNotifier;
@@ -482,8 +496,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const skills = new SkillCatalog(rootDir, config.skills);
 
   const store = await openStore(options.directory);
+  const telemetry = new SqliteTelemetryContext(store.appDb, nowFn);
+  telemetry.pruneRetention(config.telemetry, nowFn());
+  const telemetryRetentionTimer = setInterval(() => {
+    try {
+      telemetry.pruneRetention(config.telemetry, nowFn());
+    } catch {
+      // Passive retention sweep must not crash daemon.
+    }
+  }, 86_400_000);
+  telemetryRetentionTimer.unref?.();
+  const spendGuard = new SpendGuard({
+    telemetry,
+    budgets: config.budgets,
+    fallbackRates: options.fallbackRates,
+    now: nowFn,
+  });
   const sessions = new SessionRegistry(store.appDb);
-  const liveVoiceUsage = new LiveVoiceUsageStore(store.appDb, nowFn);
+  const liveVoiceUsage = new LiveVoiceUsageStore(
+    store.appDb,
+    nowFn,
+    (provider, transport, deltaSeconds, ts) => {
+      telemetry.recordLedgerUsage({
+        caller: "live_voice",
+        provider,
+        model: transport,
+        durationSeconds: deltaSeconds,
+        nowMs: ts,
+      });
+    },
+  );
   const events = new SessionEventBus(store.appDb, {
     now: nowFn,
     ...options.eventRetention,
@@ -1271,6 +1313,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...scheduleMutationOptions,
   });
 
+  const deepWorkerConversations = new Map<ConversationId, { jobId: string; sessionId: string }>();
+  const mcpServerNames = Object.keys(config.mcp.servers).sort((a, b) => b.length - a.length);
+  const resolveMcpServer = (toolName: string): string | undefined => {
+    for (const server of mcpServerNames) {
+      if (toolName.startsWith(`mcp_${server}_`)) return server;
+    }
+    return undefined;
+  };
+  const telemetryHooks = new TelemetryHookCoordinator({
+    telemetry,
+    spendGuard,
+    resolveConversationMeta: (conversationId) => {
+      const deepMeta = deepWorkerConversations.get(conversationId);
+      if (deepMeta) {
+        return {
+          caller: "deep_worker",
+          sessionId: deepMeta.sessionId,
+          deepJobId: deepMeta.jobId,
+        };
+      }
+      const sessionId = resolveSessionIdForConversation(conversationId);
+      const sessionRecord = sessions.get(sessionId);
+      const caller: TelemetryCaller = sessionRecord?.kind === "schedule" ? "schedule" : "main";
+      const runId =
+        sessionBridges.get(sessionId)?.getCurrentRunId() ?? activeScheduleRunIds.get(sessionId);
+      return { caller, sessionId, ...(runId ? { runId } : {}) };
+    },
+    resolveMcpServer,
+  });
+
   const deepWorkerTask = createDeepWorkerTask({
     deepModel,
     deepThinkingLevel,
@@ -1282,6 +1354,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     onStart: (started) => {
       const parentSessionId = resolveSessionIdForConversation(started.parentConversationId);
       transientConversationToSession.set(started.childConversationId, parentSessionId);
+      deepWorkerConversations.set(started.childConversationId, {
+        jobId: started.id,
+        sessionId: parentSessionId,
+      });
+      const parentSpan = telemetryHooks.getActiveRunParentRef(started.parentConversationId);
+      if (parentSpan) {
+        telemetryHooks.registerPendingParent(started.childConversationId, {
+          parent: parentSpan,
+          caller: "deep_worker",
+          sessionId: parentSessionId,
+          deepJobId: started.id,
+        });
+      }
       const modelStr = `${started.model.provider}/${started.model.modelId}`;
       getActiveSubagentsMap(parentSessionId).set(started.id, {
         subagentId: started.id,
@@ -1307,6 +1392,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     onComplete: async (completion) => {
       const parentSessionId = resolveSessionIdForConversation(completion.parentConversationId);
       transientConversationToSession.delete(completion.childConversationId);
+      deepWorkerConversations.delete(completion.childConversationId);
       getActiveSubagentsMap(parentSessionId).delete(completion.id);
       const rawSummary =
         completion.status === "completed"
@@ -1457,6 +1543,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     modelRef: compactionModel,
     thinkingLevel: compactionThinkingLevel,
     now: nowFn,
+    telemetry,
+    spendGuard,
+    getParentSpan: (conversationId) => telemetryHooks.getActiveRunParentRef(conversationId),
+    resolveSessionId: (conversationId) => resolveSessionIdForConversation(conversationId),
     onCompacted: (conversationId, summary) => {
       onSessionCompactedRef?.(conversationId, summary);
     },
@@ -1492,12 +1582,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     tools: allTools,
     tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
     hooks: [
+      telemetryHooks.createSpendGuardToolHook(),
       policy.createHook({
         resolveSourceHosts: resolveTurnSourceHosts,
         resolveSessionId: (runtime) => resolveSessionIdForConversation(runtime.conversationId),
       }),
-      compactionHook,
+      telemetryHooks.createTelemetryToolHook(),
       clientContextHook,
+      telemetryHooks.createGenerationHook(),
+      compactionHook,
     ],
     sections: [
       section("identity", () => soul),
@@ -1537,7 +1630,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     options.compactionModel !== undefined || compactionModel.provider !== "faux";
   try {
     rawModels = options.buildModels(store.credentials);
-    models = waitController.wrapModels(rawModels);
+    models = spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
     const selected = models.getModel(options.model.provider, options.model.modelId);
     if (!selected || !getSupportedThinkingLevels(selected).includes(defaultThinkingLevel)) {
@@ -1826,6 +1919,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         excerpts: opts.excerpts,
         currentTitle: opts.currentTitle,
         signal: autoTitleAbort.signal,
+        telemetry,
+        spendGuard,
+        sessionId,
         now: nowFn,
       })
         .then((llmTitle) => {
@@ -2265,7 +2361,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const settled = await submission.wait(context);
       const sessionId = submissionToSession.get(submission.id) ?? DEFAULT_SESSION_ID;
       submissionToSession.delete(submission.id);
-      if (settled.status !== "done" || settled.type !== "input") return null;
+      if (settled.status !== "done" || settled.type !== "input") {
+        if (
+          settled.status === "unanswered" &&
+          settled.type === "input" &&
+          typeof settled.detail === "string" &&
+          isBudgetExceededMessage(settled.detail)
+        ) {
+          return {
+            entryId: settled.entry ?? 0,
+            answerId: 0,
+            text: stripBudgetExceededPrefix(settled.detail),
+            status: "budget_exceeded",
+          };
+        }
+        return null;
+      }
       const conv = sessionConversations.get(sessionId) ?? root;
       const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
       void maybeAutoCompact(sessionId).catch(() => {});
@@ -2273,6 +2384,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         entryId: settled.entry,
         answerId: settled.answer,
         text: extractAssistantText(entry),
+        status: "completed",
       };
     }
 
@@ -2726,6 +2838,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       policy,
       questions,
       liveVoiceUsage,
+      telemetry,
+      spendGuard,
+      registerPendingSpanParent: (sessionId: string, parent: TraceSpanParentRef) => {
+        const conv = sessionConversations.get(sessionId) ?? root;
+        telemetryHooks.registerPendingParent(conv.id, {
+          parent,
+          sessionId,
+        });
+      },
       soulPrompt: soul,
       restrictedHosts,
       tell,
@@ -2827,6 +2948,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       usage: () => harness.usage(context),
       async close() {
         closing = true;
+        clearInterval(telemetryRetentionTimer);
         autoTitleAbort.abort();
         systemTools.controller.dispose();
         herdr?.watcher.stop();
@@ -2834,6 +2956,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           await bridge.stop().catch(() => {});
         }
         sessionBridges.clear();
+        for (const conv of sessionConversations.values()) {
+          telemetryHooks.closeActiveRun(conv.id);
+        }
         await harness.close(context);
         waitController.dispose();
         await mcpBridge.close();
@@ -2842,6 +2967,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     };
   } catch (error) {
     closing = true;
+    clearInterval(telemetryRetentionTimer);
     autoTitleAbort.abort();
     systemTools.controller.dispose();
     for (const bridge of sessionBridges.values()) {

@@ -233,6 +233,8 @@ async function main() {
           store: inboxStore,
           config: config.inbox.triage,
           feedbackStore,
+          telemetry: service.telemetry,
+          spendGuard: service.spendGuard,
           loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
         })
       : null;

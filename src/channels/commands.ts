@@ -10,6 +10,7 @@ import type { ApprovalRecord } from "../policy/gate.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { ScheduleRecord } from "../schedules/schedules.ts";
 import type { AgentService } from "../service.ts";
+import type { SpendLedgerBucketSummary, SpendLedgerSummary } from "../telemetry/sqlite-adapter.ts";
 import type { StoredWatchHost } from "../watch/store.ts";
 import type { LiveVoiceUsageSummary } from "./live-voice.ts";
 import type { InlineKeyboardButton } from "./types.ts";
@@ -211,11 +212,106 @@ function sortUsageEntries(entries: Array<[string, Usage]>): Array<[string, Usage
   });
 }
 
-export function formatUsageCommand(usage: UsageState, liveVoice?: LiveVoiceUsageSummary): string {
-  const models = sortUsageEntries(Object.entries(usage.models));
-  const tools = sortUsageEntries(Object.entries(usage.tools));
+function formatCacheHitPercent(ratio: number | null): string | null {
+  if (ratio === null || !Number.isFinite(ratio)) return null;
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
+function formatLedgerBucketLines(bucket: SpendLedgerBucketSummary): string[] {
+  const hasTokens =
+    bucket.inputTokens > 0 ||
+    bucket.outputTokens > 0 ||
+    bucket.cacheReadTokens > 0 ||
+    bucket.cacheWriteTokens > 0;
+  if (!hasTokens && bucket.durationSeconds > 0) {
+    return [`- \`${bucket.key}\` — \`${formatCallDuration(bucket.durationSeconds)}\``];
+  }
+  const parts = [
+    `In \`${formatCompactNumber(bucket.inputTokens)}\``,
+    bucket.reasoningTokens > 0
+      ? `Out \`${formatCompactNumber(bucket.outputTokens)}\` (\`${formatCompactNumber(bucket.reasoningTokens)}\` reasoning)`
+      : `Out \`${formatCompactNumber(bucket.outputTokens)}\``,
+  ];
+  const cacheParts: string[] = [];
+  if (bucket.cacheReadTokens > 0) {
+    cacheParts.push(`\`${formatCompactNumber(bucket.cacheReadTokens)}\` read`);
+  }
+  if (bucket.cacheWriteTokens > 0) {
+    cacheParts.push(`\`${formatCompactNumber(bucket.cacheWriteTokens)}\` write`);
+  }
+  if (cacheParts.length > 0) {
+    const hit = formatCacheHitPercent(bucket.cacheHitRatio);
+    parts.push(`Cache ${cacheParts.join(" / ")}${hit ? ` (${hit} hit)` : ""}`);
+  }
+  return [`- \`${bucket.key}\` — **${formatCost(bucket.costUsd)}**`, `  ${parts.join(" · ")}`];
+}
+
+export function formatUsageCommand(
+  usage: UsageState,
+  liveVoice?: LiveVoiceUsageSummary,
+  ledger?: SpendLedgerSummary,
+): string {
   const hasLiveVoice =
     liveVoice !== undefined && (liveVoice.totalSeconds > 0 || liveVoice.totalCalls > 0);
+  const hasLedger =
+    ledger !== undefined && (ledger.byCaller.length > 0 || ledger.byModel.length > 0);
+
+  if (hasLedger && ledger) {
+    const lines: string[] = [
+      `**Usage** — **${formatCost(ledger.todayCostUsd)}** today (${ledger.todayUtcDay} UTC) · **${formatCost(ledger.totalCostUsd)}** retained`,
+    ];
+
+    const tok = ledger.totalTokens;
+    const hitPct = formatCacheHitPercent(tok.cacheHitRatio);
+    const summaryParts = [
+      `In \`${formatCompactNumber(tok.input)}\``,
+      tok.reasoning > 0
+        ? `Out \`${formatCompactNumber(tok.output)}\` (\`${formatCompactNumber(tok.reasoning)}\` reasoning)`
+        : `Out \`${formatCompactNumber(tok.output)}\``,
+    ];
+    if (tok.cacheRead > 0 || tok.cacheWrite > 0) {
+      summaryParts.push(
+        `Cache \`${formatCompactNumber(tok.cacheRead)}\` read / \`${formatCompactNumber(tok.cacheWrite)}\` write`,
+      );
+    }
+    if (hitPct) {
+      summaryParts.push(`Prompt cache hit \`${hitPct}\``);
+    }
+    lines.push("", summaryParts.join(" · "));
+
+    if (ledger.byCaller.length > 0) {
+      lines.push("", "**By caller**");
+      for (const bucket of ledger.byCaller) {
+        lines.push(...formatLedgerBucketLines(bucket));
+      }
+    }
+
+    if (ledger.byModel.length > 0) {
+      lines.push("", "**By model**");
+      for (const bucket of ledger.byModel) {
+        lines.push(...formatLedgerBucketLines(bucket));
+      }
+    }
+
+    if (hasLiveVoice && liveVoice) {
+      lines.push("", "**Live Voice**");
+      const callLabel = liveVoice.totalCalls === 1 ? "call" : "calls";
+      lines.push(
+        `- Today: \`${formatCallDuration(liveVoice.todaySeconds)}\` · Total: \`${formatCallDuration(liveVoice.totalSeconds)}\` (${liveVoice.totalCalls} ${callLabel})`,
+      );
+      for (const item of liveVoice.byProvider) {
+        const itemCalls = item.calls === 1 ? "call" : "calls";
+        lines.push(
+          `  \`${item.provider}/${item.transport}\` · \`${formatCallDuration(item.seconds)}\` (${item.calls} ${itemCalls})`,
+        );
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  const models = sortUsageEntries(Object.entries(usage.models));
+  const tools = sortUsageEntries(Object.entries(usage.tools));
 
   if (models.length === 0 && tools.length === 0 && !hasLiveVoice) {
     return "**Usage**\n\nNo model usage recorded yet.";
@@ -466,7 +562,11 @@ export async function handleSlashCommand(
       }
     }
     case "usage":
-      return formatUsageCommand(await service.usage(), service.liveVoiceUsage.getSummary());
+      return formatUsageCommand(
+        await service.usage(),
+        service.liveVoiceUsage.getSummary(),
+        service.telemetry.getSpendLedgerSummary(),
+      );
     case "new": {
       const note = args.trim();
       await service.resetContext(note || undefined, sessionId);

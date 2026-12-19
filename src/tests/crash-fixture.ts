@@ -82,6 +82,7 @@ if (mode === "multi-session") {
       .listSessions()
       .map((s) => ({ id: s.id, title: s.title }))
       .sort((a, b) => a.id.localeCompare(b.id)),
+    traceSpanCount: service.telemetry.getSpans().length,
   });
   await service.close();
   process.exit(0);

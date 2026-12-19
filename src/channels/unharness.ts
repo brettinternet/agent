@@ -112,6 +112,12 @@ import type { QuestionRecord } from "../questions/store.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { AgentService } from "../service.ts";
 import type { AgentSessionRecord } from "../sessions.ts";
+import {
+  AGENT_ATTRS,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeSpanAttributes,
+} from "../telemetry/conventions.ts";
 import { handleSlashCommand } from "./commands.ts";
 import {
   type AgentLiveContextPolicy,
@@ -1538,12 +1544,16 @@ export class UnharnessChannel {
       }
       case "run.finished": {
         runtime.pendingRunStart = false;
+        const uspStatus = event.data.status === "budget_exceeded" ? "failed" : event.data.status;
+        const uspError =
+          event.data.error ??
+          (event.data.status === "budget_exceeded" ? "budget_exceeded" : undefined);
         appendedForLive = sessionLog.appendDurable(
           "run.finished",
           {
             run_id: event.data.runId,
-            status: event.data.status,
-            ...(event.data.error ? { error: event.data.error } : {}),
+            status: uspStatus,
+            ...(uspError ? { error: uspError } : {}),
           },
           durableOpts,
         ) as KnownDurableEventEnvelope;
@@ -4050,7 +4060,12 @@ export class UnharnessChannel {
 
     const lvConfig = this.liveVoiceConfig;
     const provider = this.liveVoiceProvider;
-    const dailyBudgetSeconds = lvConfig.daily_budget_minutes * 60;
+    const configBudgetSeconds = lvConfig.daily_budget_minutes * 60;
+    const guardBudgetSeconds = this.service.spendGuard.getBudgets().live_voice_daily_minutes * 60;
+    const dailyBudgetSeconds =
+      configBudgetSeconds > 0 && guardBudgetSeconds > 0
+        ? Math.min(configBudgetSeconds, guardBudgetSeconds)
+        : Math.max(configBudgetSeconds, guardBudgetSeconds);
     if (
       dailyBudgetSeconds > 0 &&
       this.service.liveVoiceUsage.getDailySeconds(this.now()) >= dailyBudgetSeconds
@@ -4293,15 +4308,33 @@ export class UnharnessChannel {
               if (!busy) {
                 runtime.pendingRunStart = true;
               }
+              const delegateSpan = this.service.telemetry.openSpan({
+                name: "agent.live_voice.delegate",
+                attributes: sanitizeSpanAttributes({
+                  [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+                  [GEN_AI_ATTRS.OPERATION_NAME]: "invoke_agent",
+                  [AGENT_ATTRS.CALLER]: "live_voice",
+                  [AGENT_ATTRS.SESSION_ID]: sessionId,
+                  [AGENT_ATTRS.LIVE_VOICE_CALL_ID]: callId,
+                  [AGENT_ATTRS.LIVE_VOICE_PROVIDER]: provider.id,
+                  [AGENT_ATTRS.LIVE_VOICE_TRANSPORT]: req.transport,
+                }),
+              });
+              this.service.registerPendingSpanParent(sessionId, delegateSpan.asParentRef());
               const submission = await this.service.submit(
                 requestId,
                 content,
                 input.mode === "steer" ? "steer" : "followUp",
                 { sessionId, conversational: true },
               );
-              void this.service.waitForReply(submission).catch(() => {
-                runtime.pendingRunStart = false;
-              });
+              void this.service
+                .waitForReply(submission)
+                .catch(() => {
+                  runtime.pendingRunStart = false;
+                })
+                .finally(() => {
+                  delegateSpan.end();
+                });
               return { messageId, disposition };
             },
             cancelCurrent: async () => {

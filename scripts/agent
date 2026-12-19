@@ -15,6 +15,7 @@ Commands:
   serve          Start the durable agent daemon
   pair           Mint a single-use Unharness pairing URL
   doctor         Run configuration and readiness diagnostics
+  traces         Inspect SQLite trace trees or export OTLP JSONL
   healthcheck    Probe daemon health (container HEALTHCHECK)
   watch-pull     Pull Watch snapshots over SSH on demand
   migrate-state  Export/import memory_items, memory files, and mcp-auth.json
@@ -54,6 +55,9 @@ case "$cmd" in
     ;;
   doctor)
     exec bun src/doctor.ts "$@"
+    ;;
+  traces)
+    exec bun scripts/traces.ts "$@"
     ;;
   healthcheck)
     exec bun scripts/healthcheck.ts "$@"

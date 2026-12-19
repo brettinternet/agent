@@ -39,6 +39,21 @@ model:
     # Only notify on scheduled/proactive waits longer than this threshold (ms; default: 15m).
     proactive_notify_threshold_ms: 900000
 
+budgets:
+  # Host-enforced spend & step circuit breakers (0 disables an individual cap).
+  # A trip ends the run with status `budget_exceeded` and a visible notice, never retrying.
+  per_turn_usd: 0.5
+  per_deep_job_usd: 1.5
+  daily_usd: 10.0
+  max_tool_steps_per_turn: 25
+  live_voice_daily_minutes: 60
+
+telemetry:
+  # Retention bounds for SQLite `trace_spans` and `spend_ledger` (enforced on startup and daily).
+  retention_days: 30
+  max_spans: 50000
+  max_ledger_rows: 10000
+
 tools:
   # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
   lazy_loading: true
