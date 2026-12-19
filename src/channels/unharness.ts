@@ -1553,6 +1553,7 @@ export class UnharnessChannel {
           {
             run_id: event.data.runId,
             status: uspStatus,
+            ...(event.data.usage ? { usage: event.data.usage } : {}),
             ...(uspError ? { error: uspError } : {}),
           },
           durableOpts,
@@ -2418,6 +2419,19 @@ export class UnharnessChannel {
       }
     }
 
+    const runTraceMatch = /^\/sessions\/([^/]+)\/runs\/([^/]+)\/trace$/.exec(subPath);
+    if (method === "GET" && runTraceMatch?.[1] && runTraceMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "read",
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleRunTrace(
+        decodeURIComponent(runTraceMatch[1]),
+        decodeURIComponent(runTraceMatch[2]),
+      );
+    }
+
     if (method === "POST" && subPath === "/approvals/resolve") {
       const auth = await this.devices.authenticateRequest(request, {
         requiredScope: "approve",
@@ -2668,6 +2682,7 @@ export class UnharnessChannel {
         questions: true,
         message_feedback: this.messageFeedbackEnabled,
         artifacts: true,
+        run_traces: true,
         voice_stt: this.isVoiceSttEnabled(),
         live_voice: this.getLiveVoiceCapability() ?? false,
         push:
@@ -2680,6 +2695,22 @@ export class UnharnessChannel {
       },
     };
     return jsonResponse(info, 200, refreshCookie ? { "set-cookie": refreshCookie } : undefined);
+  }
+
+  private handleRunTrace(sessionId: string, runId: string): Response {
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+    const trace = this.service.getRunTrace(sessionId, runId);
+    if (!trace) {
+      return problemResponse(404, "not_found", {
+        detail: `Run trace "${runId}" not found in session "${sessionId}"`,
+      });
+    }
+    return jsonResponse(trace, 200);
   }
 
   private async handleArtifact(request: Request, artifactId: string): Promise<Response> {

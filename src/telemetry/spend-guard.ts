@@ -139,6 +139,13 @@ export class SpendGuard {
     return this.budgets;
   }
 
+  /** Returns remaining UTC-day USD budget when `daily_usd > 0`, or `undefined` if unbounded. */
+  getRemainingDailyBudgetUsd(nowMs = this.now()): number | undefined {
+    if (this.budgets.daily_usd <= 0) return undefined;
+    const spent = this.telemetry.getDailySpendUsd(utcDayKey(nowMs));
+    return Math.max(0, Number((this.budgets.daily_usd - spent).toFixed(6)));
+  }
+
   beginRun(conversationId: ConversationId, caller: TelemetryCaller): void {
     this.runs.set(conversationId, {
       caller,

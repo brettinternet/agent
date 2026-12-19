@@ -1,6 +1,9 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
+import type { RunUsagePayload } from "../telemetry/usp-traces.ts";
+
+export type { RunUsagePayload };
 
 export const DEFAULT_SESSION_ID = "main";
 
@@ -54,6 +57,7 @@ export type DurableEventPayload =
       type: "run.finished";
       runId: string;
       status: "completed" | "stopped" | "failed" | "budget_exceeded";
+      usage?: RunUsagePayload;
       error?: string;
     }
   | {

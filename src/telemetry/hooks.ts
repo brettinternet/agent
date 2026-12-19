@@ -22,6 +22,7 @@ export interface ConversationTelemetryMeta {
   readonly sessionId?: string;
   readonly runId?: string;
   readonly deepJobId?: string;
+  readonly thinkingLevel?: string;
 }
 
 export interface PendingParentRegistration {
@@ -30,13 +31,15 @@ export interface PendingParentRegistration {
   readonly sessionId?: string;
   readonly runId?: string;
   readonly deepJobId?: string;
+  readonly thinkingLevel?: string;
 }
 
 interface ActiveRunTrace {
   readonly rootSpan: OpenSpanHandle;
   readonly caller: TelemetryCaller;
   readonly sessionId?: string;
-  readonly runId?: string;
+  runId?: string;
+  readonly thinkingLevel?: string;
   activeGenSpan: OpenSpanHandle | null;
   readonly activeToolSpans: Map<string, OpenSpanHandle>;
 }
@@ -46,6 +49,15 @@ export interface TelemetryHooksOptions {
   readonly spendGuard: SpendGuard;
   readonly resolveConversationMeta: (conversationId: ConversationId) => ConversationTelemetryMeta;
   readonly resolveMcpServer?: (toolName: string) => string | undefined;
+  readonly isRestrictedToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    conversationId: ConversationId,
+  ) => boolean | Promise<boolean>;
+  readonly isRestrictedTurn?: (
+    conversationId: ConversationId,
+    runtime: unknown,
+  ) => boolean | Promise<boolean>;
 }
 
 /**
@@ -60,15 +72,46 @@ export class TelemetryHookCoordinator {
     conversationId: ConversationId,
   ) => ConversationTelemetryMeta;
   private readonly resolveMcpServer?: (toolName: string) => string | undefined;
+  private readonly isRestrictedToolCall?: TelemetryHooksOptions["isRestrictedToolCall"];
+  private readonly isRestrictedTurn?: TelemetryHooksOptions["isRestrictedTurn"];
 
   private readonly activeRuns = new Map<ConversationId, ActiveRunTrace>();
   private readonly pendingParents = new Map<ConversationId, PendingParentRegistration>();
+  private readonly lastUnboundRunTrace = new Map<
+    ConversationId,
+    { readonly traceId: string; readonly rootSpanId: string }
+  >();
 
   constructor(options: TelemetryHooksOptions) {
     this.telemetry = options.telemetry;
     this.spendGuard = options.spendGuard;
     this.resolveConversationMeta = options.resolveConversationMeta;
     this.resolveMcpServer = options.resolveMcpServer;
+    this.isRestrictedToolCall = options.isRestrictedToolCall;
+    this.isRestrictedTurn = options.isRestrictedTurn;
+  }
+
+  /**
+   * Binds a newly assigned `runId` onto the active (or just-settled unbound) run
+   * trace for `conversationId`, eliminating any `run_start` vs `beforeRequest` race.
+   */
+  bindRunId(conversationId: ConversationId, runId: string): void {
+    if (!runId) return;
+    const active = this.activeRuns.get(conversationId);
+    if (active) {
+      if (!active.runId) {
+        active.runId = runId;
+        active.rootSpan.setAttributes(sanitizeSpanAttributes({ [AGENT_ATTRS.RUN_ID]: runId }));
+      }
+      this.telemetry.backfillRunIdForTrace(active.rootSpan.traceId, runId);
+      this.lastUnboundRunTrace.delete(conversationId);
+      return;
+    }
+    const unbound = this.lastUnboundRunTrace.get(conversationId);
+    if (unbound) {
+      this.telemetry.backfillRunIdForTrace(unbound.traceId, runId);
+      this.lastUnboundRunTrace.delete(conversationId);
+    }
   }
 
   /** Registers a parent span for the next run started on `conversationId` (e.g. deep worker or Live Voice). */
@@ -87,41 +130,44 @@ export class TelemetryHookCoordinator {
   }
 
   /** Closes any active run span for `conversationId` (e.g. on abort or service close). */
-  closeActiveRun(conversationId: ConversationId, errorMessage?: string): void {
+  closeActiveRun(
+    conversationId: ConversationId,
+    errorMessage?: string,
+    opts?: { readonly canceled?: boolean },
+  ): void {
     const active = this.activeRuns.get(conversationId);
     if (!active) return;
+    const endStatus = opts?.canceled
+      ? ({
+          status: "error",
+          error: {
+            name: "CanceledError",
+            message: sanitizeErrorMessage(errorMessage ?? "Run stopped"),
+          },
+        } as const)
+      : errorMessage
+        ? ({
+            status: "error",
+            error: { name: "Error", message: sanitizeErrorMessage(errorMessage) },
+          } as const)
+        : undefined;
     if (active.activeGenSpan && !active.activeGenSpan.isSettled()) {
-      active.activeGenSpan.end(
-        errorMessage
-          ? {
-              status: "error",
-              error: { name: "Error", message: sanitizeErrorMessage(errorMessage) },
-            }
-          : undefined,
-      );
+      active.activeGenSpan.end(endStatus);
     }
     for (const toolSpan of active.activeToolSpans.values()) {
       if (!toolSpan.isSettled()) {
-        toolSpan.end(
-          errorMessage
-            ? {
-                status: "error",
-                error: { name: "Error", message: sanitizeErrorMessage(errorMessage) },
-              }
-            : undefined,
-        );
+        toolSpan.end(endStatus);
       }
     }
     active.activeToolSpans.clear();
     if (!active.rootSpan.isSettled()) {
-      active.rootSpan.end(
-        errorMessage
-          ? {
-              status: "error",
-              error: { name: "Error", message: sanitizeErrorMessage(errorMessage) },
-            }
-          : undefined,
-      );
+      const remaining = this.spendGuard.getRemainingDailyBudgetUsd();
+      if (remaining !== undefined) {
+        active.rootSpan.setAttributes(
+          sanitizeSpanAttributes({ [AGENT_ATTRS.BUDGET_REMAINING_USD]: remaining }),
+        );
+      }
+      active.rootSpan.end(endStatus);
     }
     this.activeRuns.delete(conversationId);
     this.spendGuard.endRun(conversationId);
@@ -143,6 +189,7 @@ export class TelemetryHookCoordinator {
     const sessionId = pending?.sessionId ?? meta.sessionId;
     const runId = pending?.runId ?? meta.runId;
     const deepJobId = pending?.deepJobId ?? meta.deepJobId;
+    const thinkingLevel = pending?.thinkingLevel ?? meta.thinkingLevel;
 
     const spanName =
       caller === "deep_worker"
@@ -162,10 +209,23 @@ export class TelemetryHookCoordinator {
           ...(sessionId ? { [AGENT_ATTRS.SESSION_ID]: sessionId } : {}),
           ...(runId ? { [AGENT_ATTRS.RUN_ID]: runId } : {}),
           ...(deepJobId ? { [AGENT_ATTRS.DEEP_JOB_ID]: deepJobId } : {}),
+          ...(thinkingLevel ? { [AGENT_ATTRS.THINKING_LEVEL]: thinkingLevel } : {}),
         }),
       },
       pending?.parent,
     );
+
+    if (runId) {
+      if (pending?.parent) {
+        this.telemetry.backfillRunIdForTrace(rootSpan.traceId, runId);
+      }
+      this.lastUnboundRunTrace.delete(conversationId);
+    } else {
+      this.lastUnboundRunTrace.set(conversationId, {
+        traceId: rootSpan.traceId,
+        rootSpanId: rootSpan.spanId,
+      });
+    }
 
     this.spendGuard.beginRun(conversationId, caller);
 
@@ -174,6 +234,7 @@ export class TelemetryHookCoordinator {
       caller,
       sessionId,
       runId,
+      thinkingLevel,
       activeGenSpan: null,
       activeToolSpans: new Map(),
     };
@@ -199,6 +260,17 @@ export class TelemetryHookCoordinator {
             }),
           );
           const mcpServer = this.resolveMcpServer?.(call.name);
+          const restricted =
+            (await this.isRestrictedToolCall?.(
+              call.name,
+              (call.arguments ?? {}) as Record<string, unknown>,
+              api.conversationId,
+            )) ?? false;
+          if (restricted) {
+            active.rootSpan.setAttributes(
+              sanitizeSpanAttributes({ [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true }),
+            );
+          }
           const blockedSpan = this.telemetry.openSpan(
             {
               name: "gen_ai.execute_tool",
@@ -213,6 +285,7 @@ export class TelemetryHookCoordinator {
                 [AGENT_ATTRS.TOOL_BLOCKED]: true,
                 [AGENT_ATTRS.BUDGET_EXCEEDED]: true,
                 [AGENT_ATTRS.BUDGET_LIMIT]: trip.limit,
+                ...(restricted ? { [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true } : {}),
                 ...(active.sessionId ? { [AGENT_ATTRS.SESSION_ID]: active.sessionId } : {}),
                 ...(active.runId ? { [AGENT_ATTRS.RUN_ID]: active.runId } : {}),
               }),
@@ -239,6 +312,17 @@ export class TelemetryHookCoordinator {
       beforeTool: async (call, api) => {
         const active = this.ensureActiveRun(api.conversationId);
         const mcpServer = this.resolveMcpServer?.(call.name);
+        const restricted =
+          (await this.isRestrictedToolCall?.(
+            call.name,
+            (call.arguments ?? {}) as Record<string, unknown>,
+            api.conversationId,
+          )) ?? false;
+        if (restricted) {
+          active.rootSpan.setAttributes(
+            sanitizeSpanAttributes({ [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true }),
+          );
+        }
         const toolSpan = this.telemetry.openSpan(
           {
             name: "gen_ai.execute_tool",
@@ -249,6 +333,7 @@ export class TelemetryHookCoordinator {
               [GEN_AI_ATTRS.TOOL_CALL_ID]: call.id,
               [GEN_AI_ATTRS.TOOL_TYPE]: mcpServer ? "mcp" : "function",
               ...(mcpServer ? { [AGENT_ATTRS.MCP_SERVER]: mcpServer } : {}),
+              ...(restricted ? { [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true } : {}),
               [AGENT_ATTRS.CALLER]: active.caller,
               [AGENT_ATTRS.CONVERSATION_ID]: String(api.conversationId),
               [AGENT_ATTRS.TASK_ID]: String(api.taskId),
@@ -327,6 +412,13 @@ export class TelemetryHookCoordinator {
           active.activeGenSpan.end();
         }
 
+        const restrictedTurn = (await this.isRestrictedTurn?.(api.conversationId, api)) ?? false;
+        if (restrictedTurn) {
+          active.rootSpan.setAttributes(
+            sanitizeSpanAttributes({ [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true }),
+          );
+        }
+
         active.activeGenSpan = this.telemetry.openSpan(
           {
             name: "gen_ai.chat",
@@ -336,6 +428,9 @@ export class TelemetryHookCoordinator {
               [AGENT_ATTRS.CALLER]: active.caller,
               [AGENT_ATTRS.CONVERSATION_ID]: String(api.conversationId),
               [AGENT_ATTRS.TASK_ID]: String(api.taskId),
+              ...(active.thinkingLevel
+                ? { [AGENT_ATTRS.THINKING_LEVEL]: active.thinkingLevel }
+                : {}),
               ...(active.sessionId ? { [AGENT_ATTRS.SESSION_ID]: active.sessionId } : {}),
               ...(active.runId ? { [AGENT_ATTRS.RUN_ID]: active.runId } : {}),
             }),
@@ -408,6 +503,12 @@ export class TelemetryHookCoordinator {
 
         // Terminal response for this turn (non-toolUse): close the root run span.
         if (active && message.stopReason !== "toolUse") {
+          const remaining = this.spendGuard.getRemainingDailyBudgetUsd();
+          if (remaining !== undefined) {
+            active.rootSpan.setAttributes(
+              sanitizeSpanAttributes({ [AGENT_ATTRS.BUDGET_REMAINING_USD]: remaining }),
+            );
+          }
           if (message.stopReason === "error") {
             active.rootSpan.end({
               status: "error",

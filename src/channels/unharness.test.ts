@@ -20,6 +20,10 @@ import {
   parseCardArtifact,
   parseSseStream,
   type RawSseFrame,
+  RUN_TRACE_MAX_SPANS,
+  RunFinishedEventSchema,
+  RunTraceResponseSchema,
+  RunUsageSchema,
 } from "@unharness/protocol";
 import { generateUuidV7, runConformanceSuite } from "@unharness/protocol/conformance";
 import {
@@ -48,6 +52,8 @@ import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
+import { AGENT_ATTRS, GEN_AI_ATTRS } from "../telemetry/conventions.ts";
+import { computeRunUsageFromSpans } from "../telemetry/usp-traces.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { handleSlashCommand } from "./commands.ts";
 import { SqlitePairingCodeStore, stripMarkdownForPreview, UnharnessChannel } from "./unharness.ts";
@@ -5001,6 +5007,447 @@ describe("UnharnessChannel (USP v0)", () => {
       } finally {
         stream.close();
       }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("serves enriched RunUsage on run.finished matching trace_spans for main, deep-worker, and Live Voice runs, and enforces trace scopes, session isolation, and 500-span cap", async () => {
+    const dir = await testDirectory();
+    const provider = fauxProvider({
+      models: [
+        {
+          id: "faux-trace-model",
+          name: "Faux Trace Model",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.5 },
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+        },
+      ],
+    });
+    const baseModels = createModels();
+    baseModels.setProvider(provider.provider);
+    const model = { provider: "faux", modelId: "faux-trace-model" };
+
+    // Deterministic usage overrides for each model call:
+    // Call 1 (main turn tool call): memory_search
+    // Call 2 (main turn final reply)
+    // Call 3 (main turn triggering deep worker): run_deep_task
+    // Call 4 (main turn reply after queueing deep worker)
+    // Call 5 (deep worker turn): memory_search
+    // Call 6 (deep worker final reply)
+    // Call 7 (Live Voice delegation turn)
+    provider.setResponses([
+      fauxAssistantMessage([fauxToolCall("memory_search", { query: "status" })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Main turn completed."),
+      fauxAssistantMessage(
+        [
+          fauxToolCall("run_deep_task", {
+            label: "Trace Deep Audit",
+            goal: "Audit telemetry spans",
+            tool_groups: ["memory"],
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Deep task started."),
+      fauxAssistantMessage([fauxToolCall("memory_search", { query: "audit" })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Deep worker finished."),
+      fauxAssistantMessage("Live Voice delegated reply."),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => baseModels,
+      model,
+      thinkingLevel: "low",
+      deepModel: model,
+      deepThinkingLevel: "high",
+      config: AgentConfigSchema.parse({
+        budgets: {
+          daily_usd: 10.0,
+          per_turn_usd: 5.0,
+          per_deep_job_usd: 5.0,
+          max_tool_steps_per_turn: 20,
+        },
+        channels: { tell: { enabled: false } },
+      }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const pairToken = async (scopes: Array<"read" | "send" | "approve">, deviceName: string) => {
+        const minted = await channel.mintPairingCode({ scopes });
+        const res = await fetch(`${channel.url}/usp/v1/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: minted.code,
+            device_name: deviceName,
+            credential: "bearer",
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { token: string };
+        return body.token;
+      };
+      const fullToken = await pairToken(["read", "send", "approve"], "Trace Full");
+      const readToken = await pairToken(["read"], "Trace ReadOnly");
+      const sendToken = await pairToken(["send"], "Trace SendOnly");
+
+      // Advertises capabilities.run_traces: true
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${fullToken}` },
+      });
+      expect(infoRes.status).toBe(200);
+      const info = (await infoRes.json()) as { capabilities: { run_traces?: boolean } };
+      expect(info.capabilities.run_traces).toBe(true);
+
+      const stream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, fullToken);
+      try {
+        await stream.waitForFrame((f) => f.event === "replay.complete", "replay.complete");
+
+        // 1. Main turn with tool call
+        const send1 = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${fullToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Check status for trace test",
+          }),
+        });
+        expect(send1.status).toBe(202);
+
+        const mainFinishedFrame = await stream.waitForFrame(
+          (f) => f.event === "run.finished",
+          "main run.finished",
+        );
+        const mainFinished = RunFinishedEventSchema.parse(JSON.parse(mainFinishedFrame.data));
+        expect(mainFinished.usage).toBeDefined();
+        const mainUsage = RunUsageSchema.parse(mainFinished.usage);
+        expect(mainUsage.model_id).toBe("faux-trace-model");
+        expect(mainUsage.thinking_level).toBe("low");
+        expect(mainUsage.tool_calls_count).toBe(1);
+        expect(typeof mainUsage.duration_ms).toBe("number");
+        expect(mainUsage.duration_ms).toBeGreaterThanOrEqual(0);
+        expect(typeof mainUsage.budget_remaining_usd).toBe("number");
+        expect(mainUsage.budget_remaining_usd ?? 999).toBeLessThanOrEqual(10.0);
+
+        const mainTraceSpans = service.telemetry.queryRunSpans("main", mainFinished.run_id);
+        expect(mainTraceSpans.length).toBeGreaterThanOrEqual(4); // root + 2 chat + 1 tool
+        const expectedMainUsage = computeRunUsageFromSpans(mainTraceSpans);
+        expect(mainUsage.input_tokens).toBe(expectedMainUsage.input_tokens);
+        expect(mainUsage.output_tokens).toBe(expectedMainUsage.output_tokens);
+        expect(mainUsage.tool_calls_count).toBe(expectedMainUsage.tool_calls_count);
+        expect(mainUsage.cost_usd).toBe(expectedMainUsage.cost_usd);
+
+        // Fetch over HTTP: verify auth, scopes, and exact root usage match
+        const unauthRes = await fetch(
+          `${channel.url}/usp/v1/sessions/main/runs/${encodeURIComponent(mainFinished.run_id)}/trace`,
+        );
+        expect(unauthRes.status).toBe(401);
+
+        const sendOnlyRes = await fetch(
+          `${channel.url}/usp/v1/sessions/main/runs/${encodeURIComponent(mainFinished.run_id)}/trace`,
+          { headers: { authorization: `Bearer ${sendToken}` } },
+        );
+        expect(sendOnlyRes.status).toBe(403);
+
+        const readOnlyRes = await fetch(
+          `${channel.url}/usp/v1/sessions/main/runs/${encodeURIComponent(mainFinished.run_id)}/trace`,
+          { headers: { authorization: `Bearer ${readToken}` } },
+        );
+        expect(readOnlyRes.status).toBe(200);
+        const mainTrace = RunTraceResponseSchema.parse(await readOnlyRes.json());
+        expect(mainTrace.run_id).toBe(mainFinished.run_id);
+        expect(mainTrace.truncated).toBe(false);
+        expect(
+          mainTrace.spans.some((s) => s.kind === "execute_tool" && s.name === "memory_search"),
+        ).toBe(true);
+        const rootSpan = mainTrace.spans.find((s) => s.kind === "invoke_agent");
+        expect(rootSpan?.usage?.tool_calls_count).toBe(mainUsage.tool_calls_count);
+        expect(rootSpan?.usage?.model_id).toBe(mainUsage.model_id);
+        expect(rootSpan?.usage?.thinking_level).toBe("low");
+
+        // Cross-session isolation: requesting main's run_id under a secondary session returns 404
+        const createSecRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${fullToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), title: "Other" }),
+        });
+        expect(createSecRes.status).toBe(201);
+        const secBody = (await createSecRes.json()) as { session: { id: string } };
+        const crossSessionRes = await fetch(
+          `${channel.url}/usp/v1/sessions/${encodeURIComponent(secBody.session.id)}/runs/${encodeURIComponent(mainFinished.run_id)}/trace`,
+          { headers: { authorization: `Bearer ${readToken}` } },
+        );
+        expect(crossSessionRes.status).toBe(404);
+
+        // 2. Deep-worker run: triggers run.finished for run_deep_* with enriched RunUsage matching trace_spans
+        const send2 = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${fullToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Start deep audit",
+          }),
+        });
+        expect(send2.status).toBe(202);
+
+        const deepFinishedFrame = await stream.waitForFrame((f) => {
+          if (f.event !== "run.finished") return false;
+          const d = JSON.parse(f.data) as { run_id?: string };
+          return typeof d.run_id === "string" && d.run_id.startsWith("run_deep_");
+        }, "deep-worker run.finished");
+        const deepFinished = RunFinishedEventSchema.parse(JSON.parse(deepFinishedFrame.data));
+        expect(deepFinished.usage).toBeDefined();
+        const deepUsage = RunUsageSchema.parse(deepFinished.usage);
+        expect(deepUsage.model_id).toBe("faux-trace-model");
+        expect(deepUsage.thinking_level).toBe("high");
+        expect(deepUsage.tool_calls_count).toBe(1);
+
+        const deepTraceSpans = service.telemetry.queryRunSpans("main", deepFinished.run_id);
+        expect(deepTraceSpans.length).toBeGreaterThanOrEqual(4);
+        const expectedDeepUsage = computeRunUsageFromSpans(deepTraceSpans);
+        expect(deepUsage.input_tokens).toBe(expectedDeepUsage.input_tokens);
+        expect(deepUsage.output_tokens).toBe(expectedDeepUsage.output_tokens);
+        expect(deepUsage.tool_calls_count).toBe(expectedDeepUsage.tool_calls_count);
+
+        const deepTraceRes = await fetch(
+          `${channel.url}/usp/v1/sessions/main/runs/${encodeURIComponent(deepFinished.run_id)}/trace`,
+          { headers: { authorization: `Bearer ${readToken}` } },
+        );
+        expect(deepTraceRes.status).toBe(200);
+        const deepTrace = RunTraceResponseSchema.parse(await deepTraceRes.json());
+        expect(deepTrace.run_id).toBe(deepFinished.run_id);
+        expect(deepTrace.spans.some((s) => s.name === "agent.deep_worker")).toBe(true);
+        // Deep worker trace must NOT include the parent main turn's agent.turn span
+        expect(deepTrace.spans.some((s) => s.name === "agent.turn")).toBe(false);
+
+        // 3. Live Voice delegation run: parent agent.live_voice.delegate span + run.finished usage
+        const beforeLvCount = stream.frames.length;
+        const lvSpan = service.telemetry.openSpan({
+          name: "agent.live_voice.delegate",
+          attributes: {
+            [GEN_AI_ATTRS.OPERATION_NAME]: "invoke_agent",
+            [AGENT_ATTRS.CALLER]: "live_voice",
+            [AGENT_ATTRS.SESSION_ID]: "main",
+            [AGENT_ATTRS.LIVE_VOICE_CALL_ID]: "call_trace_01",
+          },
+        });
+        service.registerPendingSpanParent("main", lvSpan.asParentRef());
+        const lvSub = await service.submit(
+          "live:call_trace_01:1",
+          "Summarize via live voice",
+          "followUp",
+          { sessionId: "main", conversational: true },
+        );
+        await service.waitForReply(lvSub);
+        lvSpan.end();
+
+        const lvFinishedFrame = await stream.waitForFrame(
+          (f) => stream.frames.indexOf(f) >= beforeLvCount && f.event === "run.finished",
+          "live voice run.finished",
+        );
+        const lvFinished = RunFinishedEventSchema.parse(JSON.parse(lvFinishedFrame.data));
+        expect(lvFinished.usage).toBeDefined();
+        const lvUsage = RunUsageSchema.parse(lvFinished.usage);
+        expect(lvUsage.model_id).toBe("faux-trace-model");
+        expect(lvUsage.thinking_level).toBe("low");
+        expect(lvUsage.tool_calls_count).toBe(0);
+
+        const lvTraceRes = await fetch(
+          `${channel.url}/usp/v1/sessions/main/runs/${encodeURIComponent(lvFinished.run_id)}/trace`,
+          { headers: { authorization: `Bearer ${readToken}` } },
+        );
+        expect(lvTraceRes.status).toBe(200);
+        const lvTrace = RunTraceResponseSchema.parse(await lvTraceRes.json());
+        expect(lvTrace.spans.some((s) => s.name === "agent.live_voice.delegate")).toBe(true);
+        expect(lvTrace.spans.some((s) => s.name === "agent.turn")).toBe(true);
+
+        // 4. Truncation bound (> 500 spans -> truncated: true, spans.length === 500)
+        const bigRoot = service.telemetry.openSpan({
+          name: "agent.turn",
+          attributes: {
+            [GEN_AI_ATTRS.OPERATION_NAME]: "invoke_agent",
+            [AGENT_ATTRS.SESSION_ID]: "main",
+            [AGENT_ATTRS.RUN_ID]: "run_big_505",
+          },
+        });
+        for (let i = 0; i < 504; i += 1) {
+          const child = service.telemetry.openSpan(
+            {
+              name: "gen_ai.execute_tool",
+              attributes: {
+                [GEN_AI_ATTRS.OPERATION_NAME]: "execute_tool",
+                [GEN_AI_ATTRS.TOOL_NAME]: "memory_search",
+                [AGENT_ATTRS.SESSION_ID]: "main",
+                [AGENT_ATTRS.RUN_ID]: "run_big_505",
+              },
+            },
+            bigRoot.asParentRef(),
+          );
+          child.end({ status: "ok" });
+        }
+        bigRoot.end({ status: "ok" });
+
+        const bigRes = await fetch(`${channel.url}/usp/v1/sessions/main/runs/run_big_505/trace`, {
+          headers: { authorization: `Bearer ${readToken}` },
+        });
+        expect(bigRes.status).toBe(200);
+        const bigTrace = RunTraceResponseSchema.parse(await bigRes.json());
+        expect(bigTrace.truncated).toBe(true);
+        expect(bigTrace.spans.length).toBe(RUN_TRACE_MAX_SPANS);
+      } finally {
+        stream.close();
+      }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
+  test("redacts restricted host names, MCP server names, and paths from run trace responses without leaking content", async () => {
+    const dir = await testDirectory();
+    const provider = fauxProvider();
+    const models = createModels();
+    models.setProvider(provider.provider);
+    const firstModel = provider.models[0];
+    if (!firstModel) throw new Error("Expected faux model");
+    const model = { provider: "faux", modelId: firstModel.id };
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        hosts: {
+          "work-a": { trust_profile: "restricted" },
+        },
+        herdr: {
+          machine_trust_profiles: {
+            "work-a": "restricted",
+          },
+          restricted_read_roots: {
+            "work-a": ["/Users/example/work-secret"],
+          },
+        },
+        mcp: {
+          servers: {
+            work_docs: {
+              enabled: false,
+              transport: "http",
+              url: "https://mcp.work.example.com",
+              host: "work-a",
+              trust_profile: "restricted",
+            },
+          },
+        },
+        channels: { tell: { enabled: false } },
+      }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const readCode = await channel.mintPairingCode({ scopes: ["read"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: readCode.code,
+          device_name: "Restricted Trace Reader",
+          credential: "bearer",
+        }),
+      });
+      expect(pairRes.status).toBe(200);
+      const { token: readToken } = (await pairRes.json()) as { token: string };
+
+      // Record a run that touched restricted host "work-a", restricted MCP server "work_docs",
+      // and a restricted filesystem path "/Users/example/work-secret/roadmap.md".
+      const root = service.telemetry.openSpan({
+        name: "agent.turn",
+        attributes: {
+          [GEN_AI_ATTRS.OPERATION_NAME]: "invoke_agent",
+          [AGENT_ATTRS.SESSION_ID]: "main",
+          [AGENT_ATTRS.RUN_ID]: "run_restricted_01",
+          [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true,
+        },
+      });
+      const mcpTool = service.telemetry.openSpan(
+        {
+          name: "gen_ai.execute_tool",
+          attributes: {
+            [GEN_AI_ATTRS.OPERATION_NAME]: "execute_tool",
+            [GEN_AI_ATTRS.TOOL_NAME]: "mcp_work_docs_read_confidential",
+            [AGENT_ATTRS.MCP_SERVER]: "work_docs",
+            [AGENT_ATTRS.SESSION_ID]: "main",
+            [AGENT_ATTRS.RUN_ID]: "run_restricted_01",
+            [AGENT_ATTRS.RESTRICTED_HOST_TOUCHED]: true,
+          },
+        },
+        root.asParentRef(),
+      );
+      mcpTool.end({ status: "ok" });
+
+      const pathSpan = service.telemetry.openSpan(
+        {
+          name: "read /Users/example/work-secret/roadmap.md on work-a",
+          attributes: {
+            [GEN_AI_ATTRS.OPERATION_NAME]: "execute_tool",
+            [GEN_AI_ATTRS.TOOL_NAME]: "herdr_read /Users/example/work-secret/roadmap.md",
+            [AGENT_ATTRS.SESSION_ID]: "main",
+            [AGENT_ATTRS.RUN_ID]: "run_restricted_01",
+          },
+        },
+        root.asParentRef(),
+      );
+      pathSpan.end({
+        status: "error",
+        error: {
+          name: "work-a:/Users/example/work-secret",
+          message: "secret body token=sk-live-1234567890",
+        },
+      });
+      root.end({ status: "ok" });
+
+      const res = await fetch(`${channel.url}/usp/v1/sessions/main/runs/run_restricted_01/trace`, {
+        headers: { authorization: `Bearer ${readToken}` },
+      });
+      expect(res.status).toBe(200);
+      const rawText = await res.text();
+      const trace = RunTraceResponseSchema.parse(JSON.parse(rawText));
+
+      // Must never expose restricted host name, restricted MCP server, path, or secret content
+      expect(rawText.toLowerCase()).not.toContain("work-a");
+      expect(rawText.toLowerCase()).not.toContain("work_docs");
+      expect(rawText).not.toContain("/Users/example/work-secret");
+      expect(rawText).not.toContain("roadmap.md");
+      expect(rawText).not.toContain("sk-live-1234567890");
+      expect(rawText).not.toContain("confidential");
+
+      const toolSpans = trace.spans.filter((s) => s.kind === "execute_tool");
+      expect(toolSpans.length).toBe(2);
+      expect(toolSpans.every((s) => s.name === "restricted.tool")).toBe(true);
+      const erroredTool = toolSpans.find((s) => s.status === "error");
+      expect(erroredTool?.error_code).toBe("restricted_error");
     } finally {
       await channel.stop();
       await service.close();

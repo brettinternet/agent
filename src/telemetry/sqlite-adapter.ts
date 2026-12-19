@@ -842,6 +842,113 @@ export class SqliteTelemetryContext implements TelemetryContext {
     return rows.map(hydrateRow);
   }
 
+  /**
+   * Backfills `run_id` onto spans in `traceId` that were opened before `run_start`
+   * assigned a `runId` (such as `agent.live_voice.delegate` or early `beforeRequest` spans).
+   */
+  backfillRunIdForTrace(traceId: string, runId: string): void {
+    const rows = this.db
+      .query("SELECT id, attributes_json FROM trace_spans WHERE trace_id = ?1 AND run_id IS NULL")
+      .all(traceId) as Array<{ id: number; attributes_json: string }>;
+    if (rows.length === 0) return;
+    const stmt = this.db.query(
+      "UPDATE trace_spans SET run_id = ?1, attributes_json = ?2 WHERE id = ?3",
+    );
+    for (const row of rows) {
+      let attrs: Record<string, AttributeValue> = {};
+      try {
+        attrs = JSON.parse(row.attributes_json) as Record<string, AttributeValue>;
+      } catch {
+        attrs = {};
+      }
+      attrs[AGENT_ATTRS.RUN_ID] = runId;
+      stmt.run(runId, JSON.stringify(attrs), row.id);
+    }
+  }
+
+  /**
+   * Queries spans scoped strictly to `(sessionId, runId)`, including any untagged
+   * (`run_id IS NULL`) ancestors/descendants in the same trace (such as Live Voice
+   * delegation or compaction spans) while excluding spans belonging to other runs
+   * (such as a parent main turn or child deep-worker run).
+   */
+  queryRunSpans(sessionId: string, runId: string): StoredTraceSpan[] {
+    const directRows = this.db
+      .query("SELECT * FROM trace_spans WHERE run_id = ?1 AND session_id = ?2 ORDER BY id ASC")
+      .all(runId, sessionId) as RawTraceSpanRow[];
+    if (directRows.length === 0) return [];
+
+    const directSpans = directRows.map(hydrateRow);
+    const traceIds = [...new Set(directSpans.map((s) => s.traceId))];
+    const placeholders = traceIds.map((_, i) => `?${i + 1}`).join(", ");
+    const allRows = this.db
+      .query(`SELECT * FROM trace_spans WHERE trace_id IN (${placeholders}) ORDER BY id ASC`)
+      .all(...traceIds) as RawTraceSpanRow[];
+    const allSpans = allRows.map(hydrateRow);
+
+    const bySpanId = new Map<string, StoredTraceSpan>();
+    const childrenByParent = new Map<string, StoredTraceSpan[]>();
+    for (const span of allSpans) {
+      bySpanId.set(span.spanId, span);
+      if (span.parentSpanId) {
+        const list = childrenByParent.get(span.parentSpanId) ?? [];
+        list.push(span);
+        childrenByParent.set(span.parentSpanId, list);
+      }
+    }
+
+    const includedIds = new Set<string>();
+    const queue: StoredTraceSpan[] = [];
+    for (const span of directSpans) {
+      includedIds.add(span.spanId);
+      queue.push(span);
+    }
+
+    // Walk up untagged ancestors in the same session (e.g. agent.live_voice.delegate).
+    for (const span of directSpans) {
+      let parentId = span.parentSpanId;
+      while (parentId) {
+        if (includedIds.has(parentId)) break;
+        const parent = bySpanId.get(parentId);
+        if (!parent) break;
+        if (parent.runId !== null) break;
+        if (parent.sessionId !== null && parent.sessionId !== sessionId) break;
+        includedIds.add(parent.spanId);
+        parentId = parent.parentSpanId;
+      }
+    }
+
+    // Walk down untagged descendants in the same session (e.g. agent.compaction).
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (!current) break;
+      const children = childrenByParent.get(current.spanId);
+      if (!children) continue;
+      for (const child of children) {
+        if (includedIds.has(child.spanId)) continue;
+        if (child.runId !== null) continue;
+        if (child.sessionId !== null && child.sessionId !== sessionId) continue;
+        includedIds.add(child.spanId);
+        queue.push(child);
+      }
+    }
+
+    return allSpans.filter((span) => includedIds.has(span.spanId));
+  }
+
+  /** Returns true if any recorded span in `sessionId` touched a restricted host. */
+  sessionTouchedRestrictedHost(sessionId: string): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 AS hit FROM trace_spans
+         WHERE session_id = ?1
+           AND attributes_json LIKE '%"agent.restricted_host_touched":true%'
+         LIMIT 1`,
+      )
+      .get(sessionId) as { hit: number } | null;
+    return row !== null;
+  }
+
   /** Upserts a UTC-day usage rollup into `spend_ledger`. */
   recordLedgerUsage(entry: SpendLedgerEntryInput): void {
     const nowMs = entry.nowMs ?? this.now();

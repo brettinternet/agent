@@ -157,6 +157,12 @@ import {
   stripBudgetExceededPrefix,
 } from "./telemetry/spend-guard.ts";
 import { SqliteTelemetryContext, type TraceSpanParentRef } from "./telemetry/sqlite-adapter.ts";
+import {
+  buildUspRunTraceResponse,
+  computeRunUsageFromSpans,
+  type RunUsagePayload,
+  type UspRunTraceResponse,
+} from "./telemetry/usp-traces.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
 import { createStandupTool, resolveStandupSources } from "./watch/standup.ts";
@@ -399,6 +405,7 @@ export interface AgentService {
   readonly telemetry: SqliteTelemetryContext;
   readonly spendGuard: SpendGuard;
   registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
+  getRunTrace(sessionId: string, runId: string): UspRunTraceResponse | null;
   readonly soulPrompt: string;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly tell: TellNotifier;
@@ -551,6 +558,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const submissionToSession = new Map<number, string>();
   const sessionChangeListeners = new Set<SessionChangeListener>();
   const activeScheduleRunIds = new Map<string, string>();
+  const scheduleConversationRunIds = new Map<ConversationId, string>();
 
   const emitSessionChange = (event: SessionChangeEvent): void => {
     for (const listener of sessionChangeListeners) {
@@ -1223,6 +1231,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       transientConversationToSession.set(childConversationId, session.id);
       const runId = `run_sched_${scheduleId}_${runSeq}_${randomUUID().slice(0, 6)}`;
       activeScheduleRunIds.set(`${scheduleId}:${runSeq}`, runId);
+      scheduleConversationRunIds.set(childConversationId, runId);
       events.emitDurable(
         {
           type: "run.started",
@@ -1242,16 +1251,26 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       error,
     }) => {
       transientConversationToSession.delete(childConversationId);
+      scheduleConversationRunIds.delete(childConversationId);
       if (!surfaceSession) return;
       const session = sessions.getByScheduleId(scheduleId);
       const runId = activeScheduleRunIds.get(`${scheduleId}:${runSeq}`);
       activeScheduleRunIds.delete(`${scheduleId}:${runSeq}`);
       if (session && runId) {
+        telemetryHooks.closeActiveRun(
+          childConversationId,
+          status === "completed" ? undefined : error,
+        );
+        const usage = computeRunUsageForRun(session.id, runId, {
+          fallbackModelId: options.model.modelId,
+          fallbackThinkingLevel: getThinkingLevel(session.id),
+        });
         events.emitDurable(
           {
             type: "run.finished",
             runId,
             status: status === "completed" ? "completed" : "failed",
+            usage,
             ...(error ? { error } : {}),
           },
           session.id,
@@ -1350,13 +1369,86 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ...scheduleMutationOptions,
   });
 
-  const deepWorkerConversations = new Map<ConversationId, { jobId: string; sessionId: string }>();
+  const deepWorkerConversations = new Map<
+    ConversationId,
+    { jobId: string; sessionId: string; runId: string; thinkingLevel: ModelThinkingLevel }
+  >();
   const mcpServerNames = Object.keys(config.mcp.servers).sort((a, b) => b.length - a.length);
+  const restrictedMcpServers = new Set<string>();
+  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+    const backingHost = (srv.host ?? serverName).toLowerCase();
+    if (srv.trust_profile === "restricted" || restrictedHosts.has(backingHost)) {
+      restrictedMcpServers.add(serverName.toLowerCase());
+    }
+  }
+  const restrictedReadRoots = Object.values(config.herdr.restricted_read_roots).flat();
   const resolveMcpServer = (toolName: string): string | undefined => {
     for (const server of mcpServerNames) {
       if (toolName.startsWith(`mcp_${server}_`)) return server;
     }
     return undefined;
+  };
+  const isRestrictedToolCall = (toolName: string, args: Record<string, unknown>): boolean => {
+    if (restrictedHosts.size === 0 && restrictedMcpServers.size === 0) return false;
+    const mcpServer = resolveMcpServer(toolName);
+    if (mcpServer && restrictedMcpServers.has(mcpServer.toLowerCase())) return true;
+    const lowerTool = toolName.toLowerCase();
+    for (const host of restrictedHosts) {
+      if (lowerTool.startsWith(`mcp_${host.replace(/-/g, "_")}_`)) return true;
+    }
+    const stringFields = ["machine", "host", "tenant", "source_ref"] as const;
+    for (const field of stringFields) {
+      const raw = args[field];
+      if (typeof raw !== "string") continue;
+      const lower = raw.trim().toLowerCase();
+      if (!lower) continue;
+      if (restrictedHosts.has(lower)) return true;
+      for (const host of restrictedHosts) {
+        if (
+          lower.startsWith(`${host}:`) ||
+          lower.startsWith(`${host}/`) ||
+          lower.endsWith(`:${host}`) ||
+          lower.includes(`:${host}:`) ||
+          lower.includes(`:${host}/`) ||
+          lower.includes(`host=${host}`)
+        ) {
+          return true;
+        }
+      }
+    }
+    if (Array.isArray(args.tags)) {
+      for (const tag of args.tags) {
+        if (typeof tag === "string" && restrictedHosts.has(tag.trim().toLowerCase())) {
+          return true;
+        }
+      }
+    }
+    if (restrictedReadRoots.length > 0) {
+      for (const field of ["path", "file", "root", "cwd"] as const) {
+        const raw = args[field];
+        if (typeof raw !== "string") continue;
+        for (const rootPath of restrictedReadRoots) {
+          if (rootPath && raw.includes(rootPath)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const computeRunUsageForRun = (
+    sessionId: string,
+    runId: string,
+    fallback: {
+      fallbackModelId?: string;
+      fallbackThinkingLevel?: string;
+      fallbackStartedAt?: number;
+    } = {},
+  ): RunUsagePayload => {
+    const spans = telemetry.queryRunSpans(sessionId, runId);
+    return computeRunUsageFromSpans(spans, {
+      ...fallback,
+      budgetRemainingUsd: spendGuard.getRemainingDailyBudgetUsd(),
+      nowMs: nowFn(),
+    });
   };
   const telemetryHooks = new TelemetryHookCoordinator({
     telemetry,
@@ -1367,17 +1459,36 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         return {
           caller: "deep_worker",
           sessionId: deepMeta.sessionId,
+          runId: deepMeta.runId,
           deepJobId: deepMeta.jobId,
+          thinkingLevel: deepMeta.thinkingLevel,
         };
       }
       const sessionId = resolveSessionIdForConversation(conversationId);
       const sessionRecord = sessions.get(sessionId);
       const caller: TelemetryCaller = sessionRecord?.kind === "schedule" ? "schedule" : "main";
       const runId =
-        sessionBridges.get(sessionId)?.getCurrentRunId() ?? activeScheduleRunIds.get(sessionId);
-      return { caller, sessionId, ...(runId ? { runId } : {}) };
+        scheduleConversationRunIds.get(conversationId) ??
+        sessionBridges.get(sessionId)?.getCurrentRunId() ??
+        activeScheduleRunIds.get(sessionId);
+      return {
+        caller,
+        sessionId,
+        thinkingLevel: getThinkingLevel(sessionId),
+        ...(runId ? { runId } : {}),
+      };
     },
     resolveMcpServer,
+    isRestrictedToolCall: (toolName, args) => isRestrictedToolCall(toolName, args),
+    isRestrictedTurn: async (_conversationId, runtime) => {
+      if (restrictedHosts.size === 0) return false;
+      try {
+        const hosts = await resolveTurnSourceHosts(runtime, context);
+        return hosts.some((host) => restrictedHosts.has(host.trim().toLowerCase()));
+      } catch {
+        return false;
+      }
+    },
   });
   telemetryHooksRef = telemetryHooks;
 
@@ -1391,11 +1502,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     onStart: (started) => {
       const parentSessionId = resolveSessionIdForConversation(started.parentConversationId);
+      const deepRunId = `run_deep_${started.id}`;
       transientConversationToSession.set(started.childConversationId, parentSessionId);
       policy.inheritConversationLabels(started.parentConversationId, started.childConversationId);
       deepWorkerConversations.set(started.childConversationId, {
         jobId: started.id,
         sessionId: parentSessionId,
+        runId: deepRunId,
+        thinkingLevel: started.thinkingLevel,
       });
       const parentSpan = telemetryHooks.getActiveRunParentRef(started.parentConversationId);
       if (parentSpan) {
@@ -1403,7 +1517,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           parent: parentSpan,
           caller: "deep_worker",
           sessionId: parentSessionId,
+          runId: deepRunId,
           deepJobId: started.id,
+          thinkingLevel: started.thinkingLevel,
         });
       }
       const modelStr = `${started.model.provider}/${started.model.modelId}`;
@@ -1415,6 +1531,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         startedAt: nowFn(),
       });
       const currentRunId = sessionBridges.get(parentSessionId)?.getCurrentRunId();
+      events.emitDurable(
+        {
+          type: "run.started",
+          runId: deepRunId,
+          trigger: "event",
+          model: modelStr,
+        },
+        parentSessionId,
+      );
       events.emitDurable(
         {
           type: "subagent.started",
@@ -1430,6 +1555,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     onComplete: async (completion) => {
       const parentSessionId = resolveSessionIdForConversation(completion.parentConversationId);
+      const deepRunId = `run_deep_${completion.id}`;
+      telemetryHooks.closeActiveRun(
+        completion.childConversationId,
+        completion.status === "completed" ? undefined : completion.error,
+      );
+      const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
+        fallbackModelId: completion.model.modelId,
+        fallbackThinkingLevel: completion.thinkingLevel,
+      });
       transientConversationToSession.delete(completion.childConversationId);
       deepWorkerConversations.delete(completion.childConversationId);
       getActiveSubagentsMap(parentSessionId).delete(completion.id);
@@ -1444,6 +1578,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           label: completion.label,
           status: completion.status === "completed" ? "ok" : "error",
           summary: rawSummary.length > 600 ? `${rawSummary.slice(0, 599)}…` : rawSummary,
+        },
+        parentSessionId,
+      );
+      events.emitDurable(
+        {
+          type: "run.finished",
+          runId: deepRunId,
+          status:
+            completion.status === "budget_exceeded"
+              ? "budget_exceeded"
+              : completion.status === "completed"
+                ? "completed"
+                : "failed",
+          usage: deepUsage,
+          ...(completion.error ? { error: completion.error } : {}),
         },
         parentSessionId,
       );
@@ -1464,9 +1613,16 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     onAbort: (aborted) => {
       const parentSessionId = resolveSessionIdForConversation(aborted.parentConversationId);
+      const deepRunId = `run_deep_${aborted.id}`;
       if (aborted.childConversationId) {
+        telemetryHooks.closeActiveRun(aborted.childConversationId, "Aborted", { canceled: true });
         transientConversationToSession.delete(aborted.childConversationId);
+        deepWorkerConversations.delete(aborted.childConversationId);
       }
+      const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
+        fallbackModelId: deepModel.modelId,
+        fallbackThinkingLevel: deepThinkingLevel,
+      });
       getActiveSubagentsMap(parentSessionId).delete(aborted.id);
       events.emitDurable(
         {
@@ -1475,6 +1631,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           label: aborted.label,
           status: "canceled",
           summary: `Aborted: ${aborted.label}`,
+        },
+        parentSessionId,
+      );
+      events.emitDurable(
+        {
+          type: "run.finished",
+          runId: deepRunId,
+          status: "stopped",
+          usage: deepUsage,
         },
         parentSessionId,
       );
@@ -1840,6 +2005,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         artifacts,
         getModelRef: () => options.model,
         getActiveWaitForRun: (runId) => waitController.getActiveWaitForRun(runId),
+        onRunStart: (runId) => {
+          telemetryHooks.bindRunId(conversationId, runId);
+        },
+        resolveRunUsage: ({ sessionId: sid, runId, startedAt, status, error }) => {
+          telemetryHooks.bindRunId(conversationId, runId);
+          telemetryHooks.closeActiveRun(conversationId, error, {
+            canceled: status === "stopped",
+          });
+          return computeRunUsageForRun(sid, runId, {
+            fallbackModelId: options.model.modelId,
+            fallbackThinkingLevel: getThinkingLevel(sid),
+            fallbackStartedAt: startedAt,
+          });
+        },
         sessionId,
         now: nowFn,
       });
@@ -2991,6 +3170,24 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         telemetryHooks.registerPendingParent(conv.id, {
           parent,
           sessionId,
+        });
+      },
+      getRunTrace: (sessionId: string, runId: string) => {
+        const spans = telemetry.queryRunSpans(sessionId, runId);
+        if (spans.length === 0) return null;
+        return buildUspRunTraceResponse({
+          runId,
+          spans,
+          sessionTouchedRestrictedHost: telemetry.sessionTouchedRestrictedHost(sessionId),
+          redactor: {
+            restrictedHosts,
+            restrictedMcpServers,
+            restrictedReadRoots,
+          },
+          fallbackModelId: options.model.modelId,
+          fallbackThinkingLevel: getThinkingLevel(sessionId),
+          budgetRemainingUsd: spendGuard.getRemainingDailyBudgetUsd(),
+          nowMs: nowFn(),
         });
       },
       soulPrompt: soul,
