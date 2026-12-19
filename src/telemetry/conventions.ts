@@ -59,6 +59,14 @@ export const AGENT_ATTRS = {
   LIVE_VOICE_CALL_ID: "agent.live_voice.call_id",
   LIVE_VOICE_PROVIDER: "agent.live_voice.provider",
   LIVE_VOICE_TRANSPORT: "agent.live_voice.transport",
+  POLICY_LABEL_MODE: "agent.policy.label_mode",
+  POLICY_RULE: "agent.policy.rule",
+  POLICY_BASE_TIER: "agent.policy.base_tier",
+  POLICY_WOULD_BE_TIER: "agent.policy.would_be_tier",
+  POLICY_INTEGRITY: "agent.policy.integrity",
+  POLICY_CONFIDENTIALITY: "agent.policy.confidentiality",
+  POLICY_RUN_MODE: "agent.policy.run_mode",
+  POLICY_SOURCES: "agent.policy.sources",
 } as const;
 
 const MAX_ATTRIBUTE_KEYS = 32;

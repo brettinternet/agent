@@ -17,6 +17,40 @@ import {
   getIntegrationMutatingToolNames,
 } from "../integrations/registry.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
+import {
+  AGENT_ATTRS,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeSpanAttributes,
+} from "../telemetry/conventions.ts";
+import type { SqliteTelemetryContext, TraceSpanParentRef } from "../telemetry/sqlite-adapter.ts";
+import {
+  type ContentLabel,
+  type ContextLabelState,
+  ContextLabelStore,
+  evaluateLabelRules,
+  type InboundEventSource,
+  type LabelEscalationOutcome,
+  labelForInboundEvent,
+  type PolicyLabelMode,
+  type PolicyRunMode,
+  resolveToolLabel,
+  type ToolLabel,
+} from "./labels.ts";
+
+export type {
+  ConfidentialityLabel,
+  ContentLabel,
+  ContextLabelState,
+  InboundEventSource,
+  IntegrityLabel,
+  LabelEscalationOutcome,
+  PolicyLabelMode,
+  PolicyLabelRule,
+  PolicyRunMode,
+  ToolLabel,
+  ToolSink,
+} from "./labels.ts";
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -26,6 +60,11 @@ export type PolicyDecision =
 export interface PolicyEvalContext {
   sourceHost?: string;
   sourceHosts?: readonly string[];
+  contextLabels?: ContextLabelState;
+  runMode?: PolicyRunMode;
+  operatorInputText?: string;
+  operatorSuppliedDestinations?: readonly string[];
+  conversationId?: string;
 }
 
 export type TurnSourceHostsResolver = (
@@ -39,6 +78,18 @@ export type TurnSessionIdResolver = (
   runtime: any,
   context: Context,
 ) => Promise<string> | string;
+
+export type TurnRunModeResolver = (
+  // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
+  runtime: any,
+  context: Context,
+) => Promise<PolicyRunMode> | PolicyRunMode;
+
+export type TurnOperatorInputResolver = (
+  // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
+  runtime: any,
+  context: Context,
+) => Promise<string | undefined> | string | undefined;
 
 export interface ApprovalPresentation {
   title: string;
@@ -548,6 +599,39 @@ function dedupeWarnings(warnings: readonly string[]): string[] {
   return out;
 }
 
+function extractBannerWarningsFromSummary(summary: string): string[] {
+  const found: string[] = [];
+  for (const rawLine of summary.split("\n")) {
+    const line = rawLine.trim();
+    if (line.startsWith("CROSS-HOST WARNING") || line.startsWith("PROVENANCE WARNING")) {
+      found.push(line);
+    } else if (line.length > 0) {
+      break;
+    }
+  }
+  return found;
+}
+
+function extractResultTextForLabels(result: unknown): string {
+  if (typeof result === "string") return result.slice(0, 8_192);
+  if (typeof result !== "object" || result === null) return "";
+  const content = (result as { content?: unknown }).content;
+  if (!Array.isArray(content)) return "";
+  let out = "";
+  for (const block of content) {
+    if (
+      typeof block === "object" &&
+      block !== null &&
+      (block as { type?: unknown }).type === "text" &&
+      typeof (block as { text?: unknown }).text === "string"
+    ) {
+      out += `${(block as { text: string }).text}\n`;
+      if (out.length >= 8_192) break;
+    }
+  }
+  return out.slice(0, 8_192);
+}
+
 function buildApprovalPresentation(
   toolName: string,
   args: Record<string, unknown>,
@@ -559,7 +643,7 @@ function buildApprovalPresentation(
 ): ApprovalPresentation {
   if (toolName === PROPOSE_PLAN_TOOL_NAME) {
     const rawSteps = Array.isArray(args.steps) ? args.steps : [];
-    const stepWarnings: string[] = [];
+    const stepWarnings: string[] = [...extractBannerWarningsFromSummary(summary)];
     const distinctHosts = new Set<string>();
     for (const rawStep of rawSteps) {
       if (!isPlainRecord(rawStep)) continue;
@@ -581,10 +665,6 @@ function buildApprovalPresentation(
       if (stepPres.hostBadge) {
         distinctHosts.add(stepPres.hostBadge);
       }
-    }
-    if (stepWarnings.length === 0 && summary.startsWith("CROSS-HOST WARNING")) {
-      const firstLine = summary.split("\n", 1)[0]?.trim();
-      if (firstLine) stepWarnings.push(firstLine);
     }
     const count = rawSteps.length;
     return {
@@ -611,9 +691,8 @@ function buildApprovalPresentation(
       );
     }
   }
-  if (warnings.length === 0 && summary.startsWith("CROSS-HOST WARNING")) {
-    const firstLine = summary.split("\n", 1)[0]?.trim();
-    if (firstLine) warnings.push(firstLine);
+  for (const banner of extractBannerWarningsFromSummary(summary)) {
+    warnings.push(banner);
   }
 
   if (mcpMeta) {
@@ -943,6 +1022,10 @@ export class PolicyGate {
   private readonly allowReminderLists: ReadonlySet<string>;
   private readonly allowNoteFolders: ReadonlySet<string>;
   private readonly allowCalendars: ReadonlySet<string>;
+  private readonly labelMode: PolicyLabelMode;
+  private readonly contextLabels: ContextLabelStore;
+  private readonly telemetry?: SqliteTelemetryContext;
+  private readonly getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
   private readonly ttlMs: number;
   private readonly tools = new Map<string, PolicyToolValidator>();
   private onRequest?: ApprovalRequestHandler;
@@ -950,7 +1033,7 @@ export class PolicyGate {
 
   constructor(
     db: Database,
-    policy: AgentConfig["policy"],
+    policy: Omit<AgentConfig["policy"], "labels"> & { labels?: AgentConfig["policy"]["labels"] },
     options: {
       ttlMs?: number;
       onApprovalRequested?: ApprovalRequestHandler;
@@ -961,10 +1044,16 @@ export class PolicyGate {
       homeAssistant?: HomeAssistantConfig;
       github?: GithubConfig;
       tools?: ReadonlyMap<string, PolicyToolValidator> | readonly PolicyToolValidator[];
+      telemetry?: SqliteTelemetryContext;
+      getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
     } = {},
   ) {
     this.db = db;
     this.denySet = new Set(policy.deny);
+    this.labelMode = policy.labels?.mode ?? "shadow";
+    this.contextLabels = new ContextLabelStore(db);
+    this.telemetry = options.telemetry;
+    this.getParentSpan = options.getParentSpan;
     this.integrationConfigs = {
       ...options.integrations,
       ...(options.homeAssistant !== undefined ? { home_assistant: options.homeAssistant } : {}),
@@ -1033,6 +1122,56 @@ export class PolicyGate {
 
   setApprovalRequestHandler(handler: ApprovalRequestHandler | undefined): void {
     this.onRequest = handler;
+  }
+
+  getLabelMode(): PolicyLabelMode {
+    return this.labelMode;
+  }
+
+  getToolLabel(
+    toolName: string,
+    args: Record<string, unknown> = {},
+    resultText?: string,
+  ): { readonly label: ToolLabel; readonly sourceTag: string } {
+    return resolveToolLabel(toolName, args, {
+      mcpMeta: this.mcpToolPolicies.get(toolName),
+      restrictedHosts: this.restrictedHosts,
+      resultText,
+    });
+  }
+
+  getConversationLabels(conversationId: string | number): ContextLabelState {
+    return this.contextLabels.get(String(conversationId));
+  }
+
+  recordContextLabel(
+    conversationId: string | number,
+    label: ContentLabel,
+    source?: string,
+    now = Date.now(),
+  ): ContextLabelState {
+    return this.contextLabels.accumulate(String(conversationId), label, source, now);
+  }
+
+  recordInboundEvent(
+    conversationId: string | number,
+    source: InboundEventSource,
+    now = Date.now(),
+  ): ContextLabelState {
+    const { label, sourceTag } = labelForInboundEvent(source, this.restrictedHosts);
+    return this.contextLabels.accumulate(String(conversationId), label, sourceTag, now);
+  }
+
+  inheritConversationLabels(
+    fromConversationId: string | number,
+    toConversationId: string | number,
+    now = Date.now(),
+  ): ContextLabelState {
+    return this.contextLabels.inherit(String(fromConversationId), String(toConversationId), now);
+  }
+
+  clearConversationLabels(conversationId: string | number): void {
+    this.contextLabels.clear(String(conversationId));
   }
 
   addApprovalListener(listener: ApprovalRequestHandler): () => void {
@@ -1206,7 +1345,7 @@ export class PolicyGate {
     };
   }
 
-  evaluate(
+  private evaluateBase(
     toolName: string,
     rawArgs: Record<string, unknown> = {},
     evalContext?: PolicyEvalContext,
@@ -1253,17 +1392,17 @@ export class PolicyGate {
       }
 
       const stepLines: string[] = [];
-      const crossHostBanners: string[] = [];
+      const banners: string[] = [];
       for (let i = 0; i < rawArgs.steps.length; i += 1) {
         const check = this.validatePlanStep(rawArgs.steps[i], i + 1, evalContext);
         if (!check.ok) {
           return { tier: "deny", reason: check.reason };
         }
-        const firstLine = check.summary.split("\n", 1)[0]?.trim() ?? "";
-        if (firstLine.startsWith("CROSS-HOST WARNING")) {
-          crossHostBanners.push(firstLine);
-          const rest = check.summary.slice(firstLine.length).trim();
-          stepLines.push(`${i + 1}. ${rest || firstLine}`);
+        const stepBanners = extractBannerWarningsFromSummary(check.summary);
+        if (stepBanners.length > 0) {
+          banners.push(...stepBanners);
+          const rest = check.summary.split("\n").slice(stepBanners.length).join("\n").trim();
+          stepLines.push(`${i + 1}. ${rest || stepBanners[0]}`);
         } else {
           stepLines.push(`${i + 1}. ${check.summary}`);
         }
@@ -1272,7 +1411,7 @@ export class PolicyGate {
       const count = rawArgs.steps.length;
       const header = `Plan (${count} step${count === 1 ? "" : "s"}):`;
       const body = [header, ...stepLines].join("\n");
-      const uniqueBanners = dedupeWarnings(crossHostBanners);
+      const uniqueBanners = dedupeWarnings(banners);
       return {
         tier: "approve",
         summary: uniqueBanners.length > 0 ? `${uniqueBanners.join("\n")}\n${body}` : body,
@@ -1428,6 +1567,108 @@ export class PolicyGate {
       }
     }
     return { tier: "approve", summary: summarizeCall(toolName, rawArgs, mcpMeta) };
+  }
+
+  evaluateDetailed(
+    toolName: string,
+    rawArgs: Record<string, unknown> = {},
+    evalContext?: PolicyEvalContext,
+  ): {
+    readonly decision: PolicyDecision;
+    readonly baseDecision: PolicyDecision;
+    readonly labelOutcome: LabelEscalationOutcome | null;
+  } {
+    const baseDecision = this.evaluateBase(toolName, rawArgs, evalContext);
+    // Hard-deny base decisions are never weakened by label rules or shadow mode.
+    if (baseDecision.tier === "deny") {
+      return { decision: baseDecision, baseDecision, labelOutcome: null };
+    }
+
+    const mcpMeta = this.mcpToolPolicies.get(toolName);
+    const { label: toolLabel } = this.getToolLabel(toolName, rawArgs);
+    const labelOutcome = evaluateLabelRules({
+      toolName,
+      args: rawArgs,
+      toolLabel,
+      contextLabels: evalContext?.contextLabels,
+      runMode: evalContext?.runMode ?? "interactive",
+      operatorInputText: evalContext?.operatorInputText,
+      operatorSuppliedDestinations: evalContext?.operatorSuppliedDestinations,
+      mcpMeta,
+    });
+
+    if (!labelOutcome || this.labelMode === "shadow") {
+      return { decision: baseDecision, baseDecision, labelOutcome };
+    }
+
+    if (labelOutcome.tier === "deny") {
+      return {
+        decision: {
+          tier: "deny",
+          reason:
+            labelOutcome.reason ??
+            `Tool "${toolName}" is denied by information-flow policy (${labelOutcome.rule}).`,
+        },
+        baseDecision,
+        labelOutcome,
+      };
+    }
+
+    const baseSummary =
+      baseDecision.tier === "approve"
+        ? baseDecision.summary
+        : summarizeCall(toolName, rawArgs, mcpMeta);
+    const warning = labelOutcome.warning;
+    const summary =
+      warning && !baseSummary.includes(warning) ? `${warning}\n${baseSummary}` : baseSummary;
+    return {
+      decision: { tier: "approve", summary },
+      baseDecision,
+      labelOutcome,
+    };
+  }
+
+  evaluate(
+    toolName: string,
+    rawArgs: Record<string, unknown> = {},
+    evalContext?: PolicyEvalContext,
+  ): PolicyDecision {
+    return this.evaluateDetailed(toolName, rawArgs, evalContext).decision;
+  }
+
+  private recordShadowEscalation(
+    toolName: string,
+    baseDecision: PolicyDecision,
+    labelOutcome: LabelEscalationOutcome,
+    evalContext: PolicyEvalContext | undefined,
+    sessionId: string,
+  ): void {
+    if (!this.telemetry) return;
+    const conversationId = evalContext?.conversationId;
+    const parent = conversationId ? this.getParentSpan?.(conversationId) : undefined;
+    const span = this.telemetry.openSpan(
+      {
+        name: "policy.label.shadow",
+        attributes: sanitizeSpanAttributes({
+          [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+          [GEN_AI_ATTRS.OPERATION_NAME]: "policy_check",
+          [GEN_AI_ATTRS.TOOL_NAME]: toolName,
+          [AGENT_ATTRS.SESSION_ID]: sessionId,
+          ...(conversationId ? { [AGENT_ATTRS.CONVERSATION_ID]: conversationId } : {}),
+          [AGENT_ATTRS.POLICY_LABEL_MODE]: "shadow",
+          [AGENT_ATTRS.POLICY_RULE]: labelOutcome.rule,
+          [AGENT_ATTRS.POLICY_BASE_TIER]: baseDecision.tier,
+          [AGENT_ATTRS.POLICY_WOULD_BE_TIER]: labelOutcome.tier,
+          [AGENT_ATTRS.POLICY_INTEGRITY]: evalContext?.contextLabels?.integrity ?? "trusted",
+          [AGENT_ATTRS.POLICY_CONFIDENTIALITY]:
+            evalContext?.contextLabels?.confidentiality ?? "public",
+          [AGENT_ATTRS.POLICY_RUN_MODE]: evalContext?.runMode ?? "interactive",
+          [AGENT_ATTRS.POLICY_SOURCES]: [...labelOutcome.sources],
+        }),
+      },
+      parent,
+    );
+    span.end({ status: "ok" });
   }
 
   private expireStale(now: number): void {
@@ -1696,7 +1937,14 @@ export class PolicyGate {
     sessionId = "main",
   ): Promise<{ readonly block?: string } | undefined> {
     const args = (call.arguments ?? {}) as Record<string, unknown>;
-    const decision = this.evaluate(call.name, args, evalContext);
+    const { decision, baseDecision, labelOutcome } = this.evaluateDetailed(
+      call.name,
+      args,
+      evalContext,
+    );
+    if (this.labelMode === "shadow" && labelOutcome) {
+      this.recordShadowEscalation(call.name, baseDecision, labelOutcome, evalContext, sessionId);
+    }
     if (decision.tier === "allow") return undefined;
     if (decision.tier === "deny") return { block: decision.reason };
 
@@ -1726,11 +1974,13 @@ export class PolicyGate {
     };
   }
 
-  /** Creates the Pi Durable `ToolTask.beforeTool` hook enforcing the 3-tier policy. */
+  /** Creates the Pi Durable `ToolTask` hook enforcing the 3-tier policy and accumulating tool result labels. */
   createHook(
     options: {
       resolveSourceHosts?: TurnSourceHostsResolver;
       resolveSessionId?: TurnSessionIdResolver;
+      resolveRunMode?: TurnRunModeResolver;
+      resolveOperatorInputText?: TurnOperatorInputResolver;
     } = {},
   ) {
     return hook(ToolTask, {
@@ -1751,11 +2001,53 @@ export class PolicyGate {
             sessionId = "main";
           }
         }
-        return this.checkToolCall(
-          call,
-          sourceHosts?.length ? { sourceHosts } : undefined,
-          sessionId,
-        );
+        let runMode: PolicyRunMode = "interactive";
+        if (options.resolveRunMode) {
+          try {
+            runMode = (await options.resolveRunMode(runtime, context)) || "interactive";
+          } catch {
+            runMode = "interactive";
+          }
+        }
+        let operatorInputText: string | undefined;
+        if (options.resolveOperatorInputText) {
+          try {
+            operatorInputText = await options.resolveOperatorInputText(runtime, context);
+          } catch {
+            operatorInputText = undefined;
+          }
+        }
+        const conversationId =
+          runtime?.conversationId !== undefined ? String(runtime.conversationId) : undefined;
+        const contextLabels = conversationId
+          ? this.getConversationLabels(conversationId)
+          : undefined;
+        const evalContext: PolicyEvalContext = {
+          ...(sourceHosts?.length ? { sourceHosts } : {}),
+          ...(contextLabels ? { contextLabels } : {}),
+          runMode,
+          ...(operatorInputText ? { operatorInputText } : {}),
+          ...(conversationId ? { conversationId } : {}),
+        };
+        return this.checkToolCall(call, evalContext, sessionId);
+      },
+      afterTool: async (call: ToolCall, result, runtime) => {
+        if (runtime?.conversationId === undefined) return undefined;
+        const conversationId = String(runtime.conversationId);
+        const args = (call.arguments ?? {}) as Record<string, unknown>;
+        const resultText = extractResultTextForLabels(result);
+        if (call.name === PROPOSE_PLAN_TOOL_NAME && Array.isArray(args.steps)) {
+          for (const rawStep of args.steps) {
+            if (!isPlainRecord(rawStep) || typeof rawStep.tool_name !== "string") continue;
+            const stepArgs = isPlainRecord(rawStep.args) ? rawStep.args : {};
+            const { label, sourceTag } = this.getToolLabel(rawStep.tool_name, stepArgs, resultText);
+            this.recordContextLabel(conversationId, label, sourceTag);
+          }
+          return undefined;
+        }
+        const { label, sourceTag } = this.getToolLabel(call.name, args, resultText);
+        this.recordContextLabel(conversationId, label, sourceTag);
+        return undefined;
       },
     });
   }

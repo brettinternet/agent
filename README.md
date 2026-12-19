@@ -280,6 +280,34 @@ strictest-wins and inspected via `task doctor` / `system_info`):
 | **MCP**         | Mutating tools denied unless explicitly listed in `approve_tools` (Tier-1 `auto_allow_tools` disallowed)               |
 | **Memory**      | `memory_save` blocks `external_observed` entries from restricted hosts (only `user_stated` allowed; supports `tenant`) |
 
+### Information-flow labels (`policy.labels.mode`)
+
+`PolicyGate` tracks two orthogonal labels across tools, `ArtifactStore` rows,
+and durable per-conversation context (`conversation_labels` in `app.sqlite`):
+
+- **Integrity (`trusted` | `untrusted`):** accumulates from inbound Watch/Inbox
+  events (assigned strictly from the authenticated source, never from sender
+  payloads) and untrusted tool results (`web_fetch`, `mail_read`, `watch_*`,
+  remote MCP, etc.). Persists across compaction summaries and clears on context
+  reset.
+- **Confidentiality (`public` | `private` | `restricted`):** tracks where
+  content may leave. Unknown tools fail closed as `untrusted`, `private`,
+  egress-capable, and mutating.
+
+Under `policy.labels.mode: enforce`:
+
+- **Untrusted + mutation:** allowlisted writes (`reminders_add`, `notes_append`,
+  `calendar_create`, `memory_save`, `propose_plan`) escalate to high-risk Tier-2
+  approval with a `PROVENANCE WARNING` naming the untrusted sources.
+- **Untrusted + egress:** egress-capable calls (`web_fetch`, `web_search`,
+  browser, remote MCP) to destinations the operator did not supply require
+  approval in interactive runs and are denied in background runs.
+- **Restricted + egress:** every egress sink is unconditionally denied (along
+  with Live Voice withholding).
+
+The default `policy.labels.mode: shadow` logs secret-free would-be escalations
+as `policy.label.shadow` spans in `trace_spans` without blocking.
+
 ## Context, compaction & transcript recall
 
 ```yaml
