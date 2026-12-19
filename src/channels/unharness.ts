@@ -20,6 +20,8 @@ import {
   type ArchiveSessionResponse,
   attachmentMimeToArtifactKind,
   type BusyMode,
+  type CommandArgChoice,
+  type CommandArgOption,
   type CommandInfo,
   CreateLiveCallRequestSchema,
   type CreateLiveCallResponse,
@@ -107,6 +109,7 @@ import {
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionRecord } from "../questions/store.ts";
+import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { AgentService } from "../service.ts";
 import type { AgentSessionRecord } from "../sessions.ts";
 import { handleSlashCommand } from "./commands.ts";
@@ -204,6 +207,10 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     name: "think",
     description: "Show or change root thinking effort",
     args_hint: "[off|minimal|low|medium|high|xhigh|max]",
+    args: (Object.keys(THINKING_LEVEL_LABELS) as ModelThinkingLevel[]).map((level) => ({
+      value: level,
+      label: THINKING_LEVEL_LABELS[level],
+    })),
   },
   {
     name: "new",
@@ -223,16 +230,25 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     name: "schedules",
     description: "List or manage recurring schedules",
     args_hint: "[all | pause|resume|run|delete <id>]",
+    args: [
+      { value: "all", description: "Include paused and completed schedules" },
+      { value: "pause", description: "Pause an active schedule", args_hint: "<id>" },
+      { value: "resume", description: "Resume a paused schedule", args_hint: "<id>" },
+      { value: "run", description: "Run a schedule immediately", args_hint: "<id>" },
+      { value: "delete", description: "Delete a schedule", args_hint: "<id>" },
+    ],
   },
   {
     name: "ack",
     description: "Acknowledge active escalation alerts",
     args_hint: "[id|all]",
+    args: [{ value: "all", description: "Acknowledge all active escalations" }],
   },
   {
     name: "stop",
     description: "Abort active run",
     args_hint: "[all]",
+    args: [{ value: "all", description: "Stop active and background runs" }],
   },
 ];
 
@@ -2531,7 +2547,92 @@ export class UnharnessChannel {
     return jsonResponse(regResult.response, 200);
   }
 
-  private handleInfo(scopes: readonly Scope[], refreshCookie: string | null = null): Response {
+  private async buildCommands(): Promise<CommandInfo[]> {
+    const supportedLevels = this.service.getSupportedThinkingLevels();
+    const [schedules, escalations] = await Promise.all([
+      this.service.listSchedules(false).catch(() => []),
+      this.service.listEscalations(false).catch(() => []),
+    ]);
+
+    const toScheduleChoice = (s: (typeof schedules)[number]): CommandArgChoice => ({
+      value: s.id,
+      label: s.label,
+      description:
+        s.status === "paused"
+          ? `Paused · ${formatScheduleSpec(s.schedule)}`
+          : formatScheduleSpec(s.schedule),
+    });
+
+    const activeSchedules = schedules.filter((s) => s.status === "active").map(toScheduleChoice);
+    const pausedSchedules = schedules.filter((s) => s.status === "paused").map(toScheduleChoice);
+    const manageableSchedules = schedules.map(toScheduleChoice);
+
+    const escalationArgs: CommandArgOption[] = [
+      { value: "all", description: "Acknowledge all active escalations" },
+      ...escalations.map((e) => ({
+        value: e.id,
+        label: e.title,
+        description: `${e.priority} · ${e.status}`,
+      })),
+    ];
+
+    return UNHARNESS_COMMANDS.map((cmd): CommandInfo => {
+      if (cmd.name === "think" && supportedLevels.length > 0) {
+        return {
+          ...cmd,
+          args_hint: `[${supportedLevels.join("|")}]`,
+          args: supportedLevels.map((level) => ({
+            value: level,
+            label: THINKING_LEVEL_LABELS[level],
+          })),
+        };
+      }
+      if (cmd.name === "schedules") {
+        return {
+          ...cmd,
+          args: [
+            { value: "all", description: "Include paused and completed schedules" },
+            {
+              value: "pause",
+              description: "Pause an active schedule",
+              args_hint: "<id>",
+              ...(activeSchedules.length > 0 ? { args: activeSchedules } : {}),
+            },
+            {
+              value: "resume",
+              description: "Resume a paused schedule",
+              args_hint: "<id>",
+              ...(pausedSchedules.length > 0 ? { args: pausedSchedules } : {}),
+            },
+            {
+              value: "run",
+              description: "Run a schedule immediately",
+              args_hint: "<id>",
+              ...(manageableSchedules.length > 0 ? { args: manageableSchedules } : {}),
+            },
+            {
+              value: "delete",
+              description: "Delete a schedule",
+              args_hint: "<id>",
+              ...(manageableSchedules.length > 0 ? { args: manageableSchedules } : {}),
+            },
+          ],
+        };
+      }
+      if (cmd.name === "ack") {
+        return { ...cmd, args: escalationArgs };
+      }
+      return {
+        ...cmd,
+        ...(cmd.args ? { args: cmd.args.map((a) => ({ ...a })) } : {}),
+      };
+    });
+  }
+
+  private async handleInfo(
+    scopes: readonly Scope[],
+    refreshCookie: string | null = null,
+  ): Promise<Response> {
     const info: InfoResponse = {
       protocol: USP_PROTOCOL_VERSION,
       backend_id: this.backendId,
@@ -2540,7 +2641,7 @@ export class UnharnessChannel {
       max_attachment_bytes: this.maxAttachmentBytes,
       accepted_attachment_types: [...ACCEPTED_ATTACHMENT_TYPES],
       scopes: [...scopes],
-      commands: UNHARNESS_COMMANDS.map((cmd) => ({ ...cmd })),
+      commands: await this.buildCommands(),
       capabilities: {
         create_session: true,
         rename_session: true,

@@ -557,7 +557,11 @@ describe("UnharnessChannel (USP v0)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       const info = (await infoRes.json()) as {
-        commands: Array<{ name: string }>;
+        commands: Array<{
+          name: string;
+          args_hint?: string;
+          args?: Array<{ value: string; label?: string; args?: Array<{ value: string }> }>;
+        }>;
         capabilities: { questions: boolean };
       };
       const cmdNames = info.commands.map((c) => c.name);
@@ -568,6 +572,23 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(cmdNames).not.toContain("deny");
       expect(cmdNames).not.toContain("approvals");
       expect(info.capabilities.questions).toBe(true);
+
+      const thinkCmd = info.commands.find((c) => c.name === "think");
+      expect(thinkCmd?.args?.map((a) => a.value)).toEqual([
+        ...service.getSupportedThinkingLevels(),
+      ]);
+      const schedCmd = info.commands.find((c) => c.name === "schedules");
+      expect(schedCmd?.args?.map((a) => a.value)).toEqual([
+        "all",
+        "pause",
+        "resume",
+        "run",
+        "delete",
+      ]);
+      const stopCmd = info.commands.find((c) => c.name === "stop");
+      expect(stopCmd?.args?.map((a) => a.value)).toEqual(["all"]);
+      const ackCmd = info.commands.find((c) => c.name === "ack");
+      expect(ackCmd?.args?.map((a) => a.value)).toContain("all");
 
       const statusRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
         method: "POST",
