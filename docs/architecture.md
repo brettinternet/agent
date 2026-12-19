@@ -1,5 +1,10 @@
 # Architecture & Operations
 
+> **2027 Evolution Plan:** See [`docs/harness-2027.md`](./harness-2027.md) for
+> the planned refactor into a lean harness kernel, unified `AgentExtension` API,
+> Config v2, SQLite trace spans, USD spend circuit breakers, and golden
+> trajectory eval suite.
+
 ## Runtime Overview
 
 ```text
