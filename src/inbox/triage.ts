@@ -1,5 +1,5 @@
 import type { Context, Models, ModelThinkingLevel, TextContent } from "@earendil-works/pi-ai";
-import type { ModelRef } from "@earendil-works/pi-durable";
+import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { InboxTriageConfig } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
@@ -12,7 +12,7 @@ import {
   sanitizeErrorMessage,
   sanitizeSpanAttributes,
 } from "../telemetry/conventions.ts";
-import type { SpendGuard } from "../telemetry/spend-guard.ts";
+import { BudgetExceededError, type SpendGuard } from "../telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
 import {
   buildHerdrFocusUrl,
@@ -56,7 +56,7 @@ export const TriageDecisionSchema = z
 
 export type TriageDecision = z.infer<typeof TriageDecisionSchema>;
 
-export type TriageFailureKind = "timeout" | "provider_error" | "invalid_json";
+export type TriageFailureKind = "timeout" | "provider_error" | "invalid_json" | "budget_exceeded";
 
 export type TriageOutcome =
   | { readonly ok: true; readonly decision: TriageDecision }
@@ -282,6 +282,7 @@ export interface InboxTriageRunnerOptions {
   readonly loadPreferences?: (maxChars: number) => Promise<string>;
   readonly telemetry?: SqliteTelemetryContext;
   readonly spendGuard?: SpendGuard;
+  readonly conversationId?: ConversationId;
   readonly now?: () => number;
 }
 
@@ -300,6 +301,7 @@ export class InboxTriageRunner {
   private readonly loadPreferences?: (maxChars: number) => Promise<string>;
   private readonly telemetry?: SqliteTelemetryContext;
   private readonly spendGuard?: SpendGuard;
+  private readonly conversationId?: ConversationId;
   private readonly now: () => number;
 
   constructor(options: InboxTriageRunnerOptions) {
@@ -312,6 +314,7 @@ export class InboxTriageRunner {
     this.loadPreferences = options.loadPreferences;
     this.telemetry = options.telemetry;
     this.spendGuard = options.spendGuard;
+    this.conversationId = options.conversationId;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -335,7 +338,26 @@ export class InboxTriageRunner {
     }
   }
 
-  async evaluate(event: InboxEventRecord): Promise<TriageOutcome> {
+  async evaluate(
+    event: InboxEventRecord,
+    evalOptions?: { readonly conversationId?: ConversationId },
+  ): Promise<TriageOutcome> {
+    const budgetConversationId = evalOptions?.conversationId ?? this.conversationId;
+    if (this.spendGuard) {
+      const budgetCheck = this.spendGuard.checkBeforeModelRequest(
+        budgetConversationId,
+        "triage",
+        this.now(),
+      );
+      if (!budgetCheck.ok) {
+        return {
+          ok: false,
+          kind: "budget_exceeded",
+          error: budgetCheck.trip.notice,
+        };
+      }
+    }
+
     const model = this.models.getModel(this.modelRef.provider, this.modelRef.modelId);
     if (!model) {
       return {
@@ -436,10 +458,12 @@ export class InboxTriageRunner {
             const res = await callModel(span);
             const resolved = this.spendGuard
               ? this.spendGuard.recordModelUsage({
+                  conversationId: budgetConversationId,
                   caller: "triage",
                   provider: res.provider,
                   modelId: res.responseModel ?? res.model,
                   usage: res.usage,
+                  nowMs: this.now(),
                 })
               : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
             const cacheMissReason = extractCacheMissReason(res);
@@ -507,6 +531,13 @@ export class InboxTriageRunner {
 
       return { ok: true, decision: parsed.decision };
     } catch (err) {
+      if (err instanceof BudgetExceededError) {
+        return {
+          ok: false,
+          kind: "budget_exceeded",
+          error: err.trip.notice,
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
       return {
         ok: false,

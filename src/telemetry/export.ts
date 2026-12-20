@@ -1,6 +1,8 @@
 import type { AttributeValue, SpanAttributes } from "@earendil-works/pi-telemetry";
 import {
+  AGENT_ATTRS,
   computeCacheHitRatio,
+  GEN_AI_ATTRS,
   OTEL_GENAI_CONVENTION_VERSION,
   sanitizeErrorMessage,
   sanitizeSpanAttributes,
@@ -266,4 +268,142 @@ export function renderTraceTree(spans: readonly StoredTraceSpan[]): string {
   }
 
   return blocks.join("\n\n");
+}
+
+export interface ShadowPolicySummaryRow {
+  readonly rule: string;
+  readonly tool: string;
+  readonly wouldBeTier: string;
+  readonly count: number;
+}
+
+export interface ShadowPolicySummary {
+  readonly total: number;
+  readonly firstDay: string | null;
+  readonly lastDay: string | null;
+  readonly rows: readonly ShadowPolicySummaryRow[];
+  readonly byRule: readonly { readonly key: string; readonly count: number }[];
+  readonly byTool: readonly { readonly key: string; readonly count: number }[];
+  readonly byWouldBeTier: readonly { readonly key: string; readonly count: number }[];
+}
+
+function readAttrString(span: StoredTraceSpan, key: string, fallback: string): string {
+  const val = span.attributes[key];
+  return typeof val === "string" && val.length > 0 ? val : fallback;
+}
+
+function sortedBuckets(map: Map<string, number>): Array<{ key: string; count: number }> {
+  return [...map.entries()]
+    .map(([key, count]) => ({ key, count }))
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+}
+
+/**
+ * Aggregates `policy.label.shadow` spans by rule, tool, and would-be tier.
+ */
+export function summarizeShadowPolicySpans(spans: readonly StoredTraceSpan[]): ShadowPolicySummary {
+  const grouped = new Map<string, ShadowPolicySummaryRow>();
+  const byRule = new Map<string, number>();
+  const byTool = new Map<string, number>();
+  const byWouldBeTier = new Map<string, number>();
+
+  let total = 0;
+  let firstDay: string | null = null;
+  let lastDay: string | null = null;
+
+  for (const span of spans) {
+    if (span.name !== "policy.label.shadow") continue;
+    total += 1;
+    if (span.utcDay) {
+      if (firstDay === null || span.utcDay < firstDay) firstDay = span.utcDay;
+      if (lastDay === null || span.utcDay > lastDay) lastDay = span.utcDay;
+    }
+
+    const rule = readAttrString(span, AGENT_ATTRS.POLICY_RULE, "unknown");
+    const tool = span.toolName ?? readAttrString(span, GEN_AI_ATTRS.TOOL_NAME, "unknown");
+    const wouldBeTier = readAttrString(span, AGENT_ATTRS.POLICY_WOULD_BE_TIER, "unknown");
+
+    const composite = `${rule}\0${tool}\0${wouldBeTier}`;
+    const existing = grouped.get(composite);
+    if (existing) {
+      grouped.set(composite, { ...existing, count: existing.count + 1 });
+    } else {
+      grouped.set(composite, { rule, tool, wouldBeTier, count: 1 });
+    }
+
+    byRule.set(rule, (byRule.get(rule) ?? 0) + 1);
+    byTool.set(tool, (byTool.get(tool) ?? 0) + 1);
+    byWouldBeTier.set(wouldBeTier, (byWouldBeTier.get(wouldBeTier) ?? 0) + 1);
+  }
+
+  const rows = [...grouped.values()].sort(
+    (a, b) =>
+      b.count - a.count ||
+      a.rule.localeCompare(b.rule) ||
+      a.tool.localeCompare(b.tool) ||
+      a.wouldBeTier.localeCompare(b.wouldBeTier),
+  );
+
+  return {
+    total,
+    firstDay,
+    lastDay,
+    rows,
+    byRule: sortedBuckets(byRule),
+    byTool: sortedBuckets(byTool),
+    byWouldBeTier: sortedBuckets(byWouldBeTier),
+  };
+}
+
+/**
+ * Renders a human-readable summary of `policy.label.shadow` spans by rule, tool,
+ * and would-be tier for operator soak review.
+ */
+export function renderShadowPolicySummary(
+  spans: readonly StoredTraceSpan[],
+  range?: { readonly day?: string; readonly fromDay?: string; readonly toDay?: string },
+): string {
+  const summary = summarizeShadowPolicySpans(spans);
+  const rangeLabel = range?.day
+    ? range.day
+    : range?.fromDay || range?.toDay
+      ? `${range.fromDay ?? "*"}..${range.toDay ?? "*"}`
+      : summary.firstDay && summary.lastDay
+        ? summary.firstDay === summary.lastDay
+          ? summary.firstDay
+          : `${summary.firstDay}..${summary.lastDay}`
+        : "all";
+
+  if (summary.total === 0) {
+    return `No policy.label.shadow spans found (range: ${rangeLabel}).`;
+  }
+
+  const ruleWidth = Math.max("RULE".length, ...summary.rows.map((r) => r.rule.length));
+  const toolWidth = Math.max("TOOL".length, ...summary.rows.map((r) => r.tool.length));
+  const tierWidth = Math.max(
+    "WOULD_BE_TIER".length,
+    ...summary.rows.map((r) => r.wouldBeTier.length),
+  );
+
+  const lines: string[] = [
+    `policy.label.shadow summary (${rangeLabel}) — ${summary.total} would-be escalation${summary.total === 1 ? "" : "s"}`,
+    "",
+    `${"RULE".padEnd(ruleWidth)}  ${"TOOL".padEnd(toolWidth)}  ${"WOULD_BE_TIER".padEnd(tierWidth)}  COUNT`,
+    `${"-".repeat(ruleWidth)}  ${"-".repeat(toolWidth)}  ${"-".repeat(tierWidth)}  -----`,
+  ];
+
+  for (const row of summary.rows) {
+    lines.push(
+      `${row.rule.padEnd(ruleWidth)}  ${row.tool.padEnd(toolWidth)}  ${row.wouldBeTier.padEnd(tierWidth)}  ${row.count}`,
+    );
+  }
+
+  lines.push(
+    "",
+    `By rule: ${summary.byRule.map((b) => `${b.key}=${b.count}`).join(", ")}`,
+    `By tool: ${summary.byTool.map((b) => `${b.key}=${b.count}`).join(", ")}`,
+    `By would-be tier: ${summary.byWouldBeTier.map((b) => `${b.key}=${b.count}`).join(", ")}`,
+  );
+
+  return lines.join("\n");
 }

@@ -385,6 +385,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       signal: deps.autoTitleAbort.signal,
       telemetry: deps.telemetry,
       spendGuard: deps.spendGuard,
+      conversationId: deps.sessionConversations.get(sessionId)?.id,
       sessionId,
       now: deps.now,
     })

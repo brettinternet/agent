@@ -139,6 +139,7 @@ export interface GenerateSessionTitleOptions {
   readonly timeoutMs?: number;
   readonly telemetry?: SqliteTelemetryContext;
   readonly spendGuard?: SpendGuard;
+  readonly conversationId?: ConversationId;
   readonly sessionId?: string;
   readonly now?: () => number;
 }
@@ -163,6 +164,15 @@ export async function generateSessionTitle(
     .map((item) => item.replace(TIME_HEADER_RE, "").trim())
     .filter((item) => item.length > 0);
   if (cleanedExcerpts.length === 0) return null;
+
+  if (options.spendGuard) {
+    const budgetCheck = options.spendGuard.checkBeforeModelRequest(
+      options.conversationId,
+      "auto_title",
+      (options.now ?? Date.now)(),
+    );
+    if (!budgetCheck.ok) return null;
+  }
 
   const model = options.models.getModel(options.modelRef.provider, options.modelRef.modelId);
   if (!model) return null;
@@ -239,10 +249,12 @@ export async function generateSessionTitle(
             const res = await callModel(span);
             const resolved = options.spendGuard
               ? options.spendGuard.recordModelUsage({
+                  conversationId: options.conversationId,
                   caller: "auto_title",
                   provider: res.provider,
                   modelId: res.responseModel ?? res.model,
                   usage: res.usage,
+                  nowMs: (options.now ?? Date.now)(),
                 })
               : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
             span.setAttributes(

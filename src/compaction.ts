@@ -23,7 +23,7 @@ import {
   sanitizeErrorMessage,
   sanitizeSpanAttributes,
 } from "./telemetry/conventions.ts";
-import type { SpendGuard } from "./telemetry/spend-guard.ts";
+import { BudgetExceededError, type SpendGuard } from "./telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "./telemetry/sqlite-adapter.ts";
 
 const TOOL_RESULT_MAX_CHARS = 2_000;
@@ -403,6 +403,16 @@ export function createCompactionHook(options: CompactionHookOptions) {
       const models = options.getModels();
       if (!models) return undefined;
 
+      if (options.spendGuard) {
+        const budgetCheck = options.spendGuard.checkBeforeModelRequest(
+          api.conversationId,
+          "compaction",
+        );
+        if (!budgetCheck.ok) {
+          return { decline: true };
+        }
+      }
+
       const model = models.getModel(options.modelRef.provider, options.modelRef.modelId);
       if (!model) return undefined;
 
@@ -479,6 +489,7 @@ export function createCompactionHook(options: CompactionHookOptions) {
                 const res = await executeCompaction(span);
                 const resolved = options.spendGuard
                   ? options.spendGuard.recordModelUsage({
+                      conversationId: api.conversationId,
                       caller: "compaction",
                       provider: res.provider,
                       modelId: res.responseModel ?? res.model,
@@ -544,6 +555,9 @@ export function createCompactionHook(options: CompactionHookOptions) {
         }
         return { summary: committed };
       } catch (error) {
+        if (error instanceof BudgetExceededError) {
+          return { decline: true };
+        }
         if (context.abortSignal?.aborted) {
           throw error;
         }

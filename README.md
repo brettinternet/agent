@@ -36,7 +36,7 @@ task chat                    # interactive local REPL (synthetic faux provider b
 task start                   # foreground daemon (Unharness / Telegram / Watch / Inbox / Herdr)
 task pair                    # mint a single-use 90s Unharness pairing URL
 task doctor                  # offline & live checks for config, env, trust profiles, and channels
-task traces -- --last 10     # inspect SQLite trace trees or export OTLP JSONL (--run|--session|--day|--export jsonl)
+task traces -- --last 10     # inspect SQLite trace trees, summarize shadow policy spans (--shadow-summary --days 7), or export OTLP JSONL
 task eval -- --model faux/faux-1 --suite all --repeat 3 # run replay-first eval suites and write JSON/Markdown scorecards
 task service:install         # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
 task service:bridge:install  # install Host MCP Bridge (macOS LaunchAgent or Linux systemd user unit)
@@ -158,9 +158,12 @@ bounded parent/child spans to SQLite (`trace_spans` and `spend_ledger` in
 and OpenTelemetry GenAI conventions (v0.1.0).
 
 - **Inspect & export:** Run `task traces -- --last 10` (or filter by
-  `--run <id>`, `--session <id>`, `--day YYYY-MM-DD`, and `--export jsonl` for
-  secret-free OTLP-compatible JSONL). `/usage` reads today and retained spend,
-  tokens, caller/model rollups, and prompt-cache hit ratio from `spend_ledger`.
+  `--run <id>`, `--session <id>`, `--day YYYY-MM-DD`, `--from YYYY-MM-DD`,
+  `--to YYYY-MM-DD`, `--days <N>`, `--shadow-summary` to summarize
+  `policy.label.shadow` spans by rule, tool, and would-be tier, and
+  `--export jsonl` for secret-free OTLP-compatible JSONL). `/usage` reads today
+  and retained spend, tokens, caller/model rollups, and prompt-cache hit ratio
+  from `spend_ledger`.
 - **Spend circuit breakers (`budgets`):** Host-enforced caps checked before
   every model request and tool step (`per_turn_usd`, `per_deep_job_usd`,
   `daily_usd`, `max_tool_steps_per_turn`, `live_voice_daily_minutes`; `0`
