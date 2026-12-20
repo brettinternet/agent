@@ -541,7 +541,6 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       ]);
 
       const config = AgentConfigSchema.parse({
-        context: { lazy_loading: false },
         extensions: {
           pilot: {
             type: "mcp_remote",

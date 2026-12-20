@@ -675,10 +675,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       fauxAssistantMessage("NO_REPLY"),
       // Turn 2: reminder rem-active fires -> agent sends concise follow-up.
       fauxAssistantMessage("Still waiting on the vendor reply."),
-      // Turn 3: user asks to cancel rem-cancel -> enable reminders group, cancel it, confirm.
-      fauxAssistantMessage(fauxToolCall("enable_tools", { groups: ["reminders"] }), {
-        stopReason: "toolUse",
-      }),
+      // Turn 3: user asks to cancel rem-cancel -> cancel it directly (pinned tools), confirm.
       fauxAssistantMessage(fauxToolCall("reminder_cancel", { id: "rem-cancel" }), {
         stopReason: "toolUse",
       }),
@@ -690,7 +687,6 @@ describe("AgentService core durability, security, and approval gates", () => {
       buildModels: () => f.models,
       model: f.model,
       config: AgentConfigSchema.parse({
-        context: { lazy_loading: true },
         channels: { tell: { enabled: false } },
       }),
       onReminderFired: async (r) => {
@@ -894,7 +890,7 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
-  it("lazy-loads tool groups on demand via enable_tools, resets to core on /new, and exposes approved lazy tools", async () => {
+  it("registers all enabled tools in pinned order up front, preserves them across /new, and executes approved Tier-2 tools directly", async () => {
     const directory = await testDirectory();
     const sentCommands: string[][] = [];
     const mockRunner: CommandRunner = {
@@ -904,7 +900,6 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     };
     const config = AgentConfigSchema.parse({
-      context: { lazy_loading: true },
       extensions: {
         macos: {
           imessage_send: true,
@@ -916,13 +911,12 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     });
     const f = fake([
-      // Turn 1: enable comms group, then call imessage_send on the next step of the SAME turn.
-      fauxAssistantMessage(fauxToolCall("enable_tools", { groups: ["comms"] }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage(fauxToolCall("imessage_send", { to: "+15550100", text: "Hello lazy" }), {
-        stopReason: "toolUse",
-      }),
+      fauxAssistantMessage(
+        fauxToolCall("imessage_send", { to: "+15550100", text: "Hello pinned" }),
+        {
+          stopReason: "toolUse",
+        },
+      ),
       fauxAssistantMessage("Waiting for your approval."),
     ]);
 
@@ -936,7 +930,8 @@ describe("AgentService core durability, security, and approval gates", () => {
     });
     try {
       const initialTools = (await service.root.agent(context)).tools.map((t) => t.name);
-      expect(initialTools).toContain("enable_tools");
+      expect(initialTools).not.toContain("enable_tools");
+      expect(initialTools).not.toContain("query_tools");
       expect(initialTools).toContain("run_deep_task");
       expect(initialTools).toContain("memory_search");
       expect(initialTools).toContain("history_recall");
@@ -944,25 +939,23 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(initialTools).toContain("reminders_add");
       expect(initialTools).toContain("reminders_list");
       expect(initialTools).toContain("reminder_schedule");
-      expect(initialTools).not.toContain("reminder_cancel");
-      expect(initialTools).not.toContain("imessage_send");
-      expect(initialTools).not.toContain("watch_sources");
+      expect(initialTools).toContain("reminder_cancel");
+      expect(initialTools).toContain("imessage_send");
+      expect(initialTools).toContain("watch_sources");
 
-      const reply1 = await service.ask("lazy-1", "Send a quick iMessage");
+      const reply1 = await service.ask("pinned-1", "Send a quick iMessage");
       expect(reply1).toContain("Waiting for your approval");
-      const afterEnableTools = (await service.root.agent(context)).tools.map((t) => t.name);
-      expect(afterEnableTools).toContain("imessage_send");
 
       const pending = service.policy.listPending();
       expect(pending.length).toBe(1);
       const approvalId = pending[0]?.id ?? "";
 
-      // /new resets active tools back to the lean core set.
+      // /new keeps the fixed pinned tool set intact.
       await service.resetContext();
       const resetTools = (await service.root.agent(context)).tools.map((t) => t.name);
-      expect(resetTools).not.toContain("imessage_send");
+      expect(resetTools).toEqual(initialTools);
 
-      // Approving the pending Tier-2 lazy tool executes directly in host code even after /new reset.
+      // Approving the pending Tier-2 tool executes directly in host code even after /new reset.
       const resolved = await service.resolveApproval(approvalId, "approved");
       expect(resolved.ok).toBe(true);
       expect(resolved.reply).toContain("Sent iMessage");
@@ -976,9 +969,7 @@ describe("AgentService core durability, security, and approval gates", () => {
   it("runs multiple parallel durable deep workers in background, delivers results, writes passive summaries, and supports /deep", async () => {
     const directory = await testDirectory();
     const completions: DeepJobCompletion[] = [];
-    const config = AgentConfigSchema.parse({
-      context: { lazy_loading: true },
-    });
+    const config = AgentConfigSchema.parse({});
 
     // Dynamic responder distinguishes root turns vs child deep-worker prompts.
     const seenWorkerPrompts: string[] = [];
@@ -1071,7 +1062,7 @@ describe("AgentService core durability, security, and approval gates", () => {
         expect(childTools).not.toContain("run_deep_task");
         if (job.label === "Watch digest") {
           expect(childTools).toContain("watch_inbox");
-          expect(childTools).toContain("enable_tools");
+          expect(childTools).not.toContain("enable_tools");
         }
       }
 
@@ -1083,7 +1074,6 @@ describe("AgentService core durability, security, and approval gates", () => {
       // /status reflects deep worker configuration; /think reports current level.
       const statusText = await handleSlashCommand(service, "status", "");
       expect(statusText).toContain("**Deep worker:**");
-      expect(statusText).toContain("lazy tools");
       const thinkText = await handleSlashCommand(service, "think", "");
       expect(thinkText).toContain("Root thinking: `off`");
     } finally {

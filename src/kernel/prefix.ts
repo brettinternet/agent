@@ -120,9 +120,8 @@ export function extractUserEntryText(
   return parts.join("\n");
 }
 
-export function buildRoutingInstructions(options: {
-  lazyLoading: boolean;
-  catalog: Pick<ToolCatalog, "renderCatalogPrompt">;
+export function buildRoutingInstructions(options?: {
+  catalog?: Pick<ToolCatalog, "renderCatalogPrompt">;
 }): string {
   const lines = [
     "Prioritize fast, direct answers when a request is simple or self-contained; do not call tools unnecessarily (for example, use the message timestamp instead of calling host_time).",
@@ -132,13 +131,8 @@ export function buildRoutingInstructions(options: {
     "When a task requires multiple coordinated approval-gated writes with fixed arguments, batch them into a single `propose_plan` call so the operator can review and approve them once.",
     "Use `create_handoff` when asked to hand off a thread to another coding backend.",
   ];
-  if (options.lazyLoading) {
-    lines.push(
-      "For quick one-off actions requiring a tool outside your core loadout, call `enable_tools` with the needed group IDs (they attach immediately on the next step).",
-    );
-    const catalogPrompt = options.catalog.renderCatalogPrompt();
-    if (catalogPrompt) lines.push("", catalogPrompt);
-  }
+  const catalogPrompt = options?.catalog?.renderCatalogPrompt();
+  if (catalogPrompt) lines.push("", catalogPrompt);
   return lines.join("\n");
 }
 

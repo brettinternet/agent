@@ -6,6 +6,13 @@ import type { ModelRef } from "@earendil-works/pi-durable";
 import { buildAgentModels, isThinkingLevel, SUPPORTED_PROVIDERS } from "../src/models.ts";
 import { RUNTIME_SAFETY_INSTRUCTIONS } from "../src/service.ts";
 import { createEvalFauxModels } from "./faux-model.ts";
+import {
+  DEFAULT_COMPACTION_THRESHOLDS,
+  type EvalMatrixReport,
+  renderEvalMatrixMarkdown,
+  runEvalMatrix,
+  writeEvalMatrixFiles,
+} from "./matrix.ts";
 import { compareScorecards } from "./metrics.ts";
 import { loadEvalCasesFromDirs, runEvalSuites } from "./runner.ts";
 import {
@@ -16,8 +23,11 @@ import {
 } from "./schema.ts";
 import { renderScorecardMarkdown, writeScorecardFiles } from "./scorecard.ts";
 
+export type MatrixMode = "all" | "dispatch" | "compaction";
+
 export interface EvalCliOptions {
   readonly model: ModelRef;
+  readonly models: readonly ModelRef[];
   readonly judgeModel?: ModelRef;
   readonly suites: readonly EvalSuiteName[];
   readonly repeat: number;
@@ -26,6 +36,8 @@ export interface EvalCliOptions {
   readonly casesDirs: readonly string[];
   readonly budgetUsd: number;
   readonly thinkingLevel: ModelThinkingLevel;
+  readonly matrix?: MatrixMode;
+  readonly thresholds: readonly number[];
   readonly help?: boolean;
 }
 
@@ -45,7 +57,7 @@ export function parseModelSpec(raw: string): ModelRef {
 }
 
 export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
-  let modelRaw = "faux/faux-1";
+  const modelRaws: string[] = [];
   let judgeModelRaw: string | undefined;
   let suiteRaw = "all";
   let repeat = 1;
@@ -55,6 +67,8 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
   let fixturesOnly = false;
   let budgetUsd = 5.0;
   let thinkingLevel: ModelThinkingLevel = "off";
+  let matrix: MatrixMode | undefined;
+  let thresholds: number[] = [...DEFAULT_COMPACTION_THRESHOLDS];
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -68,7 +82,29 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
       case "--model": {
         const val = argv[++i];
         if (!val) throw new Error("--model requires <provider/id>");
-        modelRaw = val;
+        modelRaws.push(val);
+        break;
+      }
+      case "--matrix": {
+        const next = argv[i + 1];
+        if (next === "all" || next === "dispatch" || next === "compaction") {
+          matrix = next;
+          i += 1;
+        } else {
+          matrix = "all";
+        }
+        break;
+      }
+      case "--thresholds": {
+        const val = argv[++i];
+        if (!val) throw new Error("--thresholds requires comma-separated ratios in (0, 1)");
+        const parsed = val.split(",").map((part) => Number(part.trim()));
+        if (parsed.length === 0 || parsed.some((n) => !Number.isFinite(n) || n <= 0 || n >= 1)) {
+          throw new Error(
+            `Invalid --thresholds "${val}". Expected comma-separated numbers in (0, 1).`,
+          );
+        }
+        thresholds = parsed;
         break;
       }
       case "--judge-model": {
@@ -153,8 +189,12 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
         ? ["eval/fixtures"]
         : ["eval/fixtures", "eval/cases.local"];
 
+  const resolvedModels = (modelRaws.length > 0 ? modelRaws : ["faux/faux-1"]).map(parseModelSpec);
+  const primaryModel = resolvedModels[0] ?? parseModelSpec("faux/faux-1");
+
   return {
-    model: parseModelSpec(modelRaw),
+    model: primaryModel,
+    models: resolvedModels,
     ...(judgeModelRaw ? { judgeModel: parseModelSpec(judgeModelRaw) } : {}),
     suites,
     repeat,
@@ -163,6 +203,8 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
     casesDirs,
     budgetUsd,
     thinkingLevel,
+    ...(matrix ? { matrix } : {}),
+    thresholds,
     ...(help ? { help } : {}),
   };
 }
@@ -171,10 +213,12 @@ export function evalUsageText(): string {
   return [
     "Usage: task eval -- [options]",
     "",
-    "Run replay-first eval suites and write JSON + Markdown scorecards.",
+    "Run replay-first eval suites or the BL-62 dispatch/compaction matrix and write JSON + Markdown scorecards.",
     "",
     "Options:",
-    "  --model <provider/id>        Model to evaluate (default: faux/faux-1)",
+    "  --model <provider/id>        Model to evaluate (repeatable with --matrix; default: faux/faux-1)",
+    "  --matrix [all|dispatch|compaction]  Run BL-62 tool dispatch & compaction matrix",
+    "  --thresholds <r1,r2,...>     Compaction threshold sweep ratios for --matrix (default: 0.5,0.75,0.9)",
     "  --suite <name|all>           inbox-triage | tool-routing | policy-safety | compaction-recall | all",
     "  --repeat <N>                 Number of repeats for spread calculation (default: 1)",
     "  --compare <baseline.json>    Compare against a baseline scorecard JSON",
@@ -230,6 +274,7 @@ export async function runEvalCli(
   readonly stdout: string;
   readonly stderr: string;
   readonly scorecard?: EvalScorecard;
+  readonly matrixReport?: EvalMatrixReport;
   readonly comparison?: ScorecardComparison;
   readonly jsonPath?: string;
   readonly markdownPath?: string;
@@ -248,6 +293,65 @@ export async function runEvalCli(
 
   if (opts.help) {
     return { exitCode: 0, stdout: `${evalUsageText()}\n`, stderr: "" };
+  }
+
+  const soulPath = resolve("SOUL.md");
+  const soulPrompt = existsSync(soulPath)
+    ? `${(await readFile(soulPath, "utf8")).trim()}\n\n${RUNTIME_SAFETY_INSTRUCTIONS}`
+    : undefined;
+
+  if (opts.matrix) {
+    const matrixSuites: EvalSuiteName[] =
+      opts.matrix === "dispatch"
+        ? ["tool-routing"]
+        : opts.matrix === "compaction"
+          ? ["compaction-recall"]
+          : ["tool-routing", "compaction-recall"];
+    const cases = await loadEvalCasesFromDirs(opts.casesDirs, matrixSuites);
+    if (cases.length === 0) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Error: No eval cases found in [${opts.casesDirs.join(", ")}] for matrix suites [${matrixSuites.join(", ")}]\n`,
+      };
+    }
+    const env = deps?.env ?? process.env;
+    const modelEntries = opts.models.map((ref) => ({
+      ref,
+      registry: deps?.models ?? buildModelsForEval(ref, undefined, env),
+    }));
+    const report = await runEvalMatrix({
+      models: modelEntries,
+      thinkingLevel: opts.thinkingLevel,
+      cases,
+      repeat: opts.repeat,
+      budgetUsd: opts.budgetUsd,
+      thresholds: opts.thresholds,
+      includeDispatch: opts.matrix === "all" || opts.matrix === "dispatch",
+      includeCompaction: opts.matrix === "all" || opts.matrix === "compaction",
+      soulPrompt,
+    });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const slug = opts.models
+      .map((m) => `${m.provider}-${m.modelId}`)
+      .join("__")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .slice(0, 80);
+    const { jsonPath, markdownPath } = await writeEvalMatrixFiles({
+      outDir: resolve(opts.outDir),
+      baseName: `matrix_${stamp}_${slug}`,
+      report,
+    });
+    const markdown = renderEvalMatrixMarkdown(report);
+    const stdout = `${markdown}\nWrote JSON matrix: ${jsonPath}\nWrote Markdown matrix: ${markdownPath}\n`;
+    return {
+      exitCode: report.budgetExceeded ? 1 : 0,
+      stdout,
+      stderr: "",
+      matrixReport: report,
+      jsonPath,
+      markdownPath,
+    };
   }
 
   const cases = await loadEvalCasesFromDirs(opts.casesDirs, opts.suites);
@@ -274,11 +378,6 @@ export async function runEvalCli(
 
   const models =
     deps?.models ?? buildModelsForEval(opts.model, opts.judgeModel, deps?.env ?? process.env);
-
-  const soulPath = resolve("SOUL.md");
-  const soulPrompt = existsSync(soulPath)
-    ? `${(await readFile(soulPath, "utf8")).trim()}\n\n${RUNTIME_SAFETY_INSTRUCTIONS}`
-    : undefined;
 
   const scorecard = await runEvalSuites({
     models,

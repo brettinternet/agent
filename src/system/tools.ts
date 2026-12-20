@@ -93,7 +93,6 @@ export interface ServiceConfigSummary {
   model: { provider: string; modelId: string; thinking: string };
   deepModel: { provider: string; modelId: string; thinking: string };
   tools: {
-    lazyLoading: boolean;
     coreTools: readonly string[];
     groups: readonly string[];
     groupTools?: Readonly<Record<string, readonly string[]>>;
@@ -934,7 +933,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     ...(summary.version?.gitSha ? [`Version: git=${summary.version.gitSha}`] : []),
     `Model: ${summary.model.provider}/${summary.model.modelId} (thinking=${summary.model.thinking})`,
     `Deep model: ${summary.deepModel.provider}/${summary.deepModel.modelId} (thinking=${summary.deepModel.thinking})`,
-    `Tools: lazy_loading=${summary.tools.lazyLoading ? "on" : "off"} | core (${summary.tools.coreTools.length}): ${fmtList(summary.tools.coreTools)} | groups: ${fmtList(summary.tools.groups)}`,
+    `Tools: dispatch=pinned | core (${summary.tools.coreTools.length}): ${fmtList(summary.tools.coreTools)} | groups: ${fmtList(summary.tools.groups)}`,
     ...groupToolsLines,
     `Context: max_tokens=${summary.context.maxTokens}, keep_recent_tokens=${summary.context.keepRecentTokens}, idle_reset_hours=${summary.context.idleResetHours}`,
     `Memory: core_files=${fmtList(summary.memory.coreFiles)} (max_core_chars=${summary.memory.maxCoreChars})`,

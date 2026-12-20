@@ -158,7 +158,6 @@ export const ContextConfigSchema = z.object({
   max_tokens: z.number().int().min(0).max(500_000).default(100_000),
   keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
   idle_rollover_minutes: z.number().min(0).max(10_080).default(480),
-  lazy_loading: z.boolean().default(false),
 });
 
 export type ContextConfig = z.infer<typeof ContextConfigSchema>;
@@ -167,7 +166,6 @@ const DEFAULT_CONTEXT_CONFIG: ContextConfig = {
   max_tokens: 100_000,
   keep_recent_tokens: 12_000,
   idle_rollover_minutes: 480,
-  lazy_loading: false,
 };
 
 export const TelegramVoiceConfigSchema = z.object({

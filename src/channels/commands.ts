@@ -24,7 +24,6 @@ export interface StatusSnapshot {
   deepThinkingLevel?: string;
   compactionModel?: ModelRef;
   compactionThinkingLevel?: string;
-  lazyToolsEnabled?: boolean;
   activeDeepJobs?: readonly DeepJobRecord[];
   activeSchedules?: readonly ScheduleRecord[];
   activeWait?: RunWaitState | null;
@@ -106,9 +105,8 @@ export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()):
   }
   if (snapshot.deepModel) {
     const deepThinking = snapshot.deepThinkingLevel ?? "high";
-    const lazySuffix = snapshot.lazyToolsEnabled ? " · lazy tools" : "";
     lines.push(
-      `- **Deep worker:** \`${snapshot.deepModel.provider}/${snapshot.deepModel.modelId}\` · thinking \`${deepThinking}\`${lazySuffix}`,
+      `- **Deep worker:** \`${snapshot.deepModel.provider}/${snapshot.deepModel.modelId}\` · thinking \`${deepThinking}\``,
     );
   }
   if (
@@ -506,7 +504,6 @@ export async function handleSlashCommand(
         deepThinkingLevel: service.deepThinkingLevel,
         compactionModel: service.compactionModel,
         compactionThinkingLevel: service.compactionThinkingLevel,
-        lazyToolsEnabled: service.lazyToolsEnabled,
         activeDeepJobs,
         activeSchedules,
         activeWait: service.getActiveWait(sessionId),

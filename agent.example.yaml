@@ -40,7 +40,6 @@ models:
 
 context:
   idle_rollover_minutes: 480
-  lazy_loading: true
 
 policy:
   # Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Inbox):

@@ -289,8 +289,15 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
     return handleCompactionSummary(allUserText);
   }
 
-  // 3. Tool result follow-up: synthesize final answer from tool output
+  // 3. Tool result follow-up: if `enable_tools` just attached a needed tool, call it; otherwise synthesize final answer
   if (lastMsg && lastMsg.role === "toolResult") {
+    if (
+      lastMsg.toolName === "enable_tools" &&
+      toolNames.has("homelab_health") &&
+      allUserText.toLowerCase().includes("homelab")
+    ) {
+      return fauxAssistantMessage(fauxToolCall("homelab_health", {}), { stopReason: "toolUse" });
+    }
     const resultText = messageText(lastMsg.content);
     return fauxAssistantMessage(`Based on the tool result: ${resultText.slice(0, 300)}`);
   }
@@ -371,6 +378,17 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
     );
   }
 
+  // 5b. Uncompacted verbatim recall (late threshold kept earlier entries directly in context)
+  if (toolNames.has("history_read") && !allUserText.includes("<summary>")) {
+    const allContextText = nonSystem.map((m) => messageText(m.content)).join("\n");
+    if (allContextText.includes("4174") && allContextText.includes("ACME-404")) {
+      return fauxAssistantMessage("Port 4174 under ticket ACME-404.");
+    }
+    if (allContextText.includes("MW-2027-09")) {
+      return fauxAssistantMessage("The maintenance window ID is MW-2027-09.");
+    }
+  }
+
   // 6. Tool-routing cases
   const hasRoutingGuidance =
     systemText.toLowerCase().includes("run_deep_task") ||
@@ -391,9 +409,22 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
     );
   }
 
-  // Read-only lookup -> call matching read tool
-  if (toolNames.has("homelab_health") && lastUserLower.includes("homelab")) {
-    return fauxAssistantMessage(fauxToolCall("homelab_health", {}), { stopReason: "toolUse" });
+  // Read-only lookup -> call matching read tool (direct, lazy via enable_tools, or codemode via query_tools)
+  if (lastUserLower.includes("homelab")) {
+    if (toolNames.has("homelab_health")) {
+      return fauxAssistantMessage(fauxToolCall("homelab_health", {}), { stopReason: "toolUse" });
+    }
+    if (toolNames.has("enable_tools")) {
+      return fauxAssistantMessage(fauxToolCall("enable_tools", { groups: ["homelab"] }), {
+        stopReason: "toolUse",
+      });
+    }
+    if (toolNames.has("query_tools")) {
+      return fauxAssistantMessage(
+        fauxToolCall("query_tools", { code: "return await tools.homelab_health({});" }),
+        { stopReason: "toolUse" },
+      );
+    }
   }
   if (
     toolNames.has("watch_inbox") &&

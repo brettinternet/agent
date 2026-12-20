@@ -2322,7 +2322,6 @@ describe("UnharnessChannel (USP v0)", () => {
     };
 
     const config = AgentConfigSchema.parse({
-      context: { lazy_loading: false },
       policy: { approve: ["herdr_snapshot", "herdr_read"] },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
       extensions: {

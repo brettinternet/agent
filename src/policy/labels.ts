@@ -195,7 +195,7 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   browser_take_screenshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
 
   // Kernel primitives (tool loading, questions, drafts, handoffs, deep worker, batch plans)
-  enable_tools: { integrity: "trusted", confidentiality: "public" },
+  query_tools: { integrity: "untrusted", confidentiality: "private" },
   ask_user: { integrity: "trusted", confidentiality: "private" },
   create_draft: { integrity: "trusted", confidentiality: "private" },
   create_handoff: { integrity: "trusted", confidentiality: "private" },

@@ -347,7 +347,6 @@ describe("AgentService live event bus integration", () => {
     await new Promise<void>((resolve) => socketServer.listen(herdrSocketPath, resolve));
 
     const config = AgentConfigSchema.parse({
-      context: { lazy_loading: false },
       extensions: {
         macos: { imessage_send: true },
         herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
@@ -641,7 +640,7 @@ describe("AgentService live event bus integration", () => {
         directory: dir,
         buildModels: () => models2,
         model: model2,
-        config: AgentConfigSchema.parse({ context: { lazy_loading: false } }),
+        config: AgentConfigSchema.parse({}),
       });
       try {
         const meta2 = service2.events.getMeta(DEFAULT_SESSION_ID);

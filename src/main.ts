@@ -630,7 +630,6 @@ async function main() {
     deepProvider: deep.model.provider,
     deepModel: deep.model.modelId,
     deepThinkingLevel: deep.thinkingLevel,
-    lazyTools: config.context.lazy_loading,
     telegram: Boolean(telegram),
     unharness: unharness ? unharness.url : false,
     watchIngest: watchServer ? watchServer.url : false,

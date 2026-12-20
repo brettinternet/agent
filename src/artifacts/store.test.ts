@@ -361,7 +361,6 @@ describe("Artifact Store routing for visuals, create_draft artifacts, and oversi
     ]);
 
     const config = AgentConfigSchema.parse({
-      context: { lazy_loading: false },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
       extensions: {
         herdr: { enabled: false },

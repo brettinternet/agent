@@ -62,7 +62,7 @@ import {
   type RunUsagePayload,
   type UspRunTraceResponse,
 } from "../telemetry/usp-traces.ts";
-import { createEnableToolsTool, type ToolCatalog } from "../tool-groups.ts";
+import type { ToolCatalog } from "../tool-groups.ts";
 import { createDirectToolExecutor, type DirectToolExecutor } from "./direct-tools.ts";
 import {
   buildRoutingInstructions,
@@ -736,26 +736,20 @@ export async function assembleKernelRuntime(
     },
   });
 
-  const enableToolsTool = createEnableToolsTool(catalog);
   const deepWorkerTools = createDeepWorkerTools(deepWorkerTask, catalog, {
     model: options.deepModel,
     thinkingLevel: options.deepThinkingLevel,
     now: nowFn,
   });
-  const coreTools = [...options.baseTools, enableToolsTool, ...deepWorkerTools];
+
+  const coreTools = [...options.baseTools, ...deepWorkerTools];
   const allTools = [...coreTools, ...options.extensionTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
-  const coreToolSet = new Set(catalog.coreTools);
-  const rootTools = config.context.lazy_loading
-    ? allTools.filter((t) => coreToolSet.has(t.name))
-    : allTools;
+  const rootTools = allTools;
 
-  const routingInstructions = buildRoutingInstructions({
-    lazyLoading: config.context.lazy_loading,
-    catalog,
-  });
+  const routingInstructions = buildRoutingInstructions({ catalog });
 
   const configuredTimezone =
     options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);
@@ -1023,7 +1017,6 @@ export async function assembleKernelRuntime(
       toolsByName: allToolsByName,
       getConversation: (sessionId) => stores.sessionConversations.get(sessionId) ?? root,
       getSessionArtifactLabels,
-      lazyLoading: config.context.lazy_loading,
       askForFallbackTool: (requestId, prompt, sessionId) =>
         sessionManager.ask(requestId, prompt, "followUp", { sessionId }),
       onApprovalResolved: options.onApprovalResolved,

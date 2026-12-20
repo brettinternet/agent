@@ -58,7 +58,7 @@ describe("Prompt-cache prefix stability and on-demand self-diagnosis skill (BL-6
     ]);
 
     const config = AgentConfigSchema.parse({
-      context: { idle_rollover_minutes: 0, lazy_loading: true },
+      context: { idle_rollover_minutes: 0 },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
       extensions: {
         skills: { dirs: [resolve("skills")], allow: ["self-diagnosis"], max_chars: 12_000 },

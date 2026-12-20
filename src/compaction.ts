@@ -40,7 +40,7 @@ const RECALL_FOOTER =
 const SUMMARY_TAG_RE = /<summary>\s*([\s\S]*?)\s*<\/summary>/i;
 const ANCHOR_LINE_RE = /^- #(\d+)\s+\[([^\]]+)\]\s+(.+)$/;
 const TIME_HEADER_PREFIX_RE = /^\[[^\]]+\]\n+/;
-const LOW_SIGNAL_ANCHOR_TOOLS = new Set(["enable_tools"]);
+const LOW_SIGNAL_ANCHOR_TOOLS = new Set<string>();
 
 export const COMPACTION_SYSTEM_PROMPT = [
   "You are a context summarization assistant for a durable personal assistant.",

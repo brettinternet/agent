@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { AgentDoc, type Conversation, type ToolRegistration } from "@earendil-works/pi-durable";
+import type { Conversation, ToolRegistration } from "@earendil-works/pi-durable";
 import { CARD_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
 import {
   type ArtifactStore,
@@ -56,7 +56,6 @@ export interface DirectToolExecutorDeps {
   readonly toolsByName: ReadonlyMap<string, ToolRegistration>;
   readonly getConversation: (sessionId: string) => Conversation;
   readonly getSessionArtifactLabels: (sessionId: string, extra?: ContentLabel) => ContentLabel;
-  readonly lazyLoading: boolean;
   readonly askForFallbackTool: (
     requestId: string,
     prompt: string,
@@ -415,14 +414,6 @@ export function createDirectToolExecutor(deps: DirectToolExecutorDeps): DirectTo
     }
 
     // Fallback for tools requiring Harness ToolExecutionApi (e.g. reminder/deep/history tasks).
-    if (deps.lazyLoading) {
-      await targetConv.commit(async (tx) => {
-        const state = await tx.doc(AgentDoc, targetConv.id);
-        if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
-          state.tools.push(resolved.toolName);
-        }
-      }, context);
-    }
     const reply = await deps.askForFallbackTool(
       `approval:${id}`,
       `Operator approved ${id}: ${resolved.toolName} with exact arguments ${resolved.argsJson}. Execute that exact tool call now and report the result briefly.`,
