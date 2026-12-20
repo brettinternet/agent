@@ -235,3 +235,9 @@ tasks:
     desc:
       Run typecheck and tests in a Linux container matching the Ubuntu CI runner
     cmd: bash scripts/ci-linux.sh {{.CLI_ARGS}}
+
+  ci:sidecars:
+    desc:
+      Build and run the real compute, egress-proxy, and browser sidecars and
+      verify isolation and redirect blocking from inside their compose networks
+    cmd: bash scripts/verify-sidecars.sh

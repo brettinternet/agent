@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type SandboxRuntime = "python" | "sh";
 
@@ -69,8 +71,24 @@ export interface SandboxRunOptions {
   readonly shBin?: string;
   /** Watchdog polling interval in milliseconds (default: 30). */
   readonly watchdogIntervalMs?: number;
-  /** Enable Linux bubblewrap second-layer sandbox when available (default: true). */
+  /**
+   * Require and run the per-request Linux inner sandbox (bubblewrap or Landlock LSM).
+   * Defaults to true (fail-closed: refuses to run if no inner sandbox can start).
+   * Set to false only in unit tests exercising rlimits/watchdogs on non-Linux hosts.
+   */
   readonly enableBwrap?: boolean;
+  /** Optional override for probing the per-request inner sandbox (for testing). */
+  readonly probeInnerSandbox?: () => InnerSandboxProbeResult;
+}
+
+export type InnerSandboxKind = "bwrap" | "landlock" | "none";
+
+export interface InnerSandboxProbeResult {
+  readonly ok: boolean;
+  readonly kind: InnerSandboxKind;
+  readonly detail: string;
+  readonly bin?: string;
+  readonly helperPath?: string;
 }
 
 export interface SandboxRunResult {
@@ -233,34 +251,93 @@ function killProcessGroup(pid: number): void {
   }
 }
 
-let cachedBwrapUsable: boolean | null = null;
+const DEFAULT_LANDLOCK_HELPER = join(dirname(fileURLToPath(import.meta.url)), "landlock-exec.py");
 
-function isBwrapUsable(platform: NodeJS.Platform): boolean {
-  if (platform !== "linux") return false;
-  if (cachedBwrapUsable !== null) return cachedBwrapUsable;
-  const bwrap = Bun.which("bwrap");
-  if (!bwrap) {
-    cachedBwrapUsable = false;
-    return false;
+export interface ProbeInnerSandboxOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly pythonBin?: string;
+  readonly landlockHelperPath?: string;
+}
+
+/**
+ * Probes whether a kernel-enforced per-request inner sandbox can start on this host:
+ * 1. Linux bubblewrap (`bwrap`) with mount/PID/network namespace isolation
+ * 2. Linux Landlock LSM (`landlock-exec.py`) for hardened `cap_drop: ALL` /
+ *    `no-new-privileges: true` containers where unprivileged user namespaces are restricted
+ *
+ * Returns `{ ok: false, kind: "none", detail }` when neither can start so callers
+ * fail closed rather than silently falling back to an unsandboxed shell.
+ */
+export function probeInnerSandbox(options: ProbeInnerSandboxOptions = {}): InnerSandboxProbeResult {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      kind: "none",
+      detail: `per-request inner sandbox requires Linux (current platform: ${platform})`,
+    };
   }
-  const probe = spawnSync(
-    bwrap,
-    [
-      "--ro-bind",
-      "/",
-      "/",
-      "--dev",
-      "/dev",
-      "--proc",
-      "/proc",
-      "--unshare-net",
-      "--die-with-parent",
-      "/bin/true",
-    ],
-    { timeout: 1_500, stdio: "ignore" },
-  );
-  cachedBwrapUsable = probe.status === 0;
-  return cachedBwrapUsable;
+
+  let bwrapReason = "bwrap not found in PATH";
+  const bwrap = Bun.which("bwrap");
+  if (bwrap) {
+    const probe = spawnSync(
+      bwrap,
+      [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--unshare-net",
+        "--unshare-pid",
+        "--die-with-parent",
+        "/bin/true",
+      ],
+      { timeout: 1_500, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (probe.status === 0) {
+      return {
+        ok: true,
+        kind: "bwrap",
+        detail: "bubblewrap (bwrap) per-request sandbox active",
+        bin: bwrap,
+      };
+    }
+    const errText = (probe.stderr || probe.error?.message || `exit ${probe.status}`).trim();
+    bwrapReason = errText.split("\n")[0] ?? `exit ${probe.status}`;
+  }
+
+  const pythonBin = options.pythonBin ?? Bun.which("python3") ?? "python3";
+  const helperPath = options.landlockHelperPath ?? DEFAULT_LANDLOCK_HELPER;
+  let landlockReason = `helper not found at ${helperPath}`;
+  if (existsSync(helperPath)) {
+    const probe = spawnSync(pythonBin, ["-I", helperPath, "--probe"], {
+      timeout: 1_500,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (probe.status === 0) {
+      const abi = (probe.stdout || "").trim() || "landlock";
+      return {
+        ok: true,
+        kind: "landlock",
+        detail: `Linux Landlock LSM per-request sandbox active (${abi})`,
+        bin: pythonBin,
+        helperPath,
+      };
+    }
+    const errText = (probe.stderr || probe.error?.message || `exit ${probe.status}`).trim();
+    landlockReason = errText.split("\n")[0] ?? `exit ${probe.status}`;
+  }
+
+  return {
+    ok: false,
+    kind: "none",
+    detail: `per-request sandbox cannot start (bwrap: ${bwrapReason}; landlock: ${landlockReason})`,
+  };
 }
 
 function buildRlimitShellCommand(limits: SandboxLimits, platform: NodeJS.Platform): string {
@@ -278,7 +355,7 @@ function buildRlimitShellCommand(limits: SandboxLimits, platform: NodeJS.Platfor
   if (platform === "linux") {
     const memoryKb = limits.memoryMb * 1024;
     cmds.push(`ulimit -v ${memoryKb}`);
-    cmds.push(`ulimit -u ${limits.maxProcesses}`);
+    cmds.push(`{ ulimit -u ${limits.maxProcesses} 2>/dev/null || true; }`);
   }
   cmds.push('exec "$@"');
   return cmds.join("; ");
@@ -333,6 +410,19 @@ export async function runSandboxedScript(
     throw new Error("Compute sandbox refuses to run as root (uid 0)");
   }
 
+  const pythonBin = options.pythonBin ?? Bun.which("python3") ?? "python3";
+  const shBin = options.shBin ?? "/bin/sh";
+  const requireInnerSandbox = options.enableBwrap ?? true;
+  let innerSandbox: InnerSandboxProbeResult | null = null;
+  if (requireInnerSandbox) {
+    innerSandbox = options.probeInnerSandbox
+      ? options.probeInnerSandbox()
+      : probeInnerSandbox({ platform, pythonBin });
+    if (!innerSandbox.ok || innerSandbox.kind === "none") {
+      throw new Error(`Compute sandbox refuses to run: ${innerSandbox.detail}`);
+    }
+  }
+
   const limits = clampLimits(request.limits);
   const scratchRoot = options.scratchRoot ?? tmpdir();
   await mkdir(scratchRoot, { recursive: true, mode: 0o700 });
@@ -379,39 +469,56 @@ export async function runSandboxedScript(
     const scriptPath = join(workDir, scriptFilename);
     await writeFile(scriptPath, request.script, { mode: 0o600 });
 
-    const pythonBin = options.pythonBin ?? Bun.which("python3") ?? "python3";
-    const shBin = options.shBin ?? "/bin/sh";
     const execCmd =
       request.runtime === "python" ? [pythonBin, "-I", scriptPath] : [shBin, scriptPath];
 
     const rlimitCmd = buildRlimitShellCommand(limits, platform);
-    const useBwrap = (options.enableBwrap ?? true) && isBwrapUsable(platform);
 
-    const spawnBin = useBwrap ? (Bun.which("bwrap") ?? shBin) : shBin;
-    const spawnArgs = useBwrap
-      ? [
-          "--ro-bind",
-          "/",
-          "/",
-          "--dev",
-          "/dev",
-          "--proc",
-          "/proc",
-          "--bind",
-          workDir,
-          workDir,
-          "--chdir",
-          workDir,
-          "--unshare-net",
-          "--unshare-pid",
-          "--die-with-parent",
-          shBin,
-          "-c",
-          rlimitCmd,
-          "--",
-          ...execCmd,
-        ]
-      : ["-c", rlimitCmd, "--", ...execCmd];
+    let spawnBin: string;
+    let spawnArgs: string[];
+    if (innerSandbox?.kind === "bwrap") {
+      spawnBin = innerSandbox.bin ?? Bun.which("bwrap") ?? "bwrap";
+      spawnArgs = [
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--bind",
+        workDir,
+        workDir,
+        "--chdir",
+        workDir,
+        "--unshare-net",
+        "--unshare-pid",
+        "--die-with-parent",
+        shBin,
+        "-c",
+        rlimitCmd,
+        "--",
+        ...execCmd,
+      ];
+    } else if (innerSandbox?.kind === "landlock") {
+      spawnBin = innerSandbox.bin ?? pythonBin;
+      const helperPath = innerSandbox.helperPath ?? DEFAULT_LANDLOCK_HELPER;
+      spawnArgs = [
+        "-I",
+        helperPath,
+        "--workdir",
+        workDir,
+        "--",
+        shBin,
+        "-c",
+        rlimitCmd,
+        "--",
+        ...execCmd,
+      ];
+    } else {
+      spawnBin = shBin;
+      spawnArgs = ["-c", rlimitCmd, "--", ...execCmd];
+    }
 
     const childEnv: Record<string, string> = {
       PATH: buildSanitizedPath(pythonBin),

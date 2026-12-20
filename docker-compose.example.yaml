@@ -278,7 +278,7 @@ services:
       - --port
       - "8931"
       - --allowed-hosts
-      - playwright-browser,localhost,127.0.0.1
+      - playwright-browser:8931,localhost:8931,127.0.0.1:8931
     environment:
       HTTP_PROXY: "http://browser-egress-proxy:3128"
       HTTPS_PROXY: "http://browser-egress-proxy:3128"

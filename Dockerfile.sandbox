@@ -13,8 +13,8 @@
 FROM oven/bun:1.4.5-slim
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bubblewrap \
       poppler-utils \
       procps \
@@ -23,7 +23,12 @@ RUN apt-get update \
       python3-numpy \
       python3-pandas \
       python3-pil \
+      python3-pip \
       python3-pypdf \
+      tesseract-ocr \
+      tesseract-ocr-eng \
+    && python3 -m pip install --no-cache-dir --break-system-packages duckdb==1.2.2 \
+    && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 sandbox \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /bin/sh sandbox \

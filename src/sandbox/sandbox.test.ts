@@ -25,20 +25,27 @@ describe("compute sandbox sidecar (BL-78)", () => {
       expect(parsed.success).toBe(false);
     });
 
-    it("passes isolation checks when egress, state mounts, env secrets, root, and sockets are absent", async () => {
+    it("passes isolation checks when egress, state mounts, env secrets, root, sockets, and inner sandbox are clean", async () => {
       const report = await runSandboxIsolationChecks({
         env: { PATH: "/usr/bin:/bin", SANDBOX_PORT: "8780" },
         uid: 10001,
         probeTcp: async () => ({ connected: false, reason: "ENETUNREACH" }),
         pathExists: () => false,
+        probeInnerSandbox: () => ({
+          ok: true,
+          kind: "landlock",
+          detail: "Linux Landlock LSM per-request sandbox active (landlock-abi=4)",
+        }),
       });
 
       expect(report.ok).toBe(true);
       expect(report.uid).toBe(10001);
       expect(report.checks.every((c) => c.ok)).toBe(true);
+      const byName = new Map(report.checks.map((c) => [c.name, c]));
+      expect(byName.get("inner_sandbox")?.ok).toBe(true);
     });
 
-    it("fails isolation checks when egress, state mounts, secrets, root, or container sockets are exposed", async () => {
+    it("fails isolation checks when egress, state mounts, secrets, root, container sockets, or inner sandbox fail", async () => {
       const report = await runSandboxIsolationChecks({
         env: {
           PATH: "/usr/bin:/bin",
@@ -47,6 +54,11 @@ describe("compute sandbox sidecar (BL-78)", () => {
         uid: 0,
         probeTcp: async () => ({ connected: true, reason: "connected" }),
         pathExists: (p) => p === "/app/.state" || p === "/var/run/docker.sock",
+        probeInnerSandbox: () => ({
+          ok: false,
+          kind: "none",
+          detail: "per-request sandbox cannot start (bwrap: EPERM; landlock: ENOSYS)",
+        }),
       });
 
       expect(report.ok).toBe(false);
@@ -58,6 +70,8 @@ describe("compute sandbox sidecar (BL-78)", () => {
       expect(byName.get("env_secrets")?.detail).not.toContain("test-placeholder-never-printed");
       expect(byName.get("unprivileged_user")?.ok).toBe(false);
       expect(byName.get("container_runtime")?.ok).toBe(false);
+      expect(byName.get("inner_sandbox")?.ok).toBe(false);
+      expect(byName.get("inner_sandbox")?.detail).toContain("cannot start");
     });
   });
 
@@ -69,6 +83,51 @@ describe("compute sandbox sidecar (BL-78)", () => {
           { uid: 0, enableBwrap: false },
         ),
       ).rejects.toThrow(/root/i);
+    });
+
+    it("fails closed when the per-request inner sandbox cannot start", async () => {
+      const failedProbe = () => ({
+        ok: false as const,
+        kind: "none" as const,
+        detail: "per-request sandbox cannot start (bwrap: EPERM; landlock: ENOSYS)",
+      });
+
+      await expect(
+        runSandboxedScript(
+          { runtime: "sh", script: "echo should-not-run", inputs: [] },
+          { probeInnerSandbox: failedProbe },
+        ),
+      ).rejects.toThrow(/refuses to run.*per-request sandbox cannot start/i);
+
+      const server = startSandboxServer({
+        runOptions: { probeInnerSandbox: failedProbe },
+        isolationOptions: {
+          env: { PATH: "/usr/bin:/bin" },
+          uid: 10001,
+          probeTcp: async () => ({ connected: false, reason: "ENETUNREACH" }),
+          pathExists: () => false,
+          probeInnerSandbox: failedProbe,
+        },
+      });
+      try {
+        const res = await fetch(server.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "run_script", arguments: { runtime: "sh", script: "echo nope" } },
+          }),
+        });
+        const payload = (await res.json()) as {
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
+        expect(payload.result?.isError).toBe(true);
+        expect(payload.result?.content?.[0]?.text).toContain("refuses to run");
+      } finally {
+        server.stop();
+      }
     });
 
     it("uses a fresh, cleaned working directory per request and strips parent secrets from child env", async () => {

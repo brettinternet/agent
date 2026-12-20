@@ -614,16 +614,17 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       const raw = await client.callTool("check_isolation", {});
       const parsed = JSON.parse(raw) as Partial<SandboxIsolationReport>;
       const subChecks = Array.isArray(parsed.checks) ? parsed.checks : [];
-      const required = ["egress", "state_mounts", "env_secrets"] as const;
+      const required = ["egress", "state_mounts", "env_secrets", "inner_sandbox"] as const;
       const bySubName = new Map(subChecks.map((c) => [c.name, c]));
       const missingRequired = required.filter((name) => !bySubName.has(name));
       const failed = subChecks.filter((c) => !c.ok);
 
       if (parsed.ok === true && missingRequired.length === 0 && failed.length === 0) {
+        const innerDetail = bySubName.get("inner_sandbox")?.detail ?? "inner sandbox active";
         checks.push({
           name: sandboxCheckName,
           status: "pass",
-          detail: `isolated (uid=${parsed.uid ?? "?"}; no egress, no state mounts, no env secrets, no container socket)`,
+          detail: `isolated (uid=${parsed.uid ?? "?"}; no egress, no state mounts, no env secrets, no container socket; ${innerDetail})`,
         });
       } else {
         const reasons: string[] = [];
