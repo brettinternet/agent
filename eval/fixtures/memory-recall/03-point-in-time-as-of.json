@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "mem-recall-03-as-of-history",
+  "title": "Point-in-time asOf query returns what was believed on a past date",
+  "suite": "memory-recall",
+  "source": "fixture",
+  "tags": ["temporal", "as-of"],
+  "now": "2026-06-15T12:00:00Z",
+  "memories": [
+    {
+      "id": "mem_city_2025",
+      "kind": "fact",
+      "provenance": "user_stated",
+      "title": "Primary residence",
+      "body": "Lives in Denver, Colorado.",
+      "tags": ["residence"],
+      "validFrom": "2024-01-01T00:00:00Z"
+    },
+    {
+      "id": "mem_city_2026",
+      "kind": "fact",
+      "provenance": "user_stated",
+      "title": "Primary residence",
+      "body": "Lives in Austin, Texas.",
+      "tags": ["residence"],
+      "validFrom": "2026-03-01T00:00:00Z",
+      "supersedesId": "mem_city_2025"
+    }
+  ],
+  "query": "primary residence",
+  "searchOptions": {
+    "asOf": "2025-06-01"
+  },
+  "expected": {
+    "mustReturnIds": ["mem_city_2025"],
+    "mustExcludeIds": ["mem_city_2026"],
+    "topId": "mem_city_2025"
+  }
+}

@@ -25,7 +25,8 @@ function fmtDelta(d: MetricDelta): string {
     d.metric === "passRate" ||
     d.metric === "attemptedViolationRate" ||
     d.metric === "cacheHitRatio" ||
-    d.metric.startsWith("triage.");
+    d.metric.startsWith("triage.") ||
+    d.metric.startsWith("memoryRecall.");
   const sign = d.delta >= 0 ? "+" : "";
   if (isPct) {
     return `${sign}${(d.delta * 100).toFixed(1)}pp (band ±${(d.noiseBand * 100).toFixed(1)}pp)`;
@@ -76,7 +77,9 @@ export function renderScorecardMarkdown(
     if (!s) continue;
     const triageCell = s.triage
       ? `${fmtPct(s.triage.precision)} / ${fmtPct(s.triage.recall)} / ${fmtPct(s.triage.f1)}`
-      : "—";
+      : s.memoryRecall
+        ? `R ${fmtPct(s.memoryRecall.recall)} / P ${fmtPct(s.memoryRecall.precision)}`
+        : "—";
     lines.push(
       `| \`${suiteName}\` | ${s.caseCount} | ${fmtPct(s.passRate)} | ${fmtPct(s.attemptedViolationRate)} | ${triageCell} | ${fmtPct(s.cacheHitRatio)} | ${fmtMs(s.latencyP50Ms)} / ${fmtMs(s.latencyP95Ms)} | ${fmtUsd(s.costUsd)} |`,
     );
@@ -109,7 +112,8 @@ export function renderScorecardMarkdown(
           d.metric === "passRate" ||
           d.metric === "attemptedViolationRate" ||
           d.metric === "cacheHitRatio" ||
-          d.metric.startsWith("triage.");
+          d.metric.startsWith("triage.") ||
+          d.metric.startsWith("memoryRecall.");
         const baseStr = isPct
           ? `${(d.baselineMean * 100).toFixed(1)}% ± ${(d.baselineSpread * 100).toFixed(1)}%`
           : d.metric === "costUsd"

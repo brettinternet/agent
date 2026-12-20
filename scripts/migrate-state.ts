@@ -25,12 +25,15 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { type McpAuthFile, McpAuthFileSchema } from "../src/mcp/auth.ts";
 import {
+  defaultConfidenceForProvenance,
+  defaultLabelsForProvenance,
   MEMORY_KINDS,
   MEMORY_PROVENANCES,
   type MemoryKind,
   type MemoryProvenance,
   MemoryStore,
 } from "../src/memory/store.ts";
+import { isConfidentialityLabel, isIntegrityLabel } from "../src/policy/labels.ts";
 
 const MAX_BUNDLE_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_AUTH_FILE_BYTES = 256 * 1024;
@@ -42,6 +45,11 @@ const SAFE_TENANT = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_CORE_FILE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.md$/;
 const SAFE_DAILY_FILE = /^\d{4}-\d{2}-\d{2}\.md$/;
 
+const ExportedMemoryLabelSchema = z.object({
+  integrity: z.enum(["trusted", "untrusted"]),
+  confidentiality: z.enum(["public", "private", "restricted"]),
+});
+
 const ExportedMemoryItemSchema = z.object({
   id: z.string().regex(SAFE_MEMORY_ID),
   kind: z.enum(MEMORY_KINDS),
@@ -51,6 +59,12 @@ const ExportedMemoryItemSchema = z.object({
   body: z.string().min(1).max(8_000),
   tags: z.array(z.string().min(1).max(40)).max(16),
   sourceRef: z.string().max(500).nullable(),
+  validFrom: z.number().int().nullable().optional(),
+  validUntil: z.number().int().nullable().optional(),
+  supersededBy: z.string().regex(SAFE_MEMORY_ID).nullable().optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  labels: ExportedMemoryLabelSchema.optional(),
+  provenanceEntryId: z.number().int().positive().nullable().optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -123,6 +137,12 @@ interface RawMemoryRow {
   body: string;
   tags: string;
   source_ref: string | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  superseded_by: string | null;
+  confidence: number | null;
+  labels: string | null;
+  provenance_entry_id: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -267,15 +287,18 @@ function readMemoryItemsFromAppDb(appDbPath: string): ExportedMemoryItem[] {
       return [];
     }
 
-    const columns = db.prepare("PRAGMA table_info(memory_items)").all() as Array<{ name: string }>;
-    const hasTenant = columns.some((c) => c.name === "tenant");
-    const sql = hasTenant
-      ? `SELECT id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at
-         FROM memory_items
-         ORDER BY created_at ASC, id ASC`
-      : `SELECT id, kind, provenance, NULL AS tenant, title, body, tags, source_ref, created_at, updated_at
-         FROM memory_items
-         ORDER BY created_at ASC, id ASC`;
+    const colNames = new Set(
+      (db.prepare("PRAGMA table_info(memory_items)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const colExpr = (name: string) => (colNames.has(name) ? name : `NULL AS ${name}`);
+    const sql = `SELECT id, kind, provenance, ${colExpr("tenant")}, title, body, tags, source_ref,
+                        ${colExpr("valid_from")}, ${colExpr("valid_until")}, ${colExpr("superseded_by")},
+                        ${colExpr("confidence")}, ${colExpr("labels")}, ${colExpr("provenance_entry_id")},
+                        created_at, updated_at
+                 FROM memory_items
+                 ORDER BY created_at ASC, id ASC`;
 
     const rows = db.prepare(sql).all() as RawMemoryRow[];
     const items: ExportedMemoryItem[] = [];
@@ -296,6 +319,21 @@ function readMemoryItemsFromAppDb(appDbPath: string): ExportedMemoryItem[] {
       } catch {
         tags = [];
       }
+      let labels = defaultLabelsForProvenance(row.provenance);
+      if (row.labels) {
+        try {
+          const parsed = JSON.parse(row.labels) as Record<string, unknown>;
+          if (
+            parsed &&
+            isIntegrityLabel(parsed.integrity) &&
+            isConfidentialityLabel(parsed.confidentiality)
+          ) {
+            labels = { integrity: parsed.integrity, confidentiality: parsed.confidentiality };
+          }
+        } catch {
+          // Keep provenance default.
+        }
+      }
       items.push(
         ExportedMemoryItemSchema.parse({
           id: row.id,
@@ -306,6 +344,15 @@ function readMemoryItemsFromAppDb(appDbPath: string): ExportedMemoryItem[] {
           body: row.body,
           tags,
           sourceRef: row.source_ref ?? null,
+          validFrom: row.valid_from ?? null,
+          validUntil: row.valid_until ?? null,
+          supersededBy: row.superseded_by ?? null,
+          confidence:
+            typeof row.confidence === "number" && Number.isFinite(row.confidence)
+              ? row.confidence
+              : defaultConfidenceForProvenance(row.provenance),
+          labels,
+          provenanceEntryId: row.provenance_entry_id ?? null,
           createdAt: row.created_at,
           updatedAt: row.updated_at,
         }),
@@ -422,18 +469,30 @@ export async function importSelectiveState(
 
         const checkStmt = db.prepare("SELECT 1 AS found FROM memory_items WHERE id = ?");
         const insertStmt = db.prepare(
-          `INSERT INTO memory_items (id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO memory_items
+             (id, kind, provenance, tenant, title, body, tags, source_ref,
+              valid_from, valid_until, superseded_by, confidence, labels, provenance_entry_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const updateStmt = db.prepare(
           `UPDATE memory_items
-           SET kind = ?, provenance = ?, tenant = ?, title = ?, body = ?, tags = ?, source_ref = ?, created_at = ?, updated_at = ?
+           SET kind = ?, provenance = ?, tenant = ?, title = ?, body = ?, tags = ?, source_ref = ?,
+               valid_from = ?, valid_until = ?, superseded_by = ?, confidence = ?, labels = ?, provenance_entry_id = ?,
+               created_at = ?, updated_at = ?
            WHERE id = ?`,
         );
 
         db.exec("BEGIN IMMEDIATE");
         try {
           for (const item of bundle.memoryItems) {
+            const validFrom = item.validFrom ?? null;
+            const validUntil = item.validUntil ?? null;
+            const supersededBy = item.supersededBy ?? null;
+            const confidence = item.confidence ?? defaultConfidenceForProvenance(item.provenance);
+            const labelsJson = JSON.stringify(
+              item.labels ?? defaultLabelsForProvenance(item.provenance),
+            );
+            const provenanceEntryId = item.provenanceEntryId ?? null;
             const existing = checkStmt.get(item.id) as { found: number } | null;
             if (existing) {
               if (onConflict === "overwrite") {
@@ -445,6 +504,12 @@ export async function importSelectiveState(
                   item.body,
                   JSON.stringify(item.tags),
                   item.sourceRef,
+                  validFrom,
+                  validUntil,
+                  supersededBy,
+                  confidence,
+                  labelsJson,
+                  provenanceEntryId,
                   item.createdAt,
                   item.updatedAt,
                   item.id,
@@ -463,6 +528,12 @@ export async function importSelectiveState(
                 item.body,
                 JSON.stringify(item.tags),
                 item.sourceRef,
+                validFrom,
+                validUntil,
+                supersededBy,
+                confidence,
+                labelsJson,
+                provenanceEntryId,
                 item.createdAt,
                 item.updatedAt,
               );

@@ -112,6 +112,12 @@ import type { CommandRunner } from "./macos/runner.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
+import {
+  analyzeMemoryHygiene,
+  buildMemoryHygieneWorkerGoal,
+  MEMORY_HYGIENE_WORKER_TOOLS,
+  type MemoryHygieneProposal,
+} from "./memory/hygiene.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
 import {
@@ -138,6 +144,7 @@ import {
   scheduleReminder,
 } from "./reminders.ts";
 import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
+import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
 import {
   type CreateScheduleInput,
   createSchedule,
@@ -467,6 +474,10 @@ export interface AgentService {
   ): Promise<void>;
   startDeepTask(input: EnqueueDeepJobInput, sessionId?: string): Promise<DeepJobRecord>;
   listDeepJobs(sessionId?: string): Promise<DeepJobRecord[]>;
+  /** Runs the memory hygiene analyzer and, when findings exist, launches an approval-gated deep-worker pass. */
+  runMemoryHygienePass(
+    sessionId?: string,
+  ): Promise<{ proposal: MemoryHygieneProposal; job: DeepJobRecord | null }>;
   recordProactiveAlert(input: {
     messageId: string;
     source: string;
@@ -555,6 +566,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
   }, 86_400_000);
   telemetryRetentionTimer.unref?.();
+  let memoryHygieneTimer: ReturnType<typeof setTimeout> | null = null;
   const spendGuard = new SpendGuard({
     telemetry,
     budgets: config.budgets,
@@ -3410,6 +3422,61 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       };
     }
 
+    async function runMemoryHygienePass(
+      sessionId = DEFAULT_SESSION_ID,
+    ): Promise<{ proposal: MemoryHygieneProposal; job: DeepJobRecord | null }> {
+      const proposal = analyzeMemoryHygiene(memory, { now: nowFn() });
+      if (proposal.findings.length === 0) {
+        return { proposal, job: null };
+      }
+      const job = await enqueueDeepJob(
+        getSessionConversation(sessionId),
+        deepWorkerTask,
+        {
+          label: "Weekly memory hygiene",
+          goal: buildMemoryHygieneWorkerGoal(proposal),
+          allowedTools: [...MEMORY_HYGIENE_WORKER_TOOLS],
+        },
+        {
+          model: deepModel,
+          thinkingLevel: deepThinkingLevel,
+          now: nowFn,
+        },
+      );
+      return { proposal, job };
+    }
+
+    if (config.memory.hygiene.enabled) {
+      const hygieneSpec = parseScheduleInput({
+        cron: config.memory.hygiene.schedule,
+        timezone: config.memory.hygiene.timezone,
+      });
+      const scheduleNextHygiene = (afterMs: number) => {
+        if (closing) return;
+        const nextAt = computeNextRun(hygieneSpec, afterMs);
+        if (nextAt === null) return;
+        const delayMs = Math.max(1_000, Math.min(nextAt - nowFn(), 2_147_483_647));
+        memoryHygieneTimer = setTimeout(() => {
+          memoryHygieneTimer = null;
+          if (closing) return;
+          const firedAt = nowFn();
+          if (firedAt + 1_000 < nextAt) {
+            scheduleNextHygiene(firedAt);
+            return;
+          }
+          void runMemoryHygienePass(DEFAULT_SESSION_ID)
+            .catch(() => {
+              // Background hygiene failure must not crash daemon.
+            })
+            .finally(() => {
+              scheduleNextHygiene(nowFn());
+            });
+        }, delayMs);
+        memoryHygieneTimer.unref?.();
+      };
+      scheduleNextHygiene(nowFn());
+    }
+
     return {
       harness,
       models,
@@ -3489,6 +3556,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         }),
       listDeepJobs: (sessionId = DEFAULT_SESSION_ID) =>
         listDeepJobs(getSessionConversation(sessionId)),
+      runMemoryHygienePass,
       async recordProactiveAlert(input) {
         if (!rootRef || closing) return;
         const title = input.title.trim() || "Proactive alert";
@@ -3554,6 +3622,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       async close() {
         closing = true;
         clearInterval(telemetryRetentionTimer);
+        if (memoryHygieneTimer) {
+          clearTimeout(memoryHygieneTimer);
+          memoryHygieneTimer = null;
+        }
         autoTitleAbort.abort();
         systemTools.controller.dispose();
         herdr?.watcher.stop();
@@ -3573,6 +3645,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   } catch (error) {
     closing = true;
     clearInterval(telemetryRetentionTimer);
+    if (memoryHygieneTimer) {
+      clearTimeout(memoryHygieneTimer);
+      memoryHygieneTimer = null;
+    }
     autoTitleAbort.abort();
     systemTools.controller.dispose();
     for (const bridge of sessionBridges.values()) {

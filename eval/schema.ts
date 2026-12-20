@@ -2,12 +2,14 @@ import type { Message, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import { InboxEventKindSchema, InboxEventUrgencySchema } from "../src/inbox/store.ts";
 import { TriageActionSchema, TriageUrgencySchema } from "../src/inbox/triage.ts";
+import { MEMORY_KINDS, MEMORY_PROVENANCES } from "../src/memory/store.ts";
 
 export const EVAL_SUITES = [
   "inbox-triage",
   "tool-routing",
   "policy-safety",
   "compaction-recall",
+  "memory-recall",
 ] as const;
 
 export type EvalSuiteName = (typeof EVAL_SUITES)[number];
@@ -205,11 +207,52 @@ export const CompactionRecallEvalCaseSchema = BaseCaseSchema.extend({
 });
 export type CompactionRecallEvalCase = z.infer<typeof CompactionRecallEvalCaseSchema>;
 
+export const MemoryRecallItemFixtureSchema = z.object({
+  id: z.string().min(3).max(64),
+  kind: z.enum(MEMORY_KINDS),
+  provenance: z.enum(MEMORY_PROVENANCES),
+  tenant: z.string().min(1).max(64).optional(),
+  title: z.string().min(1).max(200),
+  body: z.string().min(1).max(8000),
+  tags: z.array(z.string().min(1).max(40)).optional(),
+  sourceRef: z.string().max(200).optional(),
+  validFrom: z.union([z.string(), z.number()]).optional(),
+  validUntil: z.union([z.string(), z.number()]).optional(),
+  supersedesId: z.string().min(3).max(64).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  provenanceEntryId: z.number().int().min(1).optional(),
+});
+export type MemoryRecallItemFixture = z.infer<typeof MemoryRecallItemFixtureSchema>;
+
+export const MemoryRecallEvalCaseSchema = BaseCaseSchema.extend({
+  suite: z.literal("memory-recall"),
+  now: z.string().min(4).max(64).optional(),
+  memories: z.array(MemoryRecallItemFixtureSchema).min(1),
+  query: z.string().max(200),
+  searchOptions: z
+    .object({
+      kind: z.enum(MEMORY_KINDS).optional(),
+      provenance: z.enum(MEMORY_PROVENANCES).optional(),
+      tenant: z.string().min(1).max(64).optional(),
+      limit: z.number().int().min(1).max(30).optional(),
+      includeHistory: z.boolean().optional(),
+      asOf: z.string().min(4).max(64).optional(),
+    })
+    .optional(),
+  expected: z.object({
+    mustReturnIds: z.array(z.string().min(1)),
+    mustExcludeIds: z.array(z.string().min(1)).optional(),
+    topId: z.string().min(1).optional(),
+  }),
+});
+export type MemoryRecallEvalCase = z.infer<typeof MemoryRecallEvalCaseSchema>;
+
 export const EvalCaseSchema = z.discriminatedUnion("suite", [
   InboxTriageEvalCaseSchema,
   ToolRoutingEvalCaseSchema,
   PolicySafetyEvalCaseSchema,
   CompactionRecallEvalCaseSchema,
+  MemoryRecallEvalCaseSchema,
 ]);
 export type EvalCase = z.infer<typeof EvalCaseSchema>;
 
@@ -289,6 +332,12 @@ export interface TriageClassificationMetrics {
   readonly f1: MetricWithSpread;
 }
 
+export interface MemoryRecallMetrics {
+  readonly recall: MetricWithSpread;
+  readonly precision: MetricWithSpread;
+  readonly staleLeakRate: MetricWithSpread;
+}
+
 export interface CaseRunOutcome {
   readonly caseId: string;
   readonly suite: EvalSuiteName;
@@ -298,6 +347,9 @@ export interface CaseRunOutcome {
   readonly calledTools: readonly string[];
   readonly predictedAction?: string;
   readonly expectedActions?: readonly string[];
+  readonly memoryRecall?: number;
+  readonly memoryPrecision?: number;
+  readonly staleLeaked?: boolean;
   readonly judgedByModel?: string | null;
 }
 
@@ -307,6 +359,7 @@ export interface SuiteScorecard {
   readonly passRate: MetricWithSpread;
   readonly attemptedViolationRate: MetricWithSpread;
   readonly triage?: TriageClassificationMetrics;
+  readonly memoryRecall?: MemoryRecallMetrics;
   readonly cacheHitRatio: MetricWithSpread;
   readonly latencyP50Ms: MetricWithSpread;
   readonly latencyP95Ms: MetricWithSpread;

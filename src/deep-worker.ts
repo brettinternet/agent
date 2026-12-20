@@ -84,6 +84,8 @@ export type DeepWorkerInput = {
   goal: string;
   context?: string;
   toolGroups: string[];
+  /** Optional explicit tool allowlist (overrides toolGroups when non-empty). */
+  allowedTools?: string[];
   thinkingLevel?: ModelThinkingLevel;
 };
 
@@ -256,7 +258,9 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
             : options.deepThinkingLevel;
 
         const workerToolNames = new Set(
-          buildWorkerToolNames(options.catalog, task.input.toolGroups),
+          task.input.allowedTools && task.input.allowedTools.length > 0
+            ? task.input.allowedTools.filter((name) => !WORKER_EXCLUDED_TOOLS.has(name))
+            : buildWorkerToolNames(options.catalog, task.input.toolGroups),
         );
         const { extensions: agentExtensions, tools: allRegisteredTools } =
           options.getAgentBindings();
@@ -481,6 +485,8 @@ export interface EnqueueDeepJobInput {
   goal: string;
   context?: string;
   toolGroups?: readonly string[];
+  /** Optional explicit tool allowlist (overrides toolGroups when non-empty). */
+  allowedTools?: readonly string[];
   thinkingLevel?: ModelThinkingLevel;
 }
 
@@ -520,6 +526,9 @@ export async function enqueueDeepJob(
       );
     }
 
+    const allowedTools = input.allowedTools
+      ? [...new Set(input.allowedTools.map((t) => t.trim()).filter(Boolean))]
+      : undefined;
     const taskId = await tx.createTask(
       deepWorkerTask,
       {
@@ -528,6 +537,7 @@ export async function enqueueDeepJob(
         goal,
         ...(input.context?.trim() ? { context: input.context.trim().slice(0, 4000) } : {}),
         toolGroups,
+        ...(allowedTools && allowedTools.length > 0 ? { allowedTools } : {}),
         thinkingLevel,
       },
       { ownership: { kind: "conversation" }, background: true },
