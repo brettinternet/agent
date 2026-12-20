@@ -525,6 +525,8 @@ export interface UnharnessChannelOptions {
   port?: number;
   backendId?: string;
   displayName?: string;
+  /** Optional opaque backend version string advertised in `GET /info`. */
+  version?: string;
   defaultBusyMode?: BusyMode;
   maxAttachmentBytes?: number;
   /** Public reverse-proxy URL/origin (e.g. `https://agent.example.com`). */
@@ -625,6 +627,7 @@ export class UnharnessChannel {
   private readonly requestedPort: number;
   private readonly backendId: string;
   private readonly displayName: string;
+  private readonly version: string | null;
   private readonly defaultBusyMode: BusyMode;
   private readonly maxAttachmentBytes: number;
   private readonly publicOrigin: string | null;
@@ -666,6 +669,7 @@ export class UnharnessChannel {
     this.requestedPort = options.port ?? 4174;
     this.backendId = options.backendId ?? "personal-agent";
     this.displayName = options.displayName ?? "Personal Assistant";
+    this.version = options.version?.trim() || null;
     this.defaultBusyMode = options.defaultBusyMode ?? "steer";
     this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
 
@@ -1770,6 +1774,7 @@ export class UnharnessChannel {
       protocol: USP_PROTOCOL_VERSION,
       backend_id: this.backendId,
       display_name: this.displayName,
+      ...(this.version ? { version: this.version } : {}),
       default_busy_mode: this.defaultBusyMode,
       max_attachment_bytes: this.maxAttachmentBytes,
       accepted_attachment_types: [...ACCEPTED_ATTACHMENT_TYPES],

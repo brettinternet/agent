@@ -32,6 +32,7 @@ import {
   resolveTriageModelSelection,
 } from "./models.ts";
 import { openService } from "./service.ts";
+import { resolveAgentVersion } from "./version.ts";
 import { watchExtension } from "./watch/extension.ts";
 import {
   createProactiveWatchDeltaHandler,
@@ -581,6 +582,7 @@ async function main() {
       port: uhCfg.port,
       backendId: uhCfg.backend_id,
       displayName: uhCfg.display_name,
+      version: resolveAgentVersion(),
       defaultBusyMode: uhCfg.when_busy,
       maxAttachmentBytes: uhCfg.max_attachment_mb * 1024 * 1024,
       publicOrigin: uhCfg.public_origin || undefined,

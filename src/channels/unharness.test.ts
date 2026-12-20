@@ -552,7 +552,12 @@ describe("UnharnessChannel (USP v0)", () => {
       model,
       config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
     });
-    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      version: "a1b2c3d",
+    });
     channel.start();
 
     try {
@@ -568,6 +573,7 @@ describe("UnharnessChannel (USP v0)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       const info = (await infoRes.json()) as {
+        version?: string;
         commands: Array<{
           name: string;
           args_hint?: string;
@@ -575,6 +581,7 @@ describe("UnharnessChannel (USP v0)", () => {
         }>;
         capabilities: { questions: boolean };
       };
+      expect(info.version).toBe("a1b2c3d");
       const cmdNames = info.commands.map((c) => c.name);
       expect(cmdNames).toContain("status");
       expect(cmdNames).toContain("usage");
