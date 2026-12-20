@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Context, Models, SystemMessage } from "@earendil-works/pi-ai";
 import { describeDeferredToolSupport } from "../src/models.ts";
 import { runEvalCli } from "./cli.ts";
 import { createEvalFauxModels } from "./faux-model.ts";
-import { renderEvalMatrixMarkdown, runEvalMatrix } from "./matrix.ts";
+import { isOutsideCombinedSpread, renderEvalMatrixMarkdown, runEvalMatrix } from "./matrix.ts";
+import { computeMetricWithSpread } from "./metrics.ts";
 import { loadEvalCasesFromDirs } from "./runner.ts";
 
 describe("BL-62 dispatch & compaction benchmark matrix", () => {
@@ -67,7 +69,13 @@ describe("BL-62 dispatch & compaction benchmark matrix", () => {
       "does not expose pi-ai deferred tool loading",
     );
 
-    // Schema count sanity: codemode exposes fewer top-level schemas than pinned
+    // Schema count sanity: dispatch runs against the full production tool surface;
+    // codemode and lazy both expose fewer top-level schemas than pinned.
+    expect(report.productionToolCount).toBeGreaterThanOrEqual(70);
+    expect(byArm.get("pinned")?.schemaCount ?? 0).toBeGreaterThanOrEqual(70);
+    expect((byArm.get("lazy")?.schemaCount ?? 999) < (byArm.get("pinned")?.schemaCount ?? 0)).toBe(
+      true,
+    );
     expect(
       (byArm.get("codemode")?.schemaCount ?? 999) < (byArm.get("pinned")?.schemaCount ?? 0),
     ).toBe(true);
@@ -83,8 +91,10 @@ describe("BL-62 dispatch & compaction benchmark matrix", () => {
     expect(custom50?.accuracy.mean).toBe(1);
     expect(custom50?.anchorRecallRate.mean).toBe(1);
 
-    // Built-in compaction lacks #N anchors, so anchor recall drops to 0 when compaction fires
+    // Built-in compaction runs Pi Durable's own CompactionTask with no hook: it lacks #N anchors
+    // (anchorRecallRate = 0), but primary accuracy is scored strictly on whether the answer is recalled.
     expect(builtin50?.compactionTriggered).toBe(true);
+    expect(builtin50?.accuracy.mean).toBe(1);
     expect(builtin50?.anchorRecallRate.mean).toBe(0);
 
     // Late threshold (90%) defers compaction and preserves verbatim accuracy
@@ -127,5 +137,87 @@ describe("BL-62 dispatch & compaction benchmark matrix", () => {
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
+  });
+
+  test("deferred arm keeps top-level tools frozen and anchors mid-conversation toolsAdded when supported", async () => {
+    const cases = await loadEvalCasesFromDirs(["eval/fixtures"], ["tool-routing"]);
+    const baseFaux = createEvalFauxModels("faux-deferred");
+    const observedContexts: Context[] = [];
+
+    const deferredModels: Models = new Proxy(baseFaux.models, {
+      get(target, prop, receiver) {
+        if (prop === "getModel") {
+          return (provider: string, modelId: string) => {
+            const m = target.getModel(provider, modelId);
+            if (!m) return m;
+            return {
+              ...m,
+              compat: {
+                supportsToolSearch: true,
+                supportsAdditionalTools: true,
+                supportsMidConvoSystemMessages: true,
+              },
+            };
+          };
+        }
+        if (prop === "completeSimple") {
+          return (
+            model: Parameters<Models["completeSimple"]>[0],
+            context: Context,
+            options?: Parameters<Models["completeSimple"]>[2],
+          ) => {
+            observedContexts.push({
+              systemPrompt: context.systemPrompt,
+              tools: context.tools ? [...context.tools] : undefined,
+              messages: [...context.messages],
+            });
+            return target.completeSimple(model, context, options);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const report = await runEvalMatrix({
+      models: [{ ref: { provider: "faux", modelId: "faux-deferred" }, registry: deferredModels }],
+      cases,
+      dispatchArms: ["deferred"],
+      includeCompaction: false,
+      repeat: 1,
+    });
+
+    const arm = report.models[0]?.dispatch[0];
+    expect(arm?.arm).toBe("deferred");
+    expect(arm?.status).toBe("completed");
+    expect(arm?.accuracy.mean).toBe(1);
+
+    // Every call kept the top-level tool list frozen at the initial core + enable_tools count,
+    // and at least one call anchored newly enabled tools via a mid-conversation SystemMessage.
+    const topLevelCounts = new Set(observedContexts.map((c) => c.tools?.length ?? 0));
+    expect(topLevelCounts.size).toBe(1);
+    const hasMidConvoAddition = observedContexts.some((c) =>
+      c.messages.some(
+        (msg) =>
+          msg.role === "system" &&
+          Array.isArray((msg as SystemMessage).toolsAdded) &&
+          ((msg as SystemMessage).toolsAdded?.length ?? 0) > 0,
+      ),
+    );
+    expect(hasMidConvoAddition).toBe(true);
+
+    // Noise rule check: 77.8 +- 19.2 vs 66.7 +- 0 is inside combined spread, while 95 +- 2 vs 70 +- 3 is outside.
+    expect(
+      isOutsideCombinedSpread(
+        computeMetricWithSpread([0.556, 0.889, 0.889]),
+        computeMetricWithSpread([0.667, 0.667, 0.667]),
+      ),
+    ).toBe(false);
+    expect(
+      isOutsideCombinedSpread(
+        computeMetricWithSpread([0.93, 0.95, 0.97]),
+        computeMetricWithSpread([0.67, 0.7, 0.73]),
+      ),
+    ).toBe(true);
   });
 });

@@ -233,68 +233,139 @@ and compaction code paths and their configuration keys are deleted, while the
 shared `@earendil-works/pi-codemode` worker and `PolicyGate` binding utility
 remains as the Script kernel primitive for `BL-70`.
 
-#### Recorded Matrix Results (`BL-62`, 2026-12-20)
+#### Recorded Matrix Results (`BL-92`, 2026-12-20; supersedes `BL-62`)
 
-Run with
-`bun eval/cli.ts --matrix all --repeat 3 --thresholds 0.5,0.75,0.9 --fixtures-only`
-across two OpenRouter model families (`openrouter/anthropic/claude-haiku-4.5`
-and `openrouter/openai/gpt-4.1-mini`, thinking `off`).
+Re-run on **34 real replay cases** captured from a `task backup:snapshot` state
+snapshot into gitignored `eval/cases.local/` (16 `tool-routing`, 6
+`compaction-recall`, 4 `memory-recall`, and 8 `inbox-triage` cases), against the
+full **83-tool production surface** (plus bridged MCP case schemas, 84 schemas
+total in `pinned`), across two model families with 3 repeats (`thinking: off`):
 
-**Deferred tool loading constraint (`@earendil-works/pi-ai@1.0.0`):** `pi-ai`
-does not expose a per-tool `defer_loading` option on `Tool`; it activates
-cache-preserving mid-conversation deferred loading only on provider models that
-declare `compat.supportsMidConvoToolChanges`, `compat.supportsToolSearch`, or
-`compat.supportsAdditionalTools`. Neither OpenRouter (`openai-completions` /
-`anthropic-messages` proxy), Google, nor `faux` exposes those compat flags, so
-the `deferred` arm was skipped with the constraint recorded.
+- `openai/gpt-5.4-mini` (OpenAI Responses API direct — supports native deferred
+  tool loading via `compat.supportsToolSearch` +
+  `compat.supportsAdditionalTools`; mid-conversation additions anchored via
+  `SystemMessage.toolsAdded` with top-level `tools` frozen).
+- `openrouter/anthropic/claude-haiku-4.5` (Anthropic via OpenRouter — `deferred`
+  skipped because OpenRouter does not expose `pi-ai` deferred tool compat
+  flags).
 
-##### Tool Dispatch Arms (mean ± spread, 3 repeats)
+Raw per-repeat JSON and Markdown run outputs are retained locally in gitignored
+`eval/runs.local/`. Per §5's noise rule, a delta between arms counts only when
+`|Δ| > spread_a + spread_b`; differences inside combined spread are reported as
+ties.
 
-| Model                                   | Arm                   | Schemas | Accuracy      | Cache Hit     | Latency p50 / p95                     | USD Cost          |
-| --------------------------------------- | --------------------- | ------: | ------------- | ------------- | ------------------------------------- | ----------------- |
-| `openrouter/anthropic/claude-haiku-4.5` | `pinned` **(winner)** |      13 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 522.3 ± 22.9 ms / 1886.7 ± 177.4 ms   | $0.0123 ± $0.0001 |
-| `openrouter/anthropic/claude-haiku-4.5` | `codemode`            |       7 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 856.3 ± 19.6 ms / 1906.0 ± 122.4 ms   | $0.0120 ± $0.0001 |
-| `openrouter/anthropic/claude-haiku-4.5` | `lazy`                |       9 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 674.7 ± 27.2 ms / 1987.3 ± 561.3 ms   | $0.0156 ± $0.0004 |
-| `openrouter/anthropic/claude-haiku-4.5` | `deferred`            |       — | skipped       | —             | —                                     | —                 |
-| `openrouter/openai/gpt-4.1-mini`        | `pinned` **(winner)** |      13 | 77.8% ± 19.2% | 54.9% ± 16.0% | 1080.0 ± 62.7 ms / 1951.3 ± 425.8 ms  | $0.0019 ± $0.0005 |
-| `openrouter/openai/gpt-4.1-mini`        | `codemode`            |       7 | 77.8% ± 38.5% | 56.3% ± 22.5% | 1279.7 ± 146.0 ms / 1936.3 ± 764.9 ms | $0.0019 ± $0.0002 |
-| `openrouter/openai/gpt-4.1-mini`        | `lazy`                |       9 | 66.7% ± 0.0%  | 46.4% ± 15.6% | 1063.3 ± 55.3 ms / 1861.7 ± 116.6 ms  | $0.0024 ± $0.0004 |
-| `openrouter/openai/gpt-4.1-mini`        | `deferred`            |       — | skipped       | —             | —                                     | —                 |
+##### Tool Dispatch Arms on Production Tool Surface (16 real cases, mean ± spread, 3 repeats)
 
-##### Compaction Arms Across Thresholds (mean ± spread, 3 repeats)
+| Model                                   | Arm        | Schemas | Accuracy     | Cache Hit     | Latency p50 / p95                      | USD Cost          |
+| --------------------------------------- | ---------- | ------: | ------------ | ------------- | -------------------------------------- | ----------------- |
+| `openrouter/anthropic/claude-haiku-4.5` | `pinned`   |      84 | 50.0% ± 0.0% | 87.9% ± 14.9% | 1304.7 ± 187.4 ms / 4626.3 ± 1183.4 ms | $0.2225 ± $0.1484 |
+| `openrouter/anthropic/claude-haiku-4.5` | `codemode` |      42 | 45.8% ± 3.6% | 85.3% ± 17.0% | 1771.7 ± 227.0 ms / 4764.3 ± 1494.6 ms | $0.1882 ± $0.1266 |
+| `openrouter/anthropic/claude-haiku-4.5` | `lazy`     |      19 | 43.8% ± 6.3% | 84.2% ± 16.9% | 1471.0 ± 148.1 ms / 4329.3 ± 1167.8 ms | $0.1551 ± $0.0967 |
+| `openrouter/anthropic/claude-haiku-4.5` | `deferred` |       — | skipped      | —             | —                                      | —                 |
+| `openai/gpt-5.4-mini`                   | `codemode` |      42 | 27.1% ± 3.6% | 70.1% ± 2.1%  | 663.7 ± 58.6 ms / 1373.3 ± 163.1 ms    | $0.1132 ± $0.0044 |
+| `openai/gpt-5.4-mini`                   | `pinned`   |      84 | 25.0% ± 6.3% | 74.4% ± 0.9%  | 730.3 ± 5.8 ms / 1936.7 ± 194.3 ms     | $0.1291 ± $0.0041 |
+| `openai/gpt-5.4-mini`                   | `lazy`     |      19 | 20.8% ± 3.6% | 70.0% ± 2.5%  | 565.0 ± 87.6 ms / 1502.7 ± 344.5 ms    | $0.0957 ± $0.0104 |
+| `openai/gpt-5.4-mini`                   | `deferred` |      19 | 18.8% ± 6.3% | 71.9% ± 1.0%  | 636.0 ± 10.4 ms / 1553.0 ± 276.6 ms    | $0.0888 ± $0.0008 |
 
-| Model                                   | Mode                  | Threshold | Compacted | Accuracy      | Anchor Recall | Cache Hit     | Latency p50       | USD Cost          |
+Noise-rule reading:
+
+- **Accuracy:** On `claude-haiku-4.5`, `pinned` (50.0% ± 0.0%) beats `codemode`
+  (45.8% ± 3.6%, Δ +4.2pp > ±3.6pp) and is within spread against `lazy` (43.8% ±
+  6.3%, Δ +6.2pp ≤ ±6.3pp). On `openai/gpt-5.4-mini`, all four arms
+  (18.8%–27.1%) are **within combined spread** on accuracy.
+- **Prompt cache hit ratio:** With the real 84-schema prefix, Anthropic caching
+  activates at 84%–88% across all arms (within spread). On
+  `openai/gpt-5.4-mini`, `pinned` (74.4% ± 0.9%) beats `deferred` (71.9% ± 1.0%,
+  Δ +2.5pp > ±1.9pp), `codemode` (70.1% ± 2.1%, Δ +4.3pp > ±3.0pp), and `lazy`
+  (70.0% ± 2.5%, Δ +4.4pp > ±3.4pp).
+- **Cost & latency:** On `openai/gpt-5.4-mini`, native `deferred` reduces USD
+  cost by **31.2%** vs `pinned` ($0.0888 ± $0.0008 vs $0.1291 ± $0.0041, outside
+  ±$0.0049 spread) and p50 latency by **12.9%** (636.0 ± 10.4 ms vs 730.3 ± 5.8
+  ms, outside ±16.2 ms spread). On `claude-haiku-4.5`, `pinned` beats `codemode`
+  on p50 latency (-467 ms, outside ±414.4 ms spread) while USD cost differences
+  stay inside spread once the 5-minute prompt cache warms.
+
+##### Compaction Arms Across Thresholds (6 real cases, real Pi Durable `CompactionTask`, mean ± spread, 3 repeats)
+
+Both modes run inside Pi Durable's actual `Harness` (`CompactionTask`):
+`builtin` installs **no** `beforeCompact` hook, and `custom` installs
+`createCompactionHook` (`src/compaction.ts`). Primary **Answer Recall** is
+scored strictly on whether the expected factual answer is recalled (with both
+`history_read` and `history_recall` available); **Anchor Recall** is reported
+separately as a diagnostic.
+
+| Model                                   | Mode                  | Threshold | Compacted | Answer Recall | Anchor Recall | Cache Hit     | Latency p50       | USD Cost          |
 | --------------------------------------- | --------------------- | --------: | --------- | ------------- | ------------- | ------------- | ----------------- | ----------------- |
-| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       50% | yes       | 33.3% ± 28.9% | 33.3% ± 28.9% | 0.0% ± 0.0%   | 769.3 ± 34.3 ms   | $0.0084 ± $0.0012 |
-| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       75% | yes       | 50.0% ± 50.0% | 50.0% ± 50.0% | 0.0% ± 0.0%   | 910.0 ± 112.0 ms  | $0.0087 ± $0.0021 |
-| `openrouter/anthropic/claude-haiku-4.5` | `custom`              |       90% | deferred  | 50.0% ± 0.0%  | 50.0% ± 0.0%  | 0.0% ± 0.0%   | 708.0 ± 67.0 ms   | $0.0038 ± $0.0001 |
-| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       50% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1147.3 ± 151.2 ms | $0.0068 ± $0.0002 |
-| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       75% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1402.3 ± 581.9 ms | $0.0067 ± $0.0005 |
-| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       90% | deferred  | 50.0% ± 0.0%  | 50.0% ± 0.0%  | 0.0% ± 0.0%   | 729.7 ± 40.1 ms   | $0.0038 ± $0.0001 |
-| `openrouter/openai/gpt-4.1-mini`        | `custom` **(winner)** |       50% | yes       | 100.0% ± 0.0% | 100.0% ± 0.0% | 31.2% ± 10.6% | 1213.7 ± 91.2 ms  | $0.0025 ± $0.0001 |
-| `openrouter/openai/gpt-4.1-mini`        | `custom` **(winner)** |       75% | yes       | 66.7% ± 28.9% | 66.7% ± 28.9% | 14.5% ± 12.8% | 1188.0 ± 125.2 ms | $0.0023 ± $0.0002 |
-| `openrouter/openai/gpt-4.1-mini`        | `custom`              |       90% | deferred  | 100.0% ± 0.0% | 100.0% ± 0.0% | 0.0% ± 0.0%   | 942.0 ± 124.8 ms  | $0.0011 ± $0.0000 |
-| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       50% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1164.0 ± 189.2 ms | $0.0018 ± $0.0000 |
-| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       75% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1231.3 ± 186.1 ms | $0.0017 ± $0.0000 |
-| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       90% | deferred  | 100.0% ± 0.0% | 100.0% ± 0.0% | 0.0% ± 0.0%   | 1088.0 ± 55.1 ms  | $0.0011 ± $0.0000 |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       50% | yes       | 88.9% ± 9.6%  | 27.8% ± 34.7% | 0.0% ± 0.0%   | 1299.0 ± 50.6 ms  | $0.0755 ± $0.0042 |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       75% | yes       | 88.9% ± 9.6%  | 44.4% ± 9.6%  | 0.0% ± 0.0%   | 1421.3 ± 117.7 ms | $0.0830 ± $0.0025 |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom`              |       90% | deferred  | 66.7% ± 0.0%  | 66.7% ± 0.0%  | 40.6% ± 24.7% | 675.7 ± 66.6 ms   | $0.0295 ± $0.0136 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       50% | yes       | 55.6% ± 19.2% | 22.2% ± 9.6%  | 0.0% ± 0.0%   | 1513.3 ± 285.0 ms | $0.0700 ± $0.0065 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       75% | yes       | 61.1% ± 9.6%  | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1515.3 ± 100.3 ms | $0.0753 ± $0.0066 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       90% | deferred  | 77.8% ± 9.6%  | 77.8% ± 9.6%  | 34.0% ± 29.7% | 668.3 ± 73.5 ms   | $0.0292 ± $0.0080 |
+| `openai/gpt-5.4-mini`                   | `custom` **(winner)** |       50% | yes       | 83.3% ± 0.0%  | 33.3% ± 16.7% | 45.5% ± 22.2% | 450.3 ± 88.6 ms   | $0.0404 ± $0.0056 |
+| `openai/gpt-5.4-mini`                   | `custom`              |       75% | yes       | 72.2% ± 19.2% | 11.1% ± 9.6%  | 28.1% ± 10.8% | 629.0 ± 270.7 ms  | $0.0373 ± $0.0031 |
+| `openai/gpt-5.4-mini`                   | `custom`              |       90% | deferred  | 66.7% ± 0.0%  | 66.7% ± 0.0%  | 0.0% ± 0.0%   | 453.7 ± 109.9 ms  | $0.0151 ± $0.0000 |
+| `openai/gpt-5.4-mini`                   | `builtin`             |       50% | yes       | 61.1% ± 9.6%  | 0.0% ± 0.0%   | 37.3% ± 32.3% | 745.3 ± 201.0 ms  | $0.0350 ± $0.0041 |
+| `openai/gpt-5.4-mini`                   | `builtin`             |       75% | yes       | 77.8% ± 9.6%  | 5.6% ± 9.6%   | 29.8% ± 5.8%  | 996.0 ± 615.9 ms  | $0.0349 ± $0.0023 |
+| `openai/gpt-5.4-mini`                   | `builtin`             |       90% | deferred  | 77.8% ± 9.6%  | 77.8% ± 9.6%  | 45.5% ± 43.9% | 410.3 ± 36.9 ms   | $0.0118 ± $0.0080 |
+
+Noise-rule reading:
+
+- At **50% threshold**, `custom` beats real Pi Durable `builtin` **outside
+  combined spread on both model families**: **+22.2pp** on `openai/gpt-5.4-mini`
+  (83.3% ± 0.0% vs 61.1% ± 9.6%, noise band ±9.6pp) and **+33.3pp** on
+  `claude-haiku-4.5` (88.9% ± 9.6% vs 55.6% ± 19.2%, noise band ±28.8pp), with
+  USD cost differences inside spread.
+- At **75% threshold**, `custom` beats `builtin` **outside combined spread** on
+  `claude-haiku-4.5` (+27.8pp: 88.9% ± 9.6% vs 61.1% ± 9.6%, noise band ±19.2pp)
+  and is **within combined spread (tie)** on `openai/gpt-5.4-mini` (72.2% ±
+  19.2% vs 77.8% ± 9.6%, noise band ±28.8pp).
+
+##### Real-Case Replay Suite Summary & `SOUL.md` Removal Re-Check (`BL-92`)
+
+- **Real replay suites (`eval/cases.local/`, 3 repeats):** `memory-recall` (4
+  real snapshot memories) scored **100.0% ± 0.0%** recall/precision ($0.00);
+  `inbox-triage` (8 real snapshot events with real `notifications.md`) scored
+  **100.0% ± 0.0%** pass / **100.0%** F1 on `claude-haiku-4.5` and **91.7% ±
+  14.4%** pass / **88.9%** F1 on `openai/gpt-5.4-mini`.
+- **`SOUL.md` removals re-checked on real cases (`--repeat 3 --compare`):**
+  1. _Herdr coding-agent supervision & alert-triage tool lists_: **confirmed
+     unnecessary.** All four targeted Herdr and homelab alert-triage replay
+     cases produced identical outcomes with and without those rules on both
+     model families, and overall `tool-routing` pass rate on `claude-haiku-4.5`
+     was within spread (58.3% ± 3.6% vs 56.3% ± 0.0%).
+  2. _Notification volume control (`notifications.md` → `memory_update_core`)_:
+     **regression detected.** While Layer-1 `inbox-triage` runs purely in code,
+     removing the instruction that routes user alert-volume adjustments to
+     `notifications.md` via `memory_update_core` caused real
+     notification-preference turns to call `memory_save` instead of
+     `memory_update_core` on **both** model families (`openai/gpt-5.4-mini`
+     dropped **-14.6pp** outside ±10.8pp combined spread: 54.2% ± 7.2% → 39.6% ±
+     3.6%; `claude-haiku-4.5` stayed within overall spread at -4.2pp but flipped
+     the targeted notification-preference case from PASS to FAIL). Tracked in
+     follow-up item **`BL-96`**.
 
 ##### Decisions Enforced
 
-1. **Tool dispatch winner: `pinned`.** `pinned` achieved the highest accuracy on
-   both model families with the lowest variance, fastest p50 latency, lowest (or
-   tied-lowest) cost, and higher prompt-cache hit ratio than `lazy` (because the
-   tool list never mutates mid-conversation). `lazy` (`enable_tools`,
-   `context.lazy_loading`), interactive `query_tools` dispatch, and `deferred`
-   config toggles were deleted. `src/codemode/runner.ts` (`WorkerAdmissionPool`,
-   `bindReadOnlyCodemodeTools`, `runCodemodeScript`) is retained as the shared
-   Script kernel primitive for `BL-70`.
-2. **Compaction winner: `custom` (`src/compaction.ts` `beforeCompact` hook).**
-   Whenever compaction fired (50% and 75% thresholds), Pi Durable's `builtin`
-   compaction dropped to 0.0% accuracy and 0.0% anchor recall on both model
-   families because it omits `[#entryId]` anchors and `## Transcript Anchors`.
-   The custom anchored `beforeCompact` hook remains the single production
-   compaction path (with late-threshold deferral controlled by
-   `context.max_tokens` / `context.keep_recent_tokens`).
+1. **Tool dispatch decision upheld: `pinned` stays the single default.**
+   `pinned` delivers the highest accuracy with zero variance on
+   `claude-haiku-4.5` (beating `codemode` outside spread on accuracy and p50
+   latency), the highest prompt-cache hit ratio on `openai/gpt-5.4-mini` (74.4%
+   ± 0.9%, outside spread), and uniform cross-provider support without extra
+   `enable_tools` round-trips. Native `deferred` (`pi-ai` `supportsToolSearch` /
+   `supportsAdditionalTools`) did cut cost by 31.2% and p50 latency by 12.9% on
+   `openai/gpt-5.4-mini` within accuracy spread, but is unsupported on
+   OpenRouter/Anthropic and missed non-core tools when `enable_tools` was
+   skipped; no dispatch code path is re-introduced. `src/codemode/runner.ts`
+   remains as the shared Script kernel primitive.
+2. **Compaction decision upheld: `custom` (`src/compaction.ts` `beforeCompact`
+   hook).** Running Pi Durable's actual `CompactionTask` and scoring strictly on
+   answer recall shows `custom` reaching 83.3%–88.9% and beating `builtin`
+   outside combined spread on both model families at 50% (and on
+   `claude-haiku-4.5` at 75%). No new compaction strategy is needed.
+3. **`SOUL.md` removal follow-up filed (`BL-96`).** Restoring concise
+   `notifications.md` → `memory_update_core` routing guidance is tracked in
+   `BL-96`.
 
 ## 7. `AgentExtension` & Kernel Decomposition
 

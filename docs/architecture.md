@@ -198,8 +198,8 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `pi.system` rewrites. Known cache-miss sources audited via `trace_spans`:
   persisted timestamps in `UserEntry` (fixed), split per-turn hints (fixed),
   compaction summarizer sharing the main eval session cache (fixed), and
-  on-demand `enable_tools` tool-list mutations (removed in BL-62 after `pinned`
-  dispatch beat `lazy` and `codemode` across both model families).
+  on-demand `enable_tools` tool-list mutations (removed in BL-62 and confirmed
+  on real replay cases against the full production tool surface in BL-92).
 - **Evidence-based `SOUL.md` slimming & on-demand skills (`SOUL.md`,
   `skills/self-diagnosis/SKILL.md`):** `SOUL.md` is kept compact (~2 KB) by
   retaining identity, the untrusted-data security boundary, approval/`ask_user`
@@ -208,12 +208,18 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     gate)_: enforced in code (`src/schedules/schedules.ts`, `agent.yaml`
     `policy.approve`).
   - _Notification volume control (`notifications.md`, Layer-0/Layer-1 triage,
-    `<recent_negative_feedback>` framing)_: enforced in code
-    (`src/inbox/router.ts`, `src/inbox/triage.ts`) and shown unnecessary by
-    `inbox-triage` eval (100% P/R/F1).
+    `<recent_negative_feedback>` framing)_: Layer-1 triage is enforced in code
+    (`src/inbox/router.ts`, `src/inbox/triage.ts`; verified on 8 real replay
+    cases in BL-92 at 100.0% F1 on `claude-haiku-4.5` and 88.9% F1 on
+    `openai/gpt-5.4-mini`). Real-case `tool-routing` A/B re-checking in BL-92
+    found that removing the `notifications.md` → `memory_update_core` guidance
+    regressed user alert-volume update turns on both model families (follow-up
+    tracked in `BL-96`).
   - _Herdr coding-agent supervision & alert-triage tool lists_: enforced in code
-    (`src/herdr/tools.ts`, `src/policy/gate.ts`, tool catalog) and shown
-    unnecessary by `tool-routing` eval (100% pass).
+    (`src/herdr/tools.ts`, `src/policy/gate.ts`, tool catalog) and confirmed
+    unnecessary on real Herdr and homelab alert-triage replay cases in BL-92
+    (identical targeted pass outcomes on both `claude-haiku-4.5` and
+    `openai/gpt-5.4-mini`, within overall spread on `claude-haiku-4.5`).
   - _Three-repo self-diagnosis runbook (`watch`/`agent`/`unharness`)_: moved to
     on-demand Agent Skill `skills/self-diagnosis/SKILL.md` (allowlisted in
     `agent.yaml`, loaded via `skill_read`).

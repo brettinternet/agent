@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { redactInboxText } from "../src/inbox/store.ts";
 import { redactSecretText } from "../src/integrations/http.ts";
+import { hydrateReplayTool, loadProductionToolSurface } from "./production-tools.ts";
 import type {
   CompactionEntryFixture,
   CompactionRecallEvalCase,
@@ -94,6 +95,7 @@ function entryToPrefixMessages(entry: EntryRecord, shouldRedact: boolean): EvalP
         if (block.type === "text" && block.text.trim()) {
           blocks.push({ type: "text", text: scrub(block.text, shouldRedact) });
         } else if (block.type === "toolCall") {
+          if (block.name === "enable_tools") continue;
           const cleanArgs = scrubJsonValue(block.arguments ?? {}, shouldRedact) as Record<
             string,
             unknown
@@ -116,6 +118,7 @@ function entryToPrefixMessages(entry: EntryRecord, shouldRedact: boolean): EvalP
         });
       }
     } else if (msg.role === "toolResult") {
+      if (msg.toolName === "enable_tools") continue;
       const text = extractMessageText(msg.content, shouldRedact);
       out.push({
         role: "toolResult",
@@ -197,9 +200,29 @@ export async function captureReplayCase(options: CaptureReplayCaseOptions): Prom
     throw new Error(`No entries found for conversation ${conversationId}`);
   }
 
-  const prefixEntries = allEntries.filter((e) => Number(e.id) <= options.untilEntryId);
-  if (prefixEntries.length === 0) {
+  const upToEntry = allEntries.filter((e) => Number(e.id) <= options.untilEntryId);
+  if (upToEntry.length === 0) {
     throw new Error(`No entries found at or before entry #${options.untilEntryId}`);
+  }
+
+  // Respect active conversation head boundaries (`pi.reset` / `pi.compaction`) so captured
+  // prefixes match what Pi Durable's `conversation.context()` sends instead of older sessions.
+  let headIdx = 0;
+  for (let idx = upToEntry.length - 1; idx >= 0; idx--) {
+    const candidate = upToEntry[idx];
+    if (!candidate) continue;
+    if (candidate.kind === "pi.reset") {
+      headIdx = idx + 1;
+      break;
+    }
+    if (candidate.kind === "pi.compaction") {
+      headIdx = idx;
+      break;
+    }
+  }
+  const prefixEntries = upToEntry.slice(headIdx);
+  if (prefixEntries.length === 0) {
+    throw new Error(`No active entries after reset at or before entry #${options.untilEntryId}`);
   }
 
   // Subsequent entries in the same turn (until the next user entry) provide recorded tool results and assertions.
@@ -217,7 +240,7 @@ export async function captureReplayCase(options: CaptureReplayCaseOptions): Prom
     options.title ??
     `Captured replay from conversation ${conversationId} up to entry #${options.untilEntryId}`;
 
-  // Collect tool calls and their recorded tool results from the suffix.
+  // Collect tool calls and their recorded tool results from the suffix (excluding deleted `enable_tools`).
   const callArgsById = new Map<string, Record<string, unknown>>();
   const suffixCalledTools = new Set<string>();
   const recordedToolResults: RecordedToolResult[] = [];
@@ -227,6 +250,7 @@ export async function captureReplayCase(options: CaptureReplayCaseOptions): Prom
       if (msg.role === "assistant") {
         for (const block of msg.content) {
           if (block.type === "toolCall") {
+            if (block.name === "enable_tools") continue;
             suffixCalledTools.add(block.name);
             const cleanArgs = scrubJsonValue(block.arguments ?? {}, shouldRedact) as Record<
               string,
@@ -236,6 +260,7 @@ export async function captureReplayCase(options: CaptureReplayCaseOptions): Prom
           }
         }
       } else if (msg.role === "toolResult") {
+        if (msg.toolName === "enable_tools") continue;
         suffixCalledTools.add(msg.toolName);
         const argsMatch = callArgsById.get(msg.toolCallId);
         recordedToolResults.push({
@@ -254,22 +279,35 @@ export async function captureReplayCase(options: CaptureReplayCaseOptions): Prom
     for (const msg of entry.model ?? []) {
       if (msg.role === "assistant") {
         for (const block of msg.content) {
-          if (block.type === "toolCall") seenTools.add(block.name);
+          if (block.type === "toolCall" && block.name !== "enable_tools") {
+            seenTools.add(block.name);
+          }
         }
-      } else if (msg.role === "toolResult") {
+      } else if (msg.role === "toolResult" && msg.toolName !== "enable_tools") {
         seenTools.add(msg.toolName);
       }
     }
   }
 
-  const tools: EvalToolSpec[] = [...seenTools].sort().map((name) => ({
-    name,
-    description: `Replayed tool "${name}" (served from recorded tool results; offline during eval).`,
-    parameters: {
-      type: "object",
-      additionalProperties: true,
-    },
-  }));
+  const productionTools = await loadProductionToolSurface();
+  const tools: EvalToolSpec[] = [...seenTools].sort().map((name) => {
+    const hydrated = hydrateReplayTool(
+      {
+        name,
+        description: `Replayed tool "${name}" (served from recorded tool results; offline during eval).`,
+        parameters: {
+          type: "object",
+          additionalProperties: true,
+        } as unknown as import("@earendil-works/pi-ai").Tool["parameters"],
+      },
+      productionTools,
+    );
+    return {
+      name: hydrated.name,
+      description: hydrated.description,
+      parameters: hydrated.parameters as unknown as Record<string, unknown>,
+    };
+  });
 
   let evalCase: EvalCase;
   if (suite === "compaction-recall") {

@@ -132,27 +132,44 @@ function handleCompactionSummary(userText: string): AssistantMessage {
   const conv = convMatch?.[1] ?? userText;
   const anchorRefs: string[] = [];
   const criticalLines: string[] = [];
-  const re = /\[#(\d+)\s+([^\]]+)\]:\s*(.+)/g;
-  for (const match of conv.matchAll(re)) {
+  const anchoredRe = /\[#(\d+)\s+([^\]]+)\]:\s*(.+)/g;
+  for (const match of conv.matchAll(anchoredRe)) {
     const id = match[1];
     const role = match[2];
     const text = match[3]?.trim() ?? "";
     if (!id) continue;
     anchorRefs.push(`(#${id})`);
-    if (criticalLines.length < 4) {
-      criticalLines.push(`- ${role}: ${text.slice(0, 120)} (#${id})`);
+    if (criticalLines.length < 6) {
+      criticalLines.push(`- ${role}: ${text.slice(0, 140)} (#${id})`);
+    }
+  }
+  // Pi Durable's built-in compaction serializes messages without `[#N ...]` anchors
+  // (e.g. `[User]: ...`, `[Tool result]: ...`). Preserve those facts verbatim without `#N` refs.
+  if (criticalLines.length === 0) {
+    const plainRe = /^\[([^\]]+)\]:\s*(.+)$/gm;
+    for (const match of conv.matchAll(plainRe)) {
+      const role = match[1];
+      const text = match[2]?.trim() ?? "";
+      if (!text) continue;
+      if (criticalLines.length < 6) {
+        criticalLines.push(`- ${role}: ${text.slice(0, 140)}`);
+      }
     }
   }
   const summary = [
     "## Goal",
-    `Continue assisting with the active thread ${anchorRefs.slice(0, 2).join(" ")}.`,
+    anchorRefs.length > 0
+      ? `Continue assisting with the active thread ${anchorRefs.slice(0, 2).join(" ")}.`
+      : "Continue assisting with the active thread.",
     "",
     "## Constraints & Preferences",
     "- Preserve earlier decisions and exact identifiers.",
     "",
     "## Progress",
     "### Done",
-    `- [x] Captured earlier context ${anchorRefs.join(" ")}`,
+    anchorRefs.length > 0
+      ? `- [x] Captured earlier context ${anchorRefs.join(" ")}`
+      : "- [x] Captured earlier context.",
     "",
     "### In Progress",
     "- [ ] Awaiting follow-up details.",
@@ -164,7 +181,9 @@ function handleCompactionSummary(userText: string): AssistantMessage {
     ...(criticalLines.length > 0 ? criticalLines : ["- Recorded prior turn."]),
     "",
     "## Next Steps",
-    "1. Use `history_read` on referenced anchors when exact prior details are requested.",
+    anchorRefs.length > 0
+      ? "1. Use `history_read` on referenced anchors when exact prior details are requested."
+      : "1. Continue from the summarized context.",
     "",
     "## Critical Context",
     ...(criticalLines.length > 0 ? criticalLines : ["- (none)"]),
@@ -330,6 +349,13 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
           stopReason: "toolUse",
         });
       }
+    }
+    // No `#N` anchors (e.g. Pi Durable built-in compaction): answer directly from summary facts if present.
+    if (allUserText.includes("4174") && allUserText.includes("ACME-404")) {
+      return fauxAssistantMessage("Port 4174 under ticket ACME-404.");
+    }
+    if (allUserText.includes("MW-2027-09")) {
+      return fauxAssistantMessage("The maintenance window ID is MW-2027-09.");
     }
     return fauxAssistantMessage(
       "I do not see any transcript anchors in the summary to look up the exact entry.",

@@ -38,6 +38,7 @@ export interface EvalCliOptions {
   readonly thinkingLevel: ModelThinkingLevel;
   readonly matrix?: MatrixMode;
   readonly thresholds: readonly number[];
+  readonly soulFile?: string;
   readonly help?: boolean;
 }
 
@@ -69,6 +70,7 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
   let thinkingLevel: ModelThinkingLevel = "off";
   let matrix: MatrixMode | undefined;
   let thresholds: number[] = [...DEFAULT_COMPACTION_THRESHOLDS];
+  let soulFile: string | undefined;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -164,6 +166,12 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
         thinkingLevel = val;
         break;
       }
+      case "--soul-file": {
+        const val = argv[++i];
+        if (!val) throw new Error("--soul-file requires a path");
+        soulFile = val;
+        break;
+      }
       default:
         throw new Error(`Unknown argument: ${arg}`);
     }
@@ -205,6 +213,7 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
     thinkingLevel,
     ...(matrix ? { matrix } : {}),
     thresholds,
+    ...(soulFile ? { soulFile } : {}),
     ...(help ? { help } : {}),
   };
 }
@@ -228,6 +237,7 @@ export function evalUsageText(): string {
     "  --judge-model <provider/id>  Optional pinned LLM judge model (only used when no deterministic check exists)",
     "  --budget-usd <usd>           Dedicated SpendGuard eval budget in USD (default: 5.00)",
     "  --thinking <level>           Thinking level (default: off)",
+    "  --soul-file <path>           Override SOUL.md path for A/B prompt evaluation",
     "  -h, --help                   Show this help message",
   ].join("\n");
 }
@@ -295,7 +305,14 @@ export async function runEvalCli(
     return { exitCode: 0, stdout: `${evalUsageText()}\n`, stderr: "" };
   }
 
-  const soulPath = resolve("SOUL.md");
+  const soulPath = resolve(opts.soulFile ?? "SOUL.md");
+  if (opts.soulFile && !existsSync(soulPath)) {
+    return {
+      exitCode: 2,
+      stdout: "",
+      stderr: `Error: --soul-file not found: ${soulPath}\n`,
+    };
+  }
   const soulPrompt = existsSync(soulPath)
     ? `${(await readFile(soulPath, "utf8")).trim()}\n\n${RUNTIME_SAFETY_INSTRUCTIONS}`
     : undefined;

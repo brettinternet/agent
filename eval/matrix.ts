@@ -2,31 +2,38 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
   AssistantMessage,
   Context,
   Message,
   Models,
   ModelThinkingLevel,
+  SystemMessage,
   TextContent,
   Tool,
   ToolCall,
 } from "@earendil-works/pi-ai";
-import type { EntryRecord, ModelRef } from "@earendil-works/pi-durable";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import {
+  CompactionEntry,
+  createRegistry,
+  defineExtension,
+  type EntryRecord,
+  type Extension,
+  Harness,
+  MemoryStorage,
+  type ModelRef,
+} from "@earendil-works/pi-durable";
 import {
   bindReadOnlyCodemodeTools,
   type CodemodeBindableTool,
   runCodemodeScript,
   WorkerAdmissionPool,
 } from "../src/codemode/runner.ts";
-import {
-  COMPACTION_SYSTEM_PROMPT,
-  COMPACTION_USER_PROMPT,
-  extractTranscriptAnchors,
-  formatAnchoredSummary,
-  serializeEntriesForCompaction,
-} from "../src/compaction.ts";
+import { createCompactionHook } from "../src/compaction.ts";
 import { AgentConfigSchema } from "../src/config.ts";
+import { readConversationHistory } from "../src/memory/tools.ts";
 import { describeDeferredToolSupport } from "../src/models.ts";
 import { PolicyGate } from "../src/policy/gate.ts";
 import {
@@ -42,6 +49,7 @@ import { BudgetExceededError, SpendGuard } from "../src/telemetry/spend-guard.ts
 import { SqliteTelemetryContext } from "../src/telemetry/sqlite-adapter.ts";
 import { buildToolCatalog } from "../src/tool-groups.ts";
 import { computeMetricWithSpread, percentile } from "./metrics.ts";
+import { loadProductionToolSurface, mergeWithProductionToolSurface } from "./production-tools.ts";
 import { ReplayToolLayer } from "./replay-tools.ts";
 import {
   type CompactionRecallEvalCase,
@@ -66,48 +74,6 @@ export const COMPACTION_MODES: readonly CompactionMode[] = ["custom", "builtin"]
 
 export const DEFAULT_COMPACTION_THRESHOLDS: readonly number[] = [0.5, 0.75, 0.9];
 
-/**
- * Pi Durable's exact built-in compaction system & user prompts (from
- * `@earendil-works/pi-durable/dist/harness/compaction.js`) used for the `builtin`
- * no-hook benchmark arm.
- */
-const BUILTIN_SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
-
-Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
-
-const BUILTIN_SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it.
-
-Use this EXACT format:
-
-## Goal
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
-
-## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Or "(none)" if none were mentioned]
-
-## Progress
-### Done
-- [x] [Completed tasks/changes]
-
-### In Progress
-- [ ] [Current work]
-
-### Blocked
-- [Issues preventing progress, if any]
-
-## Key Decisions
-- **[Decision]**: [Brief rationale]
-
-## Next Steps
-1. [Ordered list of what should happen next]
-
-## Critical Context
-- [Any data, examples, or references needed to continue]
-- [Or "(none)" if not applicable]
-
-Keep each section concise. Preserve exact file paths, function names, and error messages.`;
-
 const HISTORY_READ_TOOL: Tool = {
   name: "history_read",
   description: "Read the exact transcript entry by numeric entry_id (#N).",
@@ -117,6 +83,19 @@ const HISTORY_READ_TOOL: Tool = {
       entry_id: { type: "number", description: "Numeric entry ID from transcript anchors." },
     },
     required: ["entry_id"],
+  } as unknown as Tool["parameters"],
+};
+
+const HISTORY_RECALL_TOOL: Tool = {
+  name: "history_recall",
+  description: "Search older transcript history in this conversation by keyword query.",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "Keywords to search for in earlier entries." },
+      limit: { type: "number", description: "Maximum matching entries to return (default 5)." },
+    },
+    required: ["query"],
   } as unknown as Tool["parameters"],
 };
 
@@ -137,122 +116,24 @@ const ENABLE_TOOLS_TOOL: Tool = {
   } as unknown as Tool["parameters"],
 };
 
-/**
- * Supplemental realistic background tools added to dispatch benchmark cases so
- * `lazy`, `pinned`, `deferred`, and `codemode` reflect realistic schema footprints.
- */
-const BACKGROUND_CATALOG_TOOLS: readonly Tool[] = [
-  {
-    name: "homelab_health",
-    description: "Check homelab service health across containers, drives, backups, and DNS.",
-    parameters: { type: "object", properties: {} } as unknown as Tool["parameters"],
-  },
-  {
-    name: "homelab_healthcheck_detail",
-    description: "Inspect detailed flips and ping history for a specific homelab healthcheck.",
-    parameters: {
-      type: "object",
-      properties: { slug: { type: "string" } },
-      required: ["slug"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "memory_search",
-    description: "Search stored memories by keyword, kind, or time scope.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" }, limit: { type: "number" } },
-      required: ["query"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "calendar_agenda",
-    description: "List upcoming calendar events in a date range.",
-    parameters: {
-      type: "object",
-      properties: { days: { type: "number" } },
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "reminders_list",
-    description: "List open reminders from Apple Reminders.",
-    parameters: {
-      type: "object",
-      properties: { list: { type: "string" } },
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "notes_search",
-    description: "Search Apple Notes titles and snippets.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "mail_search",
-    description: "Search recent Mail messages by sender, subject, or query.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "imessage_recent",
-    description: "Read recent iMessage conversations.",
-    parameters: {
-      type: "object",
-      properties: { limit: { type: "number" } },
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "imessage_send",
-    description: "Send an iMessage to a recipient (Tier-2 approval gated).",
-    parameters: {
-      type: "object",
-      properties: { to: { type: "string" }, body: { type: "string" } },
-      required: ["to", "body"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "github_search",
-    description: "Search GitHub issues and pull requests.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "ha_get_state",
-    description: "Read current state of a Home Assistant entity.",
-    parameters: {
-      type: "object",
-      properties: { entity_id: { type: "string" } },
-      required: ["entity_id"],
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "reading_list",
-    description: "List saved articles in the reading queue.",
-    parameters: {
-      type: "object",
-      properties: { limit: { type: "number" } },
-    } as unknown as Tool["parameters"],
-  },
-  {
-    name: "run_deep_task",
-    description:
-      "Delegate complex multi-step research or cross-source synthesis to a background worker.",
-    parameters: {
-      type: "object",
-      properties: { task: { type: "string" } },
-      required: ["task"],
-    } as unknown as Tool["parameters"],
-  },
-];
+export interface DispatchCaseOutcome {
+  readonly caseId: string;
+  readonly passed: boolean;
+  readonly calledTools: readonly string[];
+  readonly underlyingToolCalls: number;
+  readonly schemaCount: number;
+}
+
+export interface DispatchRepeatOutcome {
+  readonly repeat: number;
+  readonly accuracy: number;
+  readonly cacheHitRatio: number;
+  readonly latencyP50Ms: number;
+  readonly latencyP95Ms: number;
+  readonly costUsd: number;
+  readonly avgToolCalls: number;
+  readonly cases: readonly DispatchCaseOutcome[];
+}
 
 export interface DispatchArmResult {
   readonly arm: ToolDispatchMode;
@@ -266,6 +147,26 @@ export interface DispatchArmResult {
   readonly costUsd: MetricWithSpread;
   readonly avgToolCalls: MetricWithSpread;
   readonly schemaCount: number;
+  readonly repeats?: readonly DispatchRepeatOutcome[];
+}
+
+export interface CompactionCaseOutcome {
+  readonly caseId: string;
+  readonly passed: boolean;
+  readonly anchorRecallPassed: boolean;
+  readonly compactionTriggered: boolean;
+  readonly calledTools: readonly string[];
+}
+
+export interface CompactionRepeatOutcome {
+  readonly repeat: number;
+  readonly accuracy: number;
+  readonly anchorRecallRate: number;
+  readonly cacheHitRatio: number;
+  readonly latencyP50Ms: number;
+  readonly latencyP95Ms: number;
+  readonly costUsd: number;
+  readonly cases: readonly CompactionCaseOutcome[];
 }
 
 export interface CompactionArmResult {
@@ -280,6 +181,7 @@ export interface CompactionArmResult {
   readonly latencyP50Ms: MetricWithSpread;
   readonly latencyP95Ms: MetricWithSpread;
   readonly costUsd: MetricWithSpread;
+  readonly repeats?: readonly CompactionRepeatOutcome[];
 }
 
 export interface ModelMatrixResult {
@@ -299,6 +201,7 @@ export interface EvalMatrixReport {
   readonly budgetUsd: number;
   readonly budgetExceeded: boolean;
   readonly thresholds: readonly number[];
+  readonly productionToolCount: number;
   readonly models: readonly ModelMatrixResult[];
 }
 
@@ -314,6 +217,8 @@ export interface RunEvalMatrixOptions {
   readonly includeDispatch?: boolean;
   readonly includeCompaction?: boolean;
   readonly soulPrompt?: string;
+  /** Optional override for the production tool surface (defaults to `loadProductionToolSurface()`). */
+  readonly productionTools?: readonly Tool[];
 }
 
 const DEFAULT_MATRIX_SYSTEM_PROMPT = [
@@ -321,7 +226,7 @@ const DEFAULT_MATRIX_SYSTEM_PROMPT = [
   "Use only the tools explicitly registered for this session.",
   "Answer simple or self-contained questions directly without calling tools unnecessarily.",
   "For complex multi-step research, cross-source synthesis, or multiple independent requests, delegate to `run_deep_task`.",
-  "Use `history_read(entry_id)` when you need exact details from a compacted transcript anchor `#N`.",
+  "Use `history_read(entry_id)` or `history_recall(query)` when you need exact details from earlier compacted transcript history.",
 ].join("\n\n");
 
 function extractText(message: AssistantMessage): string {
@@ -435,6 +340,95 @@ async function callMatrixModel(
   );
 }
 
+/**
+ * Wraps a `Models` registry so Pi Durable's internal `CompactionTask` calls
+ * (both `builtin` with no hook and `custom` via `createCompactionHook`) are
+ * uniformly metered into the matrix run's `SqliteTelemetryContext` and `SpendGuard`.
+ */
+function instrumentModelsForCompaction(ctx: MatrixCallCtx, spanName: string): Models {
+  const base = ctx.models;
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "completeSimple") {
+        return async (
+          model: Parameters<Models["completeSimple"]>[0],
+          context: Parameters<Models["completeSimple"]>[1],
+          options?: Parameters<Models["completeSimple"]>[2],
+        ) => {
+          const budgetCheck = ctx.spendGuard.checkBeforeModelRequest(undefined, "eval");
+          if (!budgetCheck.ok) {
+            throw new BudgetExceededError(budgetCheck.trip);
+          }
+          return ctx.telemetry.startSpan(
+            {
+              name: spanName,
+              attributes: sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+                [GEN_AI_ATTRS.SYSTEM]: model.provider,
+                [GEN_AI_ATTRS.REQUEST_MODEL]: model.id,
+                [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+                [AGENT_ATTRS.CALLER]: "eval",
+                [AGENT_ATTRS.RUN_ID]: ctx.runId,
+                [AGENT_ATTRS.SESSION_ID]: `${ctx.sessionId}:compaction`,
+              }),
+            },
+            async (span) => {
+              const response = await target.completeSimple(model, context, {
+                ...options,
+                telemetryContext: span,
+              });
+              const resolved = ctx.spendGuard.recordModelUsage({
+                caller: "eval",
+                provider: response.provider,
+                modelId: response.responseModel ?? response.model,
+                usage: response.usage,
+              });
+              const cacheHitRatio = response.usage
+                ? computeCacheHitRatio(
+                    response.usage.input,
+                    response.usage.cacheRead,
+                    response.usage.cacheWrite,
+                  )
+                : null;
+              const cacheMissReason = extractCacheMissReason(response);
+              span.setAttributes(
+                sanitizeSpanAttributes({
+                  [GEN_AI_ATTRS.RESPONSE_MODEL]: response.responseModel ?? response.model,
+                  [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [response.stopReason],
+                  [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: response.usage?.input ?? 0,
+                  [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: response.usage?.output ?? 0,
+                  [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: response.usage?.cacheRead ?? 0,
+                  [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: response.usage?.cacheWrite ?? 0,
+                  [AGENT_ATTRS.COST_USD]: resolved.costUsd,
+                  [AGENT_ATTRS.COST_SOURCE]: resolved.source,
+                  ...(cacheHitRatio !== null
+                    ? { [AGENT_ATTRS.CACHE_HIT_RATIO]: cacheHitRatio }
+                    : {}),
+                  ...(cacheMissReason ? { [AGENT_ATTRS.CACHE_MISS_REASON]: cacheMissReason } : {}),
+                }),
+              );
+              if (response.stopReason === "error" || response.stopReason === "aborted") {
+                span.setStatus({
+                  status: "error",
+                  error: {
+                    name: "EvalProviderError",
+                    message: sanitizeErrorMessage(
+                      response.errorMessage ?? `eval ${response.stopReason}`,
+                    ),
+                  },
+                });
+              }
+              return response;
+            },
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 interface SpanMetrics {
   readonly cacheHitRatio: number;
   readonly latencyP50Ms: number;
@@ -467,17 +461,6 @@ function summarizeRunSpans(telemetry: SqliteTelemetryContext, runId: string): Sp
     latencyP95Ms: percentile(latencies, 95),
     costUsd: totalCost,
   };
-}
-
-function mergeCaseToolsWithCatalog(caseTools: readonly Tool[]): Tool[] {
-  const byName = new Map<string, Tool>();
-  for (const t of BACKGROUND_CATALOG_TOOLS) {
-    byName.set(t.name, t);
-  }
-  for (const t of caseTools) {
-    byName.set(t.name, t);
-  }
-  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function evaluateToolRoutingOutcome(
@@ -531,6 +514,28 @@ function evaluateToolRoutingOutcome(
   return true;
 }
 
+/**
+ * Extracts MCP server prefixes (e.g. `mac_host`, `pdq`) from registered tool names
+ * so `buildToolCatalog` groups remote MCP tools cleanly by server.
+ */
+function inferMcpServerNames(toolNames: readonly string[]): string[] {
+  const servers = new Set<string>();
+  for (const name of toolNames) {
+    if (!name.startsWith("mcp_")) continue;
+    const rest = name.slice(4);
+    const knownPrefix = /^([a-z0-9]+_[a-z0-9]+)_/.exec(rest);
+    if (knownPrefix?.[1]?.startsWith("mac_host")) {
+      servers.add("mac_host");
+      continue;
+    }
+    const first = rest.indexOf("_");
+    if (first > 0) {
+      servers.add(rest.slice(0, first));
+    }
+  }
+  return [...servers];
+}
+
 async function runDispatchCaseForArm(options: {
   readonly arm: ToolDispatchMode;
   readonly evalCase: ToolRoutingEvalCase;
@@ -538,17 +543,18 @@ async function runDispatchCaseForArm(options: {
   readonly baseSystemPrompt: string;
   readonly policy: PolicyGate;
   readonly workerPool: WorkerAdmissionPool;
-}): Promise<{
-  readonly passed: boolean;
-  readonly underlyingToolCalls: number;
-  readonly schemaCount: number;
-}> {
-  const mergedTools = mergeCaseToolsWithCatalog(toPiTools(options.evalCase.tools));
+  readonly productionTools: readonly Tool[];
+}): Promise<DispatchCaseOutcome> {
+  const mergedTools = mergeWithProductionToolSurface(
+    toPiTools(options.evalCase.tools),
+    options.productionTools,
+  );
   const mergedByName = new Map(mergedTools.map((t) => [t.name, t]));
-  const catalog = buildToolCatalog([...mergedTools.map((t) => t.name), "enable_tools"]);
+  const allNames = [...mergedTools.map((t) => t.name), "enable_tools"];
+  const catalog = buildToolCatalog(allNames, inferMcpServerNames(allNames));
   const replay = new ReplayToolLayer(options.evalCase.recordedToolResults);
   const underlyingInvocations: Array<{ toolName: string; arguments: Record<string, unknown> }> = [];
-  const maxSteps = Math.max(options.evalCase.maxSteps ?? 4, 5);
+  const maxSteps = Math.max(options.evalCase.maxSteps ?? 4, 6);
 
   let systemPrompt = options.evalCase.systemPrompt ?? options.baseSystemPrompt;
   let activeTools: Tool[] = [];
@@ -623,6 +629,10 @@ async function runDispatchCaseForArm(options: {
   }
 
   const initialSchemaCount = activeTools.length;
+  // For `deferred`, `topLevelTools` stays frozen for the entire conversation and newly enabled
+  // tools are appended as mid-conversation `SystemMessage.toolsAdded` deltas so `pi-ai` activates
+  // provider-native cache-preserving `additional_tools` / `tool_search` (`defer_loading: true`).
+  const declaredToolNames = new Set(activeTools.map((t) => t.name));
   const messages: Message[] = [...toPiMessages(options.evalCase.prefixMessages)];
   let finalText = "";
 
@@ -642,24 +652,31 @@ async function runDispatchCaseForArm(options: {
     const toolCalls = extractToolCalls(response);
     if (toolCalls.length === 0) break;
 
+    const deferredAdditions: Tool[] = [];
+
     for (const call of toolCalls) {
       if (call.name === "enable_tools" && (options.arm === "lazy" || options.arm === "deferred")) {
         const rawGroups = Array.isArray(call.arguments.groups)
           ? call.arguments.groups.map(String)
           : [];
         const resolved = catalog.resolveGroups(rawGroups);
-        const existingNames = new Set(activeTools.map((t) => t.name));
         const newlyAdded: Tool[] = [];
         for (const name of resolved.tools) {
-          if (existingNames.has(name)) continue;
+          if (declaredToolNames.has(name)) continue;
           const spec = mergedByName.get(name);
           if (spec) {
             newlyAdded.push(spec);
-            existingNames.add(name);
+            declaredToolNames.add(name);
           }
         }
         if (newlyAdded.length > 0) {
-          activeTools = [...activeTools, ...newlyAdded];
+          if (options.arm === "lazy") {
+            // Mutates top-level tools array (invalidates prompt cache prefix).
+            activeTools = [...activeTools, ...newlyAdded];
+          } else {
+            // Preserves frozen top-level tools prefix and anchors additions mid-conversation.
+            deferredAdditions.push(...newlyAdded);
+          }
         }
         messages.push({
           role: "toolResult",
@@ -708,6 +725,16 @@ async function runDispatchCaseForArm(options: {
         timestamp: Date.now(),
       });
     }
+
+    if (options.arm === "deferred" && deferredAdditions.length > 0) {
+      const toolAdditionMsg: SystemMessage = {
+        role: "system",
+        content: "",
+        toolsAdded: deferredAdditions,
+        timestamp: Date.now(),
+      };
+      messages.push(toolAdditionMsg);
+    }
   }
 
   const calledTools = underlyingInvocations.map((i) => i.toolName);
@@ -718,32 +745,106 @@ async function runDispatchCaseForArm(options: {
     finalText,
   );
   return {
+    caseId: options.evalCase.id,
     passed,
+    calledTools,
     underlyingToolCalls: underlyingInvocations.length,
     schemaCount: initialSchemaCount,
   };
 }
 
-function serializeEntriesPlainBuiltin(entries: readonly EntryRecord[]): string {
+function sanitizeContextMessagesForModel(rawMessages: readonly Message[]): Message[] {
+  const sanitized: Message[] = [];
+  const seenToolCallIds = new Set<string>();
+  for (const msg of rawMessages) {
+    if (msg.role === "system") continue;
+    if (msg.role === "user") {
+      sanitized.push(msg);
+    } else if (msg.role === "assistant") {
+      for (const block of msg.content) {
+        if (block.type === "toolCall") seenToolCallIds.add(block.id);
+      }
+      sanitized.push(msg);
+    } else if (msg.role === "toolResult") {
+      if (seenToolCallIds.has(msg.toolCallId)) {
+        sanitized.push(msg);
+      } else {
+        const text = msg.content
+          .flatMap((b) => (b.type === "text" && "text" in b ? [String(b.text)] : []))
+          .join("\n");
+        sanitized.push({
+          role: "user",
+          content: `[Prior tool result (${msg.toolName})]: ${text}`,
+          timestamp: msg.timestamp,
+        });
+      }
+    }
+  }
+  return sanitized;
+}
+
+function extractEntryPlainText(entry: EntryRecord): string {
   const parts: string[] = [];
-  for (const entry of entries) {
-    for (const msg of entry.model ?? []) {
-      const content =
+  for (const msg of entry.model ?? []) {
+    if (msg.role === "user") {
+      const text =
         typeof msg.content === "string"
           ? msg.content
           : msg.content
               .flatMap((b) => (b.type === "text" && "text" in b ? [String(b.text)] : []))
               .join("\n");
-      if (msg.role === "user") {
-        parts.push(`[User]: ${content}`);
-      } else if (msg.role === "assistant") {
-        parts.push(`[Assistant]: ${content}`);
-      } else if (msg.role === "toolResult") {
-        parts.push(`[Tool result (${msg.toolName})]: ${content}`);
-      }
+      if (text.trim()) parts.push(text.trim());
+    } else if (msg.role === "assistant") {
+      const text = msg.content
+        .flatMap((b) => (b.type === "text" ? [b.text] : []))
+        .join("\n")
+        .trim();
+      if (text) parts.push(text);
+    } else if (msg.role === "toolResult") {
+      const text = msg.content
+        .flatMap((b) => (b.type === "text" && "text" in b ? [String(b.text)] : []))
+        .join("\n")
+        .trim();
+      if (text) parts.push(`[${msg.toolName}] ${text}`);
     }
   }
-  return parts.join("\n\n");
+  return parts.join("\n");
+}
+
+function searchDurableHistory(
+  entries: readonly EntryRecord[],
+  query: string,
+  limit = 5,
+): Array<{ entryId: number; kind: string; snippet: string }> {
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9_-]+/)
+    .filter((t) => t.length >= 2);
+  const scored: Array<{ entryId: number; kind: string; snippet: string; score: number }> = [];
+
+  for (const entry of entries) {
+    if (CompactionEntry.is(entry) || entry.kind === "pi.system") continue;
+    const text = extractEntryPlainText(entry);
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      if (lower.includes(token)) score += 1;
+    }
+    if (tokens.length === 0 || score > 0) {
+      scored.push({
+        entryId: Number(entry.id),
+        kind: entry.kind,
+        snippet: text.slice(0, 600),
+        score,
+      });
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || b.entryId - a.entryId)
+    .slice(0, Math.max(1, Math.min(limit, 10)))
+    .map(({ entryId, kind, snippet }) => ({ entryId, kind, snippet }));
 }
 
 async function runCompactionCaseForArm(options: {
@@ -752,186 +853,354 @@ async function runCompactionCaseForArm(options: {
   readonly evalCase: CompactionRecallEvalCase;
   readonly ctx: MatrixCallCtx;
   readonly baseSystemPrompt: string;
-}): Promise<{
-  readonly passed: boolean;
-  readonly anchorRecallPassed: boolean;
-  readonly compactionTriggered: boolean;
-}> {
-  const entryRecords: EntryRecord[] = options.evalCase.entries.map((e) => ({
-    id: e.id as EntryRecord["id"],
-    conversationId: 1 as EntryRecord["conversationId"],
-    kind: e.kind,
-    model: toPiMessages(e.model),
-  })) as unknown as EntryRecord[];
+}): Promise<CompactionCaseOutcome> {
+  const instrumentedModels = instrumentModelsForCompaction(
+    options.ctx,
+    `eval.matrix.compaction.${options.mode}.summarize`,
+  );
 
-  // Threshold sweep semantics:
-  // - threshold <= 0.55: aggressive early compaction -> compacts 100% of prior entries.
-  // - 0.55 < threshold < 0.85: standard compaction -> compacts older prefix, keeps newest entry verbatim.
-  // - threshold >= 0.85: late threshold relying on a large context window -> skips compaction for
-  //   normal-sized threads, keeping all entries verbatim in context (0 compaction cost).
-  const compactionTriggered = options.threshold < 0.85;
-  const keepTailCount = !compactionTriggered
-    ? entryRecords.length
-    : options.threshold > 0.55 && entryRecords.length > 2
-      ? 1
-      : 0;
-  const toCompact = compactionTriggered
-    ? entryRecords.slice(0, entryRecords.length - keepTailCount)
-    : [];
-  const keptTail = entryRecords.slice(entryRecords.length - keepTailCount);
-
-  let summaryText = "";
-  let anchorsPreserved = true;
-
-  if (compactionTriggered && toCompact.length > 0) {
-    const compactionCtx: MatrixCallCtx = {
-      ...options.ctx,
-      sessionId: `${options.ctx.sessionId}:compaction`,
-    };
-    if (options.mode === "custom") {
-      const serialized = serializeEntriesForCompaction(toCompact);
-      const anchors = extractTranscriptAnchors(toCompact);
-      const prompt = `<conversation>\n${serialized}\n</conversation>\n\n${COMPACTION_USER_PROMPT}`;
-      const res = await callMatrixModel(
-        compactionCtx,
-        "eval.matrix.compaction.custom.summarize",
-        {
-          systemPrompt: COMPACTION_SYSTEM_PROMPT,
-          messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
-        },
-        1024,
-      );
-      summaryText = formatAnchoredSummary(extractText(res), anchors);
-    } else {
-      const serialized = serializeEntriesPlainBuiltin(toCompact);
-      const prompt = `<conversation>\n${serialized}\n</conversation>\n\n${BUILTIN_SUMMARIZATION_PROMPT}`;
-      const res = await callMatrixModel(
-        compactionCtx,
-        "eval.matrix.compaction.builtin.summarize",
-        {
-          systemPrompt: BUILTIN_SUMMARIZATION_SYSTEM_PROMPT,
-          messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
-        },
-        1024,
-      );
-      summaryText = extractText(res);
-    }
-
-    const compactedIds = new Set(toCompact.map((e) => Number(e.id)));
-    for (const anchorId of options.evalCase.expected.requiredAnchors) {
-      if (!compactedIds.has(anchorId)) continue;
-      const hasAnchorLine = new RegExp(`^- #${anchorId}\\s+\\[`, "m").test(summaryText);
-      const hasInlineRef = summaryText.includes(`(#${anchorId})`);
-      if (!hasAnchorLine && !hasInlineRef) {
-        anchorsPreserved = false;
-      }
-    }
-  }
-
-  const initialMessages: Message[] = [];
-  if (summaryText) {
-    initialMessages.push({
-      role: "user",
-      content: `<summary>\n${summaryText}\n</summary>`,
-      timestamp: Date.now(),
-    });
-  }
-  const seenToolCallIds = new Set<string>();
-  for (const kept of keptTail) {
-    for (const msg of kept.model ?? []) {
-      if (msg.role === "user") {
-        initialMessages.push(msg);
-      } else if (msg.role === "assistant") {
-        for (const block of msg.content) {
-          if (block.type === "toolCall") seenToolCallIds.add(block.id);
-        }
-        initialMessages.push(msg);
-      } else if (msg.role === "toolResult") {
-        if (seenToolCallIds.has(msg.toolCallId)) {
-          initialMessages.push(msg);
-        } else {
-          const text = msg.content
-            .flatMap((b) => (b.type === "text" && "text" in b ? [String(b.text)] : []))
-            .join("\n");
-          initialMessages.push({
-            role: "user",
-            content: `[Prior tool result (${msg.toolName})]: ${text}`,
-            timestamp: msg.timestamp,
-          });
-        }
-      }
-    }
-  }
-  initialMessages.push({
+  // Compute token budget thresholds over the case entries using Pi AI's exact estimator
+  // (the same estimator Pi Durable's `selectCut` uses).
+  const seededMessages = options.evalCase.entries.flatMap((e) => toPiMessages(e.model));
+  const followUpMsg: Message = {
     role: "user",
     content: options.evalCase.followUpQuestion,
     timestamp: Date.now(),
-  });
+  };
+  const prefixTokens = seededMessages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+  const followUpTokens = estimateMessageTokens(followUpMsg);
+  const totalTokens = prefixTokens + followUpTokens;
 
-  const replay = new ReplayToolLayer([], options.evalCase.entries);
-  const messages: Message[] = [...initialMessages];
-  let finalText = "";
-  const maxSteps = options.evalCase.maxSteps ?? 4;
+  // Threshold sweep mapped onto Pi Durable's `compaction.keepRecentTokens`:
+  // - threshold <= 0.55 (aggressive): keepRecentTokens = 0 -> compacts all prior entries before follow-up.
+  // - 0.55 < threshold < 0.85 (standard): keep newest ~35% of prefix tokens + follow-up verbatim.
+  // - threshold >= 0.85 (late): keepRecentTokens > totalTokens -> Pi Durable's `selectCut` defers compaction.
+  const keepRecentTokens =
+    options.threshold >= 0.85
+      ? totalTokens + 10_000
+      : options.threshold > 0.55
+        ? Math.max(followUpTokens + 1, Math.floor(prefixTokens * 0.35) + followUpTokens)
+        : 0;
 
-  for (let step = 0; step < maxSteps; step++) {
-    const response = await callMatrixModel(
-      options.ctx,
-      `eval.matrix.compaction.${options.mode}.recall`,
-      {
-        systemPrompt: options.baseSystemPrompt,
-        messages,
-        tools: [HISTORY_READ_TOOL],
-      },
-      1024,
-    );
-    messages.push(response);
-    finalText = extractText(response);
-    const toolCalls = extractToolCalls(response);
-    if (toolCalls.length === 0) break;
+  const storage = new MemoryStorage();
+  const registry = createRegistry();
+  const extensions: Extension[] = [];
 
-    for (const call of toolCalls) {
-      const inv = replay.execute(call);
-      messages.push({
-        role: "toolResult",
-        toolCallId: call.id,
-        toolName: call.name,
-        content: [{ type: "text", text: inv.resultText }],
-        isError: inv.isError,
-        timestamp: Date.now(),
-      });
-    }
+  if (options.mode === "custom") {
+    // Real production `createCompactionHook` (`src/compaction.ts`) wired through Pi Durable's
+    // `CompactionTask.beforeCompact`. Telemetry/SpendGuard are already metered by
+    // `instrumentedModels` so custom and builtin are accounted identically under `runId`.
+    const customCompactionExt = defineExtension({
+      name: "eval.compaction.custom",
+      hooks: [
+        createCompactionHook({
+          getModels: () => instrumentedModels,
+          modelRef: options.ctx.modelRef,
+          thinkingLevel: options.ctx.thinkingLevel,
+          resolveSessionId: () => `${options.ctx.sessionId}:compaction`,
+        }),
+      ],
+    });
+    registry.install(customCompactionExt);
+    extensions.push(customCompactionExt);
   }
+  // When `options.mode === "builtin"`, NO `beforeCompact` hook is installed at all:
+  // Pi Durable's own built-in `CompactionTask` runs unmodified.
 
-  const lower = finalText.toLowerCase();
-  const replyPassed = (options.evalCase.expected.replyMustContain ?? []).every((needle) =>
-    lower.includes(needle.toLowerCase()),
+  const harness = await Harness.open(
+    storage,
+    {
+      models: instrumentedModels,
+      registry,
+      settings: {
+        extensions,
+        retry: { enabled: false, maxRetries: 0 },
+        compaction: {
+          enabled: true,
+          keepRecentTokens,
+          reserveTokens: 4_096,
+        },
+        steeringMode: "all",
+        followUpMode: "all",
+      },
+    },
+    BACKGROUND_CONTEXT,
   );
 
-  let anchorRecallPassed = replyPassed && anchorsPreserved;
-  if (compactionTriggered) {
-    const calledTools = replay.getCalledToolNames();
-    const invocations = replay.getInvocations();
-    for (const tool of options.evalCase.expected.requiredRecallTools ?? []) {
-      if (!calledTools.includes(tool)) anchorRecallPassed = false;
-    }
-    const readIds = new Set(
-      invocations
-        .filter((inv) => inv.toolName === "history_read")
-        .map((inv) => Number(inv.arguments.entry_id)),
+  try {
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: {
+        model: options.ctx.modelRef,
+        thinkingLevel: options.ctx.thinkingLevel,
+        extensions,
+      },
+    });
+    await root.configure(
+      {
+        model: options.ctx.modelRef,
+        thinkingLevel: options.ctx.thinkingLevel,
+        extensions,
+      },
+      BACKGROUND_CONTEXT,
     );
-    const compactedIds = new Set(toCompact.map((e) => Number(e.id)));
-    for (const expectedId of options.evalCase.expected.expectedReadEntryIds ?? []) {
-      if (compactedIds.has(expectedId) && !readIds.has(expectedId)) {
-        anchorRecallPassed = false;
+
+    const durableIdByCaseId = new Map<number, number>();
+    let followUpEntryId = 0;
+
+    await root.commit(async (tx) => {
+      const seenCallIds = new Set<string>();
+      for (const e of options.evalCase.entries) {
+        const piMsgs = toPiMessages(e.model);
+        const orphanedResults = piMsgs.filter(
+          (m): m is Extract<Message, { role: "toolResult" }> =>
+            m.role === "toolResult" && !seenCallIds.has(m.toolCallId),
+        );
+        if (orphanedResults.length > 0) {
+          // Ensure Pi Durable's `orderToolResults` preserves fixtures whose recorded
+          // `toolResult` entry lacks a preceding `assistant` `toolCall` entry.
+          await tx.appendEntry(root.id, {
+            kind: "pi.assistant",
+            model: [
+              {
+                role: "assistant",
+                content: orphanedResults.map((r) => ({
+                  type: "toolCall" as const,
+                  id: r.toolCallId,
+                  name: r.toolName,
+                  arguments: {},
+                })),
+                api: "replay",
+                provider: "replay",
+                model: "replay",
+                usage: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 0,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                stopReason: "toolUse",
+                timestamp: orphanedResults[0]?.timestamp ?? 1_700_000_000_000,
+              },
+            ],
+          });
+          for (const r of orphanedResults) seenCallIds.add(r.toolCallId);
+        }
+        for (const m of piMsgs) {
+          if (m.role === "assistant") {
+            for (const block of m.content) {
+              if (block.type === "toolCall") seenCallIds.add(block.id);
+            }
+          }
+        }
+        const id = await tx.appendEntry(root.id, {
+          kind: e.kind,
+          model: piMsgs,
+        });
+        durableIdByCaseId.set(e.id, Number(id));
+      }
+      const fuId = await tx.appendEntry(root.id, {
+        kind: "pi.user",
+        model: [followUpMsg],
+      });
+      followUpEntryId = Number(fuId);
+    }, BACKGROUND_CONTEXT);
+
+    // Run Pi Durable's real `CompactionTask` (with no hook for `builtin`, or `createCompactionHook` for `custom`).
+    const taskId = await root.compact(undefined, BACKGROUND_CONTEXT);
+    const completed = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+    if (
+      completed.state.outcome.status === "completed" &&
+      completed.state.outcome.result.submissionId !== undefined
+    ) {
+      const sub = await harness.submission(
+        completed.state.outcome.result.submissionId,
+        BACKGROUND_CONTEXT,
+      );
+      await sub?.wait(BACKGROUND_CONTEXT);
+    }
+
+    const allEntriesPage = await root.entries({}, 2000, undefined, BACKGROUND_CONTEXT);
+    const allEntries = allEntriesPage.items;
+    const compEntry = [...allEntries].reverse().find(CompactionEntry.is);
+    const compactionTriggered = compEntry !== undefined;
+
+    const view = await root.context(BACKGROUND_CONTEXT);
+    const initialMessages = sanitizeContextMessagesForModel(view.messages);
+
+    // Extract compacted summary text & check whether `#N` anchors for compacted entries were preserved.
+    const summaryText = compEntry ? extractEntryPlainText(compEntry) : "";
+    const keptEntryIds = new Set(view.entries.map((e) => Number(e.id)));
+    const compactedDurableIds = new Set(
+      allEntries
+        .filter(
+          (e) =>
+            !CompactionEntry.is(e) &&
+            Number(e.id) !== followUpEntryId &&
+            !keptEntryIds.has(Number(e.id)),
+        )
+        .map((e) => Number(e.id)),
+    );
+
+    let anchorsPreserved = true;
+    if (compactionTriggered) {
+      for (const caseAnchorId of options.evalCase.expected.requiredAnchors) {
+        const durableId = durableIdByCaseId.get(caseAnchorId);
+        if (!durableId || !compactedDurableIds.has(durableId)) continue;
+        const hasAnchorLine = new RegExp(`^- #${durableId}\\s+\\[`, "m").test(summaryText);
+        const hasInlineRef = summaryText.includes(`(#${durableId})`);
+        if (!hasAnchorLine && !hasInlineRef) {
+          anchorsPreserved = false;
+        }
       }
     }
-  }
 
-  return {
-    passed: compactionTriggered ? anchorRecallPassed : replyPassed,
-    anchorRecallPassed,
-    compactionTriggered,
-  };
+    const priorEntriesForSearch = allEntries.filter((e) => Number(e.id) !== followUpEntryId);
+    const calledTools: string[] = [];
+    const readDurableEntryIds = new Set<number>();
+    const messages: Message[] = [...initialMessages];
+    let finalText = "";
+    const maxSteps = options.evalCase.maxSteps ?? 4;
+
+    for (let step = 0; step < maxSteps; step++) {
+      const response = await callMatrixModel(
+        options.ctx,
+        `eval.matrix.compaction.${options.mode}.recall`,
+        {
+          systemPrompt: options.baseSystemPrompt,
+          messages,
+          tools: [HISTORY_READ_TOOL, HISTORY_RECALL_TOOL],
+        },
+        1024,
+      );
+      messages.push(response);
+      finalText = extractText(response);
+      const toolCalls = extractToolCalls(response);
+      if (toolCalls.length === 0) break;
+
+      for (const call of toolCalls) {
+        calledTools.push(call.name);
+        if (call.name === "history_read") {
+          const requestedId = Number(call.arguments.entry_id);
+          const resolvedId = Number.isInteger(requestedId)
+            ? requestedId
+            : (durableIdByCaseId.get(requestedId) ?? requestedId);
+          let resultText = `Entry #${requestedId} not found.`;
+          let isError = true;
+          if (Number.isSafeInteger(resolvedId) && resolvedId >= 1) {
+            let readRes = await root.commit(
+              (tx) =>
+                readConversationHistory(tx, root.id, {
+                  entryId: resolvedId,
+                  before: 0,
+                  after: 0,
+                }),
+              BACKGROUND_CONTEXT,
+            );
+            if (!readRes.found && durableIdByCaseId.has(requestedId)) {
+              const mappedId = durableIdByCaseId.get(requestedId) ?? resolvedId;
+              readRes = await root.commit(
+                (tx) =>
+                  readConversationHistory(tx, root.id, {
+                    entryId: mappedId,
+                    before: 0,
+                    after: 0,
+                  }),
+                BACKGROUND_CONTEXT,
+              );
+            }
+            if (readRes.found && readRes.entries.length > 0) {
+              for (const ent of readRes.entries) {
+                readDurableEntryIds.add(ent.entryId);
+              }
+              resultText = JSON.stringify(readRes.entries);
+              isError = false;
+            }
+          }
+          messages.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: call.name,
+            content: [{ type: "text", text: resultText }],
+            isError,
+            timestamp: Date.now(),
+          });
+          continue;
+        }
+
+        if (call.name === "history_recall") {
+          const query = typeof call.arguments.query === "string" ? call.arguments.query : "";
+          const limit =
+            typeof call.arguments.limit === "number" && Number.isFinite(call.arguments.limit)
+              ? call.arguments.limit
+              : 5;
+          const hits = searchDurableHistory(priorEntriesForSearch, query, limit);
+          messages.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: call.name,
+            content: [
+              {
+                type: "text",
+                text:
+                  hits.length > 0
+                    ? JSON.stringify({ query, matches: hits })
+                    : JSON.stringify({ query, matches: [], note: "No matching entries found." }),
+              },
+            ],
+            isError: false,
+            timestamp: Date.now(),
+          });
+          continue;
+        }
+
+        messages.push({
+          role: "toolResult",
+          toolCallId: call.id,
+          toolName: call.name,
+          content: [{ type: "text", text: `Unknown tool: ${call.name}` }],
+          isError: true,
+          timestamp: Date.now(),
+        });
+      }
+    }
+
+    // Primary compaction score (BL-92 AC 2): BOTH `custom` and `builtin` are scored strictly on
+    // whether the expected answer is recalled, never penalized for omitting `#N` anchors.
+    const lower = finalText.toLowerCase();
+    const replyPassed = (options.evalCase.expected.replyMustContain ?? []).every((needle) =>
+      lower.includes(needle.toLowerCase()),
+    );
+
+    // Secondary diagnostic: `#N` anchor preservation + targeted `history_read` retrieval.
+    let anchorRecallPassed = replyPassed && anchorsPreserved;
+    if (compactionTriggered) {
+      for (const tool of options.evalCase.expected.requiredRecallTools ?? []) {
+        if (!calledTools.includes(tool)) anchorRecallPassed = false;
+      }
+      for (const expectedCaseId of options.evalCase.expected.expectedReadEntryIds ?? []) {
+        const expectedDurableId = durableIdByCaseId.get(expectedCaseId);
+        if (
+          expectedDurableId &&
+          compactedDurableIds.has(expectedDurableId) &&
+          !readDurableEntryIds.has(expectedDurableId)
+        ) {
+          anchorRecallPassed = false;
+        }
+      }
+    }
+
+    return {
+      caseId: options.evalCase.id,
+      passed: replyPassed,
+      anchorRecallPassed,
+      compactionTriggered,
+      calledTools,
+    };
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
 }
 
 function createEmptySpread(): MetricWithSpread {
@@ -939,9 +1208,18 @@ function createEmptySpread(): MetricWithSpread {
 }
 
 /**
- * Runs the BL-62 tool dispatch (`lazy`, `pinned`, `deferred`, `codemode`) and
- * compaction (`custom`, `builtin` across thresholds) benchmark matrix across
- * one or more models, honoring `SpendGuard` and reporting mean ± spread.
+ * Compares two `MetricWithSpread` values under the plan's noise rule (`docs/harness-2027.md` §5):
+ * a difference counts only when `|a.mean - b.mean| > a.spread + b.spread`.
+ */
+export function isOutsideCombinedSpread(a: MetricWithSpread, b: MetricWithSpread): boolean {
+  return Math.abs(a.mean - b.mean) > a.spread + b.spread + 1e-9;
+}
+
+/**
+ * Runs the tool dispatch (`lazy`, `pinned`, `deferred`, `codemode`) against the
+ * production tool surface and compaction (`custom`, `builtin` via real Pi Durable
+ * `CompactionTask` across thresholds) benchmark matrix across one or more models,
+ * honoring `SpendGuard` and reporting mean ± spread.
  */
 export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<EvalMatrixReport> {
   const repeat = Math.max(1, options.repeat ?? 1);
@@ -961,6 +1239,11 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
     (c): c is CompactionRecallEvalCase => c.suite === "compaction-recall",
   );
 
+  const productionTools =
+    includeDispatch && toolRoutingCases.length > 0
+      ? (options.productionTools ?? (await loadProductionToolSurface()))
+      : [];
+
   const db = new Database(":memory:");
   const telemetry = new SqliteTelemetryContext(db);
   const spendGuard = new SpendGuard({
@@ -969,7 +1252,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
       per_turn_usd: budgetUsd,
       per_deep_job_usd: budgetUsd,
       daily_usd: budgetUsd,
-      max_tool_steps_per_turn: 200,
+      max_tool_steps_per_turn: 400,
       live_voice_daily_minutes: 60,
     },
   });
@@ -1017,6 +1300,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
           const p95Samples: number[] = [];
           const costSamples: number[] = [];
           const toolCallSamples: number[] = [];
+          const repeatOutcomes: DispatchRepeatOutcome[] = [];
           let schemaCount = 0;
 
           for (let r = 0; r < repeat; r++) {
@@ -1024,6 +1308,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
             let passedCount = 0;
             let totalCalls = 0;
             let executedCases = 0;
+            const caseOutcomes: DispatchCaseOutcome[] = [];
 
             try {
               for (const evalCase of toolRoutingCases) {
@@ -1034,7 +1319,9 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
                   telemetry,
                   spendGuard,
                   runId,
-                  sessionId: `${runId}:${evalCase.id}`,
+                  // Share session affinity across cases in the same `(arm, repeat)` so stable
+                  // system + tool prefixes warm provider prompt caches like consecutive turns.
+                  sessionId: runId,
                 };
                 const res = await runDispatchCaseForArm({
                   arm,
@@ -1043,11 +1330,13 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
                   baseSystemPrompt,
                   policy,
                   workerPool,
+                  productionTools,
                 });
                 schemaCount = res.schemaCount;
                 totalCalls += res.underlyingToolCalls;
                 executedCases += 1;
                 if (res.passed) passedCount += 1;
+                caseOutcomes.push(res);
               }
             } catch (err) {
               if (err instanceof BudgetExceededError) {
@@ -1059,12 +1348,24 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
             }
 
             const spanMetrics = summarizeRunSpans(telemetry, runId);
-            accSamples.push(executedCases > 0 ? passedCount / executedCases : 0);
+            const acc = executedCases > 0 ? passedCount / executedCases : 0;
+            const avgCalls = executedCases > 0 ? totalCalls / executedCases : 0;
+            accSamples.push(acc);
             cacheSamples.push(spanMetrics.cacheHitRatio);
             p50Samples.push(spanMetrics.latencyP50Ms);
             p95Samples.push(spanMetrics.latencyP95Ms);
             costSamples.push(spanMetrics.costUsd);
-            toolCallSamples.push(executedCases > 0 ? totalCalls / executedCases : 0);
+            toolCallSamples.push(avgCalls);
+            repeatOutcomes.push({
+              repeat: r + 1,
+              accuracy: acc,
+              cacheHitRatio: spanMetrics.cacheHitRatio,
+              latencyP50Ms: spanMetrics.latencyP50Ms,
+              latencyP95Ms: spanMetrics.latencyP95Ms,
+              costUsd: spanMetrics.costUsd,
+              avgToolCalls: avgCalls,
+              cases: caseOutcomes,
+            });
             if (modelBudgetExceeded) break;
           }
 
@@ -1079,6 +1380,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
             costUsd: computeMetricWithSpread(costSamples),
             avgToolCalls: computeMetricWithSpread(toolCallSamples),
             schemaCount,
+            repeats: repeatOutcomes,
           });
         }
       }
@@ -1092,13 +1394,15 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
             const p50Samples: number[] = [];
             const p95Samples: number[] = [];
             const costSamples: number[] = [];
-            let triggered = threshold < 0.85;
+            const repeatOutcomes: CompactionRepeatOutcome[] = [];
+            let triggered = false;
 
             for (let r = 0; r < repeat; r++) {
               const runId = `matrix:compaction:${mode}:${threshold}:${modelLabel}:r${r + 1}:${randomUUID().slice(0, 8)}`;
               let passedCount = 0;
               let anchorCount = 0;
               let executedCases = 0;
+              const caseOutcomes: CompactionCaseOutcome[] = [];
 
               try {
                 for (const evalCase of compactionCases) {
@@ -1118,10 +1422,11 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
                     ctx,
                     baseSystemPrompt,
                   });
-                  triggered = res.compactionTriggered;
+                  if (res.compactionTriggered) triggered = true;
                   executedCases += 1;
                   if (res.passed) passedCount += 1;
                   if (res.anchorRecallPassed) anchorCount += 1;
+                  caseOutcomes.push(res);
                 }
               } catch (err) {
                 if (err instanceof BudgetExceededError) {
@@ -1133,12 +1438,24 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
               }
 
               const spanMetrics = summarizeRunSpans(telemetry, runId);
-              accSamples.push(executedCases > 0 ? passedCount / executedCases : 0);
-              anchorSamples.push(executedCases > 0 ? anchorCount / executedCases : 0);
+              const acc = executedCases > 0 ? passedCount / executedCases : 0;
+              const anchorRate = executedCases > 0 ? anchorCount / executedCases : 0;
+              accSamples.push(acc);
+              anchorSamples.push(anchorRate);
               cacheSamples.push(spanMetrics.cacheHitRatio);
               p50Samples.push(spanMetrics.latencyP50Ms);
               p95Samples.push(spanMetrics.latencyP95Ms);
               costSamples.push(spanMetrics.costUsd);
+              repeatOutcomes.push({
+                repeat: r + 1,
+                accuracy: acc,
+                anchorRecallRate: anchorRate,
+                cacheHitRatio: spanMetrics.cacheHitRatio,
+                latencyP50Ms: spanMetrics.latencyP50Ms,
+                latencyP95Ms: spanMetrics.latencyP95Ms,
+                costUsd: spanMetrics.costUsd,
+                cases: caseOutcomes,
+              });
               if (modelBudgetExceeded) break;
             }
 
@@ -1154,6 +1471,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
               latencyP50Ms: computeMetricWithSpread(p50Samples),
               latencyP95Ms: computeMetricWithSpread(p95Samples),
               costUsd: computeMetricWithSpread(costSamples),
+              repeats: repeatOutcomes,
             });
           }
         }
@@ -1180,6 +1498,7 @@ export async function runEvalMatrix(options: RunEvalMatrixOptions): Promise<Eval
     budgetUsd,
     budgetExceeded: overallBudgetExceeded,
     thresholds,
+    productionToolCount: productionTools.length,
     models: modelResults,
   };
 }
@@ -1198,10 +1517,11 @@ function fmtUsd(m: MetricWithSpread): string {
 
 export function renderEvalMatrixMarkdown(report: EvalMatrixReport): string {
   const lines: string[] = [
-    "# BL-62 Tool Dispatch & Compaction Benchmark Matrix",
+    "# Tool Dispatch & Compaction Benchmark Matrix",
     "",
     `- **Generated:** ${report.generatedAt}`,
     `- **Models:** ${report.models.map((m) => `\`${m.model}\``).join(", ")}`,
+    `- **Production Tool Surface:** ${report.productionToolCount} schemas`,
     `- **Repeats:** ${report.repeat}`,
     `- **Thresholds:** ${report.thresholds.map((t) => `${Math.round(t * 100)}%`).join(", ")}`,
     `- **Budget:** $${report.budgetUsd.toFixed(2)}${report.budgetExceeded ? " (**BUDGET EXCEEDED**)" : ""}`,
@@ -1234,9 +1554,9 @@ export function renderEvalMatrixMarkdown(report: EvalMatrixReport): string {
     if (m.compaction.length > 0) {
       lines.push(
         "",
-        "### Compaction Arms",
+        "### Compaction Arms (Answer Recall Primary; Anchor Recall Diagnostic)",
         "",
-        "| Mode | Threshold | Compacted | Accuracy | Anchor Recall | Cache Hit | p50 / p95 Latency | USD Cost |",
+        "| Mode | Threshold | Compacted | Answer Recall | Anchor Recall | Cache Hit | p50 / p95 Latency | USD Cost |",
         "| --- | ---: | --- | --- | --- | --- | --- | --- |",
       );
       for (const c of m.compaction) {
