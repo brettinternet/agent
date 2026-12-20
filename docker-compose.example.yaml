@@ -89,6 +89,7 @@ services:
       - edge
       - notify
       - sandbox
+      - browser_internal
     labels:
       traefik.enable: "true"
 
@@ -163,6 +164,7 @@ services:
       - edge
       - notify
       - sandbox
+      - browser_internal
     labels:
       traefik.enable: "true"
 
@@ -216,6 +218,76 @@ services:
     networks:
       - sandbox
 
+  # Deny-private forward HTTP/HTTPS egress proxy for the Playwright MCP sidecar (docs/harness-2027.md §10.3).
+  # Dual-homed on `browser_internal` (`internal: true`) and `browser_egress` (outbound internet).
+  # Resolves DNS itself and refuses loopback, RFC 1918, link-local/metadata, 100.64/10,
+  # IPv4-mapped IPv6, tailnet (.ts.net), and .local/.internal destinations on every hop including redirects.
+  browser-egress-proxy:
+    image: "${AGENT_BROWSER_PROXY_IMAGE:-personal-agent-browser-proxy:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile.egress-proxy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      EGRESS_PROXY_BIND: "0.0.0.0"
+      EGRESS_PROXY_PORT: "3128"
+    networks:
+      - browser_internal
+      - browser_egress
+
+  # Pinned Playwright MCP browser verification sidecar (docs/harness-2027.md §10.3).
+  # Attached ONLY to `browser_internal` (`internal: true`): zero direct internet route;
+  # its sole path out is `browser-egress-proxy` via `--proxy-server`.
+  # Runs headless and `--isolated` (in-memory fresh context, no disk profile, no secrets, no state mounts).
+  playwright-browser:
+    image: "${AGENT_PLAYWRIGHT_MCP_IMAGE:-mcr.microsoft.com/playwright/mcp:v0.0.68}"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1536m
+    cpus: "1.5"
+    shm_size: 512m
+    tmpfs:
+      - /tmp:size=256m,nosuid,nodev
+    entrypoint:
+      - node
+    command:
+      - /app/cli.js
+      - --headless
+      - --browser
+      - chromium
+      - --no-sandbox
+      - --isolated
+      - --proxy-server
+      - http://browser-egress-proxy:3128
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8931"
+      - --allowed-hosts
+      - playwright-browser,localhost,127.0.0.1
+    environment:
+      HTTP_PROXY: "http://browser-egress-proxy:3128"
+      HTTPS_PROXY: "http://browser-egress-proxy:3128"
+      NO_PROXY: ""
+    depends_on:
+      - browser-egress-proxy
+    networks:
+      - browser_internal
+
   # Optional zero-LLM dead-man switch (enable with `docker compose --profile deadman up -d`).
   # Probes agent-member-a's unauthenticated /healthz every 60s and pings an external
   # Healthchecks.io monitor whose alert channel bypasses `agent` completely (Pushover/email/SMS).
@@ -265,6 +337,14 @@ networks:
   sandbox:
     driver: bridge
     internal: true
+  # Internal-only bridge network for the Playwright MCP sidecar (`http://playwright-browser:8931/mcp`)
+  # and the forward egress proxy (`http://browser-egress-proxy:3128`). Zero direct internet route.
+  browser_internal:
+    driver: bridge
+    internal: true
+  # Outbound internet bridge attached ONLY to `browser-egress-proxy` (never to `playwright-browser`).
+  browser_egress:
+    driver: bridge
 
 volumes:
   agent_member_a_state:

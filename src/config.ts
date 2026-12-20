@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { BROWSER_ALLOWED_TOOLS, isBrowserAllowedTool } from "./browser/policy.ts";
 import {
   applyExtensionEnvOverrides,
   getExtensionMutatingToolNames,
@@ -291,6 +292,7 @@ export const McpServerConfigSchema = z
     delegation: McpDelegationRungSchema.optional(),
     macos_bridge: z.boolean().default(false),
     sandbox: z.boolean().default(false),
+    browser: z.boolean().default(false),
     lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
@@ -360,12 +362,38 @@ export const McpServerConfigSchema = z
       }
     }
     const transport = val.transport ?? (val.url && !val.command ? "http" : "stdio");
+    if (val.sandbox && val.browser) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["browser"],
+        message: "MCP server cannot set both sandbox and browser",
+      });
+    }
     if (val.sandbox && transport !== "http") {
       ctx.addIssue({
         code: "custom",
         path: ["transport"],
         message: "sandbox MCP server must use http transport (separately deployed sidecar)",
       });
+    }
+    if (val.browser && transport !== "http") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["transport"],
+        message: "browser MCP server must use http transport (separately deployed sidecar)",
+      });
+    }
+    if (val.browser) {
+      for (let i = 0; i < val.allow_tools.length; i++) {
+        const tool = val.allow_tools[i];
+        if (tool && !isBrowserAllowedTool(tool)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["allow_tools", i],
+            message: `browser MCP tool "${tool}" is denied (only ${BROWSER_ALLOWED_TOOLS.join(", ")} may be allowlisted)`,
+          });
+        }
+      }
     }
     if (transport === "stdio") {
       if (!val.command || val.command.length === 0) {

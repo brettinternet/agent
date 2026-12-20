@@ -8,6 +8,7 @@ import {
   type McpReadResourceResult,
 } from "../artifacts/mcp.ts";
 import type { ArtifactRecord, ArtifactStore } from "../artifacts/store.ts";
+import { isBrowserAllowedTool } from "../browser/policy.ts";
 import {
   type McpServerConfig,
   type McpServerConfigInput,
@@ -162,6 +163,7 @@ export interface McpResolvedToolPolicy {
   trustProfile: TrustProfile;
   macosBridge: boolean;
   sandbox: boolean;
+  browser: boolean;
   rawToolName: string;
   classification: McpToolClassification;
   isMutating: boolean;
@@ -347,7 +349,12 @@ export function resolveMcpToolPolicy(
       ? "restricted"
       : "standard";
   const classification = classifyMcpTool(rawToolName);
-  const isMutating = cfg.sandbox ? false : classification !== "read";
+  const browserToolAllowed = cfg.browser ? isBrowserAllowedTool(rawToolName) : false;
+  const isMutating = cfg.sandbox
+    ? false
+    : cfg.browser
+      ? !browserToolAllowed
+      : classification !== "read";
   const explicitApprove =
     cfg.approve_tools.includes(rawToolName) || cfg.require_approval.includes(rawToolName);
   const explicitAutoAllow = cfg.auto_allow_tools.includes(rawToolName);
@@ -361,10 +368,19 @@ export function resolveMcpToolPolicy(
     trustProfile,
     macosBridge: cfg.macos_bridge,
     sandbox: cfg.sandbox,
+    browser: cfg.browser,
     rawToolName,
     classification,
     isMutating,
   };
+
+  if (cfg.browser && !browserToolAllowed) {
+    return {
+      ...base,
+      tier: "deny",
+      denyReason: `Browser MCP tool ${rawToolName} is denied by policy (only navigate, snapshot, and screenshot are allowlisted).`,
+    };
+  }
 
   if (cfg.delegation === "observe") {
     if (isMutating) {
@@ -908,6 +924,10 @@ export class HttpMcpClient implements McpClient {
     name: string,
     args: Record<string, unknown>,
   ): Promise<McpRawToolResult | undefined> {
+    if (this.config.browser && name === "browser_navigate") {
+      // Start every browser navigation in a fresh isolated Playwright MCP session/context.
+      await this.resetSession();
+    }
     await this.ensureInitialized();
     return (await this.request("tools/call", {
       name,
@@ -951,11 +971,11 @@ export class HttpMcpClient implements McpClient {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+  private async resetSession(): Promise<void> {
     const session = this.sessionId;
     this.sessionId = null;
+    this.initialized = false;
+    this.initPromise = null;
     if (!session || !this.config.url) return;
     try {
       const authHeaders = await this.resolveAuthHeaders(false);
@@ -971,6 +991,12 @@ export class HttpMcpClient implements McpClient {
     } catch {
       // Best-effort session teardown
     }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.resetSession();
   }
 
   private async initializeSession(): Promise<void> {
@@ -1249,6 +1275,7 @@ export async function openMcpBridge(
       readResource,
       onArtifactCreated: options.onArtifactCreated,
       maxTextChars: MAX_MCP_OUTPUT_CHARS,
+      persistTextAsArtifact: resolved.browser,
     });
   };
 
@@ -1315,7 +1342,9 @@ export async function openMcpBridge(
 
     if (cfg.lazy) {
       clients.push(client);
-      const allowedTools = new Set(cfg.allow_tools);
+      const allowedTools = new Set(
+        cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
+      );
       serverClients.set(serverName, { client, cfg, hostTrust, allowedTools });
       for (const allowedName of allowedTools) {
         registerTool({ name: allowedName });
@@ -1327,7 +1356,9 @@ export async function openMcpBridge(
     try {
       const discovered = await client.start();
       clients.push(client);
-      const allowSet = new Set(cfg.allow_tools);
+      const allowSet = new Set(
+        cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
+      );
       const registeredTools = new Set<string>();
 
       for (const desc of discovered) {

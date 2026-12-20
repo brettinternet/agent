@@ -2,6 +2,11 @@ import { Database } from "bun:sqlite";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  BROWSER_DOCTOR_BLOCKED_PROBES,
+  isBrowserAllowedTool,
+  isBrowserNavigationBlocked,
+} from "./browser/policy.ts";
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import {
@@ -637,6 +642,78 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         name: sandboxCheckName,
         status: "fail",
         detail: `sidecar isolation probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      await client.close();
+    }
+  }
+
+  // 8c. Browser sidecar egress-block probes (proves deny-private egress proxy from inside sidecar)
+  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+    if (!srv.enabled || !srv.browser || srv.allow_tools.length === 0) continue;
+    const browserCheckName = `browser:${serverName}`;
+    const disallowed = srv.allow_tools.filter((tool) => !isBrowserAllowedTool(tool));
+    if (disallowed.length > 0) {
+      checks.push({
+        name: browserCheckName,
+        status: "fail",
+        detail: `disallowed browser tool(s) in allow_tools: ${disallowed.join(", ")}`,
+      });
+      continue;
+    }
+    if (offline) {
+      checks.push({
+        name: browserCheckName,
+        status: "info",
+        detail: "offline; skipped live browser sidecar egress check",
+      });
+      continue;
+    }
+    const client = new HttpMcpClient(serverName, srv, { env, fetchImpl });
+    try {
+      const discovered = await client.start();
+      const hasNavigate = discovered.some((t) => t.name === "browser_navigate");
+      if (!hasNavigate) {
+        checks.push({
+          name: browserCheckName,
+          status: "fail",
+          detail: "sidecar did not expose browser_navigate tool",
+        });
+        continue;
+      }
+
+      const leaked: string[] = [];
+      for (const probe of BROWSER_DOCTOR_BLOCKED_PROBES) {
+        let blocked = false;
+        try {
+          const result = await client.callToolRaw("browser_navigate", { url: probe.url });
+          blocked = isBrowserNavigationBlocked(result);
+        } catch {
+          blocked = true;
+        }
+        if (!blocked) {
+          leaked.push(`${probe.label} (${probe.url})`);
+        }
+      }
+
+      if (leaked.length === 0) {
+        checks.push({
+          name: browserCheckName,
+          status: "pass",
+          detail: `egress proxy verified from inside sidecar (${BROWSER_DOCTOR_BLOCKED_PROBES.length}/${BROWSER_DOCTOR_BLOCKED_PROBES.length} private targets blocked; ${srv.allow_tools.join(", ")})`,
+        });
+      } else {
+        checks.push({
+          name: browserCheckName,
+          status: "fail",
+          detail: `private egress NOT blocked from inside sidecar: ${leaked.join(", ")}`,
+        });
+      }
+    } catch (error) {
+      checks.push({
+        name: browserCheckName,
+        status: "fail",
+        detail: `browser sidecar probe failed: ${error instanceof Error ? error.message : String(error)}`,
       });
     } finally {
       await client.close();

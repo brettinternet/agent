@@ -2030,6 +2030,150 @@ task doctor
 state/config path is accessible, any secret environment variable is present, the
 sidecar runs as root, or a container runtime socket is visible.
 
+## Browser verification sidecar (Playwright MCP + deny-private egress proxy)
+
+JavaScript-rendered page inspection and screenshot verification run in a pinned
+Playwright MCP sidecar (`mcr.microsoft.com/playwright/mcp:v0.0.68`) behind a
+dedicated deny-private forward proxy (`Dockerfile.egress-proxy`), as specified
+in `docs/harness-2027.md` §10.3. The agent never embeds a browser launcher and
+never touches the operator's personal browser profile.
+
+Because Playwright MCP states that it is not a security boundary, isolation is
+enforced by the deployment topology and the agent's policy gate:
+
+- **Two-network boundary:** `playwright-browser` attaches **only** to
+  `browser_internal` (`internal: true`, zero direct internet route). Its only
+  outbound path is `browser-egress-proxy:3128` via `--proxy-server` (with
+  `NO_PROXY=""`). `browser-egress-proxy` is dual-homed on `browser_internal` and
+  `browser_egress`.
+- **Deny-private egress proxy (`src/browser/egress-proxy.ts`):** resolves DNS
+  itself, connects directly to the validated IP (preventing DNS rebinding), and
+  refuses loopback (`127.0.0.0/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`,
+  `192.168/16`), link-local and cloud metadata (`169.254/16`, `fe80::/10`,
+  `*.internal`), CGNAT and Tailscale (`100.64/10`, `fc00::/7`, `*.ts.net`),
+  IPv4-mapped IPv6 (`::ffff:0:0/96`), `.local`, and single-label internal
+  service names on **every hop including HTTP 3xx redirects**.
+- **Fresh isolated context per navigation:** Playwright MCP runs `--headless`
+  and `--isolated` (in-memory profile, never persisted to disk), and the agent's
+  `HttpMcpClient` terminates the prior MCP session before each
+  `browser_navigate` call so pages never share cookies or storage across
+  navigations.
+- **Strict tool surface:** `McpServerConfigSchema` and `PolicyGate` allow only
+  `browser_navigate`, `browser_snapshot`, and `browser_take_screenshot` on
+  `browser: true` servers. Script evaluation (`browser_evaluate`,
+  `browser_run_code`), file upload, network inspection, cookie/storage, and
+  form-filling tools stay denied by name.
+- **Information-flow labels & artifact handles:** every browser result is
+  labeled `untrusted` and `public`, persisted as an `artifact://<id>` handle
+  (screenshots as `image/*`, page snapshots/extracts as `text/plain`), and every
+  browser call is an `egress` sink under `PolicyGate` Rule-of-Two (escalated in
+  untrusted contexts; hard-denied in restricted contexts).
+
+### Docker Compose example
+
+```yaml
+services:
+  browser-egress-proxy:
+    image: personal-agent-browser-proxy:local
+    build:
+      context: .
+      dockerfile: Dockerfile.egress-proxy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      EGRESS_PROXY_BIND: "0.0.0.0"
+      EGRESS_PROXY_PORT: "3128"
+    networks:
+      - browser_internal
+      - browser_egress
+
+  playwright-browser:
+    image: mcr.microsoft.com/playwright/mcp:v0.0.68
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1536m
+    cpus: "1.5"
+    shm_size: 512m
+    tmpfs:
+      - /tmp:size=256m,nosuid,nodev
+    entrypoint:
+      - node
+    command:
+      - /app/cli.js
+      - --headless
+      - --browser
+      - chromium
+      - --no-sandbox
+      - --isolated
+      - --proxy-server
+      - http://browser-egress-proxy:3128
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8931"
+      - --allowed-hosts
+      - playwright-browser,localhost,127.0.0.1
+    environment:
+      HTTP_PROXY: "http://browser-egress-proxy:3128"
+      HTTPS_PROXY: "http://browser-egress-proxy:3128"
+      NO_PROXY: ""
+    depends_on:
+      - browser-egress-proxy
+    networks:
+      - browser_internal
+
+networks:
+  browser_internal:
+    driver: bridge
+    internal: true
+  browser_egress:
+    driver: bridge
+```
+
+Wire the sidecar in `agent.local.yaml`:
+
+```yaml
+mcp:
+  servers:
+    browser:
+      enabled: true
+      transport: http
+      host: local
+      browser: true
+      url: http://playwright-browser:8931/mcp
+      allow_insecure_local: true
+      allow_tools:
+        - browser_navigate
+        - browser_snapshot
+        - browser_take_screenshot
+      timeout_ms: 30000
+```
+
+Verify the deny-private egress block from inside the running sidecar with
+`task doctor`:
+
+```sh
+# Probes browser_navigate against loopback, 169.254.169.254, 100.64.0.1, and probe.local
+task doctor
+```
+
+`task doctor` fails `browser:<name>` if any private target is reachable from
+inside the Playwright MCP sidecar or if any tool outside `browser_navigate`,
+`browser_snapshot`, and `browser_take_screenshot` is allowlisted.
+
 ## Day-2 operations
 
 ```sh
