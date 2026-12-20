@@ -25,7 +25,9 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
+import { remindersExtension } from "./reminders-extension.ts";
 import { skillsExtension } from "./skills/extension.ts";
+import { calendarExtension } from "./watch/calendar-extension.ts";
 import { watchExtension } from "./watch/extension.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -153,6 +155,17 @@ describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", 
         ["model:", "  provider: anthropic", "mcp:", "  servers: {}"].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(CONFIG_V2_MAPPING_DOC);
+
+      // Valid v2 agent.yaml + agent.local.yaml without schema_version: 2 must also fail closed
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        ["models:", "  primary:", "    provider: anthropic"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/Missing schema_version: 2 in agent\.local\.yaml/);
+
+      // Empty agent.local.yaml without schema_version: 2 must also fail closed
+      await writeFile(join(dir, "agent.local.yaml"), "# empty local file\n");
+      expect(() => loadConfig(dir, {})).toThrow(/missing schema_version: 2/i);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -176,9 +189,11 @@ describe("config loading and merging", () => {
           "      id: anthropic/claude-sonnet-4.6",
           "policy:",
           "  approve: [imessage_send, calendar_create]",
-          "  allow_reminder_lists: [Agent, Watch]",
-          "  allow_calendars: []",
           "extensions:",
+          "  reminders:",
+          "    allow_lists: [Agent, Watch]",
+          "  calendar:",
+          "    allow_calendars: []",
           "  macos:",
           "    calendar: true",
           "    mail: false",
@@ -191,10 +206,11 @@ describe("config loading and merging", () => {
           "models:",
           "  primary:",
           "    provider: anthropic",
-          "policy:",
-          "  allow_reminder_lists: [Personal]",
-          "  allow_calendars: [Personal]",
           "extensions:",
+          "  reminders:",
+          "    allow_lists: [Personal]",
+          "  calendar:",
+          "    allow_calendars: [Personal]",
           "  macos:",
           "    mail: true",
         ].join("\n"),
@@ -206,8 +222,12 @@ describe("config loading and merging", () => {
         { provider: "openrouter", id: "anthropic/claude-sonnet-4.6" },
       ]);
       expect(cfg.policy.approve).toEqual(["imessage_send", "calendar_create"]);
-      expect(cfg.policy.allow_reminder_lists).toEqual(["Personal"]);
-      expect(cfg.policy.allow_calendars).toEqual(["Personal"]);
+      expect(getExtensionConfig(cfg.extensions, remindersExtension).allow_lists).toEqual([
+        "Personal",
+      ]);
+      expect(getExtensionConfig(cfg.extensions, calendarExtension).allow_calendars).toEqual([
+        "Personal",
+      ]);
       const macosCfg = getExtensionConfig(cfg.extensions, macosExtension);
       expect(macosCfg.calendar).toBe(true);
       expect(macosCfg.mail).toBe(true);
@@ -623,7 +643,7 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping extensions.notes.vault_dir and legacy extensions.macos.notes_vault_dir", async () => {
+  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping extensions.notes.vault_dir", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-linux-"));
     try {
       await writeFile(
@@ -631,6 +651,8 @@ describe("config loading and merging", () => {
         [
           "schema_version: 2",
           "extensions:",
+          "  notes:",
+          "    vault_dir: ../notes-vault",
           "  macos:",
           "    calendar: true",
           "    reminders: true",
@@ -639,24 +661,21 @@ describe("config loading and merging", () => {
           "    mail: true",
           "    imessage_read: true",
           "    imessage_send: true",
-          "    notes_vault_dir: ../legacy-vault",
         ].join("\n"),
       );
-      const legacyCfg = loadConfig(dir, {}, { platform: "linux" });
-      const legacyMacos = getExtensionConfig(legacyCfg.extensions, macosExtension);
-      const legacyNotes = getExtensionConfig(legacyCfg.extensions, notesExtension);
-      expect(legacyMacos.calendar).toBe(false);
-      expect(legacyMacos.reminders).toBe(false);
-      expect(legacyMacos.contacts).toBe(false);
-      expect(legacyMacos.notes).toBe(false);
-      expect(legacyMacos.mail).toBe(false);
-      expect(legacyMacos.imessage_read).toBe(false);
-      expect(legacyMacos.imessage_send).toBe(false);
-      expect(legacyNotes.vault_dir).toBe("");
-      expect(legacyMacos.notes_vault_dir).toBe("../legacy-vault");
-      expect(resolveNotesVaultDir(dir, legacyCfg.extensions)).toBe(join(dir, "..", "legacy-vault"));
+      const linuxCfg = loadConfig(dir, {}, { platform: "linux" });
+      const linuxMacos = getExtensionConfig(linuxCfg.extensions, macosExtension);
+      const linuxNotes = getExtensionConfig(linuxCfg.extensions, notesExtension);
+      expect(linuxMacos.calendar).toBe(false);
+      expect(linuxMacos.reminders).toBe(false);
+      expect(linuxMacos.contacts).toBe(false);
+      expect(linuxMacos.notes).toBe(false);
+      expect(linuxMacos.mail).toBe(false);
+      expect(linuxMacos.imessage_read).toBe(false);
+      expect(linuxMacos.imessage_send).toBe(false);
+      expect(linuxNotes.vault_dir).toBe("../notes-vault");
+      expect(resolveNotesVaultDir(dir, linuxCfg.extensions)).toBe(join(dir, "..", "notes-vault"));
 
-      // Platform-neutral `extensions.notes.vault_dir` takes precedence over legacy `extensions.macos.notes_vault_dir`.
       await writeFile(
         join(dir, "agent.local.yaml"),
         "schema_version: 2\nextensions:\n  notes:\n    vault_dir: /app/notes\n",

@@ -499,9 +499,6 @@ describe("GitHub PolicyGate approval gating and cross-host warnings", () => {
       {
         deny: [],
         approve: [], // intentionally empty — GITHUB_MUTATING_TOOL_SET must still enforce Tier-2
-        allow_reminder_lists: [],
-        allow_note_folders: [],
-        allow_calendars: [],
       },
       { github: ghConfig },
     );
@@ -543,9 +540,6 @@ describe("GitHub PolicyGate approval gating and cross-host warnings", () => {
       {
         deny: [],
         approve: [],
-        allow_reminder_lists: [],
-        allow_note_folders: [],
-        allow_calendars: [],
       },
       { github: makeConfig({ allow_mutations: false }) },
     );
@@ -566,9 +560,6 @@ describe("GitHub PolicyGate approval gating and cross-host warnings", () => {
       {
         deny: [],
         approve: [],
-        allow_reminder_lists: [],
-        allow_note_folders: [],
-        allow_calendars: [],
       },
       { github: ghConfig },
     );

@@ -19,9 +19,9 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
                                         ├── Compaction (`beforeCompact` + `api.memo` + `[#entryId]` anchors + FTS5 recall)
                                         ├── PolicyGate (beforeTool hook: Tier 1/2/3 + SHA-256 approvals)
                                         ├── MemoryStore (curated Markdown + daily notes + SQLite FTS5)
-                                        ├── DeepWorker (`agent.deep_worker` background tasks on `model.deep`)
+                                        ├── DeepWorker (`agent.deep_worker` background tasks on `models.deep`)
                                         ├── Reminders & Schedules (durable Pi tasks, DST-safe cron/interval, isolated runs)
-                                        ├── Integrations (`src/integrations/` declarative registry + shared HTTP/SSRF/output helpers)
+                                        ├── Extensions (`src/extensions/registry.ts` `AgentExtension` registry + shared HTTP/SSRF/output helpers)
                                         ├── WatchStore (+ optional authenticated POST /v1/watch/snapshot + periodic PQ SSH pull)
                                         ├── TellNotifier (`tell --json notify` + `tell pushover cancel` escalation bridge)
                                         ├── HerdrClient + HerdrWatcher (CLI + Unix socket / remote machine supervision)
@@ -63,29 +63,32 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   outputs) read and written with canonical path containment and `O_NOFOLLOW`,
   served lazily over `GET /usp/v1/artifacts/:id` with `ETag` /
   `304 Not Modified` and `X-Content-Type-Options: nosniff`.
-- Multi-session runtime (`src/sessions.ts`, `src/service.ts`): `main` stays
-  pinned as `default: true` (non-archivable), while users and opt-in
-  `surface_session` schedules run in separate ownerless durable Pi conversations
-  persisted in `agent_sessions` (`.state/app.sqlite`). Each session has its own
-  `PiEventBridge`, durable event log (`epoch` + `seq`), `read_seq` cursor,
-  steering/stop controls, persisted per-session `thinking_level` options
-  (`GET /usp/v1/sessions/:id/options`, `PUT /usp/v1/sessions/:id/options/:id`,
-  non-durable `session.options.updated` live sync across picker, `/think`,
-  Telegram, and startup model fallbacks), `/new` and compaction lifecycle, and
-  push doorbell routing. Auto-generated concise titles arrive as non-durable
-  `session.updated` events and yield permanently to explicit user renames
-  (`PATCH /usp/v1/sessions/:id`). Curated memory is shared across all sessions;
-  `PolicyGate` approvals (`approvals.session_id`), escalations, and background
-  deep workers are scoped to the originating session, and archiving a secondary
-  session (`POST /usp/v1/sessions/:id/archive`) stops active work, withdraws
-  pending approvals (`status: "withdrawn"`), clears unread/attention counts, and
-  blocks new messages until restored (`POST /usp/v1/sessions/:id/restore`).
-- Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
-  `usp/1` under `/usp/v1` as the recommended primary delivery and Web Push
-  channel, with `channels.telegram.enabled: false` supported as a first-class
-  mode with zero `task doctor` warnings (displaying full deep-worker results
-  with `create_draft` artifacts, proactive Watch triage replies, native inbox
-  alert cards, and proactive Herdr watcher alerts with Web Push doorbells). It
+- Multi-session runtime (`src/sessions.ts`, `src/kernel/sessions.ts`,
+  `src/kernel/runtime.ts`): `main` stays pinned as `default: true`
+  (non-archivable), while users and opt-in `surface_session` schedules run in
+  separate ownerless durable Pi conversations persisted in `agent_sessions`
+  (`.state/app.sqlite`). Each session has its own `PiEventBridge`, durable event
+  log (`epoch` + `seq`), `read_seq` cursor, steering/stop controls, persisted
+  per-session `thinking_level` options (`GET /usp/v1/sessions/:id/options`,
+  `PUT /usp/v1/sessions/:id/options/:id`, non-durable `session.options.updated`
+  live sync across picker, `/think`, Telegram, and startup model fallbacks),
+  `/new` and compaction lifecycle, and push doorbell routing. Auto-generated
+  concise titles arrive as non-durable `session.updated` events and yield
+  permanently to explicit user renames (`PATCH /usp/v1/sessions/:id`). Curated
+  memory is shared across all sessions; `PolicyGate` approvals
+  (`approvals.session_id`), escalations, and background deep workers are scoped
+  to the originating session, and archiving a secondary session
+  (`POST /usp/v1/sessions/:id/archive`) stops active work, withdraws pending
+  approvals (`status: "withdrawn"`), clears unread/attention counts, and blocks
+  new messages until restored (`POST /usp/v1/sessions/:id/restore`).
+- Unharness (`src/channels/unharness/` — `server.ts`, `streams.ts`,
+  `live-voice.ts`, `commands.ts`, `artifacts.ts`, `traces.ts` — plus
+  `src/channels/web-push.ts`) implements `usp/1` under `/usp/v1` as the
+  recommended primary delivery and Web Push channel, with
+  `channels.telegram.enabled: false` supported as a first-class mode with zero
+  `task doctor` warnings (displaying full deep-worker results with
+  `create_draft` artifacts, proactive Watch triage replies, native inbox alert
+  cards, and proactive Herdr watcher alerts with Web Push doorbells). It
   persists hashed device tokens (`usp_devices`), single-use pairing code hashes
   (`usp_pairing_codes`), and push subscriptions (`usp_push_subscriptions`) in
   `.state/app.sqlite`; auto-generates owner-only (`0600`) P-256 VAPID keys in
@@ -153,18 +156,18 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     calls and closes provider sessions before exit so restarts leave no orphaned
     provider sessions.
 
-## Context, Compaction, Deep Workers & Lazy Tools
+## Context, Compaction, Deep Workers & Tool Dispatch
 
 - **Context lifecycle (`src/context.ts`, `src/compaction.ts`):** When active
   context exceeds `context.max_tokens` (default `100000`), a Pi Durable
-  `beforeCompact` hook summarizes older turns using optional `model.compaction`
+  `beforeCompact` hook summarizes older turns using optional `models.compaction`
   (`AGENT_COMPACTION_PROVIDER/MODEL/THINKING`, thinking defaulting to `off`),
   persisted via `api.memo` for crash safety and falling back to built-in
   compaction on error. Prompts inject `[#entryId]` markers and append a
   deterministic merged `## Transcript Anchors` footer so the model can jump
   directly to earlier entries via `history_read(entry_id)`. Compaction bubbles
-  stay hidden in chat UIs, and `context.idle_reset_hours` (default `8`) ignores
-  synthetic prompts so background turns never mask real idle time.
+  stay hidden in chat UIs, and `context.idle_rollover_minutes` (default `480`)
+  ignores synthetic prompts so background turns never mask real idle time.
 - **FTS5 transcript recall (`src/memory/transcript-index.ts`):**
   `history_recall` queries a lazily synced, conversation-scoped `transcript_fts`
   (`porter unicode61`) index in `.state/app.sqlite` with BM25 ranking and
@@ -179,13 +182,13 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `POST /usp/v1/sessions` with a `handoff` payload seeds the new session's
   initial context via `reset(seed)`.
 - **Deep worker (`src/deep-worker.ts`):** `/deep <request>` and `run_deep_task`
-  spawn a durable background task (`agent.deep_worker`) running `model.deep`
+  spawn a durable background task (`agent.deep_worker`) running `models.deep`
   (default thinking `high` on live providers), tracked via `deep_task_status`
   and delivering final results plus `create_draft` artifacts to Unharness and
   Telegram.
 - **Cache-stable prefix & volatile turn envelope (`src/context.ts`,
-  `src/service.ts`):** Every model request orders context from most stable to
-  most volatile: static system sections (`identity`, `safety`, `routing`,
+  `src/kernel/prefix.ts`):** Every model request orders context from most stable
+  to most volatile: static system sections (`identity`, `safety`, `routing`,
   `skills`) and tool declarations, then curated core memory (`memory`, changing
   only when `memory_update_core` runs), then the append-only transcript, then an
   ephemeral volatile envelope (`formatVolatileTurnEnvelope`) carried only in the
@@ -228,7 +231,7 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     stability.
   - _`<client_context>` advisory hint rules_: emitted directly inside the
     volatile `<client_context advisory="true">` envelope by `src/context.ts` and
-    enforced in `src/service.ts`.
+    enforced in `src/kernel/prefix.ts`.
 - **Pinned tool dispatch & worker tool groups (`src/tool-groups.ts`):** All
   enabled interactive tools register up front in a fixed pinned order so the
   prompt prefix never mutates mid-conversation (`BL-62`). Tool groups
@@ -251,20 +254,21 @@ structural boundaries enforce safety:
    code after schema validation (avoiding an extra LLM round-trip) and write a
    passive result entry to the conversation transcript. A prompt injection
    cannot alter recipients or message bodies after approval. Explicit personal
-   allowlists (`policy.allow_reminder_lists`, `policy.allow_note_folders`,
-   `policy.allow_calendars`) optionally promote matching writes to Tier 1 for
-   native macOS tools and explicitly configured non-restricted
-   `macos_bridge: true` MCP servers (without weakening cross-host warnings or
-   `restricted` host rules). Coordinated multi-step writes can be batched under
-   `propose_plan` (`{ steps: [{ tool_name, args }] }`), which uses the same
-   single-use `action_hash`, validates every step up front through `PolicyGate`
-   (rejecting denied, unknown, malformed, or nested `propose_plan` steps before
-   prompting), revalidates each step at execution, and halts at the first
-   failure with a report of completed, failed, and unrun steps. Approvals also
-   persist and emit structured `provenance` (`integrity`, `confidentiality`,
-   `sources`) derived from the run's information-flow context labels on
-   `approval.requested` and `GET /usp/v1/attention`, and any approval raised
-   with `integrity: "untrusted"` in context is elevated to `risk: "high"`.
+   allowlists (`extensions.reminders.allow_lists`,
+   `extensions.notes.allow_folders`, `extensions.calendar.allow_calendars`)
+   optionally promote matching writes to Tier 1 for native macOS tools and
+   explicitly configured non-restricted `macos_bridge: true` MCP servers
+   (without weakening cross-host warnings or `restricted` host rules).
+   Coordinated multi-step writes can be batched under `propose_plan`
+   (`{ steps: [{ tool_name, args }] }`), which uses the same single-use
+   `action_hash`, validates every step up front through `PolicyGate` (rejecting
+   denied, unknown, malformed, or nested `propose_plan` steps before prompting),
+   revalidates each step at execution, and halts at the first failure with a
+   report of completed, failed, and unrun steps. Approvals also persist and emit
+   structured `provenance` (`integrity`, `confidentiality`, `sources`) derived
+   from the run's information-flow context labels on `approval.requested` and
+   `GET /usp/v1/attention`, and any approval raised with
+   `integrity: "untrusted"` in context is elevated to `risk: "high"`.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256
@@ -285,7 +289,7 @@ structural boundaries enforce safety:
    flushes delivered in their own dedicated `Inbox Digests`
    (`sched_inbox_digest`) conversation so untrusted digests never label `main`),
    optionally classifies immediate events via a stateless, tool-free Layer-1
-   triage model (`src/inbox/triage.ts`, `model.triage` / `inbox.triage`) with
+   triage model (`src/inbox/triage.ts`, `models.triage` / `inbox.triage`) with
    bounded `notifications.md` preferences and per-client history injected as
    demarcated untrusted data (waking the main Pi Durable session only on
    `escalate_to_main`), accepts optional structured Herdr coordinates (`herdr`:
@@ -298,10 +302,10 @@ structural boundaries enforce safety:
    `external_observed`, and `inferred` separately.
 5. **Vault & skill path confinement:** `notes_search` and `notes_read_vault`
    enforce `O_NOFOLLOW` confinement, reject symlinks or relative paths escaping
-   `notes.vault_dir` (or legacy `macos.notes_vault_dir`), and block sensitive
-   paths (`.env*`, `.ssh`, `.state`, `agent.local.yaml`, `SOUL.local.md`,
-   keys/certs). `skill_read` (`src/skills/loader.ts`) fails closed to skill
-   directory names explicitly listed in `skills.allow`.
+   `extensions.notes.vault_dir`, and block sensitive paths (`.env*`, `.ssh`,
+   `.state`, `agent.local.yaml`, `SOUL.local.md`, keys/certs). `skill_read`
+   (`src/skills/loader.ts`) fails closed to skill directory names explicitly
+   listed in `extensions.skills.allow`.
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git
@@ -417,7 +421,7 @@ knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
       `slack_react_item`) plus explicit `auto_allow_tools`; external
       sends/replies/comments remain Tier-2 gated.
   - **Host-scoped approval cards & cross-tenant guardrails
-    (`src/policy/gate.ts`, `src/memory/store.ts`, `src/service.ts`):**
+    (`src/policy/gate.ts`, `src/memory/store.ts`, `src/kernel/runtime.ts`):**
     - MCP Tier-2 approval summaries display `[host: <tenant>]`, tool action,
       target/item/draft identifiers (`item_key`, `draft_id`, `target`, `emoji`),
       and a bounded preview of `text` bound to
@@ -433,65 +437,66 @@ knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
     `src/watch/store.ts`, `src/herdr/client.ts`, `src/policy/gate.ts`,
     `src/memory/tools.ts`):**
     - `trust_profile: "standard" | "restricted"` (default `"standard"`) can be
-      declared under `hosts.<name>`, `watch.pull_sources[]`,
-      `mcp.servers.<name>`, or `herdr.machine_trust_profiles` and resolves
-      strictest-wins across all subsystems.
+      declared under `policy.hosts.<name>`, `extensions.watch.pull_sources[]`,
+      `extensions.<id>` (`type: mcp_remote`), or
+      `extensions.herdr.machine_trust_profiles` and resolves strictest-wins
+      across all subsystems.
     - For `restricted` hosts: `scripts/watch-pull.ts` fails closed on scrubbed
       `.state/relay-inbox.json` and `.state/relay-followups.json` without ever
       falling back to raw `.state/inbox.json` or `.state/followups.json`;
       `WatchStore` strips `signals[].text` previews and enforces
-      `watch.restricted_retention_days` (default `2`); `PolicyGate` +
+      `extensions.watch.restricted_retention_days` (default `2`); `PolicyGate` +
       `HerdrClient` hard-deny `herdr_read` unless the pane `cwd` resolves inside
-      `herdr.restricted_read_roots.<machine>`; mutating MCP tools default-deny
-      unless explicitly in `approve_tools` (Tier-1 auto-allows are rejected);
-      and `memory_save` blocks `external_observed` entries tagged or triggered
-      from a restricted host unless `user_stated`.
+      `extensions.herdr.restricted_read_roots.<machine>`; mutating MCP tools
+      default-deny unless explicitly in `approve_tools` (Tier-1 auto-allows are
+      rejected); and `memory_save` blocks `external_observed` entries tagged or
+      triggered from a restricted host unless `user_stated`.
     - `task doctor` (`hosts:trust`) and `system_info` (`service_config`) report
       all resolved host trust profiles.
 
 ```yaml
-mcp:
-  servers:
-    home_server:
-      enabled: true
-      host: home-server
-      lazy: true
-      command:
-        - ssh
-        - -o
-        - BatchMode=yes
-        - -o
-        - ConnectTimeout=8
-        - -T
-        - --
-        - home-server
-        - mise
-        - exec
-        - bun
-        - --
-        - bun
-        - ~/dev/watch/src/relay-server.ts
-        - ~/dev/watch
-      allow_tools:
-        - watch_inbox_recent
-        - watch_status
-        - bl_list
-        - bl_show
-        - bl_create
-        - bl_update
-        - hum_list
-        - hum_status
-        - hum_logs
-        - hum_restart
-        - noon_status
-        - noon_list_jobs
-        - noon_run_job
-      approve_tools:
-        - bl_create
-        - bl_update
-        - hum_restart
-        - noon_run_job
-      timeout_ms: 30000
+extensions:
+  home_server:
+    type: mcp_remote
+    enabled: true
+    host: home-server
+    lazy: true
+    command:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=8
+      - -T
+      - --
+      - home-server
+      - mise
+      - exec
+      - bun
+      - --
+      - bun
+      - ~/dev/watch/src/relay-server.ts
+      - ~/dev/watch
+    allow_tools:
+      - watch_inbox_recent
+      - watch_status
+      - bl_list
+      - bl_show
+      - bl_create
+      - bl_update
+      - hum_list
+      - hum_status
+      - hum_logs
+      - hum_restart
+      - noon_status
+      - noon_list_jobs
+      - noon_run_job
+    approve_tools:
+      - bl_create
+      - bl_update
+      - hum_restart
+      - noon_run_job
+    timeout_ms: 30000
 ```
 
 - **Multi-host Herdr supervision (`src/herdr/watcher.ts`,
@@ -526,12 +531,12 @@ The eight optional service integrations (`home_assistant`, `mealie`,
 `sparkyfitness`, `homelab`, `github`, `miniflux`, `linkding`, `media`) and all
 built-in core domains (`memory`, `web`, `reminders`, `schedules`, `calendar`,
 `notes`, `comms`, `watch`, `herdr`, `repos`, `system`, `skills`, `visuals`,
-`macos`) register in `AGENT_EXTENSIONS` (`src/extensions/registry.ts`), and
-configured remote MCP servers register dynamically as `kind: "mcp_remote"`
-extensions via `createMcpRemoteExtensions` (`src/mcp/extension.ts`). HTTP
-integrations continue to share SSRF/timeout/redaction primitives
-(`src/integrations/http.ts`) and bounded `<external_data>` output framing
-(`src/integrations/output.ts`).
+`macos`, `reader`) register in `AGENT_EXTENSIONS`
+(`src/extensions/registry.ts`), and configured remote MCP servers register
+dynamically as `kind: "mcp_remote"` extensions via `createMcpRemoteExtensions`
+(`src/mcp/extension.ts`). HTTP integrations continue to share
+SSRF/timeout/redaction primitives (`src/integrations/http.ts`) and bounded
+`<external_data>` output framing (`src/integrations/output.ts`).
 
 When deciding where a new capability belongs:
 
@@ -544,20 +549,20 @@ When deciding where a new capability belongs:
   tool grouping (`src/tool-groups.ts`), `task doctor`, and `SkillCatalog` pick
   it up automatically (verified by `src/extensions/registry.test.ts` and
   `src/integrations/registry.test.ts`).
-- **Consume an external MCP server via `mcp.servers`** when the integration
-  should be reused across multiple clients (for example Claude, Pi, or remote
-  hosts), requires a heavy/stateful/isolated runtime or non-Bun ecosystem, owns
-  an OAuth flow (`auth.type: oauth`), or wraps private/niche workflows that do
-  not belong in the public repository. External MCP tools register through
-  `createMcpRemoteExtension` (`kind: "mcp_remote"`) and remain fail-closed via
-  explicit `allow_tools`, `approve_tools`, per-tool labels, and per-host trust
-  profiles.
+- **Consume an external MCP server via `extensions.<id>` (`type: mcp_remote`)**
+  when the integration should be reused across multiple clients (for example
+  Claude, Pi, or remote hosts), requires a heavy/stateful/isolated runtime or
+  non-Bun ecosystem, owns an OAuth flow (`auth.type: oauth`), or wraps
+  private/niche workflows that do not belong in the public repository. External
+  MCP tools register through `createMcpRemoteExtension` (`kind: "mcp_remote"`)
+  and remain fail-closed via explicit `allow_tools`, `approve_tools`, per-tool
+  labels, and per-host trust profiles.
 
 ## Running Continuously on macOS (`launchd`)
 
 Use `task start` during development. For persistent login/boot execution across
 sleep/wake cycles, run `task service:install` to build a minimal signed native
-`.app` wrapper at `~/Applications/<macos.app_name>.app` (default
+`.app` wrapper at `~/Applications/<extensions.macos.app_name>.app` (default
 `Personal Agent`, configurable in `agent.local.yaml`) and install the per-user
 LaunchAgent at `~/Library/LaunchAgents/com.local.agent.plist` with
 `KeepAlive: true` and private log paths inside `.local/logs/`.
@@ -575,9 +580,9 @@ Notes on macOS permissions (TCC):
   (via the same `.app` bundle) and the current terminal.
 - First run of Calendar, Reminders, Contacts, Notes, or Mail tools triggers
   macOS Automation prompts for the responsible process.
-- Enabling `macos.imessage_read: true` requires granting **Full Disk Access** to
-  `~/Applications/<macos.app_name>.app` (or confining `chat.db` reading to a
-  dedicated minimal helper binary in a future pass if you want narrower FDA
-  scope).
-- Keep `macos.imessage_read` and `macos.imessage_send` disabled until explicitly
-  needed.
+- Enabling `extensions.macos.imessage_read: true` requires granting **Full Disk
+  Access** to `~/Applications/<extensions.macos.app_name>.app` (or confining
+  `chat.db` reading to a dedicated minimal helper binary in a future pass if you
+  want narrower FDA scope).
+- Keep `extensions.macos.imessage_read` and `extensions.macos.imessage_send`
+  disabled until explicitly needed.

@@ -41,8 +41,6 @@ export const commsExtension: AgentExtension<CommsConfig> = {
       tools: createMacosTools({
         config: macosConfig,
         platform: ctx.platform,
-        allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
-        allowCalendars: ctx.fullConfig.policy.allow_calendars,
         notesVaultDir: ctx.notesVaultDir,
         chatDbPath: ctx.chatDbPath,
         runner: ctx.runner,

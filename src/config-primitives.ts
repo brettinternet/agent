@@ -33,3 +33,24 @@ export function resolveLocalPath(rootDir: string, configured: string): string | 
   }
   return resolve(rootDir, trimmed);
 }
+
+export function isValidTimezone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function defaultHostTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && isValidTimezone(tz)) return tz;
+  } catch {
+    // Fall back to UTC if host timezone lookup fails.
+  }
+  return "UTC";
+}

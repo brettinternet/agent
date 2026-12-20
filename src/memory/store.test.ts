@@ -473,9 +473,6 @@ describe("MemoryStore", () => {
         {
           deny: [],
           approve: [...(memoryExtension.mutatingTools ?? [])],
-          allow_reminder_lists: [],
-          allow_note_folders: [],
-          allow_calendars: [],
         },
         {
           onApprovalRequested: (record) => {

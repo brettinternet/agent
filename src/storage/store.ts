@@ -3,7 +3,6 @@ import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { credentialsForOwnedStore } from "../credentials.ts";
-import { type McpAuthStore, openMcpAuthStore } from "../mcp/auth.ts";
 import { openBunSqliteDatabase } from "./bun-sqlite.ts";
 
 async function assertPrivateTree(dir: string, depth = 0, rootSubdir?: string): Promise<void> {
@@ -53,7 +52,6 @@ export interface OwnedStore {
   readonly storage: SqliteStorage;
   readonly appDb: Database;
   readonly credentials: ReturnType<typeof credentialsForOwnedStore>["credentials"];
-  readonly mcpAuth: McpAuthStore;
   release(): Promise<void>;
 }
 
@@ -107,7 +105,6 @@ export async function openStore(directory: string): Promise<OwnedStore> {
         "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL",
       );
       const auth = credentialsForOwnedStore(path);
-      const mcpAuth = openMcpAuthStore(path);
       return {
         path,
         memoryDir,
@@ -115,10 +112,9 @@ export async function openStore(directory: string): Promise<OwnedStore> {
         storage,
         appDb,
         credentials: auth.credentials,
-        mcpAuth,
         async release() {
           try {
-            await Promise.allSettled([auth.close(), mcpAuth.close()]);
+            await Promise.allSettled([auth.close()]);
           } finally {
             try {
               appDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");

@@ -2,7 +2,37 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
-import { createScheduleTools } from "./schedules.ts";
+import { parseInboxDigestSchedule, validateScheduleSpec } from "./cron.ts";
+import {
+  type CreateScheduleInput,
+  createSchedule,
+  createScheduleTask,
+  createScheduleTools,
+  deleteSchedule,
+  listSchedules,
+  pauseSchedule,
+  resumeSchedule,
+  runScheduleNow,
+  type ScheduleRecord,
+  type ScheduleRunHandler,
+  type UpdateScheduleInput,
+  updateSchedule,
+} from "./schedules.ts";
+
+export {
+  type CreateScheduleInput,
+  createSchedule,
+  createScheduleTask,
+  deleteSchedule,
+  listSchedules,
+  pauseSchedule,
+  resumeSchedule,
+  runScheduleNow,
+  type ScheduleRecord,
+  type ScheduleRunHandler,
+  type UpdateScheduleInput,
+  updateSchedule,
+};
 
 export const SchedulesConfigSchema = z.object({});
 export type SchedulesConfig = z.infer<typeof SchedulesConfigSchema>;
@@ -75,6 +105,19 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
   kind: "builtin",
   optionalConfig: true,
   configSchema: SchedulesConfigSchema,
+  validateCoreConfig(_config, fullConfig, addIssue) {
+    const digest = fullConfig.inbox.digest;
+    if (!digest.enabled) return;
+    try {
+      const spec = parseInboxDigestSchedule(digest.schedule, digest.timezone);
+      validateScheduleSpec(spec);
+    } catch (err) {
+      addIssue(
+        ["inbox", "digest", "schedule"],
+        err instanceof Error ? err.message : "invalid digest schedule",
+      );
+    }
+  },
   defaultApproveTools: ["schedule_create", "schedule_update"],
   extension(ctx) {
     if (!ctx.schedules) {

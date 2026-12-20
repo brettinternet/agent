@@ -123,6 +123,14 @@ export const systemExtension: AgentExtension<SystemConfig> = {
     },
   ],
   formatApproval: formatSystemApproval,
+  statusSummary(config) {
+    return {
+      enabled: config.enabled,
+      allowActions: config.allow_actions,
+      outdatedPackages: config.outdated_packages,
+      allowedLaunchdLabels: config.allowed_launchd_labels,
+    };
+  },
   doctorChecks({ fullConfig }): DoctorCheck[] {
     if (!fullConfig?.channels.tell.enabled) return [];
     const tellBin = Bun.which("tell");

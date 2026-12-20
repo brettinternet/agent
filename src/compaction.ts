@@ -13,7 +13,6 @@ import {
   hook,
   type ModelRef,
 } from "@earendil-works/pi-durable";
-import { isSelfHistoryEntry } from "./memory/transcript-index.ts";
 import {
   AGENT_ATTRS,
   computeCacheHitRatio,
@@ -38,6 +37,21 @@ const RECALL_FOOTER =
   "Use `history_read(entry_id)` for exact entries (`#N`) or `history_recall(query)` to search older transcript history.";
 
 const SUMMARY_TAG_RE = /<summary>\s*([\s\S]*?)\s*<\/summary>/i;
+
+const SELF_HISTORY_TOOLS = new Set(["history_recall", "history_read"]);
+
+export function entryToolName(entry: EntryRecord): string | undefined {
+  if (entry.kind !== "pi.tool-result") return undefined;
+  for (const message of entry.model ?? []) {
+    if (message.role === "toolResult") return message.toolName;
+  }
+  return undefined;
+}
+
+export function isSelfHistoryEntry(entry: EntryRecord): boolean {
+  const toolName = entryToolName(entry);
+  return toolName !== undefined && SELF_HISTORY_TOOLS.has(toolName);
+}
 const ANCHOR_LINE_RE = /^- #(\d+)\s+\[([^\]]+)\]\s+(.+)$/;
 const TIME_HEADER_PREFIX_RE = /^\[[^\]]+\]\n+/;
 const LOW_SIGNAL_ANCHOR_TOOLS = new Set<string>();

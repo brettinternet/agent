@@ -25,9 +25,11 @@ import { macosExtension } from "../macos/extension.ts";
 import { resolveNotesVaultDir } from "../macos/notes-extension.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
+import { remindersExtension } from "../reminders-extension.ts";
 import { reposExtension } from "../repos/extension.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
 import { createCalendarAgendaTool } from "../watch/calendar.ts";
+import { calendarExtension } from "../watch/calendar-extension.ts";
 import { watchExtension } from "../watch/extension.ts";
 import { WatchStore } from "../watch/store.ts";
 import { createWatchTools } from "../watch/tools.ts";
@@ -472,12 +474,14 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
 
   if (selectedGroups.has("macos")) {
     const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
+    const remindersCfg = getExtensionConfig(config.extensions, remindersExtension);
+    const calendarCfg = getExtensionConfig(config.extensions, calendarExtension);
     candidateTools.push(
       ...createMacosTools({
         config: macosConfig,
         platform,
-        allowReminderLists: config.policy.allow_reminder_lists,
-        allowCalendars: config.policy.allow_calendars,
+        allowReminderLists: remindersCfg.allow_lists,
+        allowCalendars: calendarCfg.allow_calendars,
         notesVaultDir,
         chatDbPath: options.chatDbPath,
         runner,

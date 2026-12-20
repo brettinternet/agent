@@ -1,12 +1,10 @@
 import type { Context } from "@earendil-works/chord";
 import { Type } from "@earendil-works/pi-ai";
 import { type ConversationId, defineTool } from "@earendil-works/pi-durable";
-import {
-  MAX_PLAN_STEPS,
-  type PolicyEvalContext,
-  type PolicyGate,
-  PROPOSE_PLAN_TOOL_NAME,
-} from "./gate.ts";
+import type { PolicyEvalContext, PolicyGate } from "./gate.ts";
+
+export const PROPOSE_PLAN_TOOL_NAME = "propose_plan";
+export const MAX_PLAN_STEPS = 25;
 
 export interface PlanStepCompleted {
   readonly step: number;

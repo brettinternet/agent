@@ -4,7 +4,7 @@ import {
   estimateMessageTokens,
 } from "@earendil-works/pi-ai/utils/estimate";
 import { type ContextView, UserEntry } from "@earendil-works/pi-durable";
-import { defaultHostTimezone, isValidTimezone } from "./schedules/cron.ts";
+import { defaultHostTimezone, isValidTimezone } from "./config-primitives.ts";
 
 export const DEFAULT_TIME_GAP_MS = 15 * 60 * 1000;
 

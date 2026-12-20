@@ -1,6 +1,8 @@
+import type { Database } from "bun:sqlite";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { resolveHostTrustProfile } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
 import type {
   AgentExtension,
   ApprovalFormatting,
@@ -9,7 +11,12 @@ import type {
   MutationValidation,
 } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
+import type { CommandRunner } from "../macos/runner.ts";
+import { HerdrClient } from "./client.ts";
 import { createHerdrTools } from "./tools.ts";
+import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
+
+export type { HerdrClient, HerdrWatcher, WatchAlertHandler };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);
@@ -57,6 +64,34 @@ export const HerdrConfigSchema = z.object({
 });
 
 export type HerdrConfig = z.infer<typeof HerdrConfigSchema>;
+
+export interface HerdrRuntime {
+  readonly client: HerdrClient;
+  readonly watcher: HerdrWatcher;
+}
+
+export function createHerdrRuntime(
+  extensionsConfig: Record<string, unknown>,
+  options: {
+    readonly appDb: Database;
+    readonly runner?: CommandRunner;
+    readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+    readonly onAlert?: WatchAlertHandler;
+  },
+): HerdrRuntime | null {
+  const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+  if (!config.enabled) return null;
+  const client = new HerdrClient(config, options.runner, {
+    hostTrustProfiles: options.hostTrustProfiles,
+  });
+  const watcher = new HerdrWatcher(options.appDb, client, {
+    ignoreFocused: config.ignore_focused,
+    autoWatchBlocked: config.auto_watch_blocked,
+    autoWatchDwellMs: config.auto_watch_dwell_seconds * 1000,
+    onAlert: options.onAlert,
+  });
+  return { client, watcher };
+}
 
 function formatHerdrApproval(
   toolName: string,
@@ -234,5 +269,22 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
         detail: `CLI ready (session=${config.session}, ${config.allowed_roots.length} root(s)${restrictedNote})`,
       },
     ];
+  },
+  restrictedReadRoots(config) {
+    return Object.values(config.restricted_read_roots).flat();
+  },
+  statusSummary(config) {
+    return {
+      enabled: config.enabled,
+      defaultKind: config.default_kind,
+      defaultWorktree: config.default_worktree,
+      ignoreFocused: config.ignore_focused,
+      allowedKinds: config.allowed_kinds,
+      allowedMachineCount: config.allowed_machines.length,
+      restrictedReadRootCount: Object.values(config.restricted_read_roots).reduce(
+        (sum, roots) => sum + roots.length,
+        0,
+      ),
+    };
   },
 };

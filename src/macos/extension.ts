@@ -1,5 +1,6 @@
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
+import { resolveLocalPath } from "../config-primitives.ts";
 import type { AgentExtension, DoctorCheck } from "../extensions/types.ts";
 import { createMacosTools } from "./tools.ts";
 
@@ -18,7 +19,6 @@ export const MacosConfigSchema = z.object({
   mail: z.boolean().default(false),
   imessage_read: z.boolean().default(false),
   imessage_send: z.boolean().default(false),
-  notes_vault_dir: z.string().default(""),
 });
 
 export type MacosConfig = z.infer<typeof MacosConfigSchema>;
@@ -30,7 +30,7 @@ export const macosExtension: AgentExtension<MacosConfig> = {
   configSchema: MacosConfigSchema,
   applyPlatformOverrides(config, platform) {
     // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
-    // `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain usable cross-platform.
+    // `extensions.notes.vault_dir` remains usable cross-platform.
     if (platform !== "darwin") {
       config.calendar = false;
       config.reminders = false;
@@ -63,6 +63,21 @@ export const macosExtension: AgentExtension<MacosConfig> = {
       tools: ["host_time"],
     },
   ],
+  statusSummary(config, ctx) {
+    const isDarwin = (ctx?.platform ?? process.platform) === "darwin";
+    const notesCfg = ctx?.fullConfig?.extensions.notes as { vault_dir?: string } | undefined;
+    const vaultDir = resolveLocalPath(ctx?.rootDir ?? process.cwd(), notesCfg?.vault_dir ?? "");
+    return {
+      calendar: isDarwin && config.calendar,
+      reminders: isDarwin && config.reminders,
+      contacts: isDarwin && config.contacts,
+      notes: isDarwin && config.notes,
+      mail: isDarwin && config.mail,
+      imessageRead: isDarwin && config.imessage_read,
+      imessageSend: isDarwin && config.imessage_send,
+      notesVault: Boolean(vaultDir),
+    };
+  },
   doctorChecks({ platform }): DoctorCheck[] {
     const resolvedPlatform = platform ?? process.platform;
     if (resolvedPlatform === "darwin") return [];

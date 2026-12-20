@@ -526,9 +526,6 @@ describe("MCP content <-> artifact handle data plane", () => {
           {
             deny: [],
             approve: [],
-            allow_reminder_lists: [],
-            allow_note_folders: [],
-            allow_calendars: [],
             labels: { mode: "enforce" },
           },
           {

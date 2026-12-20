@@ -2,7 +2,7 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension } from "../extensions/types.ts";
 import { type HerdrConfig, HerdrConfigSchema } from "../herdr/extension.ts";
-import { createGitInspectTools } from "./git-inspect.ts";
+import { createGitInspectTools, resolveSelfRepoDisplayPath } from "./git-inspect.ts";
 
 export const ReposConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -39,4 +39,18 @@ export const reposExtension: AgentExtension<ReposConfig> = {
       tools: ["git_inspect"],
     },
   ],
+  statusSummary(config, ctx) {
+    const herdrConfig =
+      (ctx?.fullConfig?.extensions.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+    const allowedRoots = config.enabled
+      ? config.allowed_roots.length > 0
+        ? config.allowed_roots
+        : herdrConfig.allowed_roots
+      : [];
+    return {
+      enabled: config.enabled,
+      allowedRootCount: allowedRoots.length,
+      selfRepoPath: resolveSelfRepoDisplayPath(ctx?.rootDir ?? process.cwd(), allowedRoots),
+    };
+  },
 };

@@ -335,10 +335,9 @@ describe("BL-77 quarantined reader extract() kernel & PolicyGate integration", (
           ...defaultPolicy,
           approve: [],
           deny: [],
-          allow_reminder_lists: ["Agent"],
           labels: { mode: "enforce" },
         },
-        { artifacts },
+        { artifacts, integrations: { reminders: { allow_lists: ["Agent"] } } },
       );
       const writeDecision = gate.evaluate("reminders_add", {
         list: "Agent",
@@ -384,10 +383,9 @@ describe("BL-77 quarantined reader extract() kernel & PolicyGate integration", (
           ...defaultPolicy,
           approve: [],
           deny: [],
-          allow_reminder_lists: ["Agent"],
           labels: { mode: "enforce" },
         },
-        { artifacts },
+        { artifacts, integrations: { reminders: { allow_lists: ["Agent"] } } },
       );
 
       const hookReg = gate.createHook();

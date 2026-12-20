@@ -21,7 +21,6 @@ describe("macOS permission warm-up", () => {
       mail: false,
       imessage_read: false,
       imessage_send: false,
-      notes_vault_dir: "",
     };
 
     const enabled = buildMacosPermissionTargets(cfg);
@@ -76,9 +75,8 @@ describe("macOS permission warm-up", () => {
           mail: false,
           imessage_read: true,
           imessage_send: false,
-          notes_vault_dir: vaultDir,
         },
-        { rootDir: dir, chatDbPath: join(dir, "missing-chat.db") },
+        { rootDir: dir, chatDbPath: join(dir, "missing-chat.db"), notesVaultDir: vaultDir },
       );
 
       const results = await runMacosPermissionProbes(targets, { runner: mockRunner });

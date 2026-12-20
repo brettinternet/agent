@@ -105,14 +105,6 @@ policy:
     - linkding_bookmark_update
     - linkding_bookmark_archive
     - linkding_bookmarks_batch_update
-  # Reminders lists where the assistant may add/complete items without asking.
-  allow_reminder_lists:
-    - Agent
-    - Watch
-  # Apple Notes folders where the assistant may append without asking.
-  allow_note_folders: []
-  # Apple Calendar names where the assistant may create events without asking.
-  allow_calendars: []
   # Information-flow label enforcement (§9): "shadow" logs would-be escalations to
   # trace_spans without enforcing; "enforce" applies Rule-of-Two escalations and blocks.
   labels:
@@ -292,10 +284,21 @@ extensions:
     # Optional remote Watch clones pulled over SSH (configure in gitignored agent.local.yaml).
     pull_sources: []
 
+  reminders:
+    # Reminders lists where the assistant may add/complete items without asking.
+    allow_lists:
+      - Agent
+      - Watch
+
+  calendar:
+    # Apple Calendar names where the assistant may create/update events without asking.
+    allow_calendars: []
+
   notes:
     # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
-    # Takes precedence over legacy `extensions.macos.notes_vault_dir`.
     vault_dir: ""
+    # Apple Notes folders where the assistant may append without asking.
+    allow_folders: []
 
   macos:
     # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.
@@ -310,8 +313,6 @@ extensions:
     imessage_read: false
     # Sending iMessages always passes through Tier-2 approval unless explicitly overridden.
     imessage_send: false
-    # Legacy alias for `extensions.notes.vault_dir` (prefer `extensions.notes.vault_dir`).
-    notes_vault_dir: ""
 
   herdr:
     # Opt in per host to inspect and supervise Herdr workspaces, tabs, panes, and coding agents.

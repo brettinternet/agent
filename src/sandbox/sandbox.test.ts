@@ -387,9 +387,6 @@ describe("compute sandbox sidecar (BL-78)", () => {
           {
             deny: [],
             approve: [],
-            allow_reminder_lists: [],
-            allow_note_folders: [],
-            allow_calendars: [],
             labels: { mode: "enforce" },
           },
           {

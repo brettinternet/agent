@@ -1,6 +1,6 @@
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import type { AttributeValue, SpanAttributes } from "@earendil-works/pi-telemetry";
-import { redactSecretText } from "../integrations/http.ts";
+import { redactSecretText } from "../logs.ts";
 
 /**
  * OpenTelemetry GenAI semantic conventions version pin.

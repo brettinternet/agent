@@ -18,15 +18,17 @@ describe("PolicyGate 3-tier enforcement", () => {
   const basePolicy = {
     deny: ["dangerous_tool"],
     approve: ["imessage_send", "reminders_add", "notes_append", "calendar_create"],
-    allow_reminder_lists: ["Agent", "Watch"],
-    allow_note_folders: ["Scratch"],
-    allow_calendars: ["Personal"],
+  };
+  const baseIntegrations = {
+    reminders: { allow_lists: ["Agent", "Watch"] },
+    notes: { allow_folders: ["Scratch"] },
+    calendar: { allow_calendars: ["Personal"] },
   };
 
   it("enforces deny, conditional allow, and tamper-resistant single-use approval", () => {
     const db = new Database(":memory:");
     try {
-      const gate = new PolicyGate(db, basePolicy);
+      const gate = new PolicyGate(db, basePolicy, { integrations: baseIntegrations });
 
       expect(gate.evaluate("memory_search", {})).toEqual({ tier: "allow" });
       expect(gate.evaluate("dangerous_tool", {}).tier).toBe("deny");
@@ -138,7 +140,7 @@ describe("PolicyGate 3-tier enforcement", () => {
   it("auto-allows allowlisted calendars for single and batch calendar_create and fails closed on mixed or omitted calendars", () => {
     const db = new Database(":memory:");
     try {
-      const gate = new PolicyGate(db, basePolicy);
+      const gate = new PolicyGate(db, basePolicy, { integrations: baseIntegrations });
 
       // Single event targeting allowlisted calendar (case-insensitive) auto-allows.
       expect(
@@ -216,11 +218,19 @@ describe("PolicyGate 3-tier enforcement", () => {
   it("auto-allows calendar_update only when source and target calendars are allowlisted, and always gates calendar_delete", () => {
     const db = new Database(":memory:");
     try {
-      const gate = new PolicyGate(db, {
-        ...basePolicy,
-        approve: [...basePolicy.approve, "calendar_update", "calendar_delete"],
-        allow_calendars: ["Personal", "Side"],
-      });
+      const gate = new PolicyGate(
+        db,
+        {
+          ...basePolicy,
+          approve: [...basePolicy.approve, "calendar_update", "calendar_delete"],
+        },
+        {
+          integrations: {
+            ...baseIntegrations,
+            calendar: { allow_calendars: ["Personal", "Side"] },
+          },
+        },
+      );
 
       // Allowlisted calendar edit auto-allows.
       expect(
@@ -1097,53 +1107,49 @@ describe("PolicyGate 3-tier enforcement", () => {
   it("evaluates personal allowlists for explicitly configured macos_bridge MCP write tools while keeping non-allowlisted and non-bridge targets Tier-2", () => {
     const db = new Database(":memory:");
     try {
-      const gate = new PolicyGate(
-        db,
-        {
-          ...basePolicy,
-          allow_calendars: ["Personal", "Side"],
-          allow_reminder_lists: ["Agent", "Watch"],
-          allow_note_folders: ["Scratch"],
+      const gate = new PolicyGate(db, basePolicy, {
+        integrations: {
+          reminders: { allow_lists: ["Agent", "Watch"] },
+          notes: { allow_folders: ["Scratch"] },
+          calendar: { allow_calendars: ["Personal", "Side"] },
         },
-        {
-          mcpServers: {
-            mac_host: {
-              enabled: true,
-              host: "mac-host",
-              macos_bridge: true,
-              lazy: true,
-              command: ["echo"],
-              allow_tools: [
-                "calendar_events",
-                "calendar_create",
-                "calendar_update",
-                "calendar_delete",
-                "reminders_add",
-                "reminders_complete",
-                "notes_append",
-                "imessage_send",
-              ],
-              approve_tools: [
-                "calendar_create",
-                "calendar_update",
-                "calendar_delete",
-                "reminders_add",
-                "reminders_complete",
-                "notes_append",
-                "imessage_send",
-              ],
-            },
-            ext_mcp: {
-              enabled: true,
-              host: "ext-host",
-              macos_bridge: false,
-              lazy: true,
-              command: ["echo"],
-              allow_tools: ["calendar_create", "reminders_add", "notes_append"],
-            },
+        mcpServers: {
+          mac_host: {
+            enabled: true,
+            host: "mac-host",
+            macos_bridge: true,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: [
+              "calendar_events",
+              "calendar_create",
+              "calendar_update",
+              "calendar_delete",
+              "reminders_add",
+              "reminders_complete",
+              "notes_append",
+              "imessage_send",
+            ],
+            approve_tools: [
+              "calendar_create",
+              "calendar_update",
+              "calendar_delete",
+              "reminders_add",
+              "reminders_complete",
+              "notes_append",
+              "imessage_send",
+            ],
+          },
+          ext_mcp: {
+            enabled: true,
+            host: "ext-host",
+            macos_bridge: false,
+            lazy: true,
+            command: ["echo"],
+            allow_tools: ["calendar_create", "reminders_add", "notes_append"],
           },
         },
-      );
+      });
 
       // Bridged macOS calendar_create: allowlisted single & batch auto-allow; non-allowlisted, omitted, or mixed batch require Tier-2.
       expect(
@@ -1275,11 +1281,13 @@ describe("PolicyGate 3-tier enforcement", () => {
         {
           ...basePolicy,
           deny: ["mcp_mac_host_notes_append"],
-          allow_calendars: ["Personal"],
-          allow_reminder_lists: ["Agent"],
-          allow_note_folders: ["Scratch"],
         },
         {
+          integrations: {
+            reminders: { allow_lists: ["Agent"] },
+            notes: { allow_folders: ["Scratch"] },
+            calendar: { allow_calendars: ["Personal"] },
+          },
           hostTrustProfiles: new Map([
             ["mac-host", "standard"],
             ["mac-restricted", "restricted"],
@@ -1468,9 +1476,6 @@ describe("PolicyGate 3-tier enforcement", () => {
       const gate = new PolicyGate(db, {
         deny: [],
         approve: [],
-        allow_reminder_lists: [],
-        allow_note_folders: [],
-        allow_calendars: [],
       });
 
       for (const readTool of ["linkding_bookmarks", "linkding_tags", "linkding_bookmark_get"]) {
