@@ -37,7 +37,8 @@ ready:
 defaults:
   source: tasks
   dod:
-    - task ci passes on the final commit
+    - task ci passes and Linux evidence is recorded (task ci:linux on the final
+      commit or a green GitHub Actions CI run)
     - Every checked acceptance criterion has --evidence naming the verification
       command and its result
     - No test was deleted, skipped, or weakened
