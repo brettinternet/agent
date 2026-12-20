@@ -362,7 +362,17 @@ export function createBaseKernelTools(deps: {
         }),
       { now },
     ),
-    createProposePlanTool(policy, { getContext: () => context }),
+    createProposePlanTool(policy, {
+      getContext: () => context,
+      getEvalContext: (conversationId) =>
+        conversationId !== undefined
+          ? {
+              contextLabels: policy.getConversationLabels(conversationId),
+              conversationId: String(conversationId),
+            }
+          : undefined,
+      resolveSessionId: (conversationId) => stores.resolveSessionIdForConversation(conversationId),
+    }),
     createHandoffTool(async (draft, conversationId) => {
       const createHandoff = getCreateHandoff();
       if (!createHandoff) {
@@ -713,11 +723,13 @@ export async function assembleKernelRuntime(
       summary,
       timestamp,
       parentConversationId,
+      childConversationId,
     }) => {
       if (closing) return;
       const parentSessionId = stores.resolveSessionIdForConversation(parentConversationId);
       const targetConv = stores.sessionConversations.get(parentSessionId) ?? rootRef;
       if (!targetConv) return;
+      policy.inheritConversationLabels(childConversationId, targetConv.id);
       const prefix =
         status === "completed"
           ? `[Background deep task completed: "${label}" (${jobId}) — result already delivered to user]`

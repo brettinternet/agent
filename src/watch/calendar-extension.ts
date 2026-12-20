@@ -182,6 +182,7 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
           bridgedAppleCalendar,
           localWatchPath: ctx.localWatchPath ?? null,
           pullSources: watchConfig.pull_sources,
+          restrictedHosts: ctx.restrictedHosts,
           runner: ctx.runner,
         }),
         ...createMacosTools({
@@ -205,8 +206,8 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
     calendar_list: { integrity: "trusted", confidentiality: "private" },
     calendar_events: { integrity: "trusted", confidentiality: "private" },
     calendar_search: { integrity: "trusted", confidentiality: "private" },
-    calendar_free_slots: { integrity: "trusted", confidentiality: "private" },
-    calendar_agenda: { integrity: "trusted", confidentiality: "private" },
+    calendar_free_slots: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
+    calendar_agenda: { integrity: "untrusted", confidentiality: "private", sink: "egress" },
     calendar_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     calendar_update: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     calendar_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },

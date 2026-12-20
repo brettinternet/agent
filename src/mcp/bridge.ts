@@ -1323,7 +1323,12 @@ export async function openMcpBridge(
         parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
         replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
         async execute(args, api) {
-          const sessionId = options.resolveSessionId?.(api?.conversationId) ?? DEFAULT_SESSION_ID;
+          const rawSessionId = (api as unknown as { sessionId?: unknown } | undefined)?.sessionId;
+          const explicitSessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+          const sessionId =
+            explicitSessionId ||
+            options.resolveSessionId?.(api?.conversationId) ||
+            DEFAULT_SESSION_ID;
           const res = await invokeWithDataPlane(client, resolved, desc.name, args ?? {}, sessionId);
           return {
             content: [

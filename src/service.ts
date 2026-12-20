@@ -970,6 +970,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       telemetry: stores.telemetry,
       spendGuard: stores.spendGuard,
       resolveSessionId: stores.resolveSessionIdForConversation,
+      resolveToolLabel: (toolName, args, resultText) =>
+        policy.getToolLabel(toolName, args, resultText),
       watch,
       localWatchPath,
       herdr,

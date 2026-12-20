@@ -1,6 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
-import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import { type ConversationId, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { PolicyEvalContext, PolicyGate } from "../policy/gate.ts";
 import {
   bindReadOnlyCodemodeTools,
@@ -50,9 +50,16 @@ function extractToolTextResult(result: unknown): unknown {
   }
 }
 
+export interface CodemodeToolRuntime {
+  readonly conversationId?: ConversationId;
+  readonly sessionId?: string;
+}
+
 export function adaptToolRegistrationsForCodemode(
   tools: readonly ToolRegistration[],
+  runtime?: CodemodeToolRuntime,
 ): CodemodeBindableTool[] {
+  const toolRuntime = runtime ?? {};
   return tools.map((tool) => ({
     name: tool.name,
     description: tool.description,
@@ -60,10 +67,11 @@ export function adaptToolRegistrationsForCodemode(
     async execute(args, context) {
       const prepared = tool.prepareArguments ? tool.prepareArguments(args) : args;
       // Pi Durable ToolRegistration.execute takes (args, runtime, context).
-      // Pass a minimal abort-aware context; Tier-1 read-only tools only inspect args and signal.
+      // Forward conversation/session identity so session-scoped tools (e.g. MCP artifact handles)
+      // run under the caller's own session rather than defaulting to "main".
       const res = await tool.execute(
         prepared as never,
-        {} as never,
+        toolRuntime as never,
         { abortSignal: context.signal } as never,
       );
       return extractToolTextResult(res);
@@ -106,9 +114,9 @@ export function createQueryToolsTool(options: QueryToolsOptions) {
       { additionalProperties: false },
     ),
     replay: "safe",
-    async execute(args, _runtime, context) {
+    async execute(args, runtime, context) {
       const bound = bindReadOnlyCodemodeTools({
-        tools: adaptToolRegistrationsForCodemode(options.getTools()),
+        tools: adaptToolRegistrationsForCodemode(options.getTools(), runtime),
         policy: options.policy,
         evalContext: options.evalContext?.(),
         maxToolCalls: options.maxToolCalls ?? DEFAULT_CODEMODE_MAX_TOOL_CALLS,

@@ -72,8 +72,12 @@ export const readerExtension: AgentExtension<ReaderConfig> = {
           };
         }
 
+        const rawSessionId = (api as unknown as { sessionId?: unknown } | undefined)?.sessionId;
+        const explicitSessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
         const conversationId = api?.conversationId;
-        const sessionId = ctx.resolveSessionId ? ctx.resolveSessionId(conversationId) : undefined;
+        const sessionId =
+          explicitSessionId ||
+          (ctx.resolveSessionId ? ctx.resolveSessionId(conversationId) : undefined);
 
         try {
           const result = await extract(

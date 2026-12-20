@@ -7,6 +7,12 @@ import {
   LiveDoc,
   type Tx,
 } from "@earendil-works/pi-durable";
+import {
+  type ContentLabel,
+  joinContentLabel,
+  resolveToolLabel as resolveStaticToolLabel,
+  type ToolLabel,
+} from "../policy/labels.ts";
 import { findRestrictedHostInMemoryArgs } from "./extension.ts";
 import {
   analyzeMemoryHygiene,
@@ -378,6 +384,111 @@ export async function readConversationHistory(
 export interface MemoryToolsOptions {
   restrictedHosts?: ReadonlySet<string> | readonly string[];
   transcriptIndex?: TranscriptIndex;
+  resolveToolLabel?: (
+    toolName: string,
+    args?: Record<string, unknown>,
+    resultText?: string,
+  ) => { readonly label: ToolLabel; readonly sourceTag: string };
+}
+
+function findRestrictedHostInText(
+  text: string,
+  restrictedHosts: ReadonlySet<string>,
+): string | null {
+  if (!text || restrictedHosts.size === 0) return null;
+  const lower = text.toLowerCase();
+  for (const host of restrictedHosts) {
+    if (!host) continue;
+    const escaped = host.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(^|[^a-z0-9_-])${escaped}([^a-z0-9_-]|$)`, "i");
+    if (re.test(lower)) return host;
+  }
+  return null;
+}
+
+function computeHistoryResultLabelDetails(
+  entries: ReadonlyArray<{
+    readonly role: HistoryRole;
+    readonly toolName?: string;
+    readonly text: string;
+  }>,
+  options: {
+    readonly restrictedHosts: ReadonlySet<string>;
+    readonly resolveToolLabel?: MemoryToolsOptions["resolveToolLabel"];
+  },
+):
+  | {
+      [key: string]:
+        | string
+        | {
+            readonly integrity: "trusted" | "untrusted";
+            readonly confidentiality: "public" | "private" | "restricted";
+          };
+    }
+  | undefined {
+  let effective: ContentLabel = { integrity: "trusted", confidentiality: "private" };
+  let untrustedSource: string | undefined;
+  let confidentialitySource: string | undefined;
+
+  for (const entry of entries) {
+    if (entry.role === "tool-result" || entry.toolName) {
+      const toolName = entry.toolName ?? "unknown_tool";
+      const resolved = options.resolveToolLabel
+        ? options.resolveToolLabel(toolName, {}, entry.text)
+        : resolveStaticToolLabel(
+            toolName,
+            {},
+            {
+              restrictedHosts: options.restrictedHosts,
+              resultText: entry.text,
+            },
+          );
+      effective = joinContentLabel(effective, resolved.label);
+      if (resolved.label.integrity === "untrusted" && !untrustedSource) {
+        untrustedSource = `history:${resolved.sourceTag}`;
+      }
+      if (resolved.label.confidentiality === "restricted" && !confidentialitySource) {
+        confidentialitySource = `history:${resolved.sourceTag}`;
+      }
+      continue;
+    }
+
+    if (
+      entry.role === "deep-result" ||
+      entry.role === "proactive-alert" ||
+      entry.text.startsWith("[Operator approved and host executed ")
+    ) {
+      const restrictedHost = findRestrictedHostInText(entry.text, options.restrictedHosts);
+      effective = joinContentLabel(effective, {
+        integrity: "untrusted",
+        confidentiality: restrictedHost ? "restricted" : "private",
+      });
+      if (!untrustedSource) untrustedSource = `history:${entry.role}`;
+      if (restrictedHost && !confidentialitySource) {
+        confidentialitySource = `history:${restrictedHost}`;
+      }
+    }
+  }
+
+  if (effective.integrity === "trusted" && effective.confidentiality !== "restricted") {
+    return undefined;
+  }
+  const details: {
+    [key: string]:
+      | string
+      | {
+          readonly integrity: "trusted" | "untrusted";
+          readonly confidentiality: "public" | "private" | "restricted";
+        };
+  } = {
+    contentLabel: {
+      integrity: effective.integrity,
+      confidentiality: effective.confidentiality,
+    },
+  };
+  if (untrustedSource) details.untrustedSource = untrustedSource;
+  if (confidentialitySource) details.confidentialitySource = confidentialitySource;
+  return details;
 }
 
 export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptions = {}) {
@@ -607,7 +718,14 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
           ),
         context,
       );
-      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      const labelDetails = computeHistoryResultLabelDetails(
+        result.matches.map((m) => ({ role: m.role, toolName: m.toolName, text: m.excerpt })),
+        { restrictedHosts, resolveToolLabel: options.resolveToolLabel },
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        ...(labelDetails ? { details: labelDetails } : {}),
+      };
     },
   });
 
@@ -658,7 +776,14 @@ export function createMemoryTools(memory: MemoryStore, options: MemoryToolsOptio
           }),
         context,
       );
-      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      const labelDetails = computeHistoryResultLabelDetails(result.entries, {
+        restrictedHosts,
+        resolveToolLabel: options.resolveToolLabel,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        ...(labelDetails ? { details: labelDetails } : {}),
+      };
     },
   });
 

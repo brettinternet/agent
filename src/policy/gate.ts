@@ -456,6 +456,7 @@ function extractResultTextForLabels(result: unknown): string {
 
 function extractResultContentLabel(result: unknown): {
   readonly label: ContentLabel;
+  readonly untrustedSource?: string;
   readonly confidentialitySource?: string;
 } | null {
   if (typeof result !== "object" || result === null) return null;
@@ -466,9 +467,13 @@ function extractResultContentLabel(result: unknown): {
   const integrity = (raw as { integrity?: unknown }).integrity;
   const confidentiality = (raw as { confidentiality?: unknown }).confidentiality;
   if (!isIntegrityLabel(integrity) || !isConfidentialityLabel(confidentiality)) return null;
+  const rawUntrusted = (details as { untrustedSource?: unknown }).untrustedSource;
   const rawSource = (details as { confidentialitySource?: unknown }).confidentialitySource;
   return {
     label: { integrity, confidentiality },
+    ...(typeof rawUntrusted === "string" && rawUntrusted.trim().length > 0
+      ? { untrustedSource: rawUntrusted.trim() }
+      : {}),
     ...(typeof rawSource === "string" && rawSource.trim().length > 0
       ? { confidentialitySource: rawSource.trim() }
       : {}),
@@ -900,6 +905,11 @@ export class PolicyGate {
     rawStep: unknown,
     stepNumber: number,
     evalContext?: PolicyEvalContext,
+    options?: {
+      readonly recordShadow?: boolean;
+      readonly sessionId?: string;
+      readonly parentSpan?: TraceSpanParentRef;
+    },
   ): PlanStepValidationResult {
     if (!isPlainRecord(rawStep)) {
       return {
@@ -983,7 +993,7 @@ export class PolicyGate {
       };
     }
 
-    const decision = this.evaluate(rawToolName, rawStepArgs, evalContext);
+    const { decision } = this.evaluateDetailed(rawToolName, rawStepArgs, evalContext, options);
     if (decision.tier === "deny") {
       return {
         ok: false,
@@ -1060,7 +1070,9 @@ export class PolicyGate {
       const stepLines: string[] = [];
       const banners: string[] = [];
       for (let i = 0; i < rawArgs.steps.length; i += 1) {
-        const check = this.validatePlanStep(rawArgs.steps[i], i + 1, evalContext);
+        const check = this.validatePlanStep(rawArgs.steps[i], i + 1, evalContext, {
+          recordShadow: false,
+        });
         if (!check.ok) {
           return { tier: "deny", reason: check.reason };
         }
@@ -1232,6 +1244,11 @@ export class PolicyGate {
     toolName: string,
     rawArgs: Record<string, unknown> = {},
     evalContext?: PolicyEvalContext,
+    options?: {
+      readonly recordShadow?: boolean;
+      readonly sessionId?: string;
+      readonly parentSpan?: TraceSpanParentRef;
+    },
   ): {
     readonly decision: PolicyDecision;
     readonly baseDecision: PolicyDecision;
@@ -1270,7 +1287,22 @@ export class PolicyGate {
       mcpMeta,
     });
 
-    if (!labelOutcome || this.labelMode === "shadow") {
+    if (!labelOutcome) {
+      return { decision: baseDecision, baseDecision, labelOutcome };
+    }
+
+    if (this.labelMode === "shadow") {
+      if (options?.recordShadow !== false) {
+        this.recordShadowEscalation(
+          toolName,
+          baseDecision,
+          labelOutcome,
+          evalContext,
+          options?.sessionId ?? "main",
+          effectiveContextLabels,
+          options?.parentSpan,
+        );
+      }
       return { decision: baseDecision, baseDecision, labelOutcome };
     }
 
@@ -1305,8 +1337,13 @@ export class PolicyGate {
     toolName: string,
     rawArgs: Record<string, unknown> = {},
     evalContext?: PolicyEvalContext,
+    options?: {
+      readonly recordShadow?: boolean;
+      readonly sessionId?: string;
+      readonly parentSpan?: TraceSpanParentRef;
+    },
   ): PolicyDecision {
-    return this.evaluateDetailed(toolName, rawArgs, evalContext).decision;
+    return this.evaluateDetailed(toolName, rawArgs, evalContext, options).decision;
   }
 
   private recordShadowEscalation(
@@ -1315,10 +1352,13 @@ export class PolicyGate {
     labelOutcome: LabelEscalationOutcome,
     evalContext: PolicyEvalContext | undefined,
     sessionId: string,
+    effectiveContextLabels?: ContextLabelState,
+    parentSpan?: TraceSpanParentRef,
   ): void {
     if (!this.telemetry) return;
     const conversationId = evalContext?.conversationId;
-    const parent = conversationId ? this.getParentSpan?.(conversationId) : undefined;
+    const parent =
+      parentSpan ?? (conversationId ? this.getParentSpan?.(conversationId) : undefined);
     const span = this.telemetry.openSpan(
       {
         name: "policy.label.shadow",
@@ -1332,9 +1372,12 @@ export class PolicyGate {
           [AGENT_ATTRS.POLICY_RULE]: labelOutcome.rule,
           [AGENT_ATTRS.POLICY_BASE_TIER]: baseDecision.tier,
           [AGENT_ATTRS.POLICY_WOULD_BE_TIER]: labelOutcome.tier,
-          [AGENT_ATTRS.POLICY_INTEGRITY]: evalContext?.contextLabels?.integrity ?? "trusted",
+          [AGENT_ATTRS.POLICY_INTEGRITY]:
+            effectiveContextLabels?.integrity ?? evalContext?.contextLabels?.integrity ?? "trusted",
           [AGENT_ATTRS.POLICY_CONFIDENTIALITY]:
-            evalContext?.contextLabels?.confidentiality ?? "public",
+            effectiveContextLabels?.confidentiality ??
+            evalContext?.contextLabels?.confidentiality ??
+            "public",
           [AGENT_ATTRS.POLICY_RUN_MODE]: evalContext?.runMode ?? "interactive",
           [AGENT_ATTRS.POLICY_SOURCES]: [...labelOutcome.sources],
         }),
@@ -1632,14 +1675,7 @@ export class PolicyGate {
     sessionId = "main",
   ): Promise<{ readonly block?: string } | undefined> {
     const args = (call.arguments ?? {}) as Record<string, unknown>;
-    const { decision, baseDecision, labelOutcome } = this.evaluateDetailed(
-      call.name,
-      args,
-      evalContext,
-    );
-    if (this.labelMode === "shadow" && labelOutcome) {
-      this.recordShadowEscalation(call.name, baseDecision, labelOutcome, evalContext, sessionId);
-    }
+    const { decision } = this.evaluateDetailed(call.name, args, evalContext, { sessionId });
     if (decision.tier === "allow") return undefined;
     if (decision.tier === "deny") return { block: decision.reason };
 
@@ -1745,11 +1781,33 @@ export class PolicyGate {
         const effectiveLabel = resultLabelInfo
           ? joinContentLabel(label, resultLabelInfo.label)
           : label;
-        const effectiveSource =
-          resultLabelInfo?.confidentialitySource && effectiveLabel.confidentiality === "restricted"
-            ? resultLabelInfo.confidentialitySource
-            : sourceTag;
-        this.recordContextLabel(conversationId, effectiveLabel, effectiveSource);
+        if (
+          resultLabelInfo?.untrustedSource &&
+          effectiveLabel.integrity === "untrusted" &&
+          resultLabelInfo.confidentialitySource &&
+          effectiveLabel.confidentiality === "restricted" &&
+          resultLabelInfo.untrustedSource !== resultLabelInfo.confidentialitySource
+        ) {
+          this.recordContextLabel(
+            conversationId,
+            { integrity: "untrusted", confidentiality: "public" },
+            resultLabelInfo.untrustedSource,
+          );
+          this.recordContextLabel(
+            conversationId,
+            { integrity: "trusted", confidentiality: "restricted" },
+            resultLabelInfo.confidentialitySource,
+          );
+        } else {
+          const effectiveSource =
+            resultLabelInfo?.confidentialitySource &&
+            effectiveLabel.confidentiality === "restricted"
+              ? resultLabelInfo.confidentialitySource
+              : resultLabelInfo?.untrustedSource && effectiveLabel.integrity === "untrusted"
+                ? resultLabelInfo.untrustedSource
+                : sourceTag;
+          this.recordContextLabel(conversationId, effectiveLabel, effectiveSource);
+        }
         return undefined;
       },
     });

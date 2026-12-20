@@ -234,6 +234,7 @@ export interface CreateDeepWorkerTaskOptions {
     summary: string;
     timestamp: number;
     parentConversationId: ConversationId;
+    childConversationId: ConversationId;
   }) => Promise<void>;
 }
 
@@ -412,6 +413,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
               summary: summaryBody,
               timestamp: now,
               parentConversationId: task.conversationId,
+              childConversationId,
             });
           } catch {
             // Passive summary write failure must not block terminal state.

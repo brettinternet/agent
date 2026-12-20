@@ -111,6 +111,8 @@ export interface CalendarAgendaResponse {
 
 export interface BridgedAppleCalendarSource {
   serverName: string;
+  host?: string;
+  trustProfile?: TrustProfile;
   queryEvents(args: {
     from_iso: string;
     to_iso: string;
@@ -124,7 +126,67 @@ export interface CalendarAgendaOptions {
   bridgedAppleCalendar?: BridgedAppleCalendarSource | null;
   localWatchPath?: string | null;
   pullSources: readonly WatchPullSource[];
+  restrictedHosts?: ReadonlySet<string>;
   runner?: CommandRunner;
+}
+
+function computeCalendarResultLabelDetails(
+  options: CalendarAgendaOptions,
+  sourcesQueried: readonly string[],
+): {
+  readonly contentLabel: {
+    readonly integrity: "untrusted";
+    readonly confidentiality: "private" | "restricted";
+  };
+  readonly untrustedSource?: string;
+  readonly confidentialitySource?: string;
+} {
+  const restrictedHosts = options.restrictedHosts ?? new Set<string>();
+  let confidentiality: "private" | "restricted" = "private";
+  let confidentialitySource: string | undefined;
+  let untrustedSource: string | undefined;
+
+  for (const sourceKey of sourcesQueried) {
+    const trimmed = sourceKey.trim();
+    if (!trimmed) continue;
+    if (trimmed === "apple" && options.bridgedAppleCalendar && !options.macosCalendarEnabled) {
+      const bridgeHost = (
+        options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
+      ).trim();
+      const sourceTag = `mcp:${bridgeHost}:calendar_events`;
+      if (!untrustedSource) untrustedSource = sourceTag;
+      if (
+        options.bridgedAppleCalendar.trustProfile === "restricted" ||
+        restrictedHosts.has(bridgeHost.toLowerCase())
+      ) {
+        confidentiality = "restricted";
+        if (!confidentialitySource) confidentialitySource = sourceTag;
+      }
+      continue;
+    }
+
+    const hostPart = trimmed.split(":")[0]?.trim() ?? trimmed;
+    const pullSource = options.pullSources.find(
+      (s) => s.host.trim().toLowerCase() === hostPart.toLowerCase(),
+    );
+    if (pullSource) {
+      const sourceTag = `watch:${pullSource.host.trim()}`;
+      if (!untrustedSource) untrustedSource = sourceTag;
+      if (
+        restrictedHosts.has(pullSource.host.trim().toLowerCase()) ||
+        restrictedHosts.has(pullSource.ssh.trim().toLowerCase())
+      ) {
+        confidentiality = "restricted";
+        if (!confidentialitySource) confidentialitySource = sourceTag;
+      }
+    }
+  }
+
+  return {
+    contentLabel: { integrity: "untrusted", confidentiality },
+    ...(untrustedSource ? { untrustedSource } : {}),
+    ...(confidentialitySource ? { confidentialitySource } : {}),
+  };
 }
 
 /**
@@ -153,8 +215,11 @@ export function resolveBridgedAppleCalendarSource(
     );
     if (resolvedPolicy.tier !== "allow") continue;
     if (!mcpBridge.hasTool(serverName, "calendar_events")) continue;
+    const trustProfile = hostTrustProfiles.get(hostKey) ?? srv.trust_profile;
     return {
       serverName,
+      host: (srv.host ?? serverName).trim(),
+      trustProfile,
       queryEvents: (args) => mcpBridge.callTool(serverName, "calendar_events", args),
     };
   }
@@ -841,7 +906,11 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
           sources: args.sources,
           calendar: args.calendar,
         });
-        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+        const labelDetails = computeCalendarResultLabelDetails(options, result.sources_queried);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+          details: labelDetails,
+        };
       },
     }),
     defineTool({
@@ -917,7 +986,11 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
           sources: args.sources,
           calendar: args.calendar,
         });
-        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+        const labelDetails = computeCalendarResultLabelDetails(options, result.sources_queried);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+          details: labelDetails,
+        };
       },
     }),
   ];

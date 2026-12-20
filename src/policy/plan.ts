@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord";
 import { Type } from "@earendil-works/pi-ai";
-import { defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineTool } from "@earendil-works/pi-durable";
 import {
   MAX_PLAN_STEPS,
   type PolicyEvalContext,
@@ -88,7 +88,10 @@ export function createProposePlanTool(
   policy: PolicyGate,
   options: {
     getContext?: () => Context | undefined;
-    getEvalContext?: () => Promise<PolicyEvalContext | undefined> | PolicyEvalContext | undefined;
+    getEvalContext?: (
+      conversationId?: ConversationId,
+    ) => Promise<PolicyEvalContext | undefined> | PolicyEvalContext | undefined;
+    resolveSessionId?: (conversationId?: ConversationId) => string | undefined;
   } = {},
 ) {
   return defineTool({
@@ -97,13 +100,17 @@ export function createProposePlanTool(
       "Propose an ordered batch of fixed tool calls for one content-bound Tier-2 approval. Every step is validated up front through PolicyGate (denied, unknown, malformed, or nested propose_plan steps are rejected before prompting). On approval, steps run in order with revalidation before each step; execution is not atomic and halts at the first failure, reporting completed, failed, and unrun steps.",
     parameters: ProposePlanParamsSchema,
     replay: "unsafe",
-    async execute(args) {
+    async execute(args, ...rest: unknown[]) {
       const steps = Array.isArray(args.steps) ? args.steps : [];
       const completed: PlanStepCompleted[] = [];
       let failed: PlanStepFailed | null = null;
       const unrun: PlanStepUnrun[] = [];
+      const runtime = rest[0] as
+        | { readonly conversationId?: ConversationId; readonly sessionId?: string }
+        | undefined;
+      const conversationId = runtime?.conversationId;
+      const sessionId = runtime?.sessionId ?? options.resolveSessionId?.(conversationId);
       const ctx = options.getContext?.();
-      const evalContext = await options.getEvalContext?.();
 
       for (let i = 0; i < steps.length; i += 1) {
         const rawStep = steps[i];
@@ -113,7 +120,17 @@ export function createProposePlanTool(
             ? rawStep.tool_name
             : "(unknown)";
 
-        const revalidation = policy.validatePlanStep(rawStep, stepNumber, evalContext);
+        const evalContext =
+          (await options.getEvalContext?.(conversationId)) ??
+          (conversationId !== undefined
+            ? {
+                contextLabels: policy.getConversationLabels(conversationId),
+                conversationId: String(conversationId),
+              }
+            : undefined);
+        const revalidation = policy.validatePlanStep(rawStep, stepNumber, evalContext, {
+          ...(sessionId ? { sessionId } : {}),
+        });
         if (!revalidation.ok) {
           failed = {
             step: stepNumber,
@@ -157,6 +174,14 @@ export function createProposePlanTool(
               });
             }
             break;
+          }
+          if (conversationId !== undefined) {
+            const { label, sourceTag } = policy.getToolLabel(
+              revalidation.step.tool_name,
+              revalidation.step.args,
+              outputText,
+            );
+            policy.recordContextLabel(conversationId, label, sourceTag);
           }
           completed.push({
             step: stepNumber,
