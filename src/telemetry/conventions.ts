@@ -19,7 +19,8 @@ export type TelemetryCaller =
   | "schedule"
   | "skill_script"
   | "auto_title"
-  | "eval";
+  | "eval"
+  | "shadow";
 
 /**
  * OpenTelemetry GenAI semantic convention attribute names (pinned v0.1.0)

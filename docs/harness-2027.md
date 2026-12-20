@@ -174,9 +174,14 @@ first; synthetic fixtures are the CI smoke set.
   delta counts only when it exceeds that spread.
 - **Each suite must fail on a seeded regression.** A suite that cannot detect a
   removed injection boundary or a wrong triage rule is not measuring it.
-- **Shadow runs (`BL-82`, later):** for a sampled share of live runs, fork the
-  conversation at the input, run a candidate model with replayed reads and
-  non-executing writes, and compare decisions. Nothing is delivered or stored.
+- **Shadow runs (`BL-82`):** `models.shadow` samples a configured share of live
+  conversation turns and inbox triage evaluations, forks each sampled run at its
+  input, executes the candidate model in-memory with replayed primary reads and
+  non-executing mutations under a dedicated `SpendGuard` budget
+  (`caller: "shadow"`), delivers nothing to channels, writes nothing to memory
+  or external systems, and stores secret-free comparison records in
+  `shadow_runs`. Compare candidate vs. primary on decisions, cost, and latency
+  over any window with `task eval:shadow -- --days 7` (or `--from`/`--to`).
 
 ## 6. Prompt-Cache-First Context & Tool Dispatch
 

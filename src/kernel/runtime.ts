@@ -51,6 +51,7 @@ import {
 } from "../questions/store.ts";
 import { createQuestionTools } from "../questions/tools.ts";
 import { SessionRegistry } from "../sessions.ts";
+import { ShadowRunner, type ShadowRunnerConfig } from "../shadow/runner.ts";
 import { type OwnedStore, openStore } from "../storage/store.ts";
 import type { PerMillionTokenRates, TelemetryCaller } from "../telemetry/conventions.ts";
 import { TelemetryHookCoordinator } from "../telemetry/hooks.ts";
@@ -139,6 +140,7 @@ export async function openKernelStores(options: KernelStoresOptions): Promise<Ke
     telemetry,
     budgets: config.budgets,
     fallbackRates: options.fallbackRates,
+    excludeCallers: ["shadow", "eval"],
     now: nowFn,
   });
   const sessions = new SessionRegistry(store.appDb);
@@ -423,6 +425,9 @@ export interface AssembleKernelRuntimeOptions {
   readonly onModelsReady?: (models: Models) => void;
   readonly onTelemetryHooksReady?: (hooks: TelemetryHookCoordinator) => void;
   readonly onCloseExtra?: () => Promise<void> | void;
+  readonly shadowConfig?: ShadowRunnerConfig;
+  readonly shadowRandom?: () => number;
+  readonly fallbackRates?: Readonly<Record<string, PerMillionTokenRates>>;
   readonly now: () => number;
 }
 
@@ -434,6 +439,7 @@ export interface KernelRuntime {
   readonly deepWorkerTask: ReturnType<typeof createDeepWorkerTask>;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
+  readonly shadow?: ShadowRunner;
   readonly allExtensions: readonly Extension[];
   readonly allTools: readonly ToolRegistration[];
   readonly sessionManager: KernelSessionManager;
@@ -801,6 +807,45 @@ export async function assembleKernelRuntime(
     now: nowFn,
   });
 
+  let rawModelsRef: Models | null = null;
+  const shadowRunner = options.shadowConfig
+    ? new ShadowRunner({
+        db: stores.store.appDb,
+        telemetry: stores.telemetry,
+        getModels: () => {
+          if (!rawModelsRef) throw new Error("Shadow runner models not initialized");
+          return rawModelsRef;
+        },
+        config: options.shadowConfig,
+        resolveToolLabel: (toolName, args) => policy.getToolLabel(toolName, args).label,
+        resolveConversationMeta: (conversationId) => {
+          if (stores.scheduleConversationRunIds.has(conversationId)) {
+            return {
+              caller: "schedule",
+              sessionId: stores.resolveSessionIdForConversation(conversationId),
+              runId: stores.scheduleConversationRunIds.get(conversationId),
+            };
+          }
+          if (stores.transientConversationToSession.has(conversationId)) {
+            return {
+              caller: "deep_worker",
+              sessionId: stores.transientConversationToSession.get(conversationId),
+            };
+          }
+          const sessionId = stores.resolveSessionIdForConversation(conversationId);
+          return {
+            caller: "main",
+            sessionId,
+            runId: stores.sessionBridges.get(sessionId)?.getCurrentRunId(),
+          };
+        },
+        fallbackRates: options.fallbackRates,
+        random: options.shadowRandom,
+        now: nowFn,
+      })
+    : undefined;
+  shadowRunner?.pruneRetention(nowFn());
+
   const coreExtension = defineExtension({
     name: "agent",
     tools: coreTools,
@@ -817,6 +862,7 @@ export async function assembleKernelRuntime(
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
+      ...(shadowRunner ? [shadowRunner.createGenerationHook(), shadowRunner.createToolHook()] : []),
       compactionHook,
     ],
     sections: createKernelPromptSections({
@@ -859,6 +905,7 @@ export async function assembleKernelRuntime(
 
   try {
     rawModels = options.buildModels(stores.store.credentials);
+    rawModelsRef = rawModels;
     models = stores.spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
     options.onModelsReady?.(models);
@@ -1057,6 +1104,7 @@ export async function assembleKernelRuntime(
       deepWorkerTask,
       telemetryHooks,
       waitController,
+      ...(shadowRunner ? { shadow: shadowRunner } : {}),
       allExtensions,
       allTools,
       sessionManager,
@@ -1107,7 +1155,9 @@ export async function assembleKernelRuntime(
         stores.sessionBridges.clear();
         for (const conv of stores.sessionConversations.values()) {
           telemetryHooks.closeActiveRun(conv.id);
+          shadowRunner?.cancelPrimaryTurn(conv.id);
         }
+        shadowRunner?.close();
         await harness.close(context);
         waitController.dispose();
         await options.onCloseExtra?.();

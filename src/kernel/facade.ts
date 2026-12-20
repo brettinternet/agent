@@ -14,6 +14,7 @@ import type {
   QuestionStore,
 } from "../questions/store.ts";
 import type { AgentSessionRecord, SessionRegistry } from "../sessions.ts";
+import type { ShadowRunner } from "../shadow/runner.ts";
 import type { OwnedStore } from "../storage/store.ts";
 import type { SpendGuard } from "../telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "../telemetry/sqlite-adapter.ts";
@@ -44,6 +45,7 @@ export interface KernelService {
   readonly questions: QuestionStore;
   readonly telemetry: SqliteTelemetryContext;
   readonly spendGuard: SpendGuard;
+  readonly shadow?: ShadowRunner;
   registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
   getRunTrace(sessionId: string, runId: string): UspRunTraceResponse | null;
   readonly soulPrompt: string;
@@ -150,6 +152,7 @@ export function createKernelServiceFacade(input: KernelServiceFacadeInput): Kern
     questions: stores.questions,
     telemetry: stores.telemetry,
     spendGuard: stores.spendGuard,
+    ...(runtime.shadow ? { shadow: runtime.shadow } : {}),
     registerPendingSpanParent: runtime.registerPendingSpanParent,
     getRunTrace: runtime.getRunTrace,
     soulPrompt: input.soulPrompt,

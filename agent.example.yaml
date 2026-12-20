@@ -26,6 +26,22 @@ models:
   # fallbacks:
   #   - provider: openrouter
   #     id: anthropic/claude-sonnet-4.6
+  # shadow:
+  #   # Optional live-traffic candidate model shadow runs (forked dry-run, zero channel/memory side effects).
+  #   enabled: false
+  #   sample_rate: 0.1
+  #   candidate:
+  #     provider: openrouter
+  #     id: anthropic/claude-sonnet-4.6
+  #     thinking: low
+  #   triage_candidate:
+  #     provider: openrouter
+  #     id: google/gemini-2.5-flash
+  #     thinking: off
+  #   budgets:
+  #     per_turn_usd: 0.25
+  #     daily_usd: 1.0
+  #     max_tool_steps_per_turn: 15
 
 # budgets:
 #   per_turn_usd: 0.5

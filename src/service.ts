@@ -82,6 +82,7 @@ import {
   type MemoryStore,
   type TranscriptIndex,
 } from "./memory/extension.ts";
+import { resolveModelSelection } from "./models.ts";
 import {
   type ApprovalRequestHandler,
   buildApprovalProvenance,
@@ -111,6 +112,7 @@ import {
   type UpdateScheduleInput,
   updateSchedule,
 } from "./schedules/extension.ts";
+import type { ShadowRunnerConfig } from "./shadow/runner.ts";
 import {
   createSkillsRuntime,
   formatSkillScriptEscalationPrompt,
@@ -178,6 +180,8 @@ export interface OpenServiceOptions {
   configuredTimezone?: string;
   /** Optional per-MTok fallback pricing overrides for SpendGuard (primarily for deterministic tests). */
   fallbackRates?: Readonly<Record<string, PerMillionTokenRates>>;
+  /** Optional RNG override for deterministic shadow-run sampling in tests. */
+  shadowRandom?: () => number;
   now?: () => number;
 }
 
@@ -1073,6 +1077,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     });
   }
 
+  const rawShadow = config.models.shadow;
+  const shadowConfig: ShadowRunnerConfig = {
+    enabled: rawShadow.enabled,
+    sample_rate: rawShadow.sample_rate,
+    ...(rawShadow.candidate ? { candidate: resolveModelSelection({}, rawShadow.candidate) } : {}),
+    ...(rawShadow.triage_candidate
+      ? { triage_candidate: resolveModelSelection({}, rawShadow.triage_candidate) }
+      : {}),
+    timeout_ms: rawShadow.timeout_ms,
+    max_concurrency: rawShadow.max_concurrency,
+    retention_days: rawShadow.retention_days,
+    max_runs: rawShadow.max_runs,
+    budgets: rawShadow.budgets,
+  };
+
   const runtime = await assembleKernelRuntime({
     stores,
     config,
@@ -1116,6 +1135,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       herdr?.watcher.stop();
       await Promise.allSettled([mcpBridge.close(), mcpAuth.close()]);
     },
+    shadowConfig,
+    shadowRandom: options.shadowRandom,
+    fallbackRates: options.fallbackRates,
     now: nowFn,
   });
   runtimeRef = runtime;
