@@ -35,6 +35,7 @@ compose_file="$repo_root/docker-compose.example.yaml"
 redirect_net="${project_name}_redirect_pub"
 redirect_cid="${project_name}-redirector"
 probe_cid="${project_name}-probe"
+probe_work_vol="${project_name}_probe_work"
 proxy_cid=""
 
 export CLOUDFLARE_TUNNEL_TOKEN="unused-sidecar-ci"
@@ -50,6 +51,7 @@ cleanup() {
   fi
   docker network rm "$redirect_net" >/dev/null 2>&1 || true
   docker compose -p "$project_name" -f "$compose_file" down --remove-orphans -v >/dev/null 2>&1 || true
+  docker volume rm "$probe_work_vol" >/dev/null 2>&1 || true
   exit "$exit_code"
 }
 trap cleanup EXIT
@@ -95,38 +97,72 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
       procps \
       python3 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /work/agent/node_modules /work/unharness /home/bun/.bun/install/cache \
+    && mkdir -p /work/agent/node_modules /work/unharness/node_modules /home/bun/.bun/install/cache \
     && chown -R bun:bun /work /home/bun/.bun
 USER bun
 WORKDIR /work/agent
 EOF
 fi
 
+# Prepare /work/agent and /work/unharness with Linux node_modules on the default network
+# (which has registry access) before launching the probe container strictly on the --internal
+# compose networks with zero internet access.
+echo "Installing Linux probe dependencies..." >&2
+docker volume create "$probe_work_vol" >/dev/null
+docker run --rm --user root \
+  -v "${repo_root}:/src/agent:ro" \
+  -v "${unharness_dir}:/src/unharness:ro" \
+  -v "${probe_work_vol}:/work" \
+  -v "agent-ci-linux-bun-cache:/home/bun/.bun/install/cache" \
+  "$probe_image" \
+  bash -euo pipefail -c '
+    mkdir -p /work/agent /work/unharness /home/bun/.bun/install/cache
+    chown -R bun:bun /work /home/bun/.bun
+    su -s /bin/bash bun -c '\''
+      set -euo pipefail
+      shopt -s dotglob nullglob
+      for entry in /src/agent/*; do
+        name="$(basename "$entry")"
+        case "$name" in
+          .|..|node_modules|.git|.state|.worktrees|.env.local|agent.local.yaml|SOUL.local.md)
+            continue
+            ;;
+        esac
+        cp -R "$entry" /work/agent/
+      done
+
+      cp /src/unharness/package.json /src/unharness/bun.lock /work/unharness/
+      for dir in /src/unharness/packages/*; do
+        [ -d "$dir" ] || continue
+        pkg_name="$(basename "$dir")"
+        mkdir -p "/work/unharness/packages/$pkg_name"
+        for item in "$dir"/*; do
+          item_name="$(basename "$item")"
+          [ "$item_name" = "node_modules" ] && continue
+          cp -R "$item" "/work/unharness/packages/$pkg_name/"
+        done
+      done
+      for pkg in /src/unharness/apps/*/package.json; do
+        [ -f "$pkg" ] || continue
+        rel="${pkg#/src/unharness/}"
+        mkdir -p "/work/unharness/$(dirname "$rel")"
+        cp "$pkg" "/work/unharness/$rel"
+      done
+
+      (cd /work/unharness && bun install --frozen-lockfile)
+      (cd /work/agent && bun install --frozen-lockfile)
+    '\''
+  '
+
 echo "Running real doctor, inner-sandbox, and egress-proxy probes from inside compose networks..." >&2
 docker create \
   --name "$probe_cid" \
   --user bun \
   --network "${project_name}_sandbox" \
-  -v "${repo_root}:/src/agent:ro" \
-  -v "${unharness_dir}:/work/unharness:ro" \
-  -v "agent-ci-linux-node-modules:/work/agent/node_modules" \
-  -v "agent-ci-linux-bun-cache:/home/bun/.bun/install/cache" \
+  -v "${probe_work_vol}:/work:ro" \
   -w /work/agent \
   "$probe_image" \
-  bash -euo pipefail -c '
-    shopt -s dotglob nullglob
-    for entry in /src/agent/*; do
-      name="$(basename "$entry")"
-      case "$name" in
-        .|..|node_modules|.git|.state|.worktrees|.env.local|agent.local.yaml|SOUL.local.md)
-          continue
-          ;;
-      esac
-      cp -R "$entry" /work/agent/
-    done
-    bun install --frozen-lockfile --silent
-    bun run scripts/verify-sidecars-probe.ts
-  ' >/dev/null
+  bun run scripts/verify-sidecars-probe.ts >/dev/null
 
 docker network connect "${project_name}_browser_internal" "$probe_cid"
 docker start -a "$probe_cid"
