@@ -18,6 +18,7 @@
 | Type checking                                 | `task typecheck`       |
 | Unit, storage conformance, and recovery tests | `task test`            |
 | Full local and CI gate                        | `task ci`              |
+| Linux CI parity (typecheck + tests in Docker) | `task ci:linux`        |
 | Gracefully restart the running local agent    | `task service:restart` |
 
 - Format with `task fix`. Use Conventional Commits (`type(scope): summary`),

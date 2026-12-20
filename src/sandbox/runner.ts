@@ -266,7 +266,15 @@ function isBwrapUsable(platform: NodeJS.Platform): boolean {
 function buildRlimitShellCommand(limits: SandboxLimits, platform: NodeJS.Platform): string {
   // 512-byte blocks for POSIX `ulimit -f`; add 1 block minimum so small scripts still work.
   const fsizeBlocks = Math.max(1, Math.ceil(limits.scratchBytes / 512));
-  const cmds: string[] = [`ulimit -t ${limits.cpuSeconds}`, `ulimit -f ${fsizeBlocks}`];
+  // Set RLIMIT_CPU soft limit strictly below hard limit so Linux delivers SIGXCPU
+  // at `cpuSeconds` (under dash, `ulimit -t N` sets soft == hard, causing Linux to
+  // send SIGKILL instead of SIGXCPU), while still hard-killing 1 CPU second later
+  // if a script traps or ignores SIGXCPU.
+  const cmds: string[] = [
+    `ulimit -S -t ${limits.cpuSeconds}`,
+    `{ ulimit -H -t ${limits.cpuSeconds + 1} 2>/dev/null || true; }`,
+    `ulimit -f ${fsizeBlocks}`,
+  ];
   if (platform === "linux") {
     const memoryKb = limits.memoryMb * 1024;
     cmds.push(`ulimit -v ${memoryKb}`);

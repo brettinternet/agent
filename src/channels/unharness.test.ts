@@ -5704,10 +5704,16 @@ describe("UnharnessChannel (USP v0)", () => {
       fauxAssistantMessage("Approval requested for web_fetch."),
       // Clean turn after context reset -> trusted provenance, normal risk
       fauxAssistantMessage(
-        [fauxToolCall("reminders_add", { list: "Work", title: "Clean task" }, { id: "tc_rem_1" })],
+        [
+          fauxToolCall(
+            "schedule_create",
+            { label: "Clean task", every_minutes: 60, goal: "Check status" },
+            { id: "tc_sched_1" },
+          ),
+        ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage("Approval requested for reminders_add."),
+      fauxAssistantMessage("Approval requested for schedule_create."),
     ]);
     const enforceModels = createModels();
     enforceModels.setProvider(enforceFaux.provider);
@@ -5840,7 +5846,7 @@ describe("UnharnessChannel (USP v0)", () => {
           "trusted approval.requested",
         );
         const trustedEvent = ApprovalRequestedEventSchema.parse(JSON.parse(trustedFrame.data));
-        expect(trustedEvent.tool_name).toBe("reminders_add");
+        expect(trustedEvent.tool_name).toBe("schedule_create");
         expect(trustedEvent.risk).toBe("normal");
         expect(trustedEvent.provenance).toEqual({
           integrity: "trusted",
@@ -5866,9 +5872,9 @@ describe("UnharnessChannel (USP v0)", () => {
       fauxAssistantMessage(
         [
           fauxToolCall(
-            "reminders_add",
-            { list: "Work", title: "Shadow untrusted write" },
-            { id: "tc_shadow_rem" },
+            "schedule_create",
+            { label: "Shadow untrusted write", every_minutes: 60, goal: "Check status" },
+            { id: "tc_shadow_sched" },
           ),
         ],
         { stopReason: "toolUse" },

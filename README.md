@@ -41,6 +41,7 @@ task eval -- --model faux/faux-1 --suite all --repeat 3 # run replay-first eval 
 task service:install         # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
 task service:bridge:install  # install Host MCP Bridge (macOS LaunchAgent or Linux systemd user unit)
 task ci                      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
+task ci:linux                # Linux container typecheck + tests matching the Ubuntu CI runner
 ```
 
 ```dotenv

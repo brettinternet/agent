@@ -229,3 +229,8 @@ tasks:
       - task: security
       - task: check
       - task: test
+
+  ci:linux:
+    desc:
+      Run typecheck and tests in a Linux container matching the Ubuntu CI runner
+    cmd: bash scripts/ci-linux.sh {{.CLI_ARGS}}

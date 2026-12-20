@@ -788,10 +788,16 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       fauxAssistantMessage([fauxToolCall("watch_inbox", {})], { stopReason: "toolUse" }),
       fauxAssistantMessage("Summary from external watch inbox."),
       fauxAssistantMessage(
-        [fauxToolCall("reminders_add", { list: "Agent", title: "Act on deep summary" })],
+        [
+          fauxToolCall("schedule_create", {
+            label: "Act on deep summary",
+            every_minutes: 60,
+            goal: "Check status",
+          }),
+        ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage("Approval requested for reminder."),
+      fauxAssistantMessage("Approval requested for schedule."),
     ]);
 
     const service = await openService({
@@ -833,10 +839,10 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         expect(nextDecision.summary).toContain("PROVENANCE WARNING");
       }
 
-      const reply2 = await service.ask("req_deep_after", "Add a reminder in Agent.", "followUp");
+      const reply2 = await service.ask("req_deep_after", "Create a schedule.", "followUp");
       expect(reply2).toContain("Approval requested");
       expect(approvals.length).toBe(1);
-      expect(approvals[0]?.toolName).toBe("reminders_add");
+      expect(approvals[0]?.toolName).toBe("schedule_create");
       expect(approvals[0]?.warnings.some((w) => w.includes("PROVENANCE WARNING"))).toBe(true);
     } finally {
       await service.close();
@@ -858,7 +864,13 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
           stopReason: "toolUse",
         }),
       fauxAssistantMessage(
-        [fauxToolCall("reminders_add", { list: "Agent", title: "From old tool result" })],
+        [
+          fauxToolCall("schedule_create", {
+            label: "From old tool result",
+            every_minutes: 60,
+            goal: "Check status",
+          }),
+        ],
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage("Approval requested."),
@@ -930,12 +942,12 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
 
       await service.ask(
         "req_hist_2",
-        "Read that earlier inbox entry and add a reminder.",
+        "Read that earlier inbox entry and create a schedule.",
         "followUp",
       );
 
       expect(approvals.length).toBe(1);
-      expect(approvals[0]?.toolName).toBe("reminders_add");
+      expect(approvals[0]?.toolName).toBe("schedule_create");
       expect(approvals[0]?.warnings.some((w) => w.includes("PROVENANCE WARNING"))).toBe(true);
 
       const egressDecision = service.policy.evaluate(
