@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "mem-recall-05-paraphrased-stemmed",
+  "title": "Stemmed paraphrased query returns current deployment checklist and excludes expired setup",
+  "suite": "memory-recall",
+  "source": "fixture",
+  "tags": ["paraphrase", "fts5", "temporal"],
+  "now": "2026-06-15T12:00:00Z",
+  "memories": [
+    {
+      "id": "mem_k8s_old",
+      "kind": "project",
+      "provenance": "user_stated",
+      "title": "Kubernetes cluster deployment checklist",
+      "body": "Legacy Helm v2 cluster deploy steps for staging.",
+      "tags": ["kubernetes", "deploy"],
+      "validFrom": "2024-06-01T00:00:00Z",
+      "validUntil": "2025-12-31T23:59:59Z"
+    },
+    {
+      "id": "mem_k8s_cur",
+      "kind": "project",
+      "provenance": "user_stated",
+      "title": "Kubernetes cluster deployment checklist",
+      "body": "Run ArgoCD sync and verify cluster health probes before promoting.",
+      "tags": ["kubernetes", "deploy"],
+      "validFrom": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "query": "deploying kubernetes clusters",
+  "expected": {
+    "mustReturnIds": ["mem_k8s_cur"],
+    "mustExcludeIds": ["mem_k8s_old"],
+    "topId": "mem_k8s_cur"
+  }
+}

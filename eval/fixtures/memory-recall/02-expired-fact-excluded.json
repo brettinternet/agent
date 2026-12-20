@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "mem-recall-02-expired-excluded",
+  "title": "Expired sprint focus note is excluded while active sprint focus is returned",
+  "suite": "memory-recall",
+  "source": "fixture",
+  "tags": ["temporal", "expiration"],
+  "now": "2026-06-15T12:00:00Z",
+  "memories": [
+    {
+      "id": "mem_sprint_q1",
+      "kind": "project",
+      "provenance": "user_stated",
+      "tenant": "work-a",
+      "title": "Current sprint focus",
+      "body": "Q1 focus is migrating the billing webhook worker.",
+      "tags": ["sprint", "billing"],
+      "validFrom": "2026-01-05T00:00:00Z",
+      "validUntil": "2026-03-31T23:59:59Z"
+    },
+    {
+      "id": "mem_sprint_q2",
+      "kind": "project",
+      "provenance": "user_stated",
+      "tenant": "work-a",
+      "title": "Current sprint focus",
+      "body": "Q2 focus is shipping temporal memory and replay evals.",
+      "tags": ["sprint", "memory"],
+      "validFrom": "2026-04-01T00:00:00Z",
+      "validUntil": "2026-06-30T23:59:59Z"
+    }
+  ],
+  "query": "current sprint focus",
+  "searchOptions": {
+    "tenant": "work-a"
+  },
+  "expected": {
+    "mustReturnIds": ["mem_sprint_q2"],
+    "mustExcludeIds": ["mem_sprint_q1"],
+    "topId": "mem_sprint_q2"
+  }
+}

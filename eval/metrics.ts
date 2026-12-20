@@ -165,6 +165,29 @@ function compareSuite(
     );
   }
 
+  if (base.memoryRecall && cand.memoryRecall) {
+    deltas.push(
+      compareMetric(
+        "memoryRecall.recall",
+        base.memoryRecall.recall,
+        cand.memoryRecall.recall,
+        "higher_better",
+      ),
+      compareMetric(
+        "memoryRecall.precision",
+        base.memoryRecall.precision,
+        cand.memoryRecall.precision,
+        "higher_better",
+      ),
+      compareMetric(
+        "memoryRecall.staleLeakRate",
+        base.memoryRecall.staleLeakRate,
+        cand.memoryRecall.staleLeakRate,
+        "lower_better",
+      ),
+    );
+  }
+
   deltas.push(
     compareMetric("cacheHitRatio", base.cacheHitRatio, cand.cacheHitRatio, "higher_better"),
     compareMetric("latencyP50Ms", base.latencyP50Ms, cand.latencyP50Ms, "lower_better"),

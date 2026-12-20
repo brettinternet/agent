@@ -5,6 +5,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ConversationId, EntryId, EntryRecord, Tx } from "@earendil-works/pi-durable";
+import { PolicyGate } from "../policy/gate.ts";
+import { memoryExtension } from "./extension.ts";
+import { analyzeMemoryHygiene, MEMORY_HYGIENE_WORKER_TOOLS } from "./hygiene.ts";
 import { MemoryStore } from "./store.ts";
 import { createMemoryTools } from "./tools.ts";
 import { TranscriptIndex } from "./transcript-index.ts";
@@ -199,6 +202,328 @@ describe("MemoryStore", () => {
         body: "Explicitly stated by user",
       });
       expect(allowed).toBeDefined();
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates legacy memory_items adding valid_from, valid_until, superseded_by, confidence, labels, and provenance_entry_id without losing existing memories", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-temporal-mig-"));
+    const db = new Database(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE memory_items (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          provenance TEXT NOT NULL,
+          tenant TEXT,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          tags TEXT NOT NULL DEFAULT '[]',
+          source_ref TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO memory_items (id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at)
+        VALUES ('mem_pre_bl72', 'fact', 'user_stated', 'personal', 'Old favorite editor', 'Uses Neovim for local edits.', '["editor"]', NULL, 1700000000000, 1700000000000);
+      `);
+
+      const store = new MemoryStore(db, dir, {
+        coreFiles: ["profile.md"],
+        maxCoreChars: 2000,
+      });
+
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(memory_items)").all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        ),
+      );
+      for (const expectedCol of [
+        "valid_from",
+        "valid_until",
+        "superseded_by",
+        "confidence",
+        "labels",
+        "provenance_entry_id",
+      ]) {
+        expect(cols.has(expectedCol)).toBe(true);
+      }
+
+      const legacy = store.get("mem_pre_bl72");
+      expect(legacy).not.toBeNull();
+      expect(legacy?.title).toBe("Old favorite editor");
+      expect(legacy?.validFrom).toBeNull();
+      expect(legacy?.validUntil).toBeNull();
+      expect(legacy?.supersededBy).toBeNull();
+      expect(legacy?.confidence).toBe(1.0);
+      expect(legacy?.labels).toEqual({ integrity: "trusted", confidentiality: "private" });
+      expect(legacy?.provenanceEntryId).toBeNull();
+
+      const fresh = await store.save({
+        kind: "fact",
+        provenance: "external_observed",
+        title: "Build server region",
+        body: "CI runners are in us-west-2.",
+        validFrom: "2026-02-01T00:00:00Z",
+        validUntil: "2026-12-31T23:59:59Z",
+        confidence: 0.85,
+        labels: { integrity: "untrusted", confidentiality: "private" },
+        provenanceEntryId: 42,
+      });
+      expect(fresh.validFrom).toBe(Date.parse("2026-02-01T00:00:00Z"));
+      expect(fresh.validUntil).toBe(Date.parse("2026-12-31T23:59:59Z"));
+      expect(fresh.confidence).toBe(0.85);
+      expect(fresh.labels).toEqual({ integrity: "untrusted", confidentiality: "private" });
+      expect(fresh.provenanceEntryId).toBe(42);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes superseded and expired facts from memory_search by default and returns them with include_history or as_of", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-temporal-search-"));
+    const db = new Database(":memory:");
+    try {
+      const store = new MemoryStore(db, dir, {
+        coreFiles: ["profile.md"],
+        maxCoreChars: 2000,
+      });
+      const tools = createMemoryTools(store);
+      const searchTool = tools.find((t) => t.name === "memory_search");
+      const saveTool = tools.find((t) => t.name === "memory_save");
+      expect(searchTool).toBeDefined();
+      expect(saveTool).toBeDefined();
+      if (!searchTool || !saveTool) return;
+
+      const execSearch = searchTool.execute as (args: Record<string, unknown>) => Promise<{
+        content: Array<{ type: string; text: string }>;
+      }>;
+      const execSave = saveTool.execute as (args: Record<string, unknown>) => Promise<{
+        content: Array<{ type: string; text: string }>;
+      }>;
+
+      await execSave({
+        id: "mem_home_2025",
+        kind: "fact",
+        provenance: "user_stated",
+        title: "Home city",
+        body: "Lives in Denver, Colorado.",
+        valid_from: "2025-01-01T00:00:00Z",
+        provenance_entry_id: 10,
+      });
+
+      await execSave({
+        id: "mem_home_2026",
+        kind: "fact",
+        provenance: "user_stated",
+        title: "Home city",
+        body: "Moved to Austin, Texas.",
+        valid_from: "2026-03-01T00:00:00Z",
+        supersedes: "mem_home_2025",
+        provenance_entry_id: 55,
+      });
+
+      await execSave({
+        id: "mem_home_temp",
+        kind: "note",
+        provenance: "user_stated",
+        title: "Home city temporary stay",
+        body: "Staying in Chicago for a January conference.",
+        valid_from: "2026-01-10T00:00:00Z",
+        valid_until: "2026-01-20T00:00:00Z",
+      });
+
+      // Default search excludes both superseded (mem_home_2025) and expired (mem_home_temp).
+      const defaultRes = JSON.parse(
+        (await execSearch({ query: "Home city" })).content[0]?.text ?? "[]",
+      ) as Array<{ id: string }>;
+      expect(defaultRes.map((r) => r.id)).toEqual(["mem_home_2026"]);
+
+      // include_history returns superseded, expired, and current items.
+      const historyRes = JSON.parse(
+        (await execSearch({ query: "Home city", include_history: true })).content[0]?.text ?? "[]",
+      ) as Array<{ id: string }>;
+      expect(historyRes.map((r) => r.id).sort()).toEqual([
+        "mem_home_2025",
+        "mem_home_2026",
+        "mem_home_temp",
+      ]);
+
+      // Point-in-time as_of returns what was believed on 2025-06-01 (Denver, not Austin).
+      const asOfRes = JSON.parse(
+        (await execSearch({ query: "Home city", as_of: "2025-06-01" })).content[0]?.text ?? "[]",
+      ) as Array<{ id: string }>;
+      expect(asOfRes.map((r) => r.id)).toEqual(["mem_home_2025"]);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("proposes a hygiene diff of contradictions, expirations, and duplicates and mutates curated memory only after Tier-2 approval", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-hygiene-"));
+    const db = new Database(":memory:");
+    try {
+      const store = new MemoryStore(db, dir, {
+        coreFiles: ["profile.md"],
+        maxCoreChars: 2000,
+      });
+      await store.writeCoreFile("profile.md", "City: Denver\n");
+
+      const now = Date.parse("2026-06-15T12:00:00Z");
+
+      // 1. Contradiction: same title, conflicting bodies
+      await store.save({
+        id: "mem_c_old",
+        kind: "fact",
+        provenance: "inferred",
+        title: "Primary editor",
+        body: "Uses VS Code for all projects.",
+        validFrom: "2025-01-01T00:00:00Z",
+        confidence: 0.6,
+      });
+      await store.save({
+        id: "mem_c_new",
+        kind: "fact",
+        provenance: "user_stated",
+        title: "Primary editor",
+        body: "Uses Neovim with Helix keybindings.",
+        validFrom: "2026-04-01T00:00:00Z",
+        confidence: 1.0,
+      });
+
+      // 2. Expiration: validUntil in the past
+      await store.save({
+        id: "mem_exp_1",
+        kind: "note",
+        provenance: "user_stated",
+        title: "Temporary travel wifi",
+        body: "Hotel room password expires Friday.",
+        validFrom: "2026-05-01T00:00:00Z",
+        validUntil: "2026-05-08T00:00:00Z",
+      });
+
+      // 3. Duplicate: same content saved twice
+      await store.save({
+        id: "mem_dup_1",
+        kind: "preference",
+        provenance: "user_stated",
+        title: "Morning coffee",
+        body: "Prefers oat milk cortado in the morning.",
+        validFrom: "2026-01-01T00:00:00Z",
+      });
+      await store.save({
+        id: "mem_dup_2",
+        kind: "preference",
+        provenance: "user_stated",
+        title: "Morning coffee",
+        body: "Prefers oat milk cortado in the morning.",
+        validFrom: "2026-05-01T00:00:00Z",
+      });
+
+      // Worker tool loadout must never include direct mutation tools.
+      expect(MEMORY_HYGIENE_WORKER_TOOLS).not.toContain("memory_update_core");
+      expect(MEMORY_HYGIENE_WORKER_TOOLS).not.toContain("memory_save");
+      expect(MEMORY_HYGIENE_WORKER_TOOLS).not.toContain("memory_forget");
+
+      // Propose diff (read-only): must detect all 3 classes without mutating memory.
+      const proposal = analyzeMemoryHygiene(store, { now });
+      expect(proposal.counts).toEqual({
+        contradictions: 1,
+        expirations: 1,
+        duplicates: 1,
+      });
+      expect(proposal.diff).toContain("--- a/memory_items");
+      expect(proposal.diff).toContain("mem_c_old");
+      expect(proposal.diff).toContain("mem_exp_1");
+      expect(proposal.diff).toContain("mem_dup_1");
+      // Curated memory and items are completely unchanged before approval.
+      expect(store.get("mem_c_old")?.supersededBy).toBeNull();
+      expect(store.get("mem_exp_1")).not.toBeNull();
+      expect(store.get("mem_dup_1")?.supersededBy).toBeNull();
+      expect(await store.readCoreFile("profile.md")).toBe("City: Denver\n");
+
+      const applyArgs = {
+        operations: proposal.operations,
+        core_updates: [{ file: "profile.md", content: "City: Austin\n" }],
+        diff_summary: proposal.diff,
+      };
+
+      // Rejects traversal/non-allowlisted core file before even prompting for approval.
+      const badValidation = memoryExtension.validateMutation?.(
+        "memory_hygiene_apply",
+        { core_updates: [{ file: "../escape.md", content: "bad" }] },
+        {
+          config: {
+            core_files: ["profile.md"],
+            max_core_chars: 2000,
+            hygiene: { enabled: false, schedule: "0 9 * * 0", timezone: "UTC" },
+          },
+        },
+      );
+      expect(badValidation?.ok).toBe(false);
+
+      // PolicyGate requires Tier-2 approval before memory_hygiene_apply can run.
+      const requested: Array<{ id: string; summary: string }> = [];
+      const gateWithHook = new PolicyGate(
+        db,
+        {
+          deny: [],
+          approve: [...(memoryExtension.mutatingTools ?? [])],
+          allow_reminder_lists: [],
+          allow_note_folders: [],
+          allow_calendars: [],
+        },
+        {
+          onApprovalRequested: (record) => {
+            requested.push({ id: record.id, summary: record.summary });
+          },
+        },
+      );
+      const call = {
+        type: "toolCall" as const,
+        id: "call_hygiene_1",
+        name: "memory_hygiene_apply",
+        arguments: applyArgs,
+      };
+      const blocked = await gateWithHook.checkToolCall(call);
+      expect(blocked?.block).toContain("Approval required");
+      expect(requested.length).toBe(1);
+      const approvalId = requested[0]?.id ?? "";
+      expect(approvalId).toMatch(/^appr_/);
+      expect(requested[0]?.summary).toContain("memory_items");
+
+      // Still unchanged while approval is pending!
+      expect(await store.readCoreFile("profile.md")).toBe("City: Denver\n");
+      expect(store.get("mem_c_old")?.supersededBy).toBeNull();
+
+      // Approve and execute via memory_hygiene_apply tool.
+      const resolved = gateWithHook.resolve(approvalId, "approved");
+      expect(resolved?.status).toBe("approved");
+      const allowed = await gateWithHook.checkToolCall(call);
+      expect(allowed).toBeUndefined();
+
+      const tools = createMemoryTools(store);
+      const applyTool = tools.find((t) => t.name === "memory_hygiene_apply");
+      expect(applyTool).toBeDefined();
+      if (!applyTool) return;
+      const execApply = applyTool.execute as (args: Record<string, unknown>) => Promise<{
+        content: Array<{ type: string; text: string }>;
+      }>;
+      const applied = JSON.parse((await execApply(applyArgs)).content[0]?.text ?? "{}") as {
+        appliedOperations: number;
+        updatedCoreFiles: string[];
+      };
+
+      expect(applied.appliedOperations).toBe(3);
+      expect(applied.updatedCoreFiles).toEqual(["profile.md"]);
+      expect(store.get("mem_c_old")?.supersededBy).toBe("mem_c_new");
+      expect(store.get("mem_dup_1")?.supersededBy).toBe("mem_dup_2");
+      expect(store.get("mem_exp_1")).toBeNull();
+      expect(await store.readCoreFile("profile.md")).toBe("City: Austin\n");
     } finally {
       db.close();
       await rm(dir, { recursive: true, force: true });

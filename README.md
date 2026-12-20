@@ -163,9 +163,9 @@ and OpenTelemetry GenAI conventions (v0.1.0).
 
 ### Replay-First Eval Harness (`eval/`)
 
-Measure model upgrades and harness changes across four suites (`inbox-triage`,
-`tool-routing`, `policy-safety`, and `compaction-recall`) before mutating
-prompts or runtime code:
+Measure model upgrades and harness changes across five suites (`inbox-triage`,
+`tool-routing`, `policy-safety`, `compaction-recall`, and `memory-recall`)
+before mutating prompts or runtime code:
 
 - **Run & compare:**
   `task eval -- --model <provider/id> --suite <name|all> --repeat N [--compare <baseline.json>]`
@@ -222,7 +222,7 @@ and domain groups activate on demand via `enable_tools`:
 | Group            | Tier 1 — Auto                                                                                                                                                                                                                                 | Tier 2 — Approve                                                        |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `enable_tools`, `ask_user`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`, `propose_plan`                     |
-| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`                                                                                                                                                                      | —                                                                       |
+| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`, `memory_hygiene_propose`                                                                                                                                            | `memory_hygiene_apply`                                                  |
 | `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                                            | `reminders_complete`†                                                   |
 | `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                                   | `schedule_update`                                                       |
 | `calendar`       | `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`                                                                                                                                                                  | `calendar_create`†, `calendar_update`†, `calendar_delete`               |
@@ -278,13 +278,13 @@ For sensitive (PHI-bearing) hosts, set `trust_profile: restricted` under
 `herdr.machine_trust_profiles`, or `inbox.sources.<client>`; resolved
 strictest-wins and inspected via `task doctor` / `system_info`):
 
-| Subsystem       | `trust_profile: restricted` enforcement                                                                                |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| **Watch pulls** | Reads only `.state/relay-inbox.json` and `.state/relay-followups.json` (fails closed; never falls back to raw files)   |
-| **WatchStore**  | Strips `signals[].text` previews on ingest; enforces `watch.restricted_retention_days` (default `2` days)              |
-| **Herdr**       | Hard-denies `herdr_read` unless pane `cwd` resolves inside explicit per-machine `herdr.restricted_read_roots`          |
-| **MCP**         | Mutating tools denied unless explicitly listed in `approve_tools` (Tier-1 `auto_allow_tools` disallowed)               |
-| **Memory**      | `memory_save` blocks `external_observed` entries from restricted hosts (only `user_stated` allowed; supports `tenant`) |
+| Subsystem       | `trust_profile: restricted` enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Watch pulls** | Reads only `.state/relay-inbox.json` and `.state/relay-followups.json` (fails closed; never falls back to raw files)                                                                                                                                                                                                                                                                                                                                                                                     |
+| **WatchStore**  | Strips `signals[].text` previews on ingest; enforces `watch.restricted_retention_days` (default `2` days)                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Herdr**       | Hard-denies `herdr_read` unless pane `cwd` resolves inside explicit per-machine `herdr.restricted_read_roots`                                                                                                                                                                                                                                                                                                                                                                                            |
+| **MCP**         | Mutating tools denied unless explicitly listed in `approve_tools` (Tier-1 `auto_allow_tools` disallowed)                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **Memory**      | Temporal `memory_items` (`valid_from`, `valid_until`, `superseded_by`, `confidence`, `labels`, `provenance_entry_id`); `memory_search` excludes superseded/expired facts unless `include_history` or `as_of` is set; opt-in weekly `memory.hygiene` proposes a diff via `memory_hygiene_propose` and changes curated memory only after Tier-2 approval of `memory_hygiene_apply`; `memory_save` blocks `external_observed` entries from restricted hosts (only `user_stated` allowed; supports `tenant`) |
 
 ### Information-flow labels (`policy.labels.mode`)
 

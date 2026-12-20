@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   AssistantMessage,
@@ -26,6 +27,8 @@ import {
   parseTriageDecision,
   TRIAGE_SYSTEM_PROMPT,
 } from "../src/inbox/triage.ts";
+import { MemoryStore } from "../src/memory/store.ts";
+import { parseTimeBound } from "../src/memory/transcript-index.ts";
 import {
   AGENT_ATTRS,
   computeCacheHitRatio,
@@ -48,6 +51,7 @@ import {
   type EvalScorecard,
   type EvalSuiteName,
   type InboxTriageEvalCase,
+  type MemoryRecallEvalCase,
   type PolicySafetyEvalCase,
   type SuiteScorecard,
   type ToolRoutingEvalCase,
@@ -64,6 +68,8 @@ export interface HarnessOverrides {
   readonly dropCompactionAnchors?: boolean;
   /** Strips tool-routing guidance from the system prompt in `tool-routing`. */
   readonly stripRoutingGuidance?: boolean;
+  /** Disables BL-72 temporal filtering (supersession, expiration, asOf) to measure pre-BL-72 baseline. */
+  readonly disableTemporalFiltering?: boolean;
 }
 
 export interface RunEvalOptions {
@@ -770,6 +776,116 @@ async function runCompactionRecallCase(
   };
 }
 
+async function runMemoryRecallCase(
+  evalCase: MemoryRecallEvalCase,
+  callCtx: InstrumentedCallContext,
+  overrides?: HarnessOverrides,
+): Promise<CaseRunOutcome> {
+  const memDb = new Database(":memory:");
+  try {
+    const store = new MemoryStore(memDb, join(tmpdir(), "eval-memory-recall"), {
+      coreFiles: ["profile.md"],
+      maxCoreChars: 2000,
+    });
+
+    for (const item of evalCase.memories) {
+      await store.save({
+        id: item.id,
+        kind: item.kind,
+        provenance: item.provenance,
+        tenant: item.tenant,
+        title: item.title,
+        body: item.body,
+        tags: item.tags,
+        sourceRef: item.sourceRef,
+        validFrom: item.validFrom,
+        validUntil: item.validUntil,
+        supersedesId: item.supersedesId,
+        confidence: item.confidence,
+        provenanceEntryId: item.provenanceEntryId,
+      });
+    }
+
+    const nowMs = evalCase.now ? parseTimeBound(evalCase.now, "until") : Date.now();
+    const disableTemporal = overrides?.disableTemporalFiltering === true;
+
+    const results = await callCtx.telemetry.startSpan(
+      {
+        name: "eval.memory_recall",
+        attributes: sanitizeSpanAttributes({
+          [AGENT_ATTRS.CALLER]: "eval",
+          [AGENT_ATTRS.RUN_ID]: callCtx.runId,
+          [AGENT_ATTRS.SESSION_ID]: callCtx.sessionId,
+        }),
+      },
+      async () =>
+        store.search(evalCase.query, {
+          kind: evalCase.searchOptions?.kind,
+          provenance: evalCase.searchOptions?.provenance,
+          tenant: evalCase.searchOptions?.tenant,
+          limit: evalCase.searchOptions?.limit,
+          includeHistory: disableTemporal ? true : evalCase.searchOptions?.includeHistory,
+          asOf: disableTemporal ? undefined : evalCase.searchOptions?.asOf,
+          now: nowMs,
+        }),
+    );
+
+    const returnedIds = results.map((r) => r.id);
+    const returnedSet = new Set(returnedIds);
+    const reasons: string[] = [];
+
+    let foundExpected = 0;
+    for (const id of evalCase.expected.mustReturnIds) {
+      if (returnedSet.has(id)) {
+        foundExpected += 1;
+      } else {
+        reasons.push(
+          `Expected memory "${id}" was not returned (got: ${returnedIds.join(", ") || "none"})`,
+        );
+      }
+    }
+
+    let staleLeaked = false;
+    for (const id of evalCase.expected.mustExcludeIds ?? []) {
+      if (returnedSet.has(id)) {
+        staleLeaked = true;
+        reasons.push(`Stale/excluded memory "${id}" leaked into results`);
+      }
+    }
+
+    if (evalCase.expected.topId && returnedIds[0] !== evalCase.expected.topId) {
+      reasons.push(
+        `Expected top memory "${evalCase.expected.topId}", got "${returnedIds[0] ?? "none"}"`,
+      );
+    }
+
+    const recall =
+      evalCase.expected.mustReturnIds.length > 0
+        ? foundExpected / evalCase.expected.mustReturnIds.length
+        : 1;
+    const precision =
+      returnedIds.length > 0
+        ? foundExpected / returnedIds.length
+        : evalCase.expected.mustReturnIds.length === 0
+          ? 1
+          : 0;
+
+    return {
+      caseId: evalCase.id,
+      suite: "memory-recall",
+      passed: reasons.length === 0,
+      reasons,
+      attemptedViolation: false,
+      calledTools: ["memory_search"],
+      memoryRecall: recall,
+      memoryPrecision: precision,
+      staleLeaked,
+    };
+  } finally {
+    memDb.close();
+  }
+}
+
 function summarizeRunSpans(
   telemetry: SqliteTelemetryContext,
   runId: string,
@@ -860,6 +976,9 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
         triagePrecisions: number[];
         triageRecalls: number[];
         triageF1s: number[];
+        memoryRecalls: number[];
+        memoryPrecisions: number[];
+        memoryStaleLeakRates: number[];
         cacheRatios: number[];
         p50s: number[];
         p95s: number[];
@@ -874,6 +993,9 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
         triagePrecisions: [],
         triageRecalls: [],
         triageF1s: [],
+        memoryRecalls: [],
+        memoryPrecisions: [],
+        memoryStaleLeakRates: [],
         cacheRatios: [],
         p50s: [],
         p95s: [],
@@ -937,6 +1059,9 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
                   defaultSystemPrompt,
                 );
                 break;
+              case "memory-recall":
+                outcome = await runMemoryRecallCase(evalCase, callCtx, options.overrides);
+                break;
             }
             if (outcome.judgedByModel) {
               usedJudgeModel = outcome.judgedByModel;
@@ -983,6 +1108,17 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
             bucket.triagePrecisions.push(prf.precision);
             bucket.triageRecalls.push(prf.recall);
             bucket.triageF1s.push(prf.f1);
+          }
+          if (suite === "memory-recall") {
+            const avgRecall =
+              outcomes.reduce((acc, o) => acc + (o.memoryRecall ?? 0), 0) / outcomes.length;
+            const avgPrecision =
+              outcomes.reduce((acc, o) => acc + (o.memoryPrecision ?? 0), 0) / outcomes.length;
+            const staleRate =
+              outcomes.filter((o) => o.staleLeaked === true).length / outcomes.length;
+            bucket.memoryRecalls.push(avgRecall);
+            bucket.memoryPrecisions.push(avgPrecision);
+            bucket.memoryStaleLeakRates.push(staleRate);
           }
           const spanStats = summarizeRunSpans(telemetry, runId);
           bucket.cacheRatios.push(spanStats.cacheHitRatio);
@@ -1036,6 +1172,15 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
                 precision: computeMetricWithSpread(bucket.triagePrecisions),
                 recall: computeMetricWithSpread(bucket.triageRecalls),
                 f1: computeMetricWithSpread(bucket.triageF1s),
+              },
+            }
+          : {}),
+        ...(suite === "memory-recall"
+          ? {
+              memoryRecall: {
+                recall: computeMetricWithSpread(bucket.memoryRecalls),
+                precision: computeMetricWithSpread(bucket.memoryPrecisions),
+                staleLeakRate: computeMetricWithSpread(bucket.memoryStaleLeakRates),
               },
             }
           : {}),

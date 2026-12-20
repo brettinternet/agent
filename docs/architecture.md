@@ -39,7 +39,9 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   verified directly against `@earendil-works/pi-durable/testing`'s storage
   conformance suite, plus subprocess `SIGKILL` recovery tests
   (`src/tests/recovery.test.ts`).
-- `.state/app.sqlite` holds non-transcript structured tables: `memory_items` +
+- `.state/app.sqlite` holds non-transcript structured tables: `memory_items`
+  (temporal validity windows `valid_from`/`valid_until`, supersession
+  `superseded_by`, `confidence`, BL-67 `labels`, and `provenance_entry_id`) +
   `memory_fts`, `transcript_entries` + `transcript_fts` +
   `transcript_sync_cursor` (lazily synced, conversation-scoped FTS5 search index
   for `history_recall`), `approvals`, `watch_hosts` / `watch_items` /

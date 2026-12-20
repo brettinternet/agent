@@ -76,6 +76,12 @@ memory:
     - notifications.md
   # Maximum characters injected per curated memory file.
   max_core_chars: 4000
+  # Opt-in weekly deep-worker hygiene pass proposing a diff of contradictions,
+  # expired facts, and duplicates for Tier-2 approval (never edits curated memory on its own).
+  hygiene:
+    enabled: false
+    schedule: "0 9 * * 0"
+    timezone: UTC
 
 policy:
   # Tools explicitly disabled on this host (hard-denied before execution).
@@ -98,6 +104,7 @@ policy:
     - schedule_create
     - schedule_update
     - propose_plan
+    - memory_hygiene_apply
     - mealie_mealplan_add
     - mealie_shopping_item_add
     - sparkyfitness_log_entry

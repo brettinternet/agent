@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { type FileHandle, mkdir, open, rename } from "node:fs/promises";
 import { join } from "node:path";
+import { type ContentLabel, isConfidentialityLabel, isIntegrityLabel } from "../policy/labels.ts";
+import { parseTimeBound } from "./transcript-index.ts";
 
 export const MEMORY_KINDS = ["fact", "preference", "project", "person", "note", "daily"] as const;
 export type MemoryKind = (typeof MEMORY_KINDS)[number];
@@ -19,6 +21,12 @@ export interface MemoryItem {
   body: string;
   tags: string[];
   sourceRef: string | null;
+  validFrom: number | null;
+  validUntil: number | null;
+  supersededBy: string | null;
+  confidence: number;
+  labels: ContentLabel;
+  provenanceEntryId: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -32,6 +40,18 @@ export interface SaveMemoryInput {
   body: string;
   tags?: string[];
   sourceRef?: string;
+  /** Epoch ms or ISO-8601 date/timestamp when this fact became true (defaults to save time). */
+  validFrom?: number | string | null;
+  /** Epoch ms or ISO-8601 date/timestamp when this fact expires or ceased to be true. */
+  validUntil?: number | string | null;
+  /** Existing memory item ID that this new fact supersedes instead of overwriting. */
+  supersedesId?: string;
+  /** Confidence in [0, 1] (defaults by provenance: user_stated=1.0, external_observed=0.8, inferred=0.6). */
+  confidence?: number;
+  /** Information-flow label from BL-67 (defaults from provenance). */
+  labels?: ContentLabel;
+  /** Optional transcript entry ID (#N) where this fact originated. */
+  provenanceEntryId?: number | null;
 }
 
 export interface SearchMemoryOptions {
@@ -39,12 +59,107 @@ export interface SearchMemoryOptions {
   provenance?: MemoryProvenance;
   tenant?: string;
   limit?: number;
+  /** Include superseded and expired facts (default false). */
+  includeHistory?: boolean;
+  /** Point-in-time epoch ms or ISO-8601 date/timestamp for historical belief lookup. */
+  asOf?: number | string;
+  /** Reference timestamp in epoch ms for expiration checks (defaults to Date.now()). */
+  now?: number;
 }
 
 const MAX_CORE_FILE_BYTES = 32_768;
 const SAFE_CORE_FILE = /^[a-zA-Z0-9._-]+\.md$/;
 const SAFE_TENANT = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const DAILY_FILE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_LABELS_JSON = '{"integrity":"trusted","confidentiality":"private"}';
+
+const MEMORY_SELECT_COLUMNS =
+  "id, kind, provenance, tenant, title, body, tags, source_ref, valid_from, valid_until, superseded_by, confidence, labels, provenance_entry_id, created_at, updated_at";
+const MEMORY_SELECT_COLUMNS_M =
+  "m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.valid_from, m.valid_until, m.superseded_by, m.confidence, m.labels, m.provenance_entry_id, m.created_at, m.updated_at";
+
+export function defaultConfidenceForProvenance(provenance: MemoryProvenance): number {
+  switch (provenance) {
+    case "user_stated":
+      return 1.0;
+    case "external_observed":
+      return 0.8;
+    case "inferred":
+      return 0.6;
+  }
+}
+
+export function defaultLabelsForProvenance(provenance: MemoryProvenance): ContentLabel {
+  if (provenance === "external_observed") {
+    return { integrity: "untrusted", confidentiality: "private" };
+  }
+  return { integrity: "trusted", confidentiality: "private" };
+}
+
+function normalizeConfidence(raw: number | undefined, provenance: MemoryProvenance): number {
+  if (raw === undefined) return defaultConfidenceForProvenance(provenance);
+  if (!Number.isFinite(raw) || raw < 0 || raw > 1) {
+    throw new Error("Memory confidence must be a finite number in [0, 1]");
+  }
+  return raw;
+}
+
+function normalizeLabels(
+  raw: ContentLabel | undefined,
+  provenance: MemoryProvenance,
+): ContentLabel {
+  if (!raw) return defaultLabelsForProvenance(provenance);
+  if (!isIntegrityLabel(raw.integrity) || !isConfidentialityLabel(raw.confidentiality)) {
+    throw new Error("Invalid memory content labels");
+  }
+  return { integrity: raw.integrity, confidentiality: raw.confidentiality };
+}
+
+function parseLabelsJson(
+  raw: string | null | undefined,
+  provenance: MemoryProvenance,
+): ContentLabel {
+  if (!raw) return defaultLabelsForProvenance(provenance);
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      isIntegrityLabel(parsed.integrity) &&
+      isConfidentialityLabel(parsed.confidentiality)
+    ) {
+      return {
+        integrity: parsed.integrity,
+        confidentiality: parsed.confidentiality,
+      };
+    }
+  } catch {
+    // Fall back to provenance default for malformed legacy values.
+  }
+  return defaultLabelsForProvenance(provenance);
+}
+
+function parseMemoryTime(
+  value: number | string | null | undefined,
+  bound: "since" | "until",
+): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Invalid memory timestamp");
+    }
+    return Math.trunc(value);
+  }
+  return parseTimeBound(value, bound);
+}
+
+function normalizeProvenanceEntryId(raw: number | null | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Number.isSafeInteger(raw) || raw < 1) {
+    throw new Error("Memory provenance_entry_id must be a positive integer");
+  }
+  return raw;
+}
 
 function normalizeTenant(raw: string | undefined): string | null {
   if (raw === undefined) return null;
@@ -87,6 +202,12 @@ interface MemoryRow {
   body: string;
   tags: string;
   source_ref: string | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  superseded_by: string | null;
+  confidence: number | null;
+  labels: string | null;
+  provenance_entry_id: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -99,6 +220,10 @@ function rowToItem(row: MemoryRow): MemoryItem {
   } catch {
     tags = [];
   }
+  const confidence =
+    typeof row.confidence === "number" && Number.isFinite(row.confidence)
+      ? Math.min(1, Math.max(0, row.confidence))
+      : defaultConfidenceForProvenance(row.provenance);
   return {
     id: row.id,
     kind: row.kind,
@@ -108,6 +233,12 @@ function rowToItem(row: MemoryRow): MemoryItem {
     body: row.body,
     tags,
     sourceRef: row.source_ref,
+    validFrom: row.valid_from ?? null,
+    validUntil: row.valid_until ?? null,
+    supersededBy: row.superseded_by ?? null,
+    confidence,
+    labels: parseLabelsJson(row.labels, row.provenance),
+    provenanceEntryId: row.provenance_entry_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -151,6 +282,12 @@ export class MemoryStore {
         body TEXT NOT NULL,
         tags TEXT NOT NULL DEFAULT '[]',
         source_ref TEXT,
+        valid_from INTEGER,
+        valid_until INTEGER,
+        superseded_by TEXT,
+        confidence REAL NOT NULL DEFAULT 1.0,
+        labels TEXT NOT NULL DEFAULT '${DEFAULT_LABELS_JSON}',
+        provenance_entry_id INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -182,13 +319,35 @@ export class MemoryStore {
       END;
     `);
 
-    const columns = this.db.prepare("PRAGMA table_info(memory_items)").all() as Array<{
-      name: string;
-    }>;
-    if (!columns.some((c) => c.name === "tenant")) {
-      this.db.exec("ALTER TABLE memory_items ADD COLUMN tenant TEXT;");
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(memory_items)").all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    const migrations: ReadonlyArray<readonly [string, string]> = [
+      ["tenant", "ALTER TABLE memory_items ADD COLUMN tenant TEXT;"],
+      ["valid_from", "ALTER TABLE memory_items ADD COLUMN valid_from INTEGER;"],
+      ["valid_until", "ALTER TABLE memory_items ADD COLUMN valid_until INTEGER;"],
+      ["superseded_by", "ALTER TABLE memory_items ADD COLUMN superseded_by TEXT;"],
+      ["confidence", "ALTER TABLE memory_items ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0;"],
+      [
+        "labels",
+        `ALTER TABLE memory_items ADD COLUMN labels TEXT NOT NULL DEFAULT '${DEFAULT_LABELS_JSON}';`,
+      ],
+      ["provenance_entry_id", "ALTER TABLE memory_items ADD COLUMN provenance_entry_id INTEGER;"],
+    ];
+    for (const [col, sql] of migrations) {
+      if (!columns.has(col)) {
+        this.db.exec(sql);
+      }
     }
-    this.db.exec("CREATE INDEX IF NOT EXISTS memory_items_tenant_idx ON memory_items (tenant);");
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS memory_items_tenant_idx ON memory_items (tenant);
+      CREATE INDEX IF NOT EXISTS memory_items_superseded_idx ON memory_items (superseded_by);
+      CREATE INDEX IF NOT EXISTS memory_items_validity_idx ON memory_items (valid_from, valid_until);
+    `);
   }
 
   async save(input: SaveMemoryInput): Promise<MemoryItem> {
@@ -210,44 +369,105 @@ export class MemoryStore {
       .filter((t) => t.length > 0 && t.length <= 40)
       .slice(0, 16);
     const now = Date.now();
-    const existing = this.get(id);
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE memory_items
-           SET kind = ?, provenance = ?, tenant = ?, title = ?, body = ?, tags = ?, source_ref = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          input.kind,
-          input.provenance,
-          tenant,
-          title,
-          body,
-          JSON.stringify(tags),
-          input.sourceRef ?? null,
-          now,
-          id,
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO memory_items (id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          input.kind,
-          input.provenance,
-          tenant,
-          title,
-          body,
-          JSON.stringify(tags),
-          input.sourceRef ?? null,
-          now,
-          now,
-        );
+    const parsedValidFrom = parseMemoryTime(input.validFrom, "since");
+    const parsedValidUntil = parseMemoryTime(input.validUntil, "until");
+    const confidence = normalizeConfidence(input.confidence, input.provenance);
+    const labels = normalizeLabels(input.labels, input.provenance);
+    const provenanceEntryId = normalizeProvenanceEntryId(input.provenanceEntryId);
+    const supersedesId = input.supersedesId?.trim() || undefined;
+
+    if (supersedesId) {
+      if (supersedesId === id) {
+        throw new Error("Memory item cannot supersede itself");
+      }
+      if (!this.get(supersedesId)) {
+        throw new Error(`Superseded memory item not found: ${supersedesId}`);
+      }
     }
+
+    const existing = this.get(id);
+    const effectiveValidFrom =
+      input.validFrom !== undefined ? parsedValidFrom : existing ? existing.validFrom : now;
+    const effectiveValidUntil =
+      input.validUntil !== undefined ? parsedValidUntil : existing ? existing.validUntil : null;
+
+    if (
+      effectiveValidFrom !== null &&
+      effectiveValidUntil !== null &&
+      effectiveValidUntil < effectiveValidFrom
+    ) {
+      throw new Error("Memory valid_until cannot be earlier than valid_from");
+    }
+
+    const persistTx = this.db.transaction(() => {
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE memory_items
+             SET kind = ?, provenance = ?, tenant = ?, title = ?, body = ?, tags = ?, source_ref = ?,
+                 valid_from = ?, valid_until = ?, confidence = ?, labels = ?, provenance_entry_id = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.kind,
+            input.provenance,
+            tenant,
+            title,
+            body,
+            JSON.stringify(tags),
+            input.sourceRef ?? null,
+            effectiveValidFrom,
+            effectiveValidUntil,
+            confidence,
+            JSON.stringify(labels),
+            provenanceEntryId ?? existing.provenanceEntryId,
+            now,
+            id,
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO memory_items
+               (id, kind, provenance, tenant, title, body, tags, source_ref,
+                valid_from, valid_until, superseded_by, confidence, labels, provenance_entry_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            id,
+            input.kind,
+            input.provenance,
+            tenant,
+            title,
+            body,
+            JSON.stringify(tags),
+            input.sourceRef ?? null,
+            effectiveValidFrom,
+            effectiveValidUntil,
+            confidence,
+            JSON.stringify(labels),
+            provenanceEntryId,
+            now,
+            now,
+          );
+      }
+
+      if (supersedesId) {
+        const supersedeCutoff = effectiveValidFrom ?? now;
+        this.db
+          .prepare(
+            `UPDATE memory_items
+             SET superseded_by = ?,
+                 valid_until = CASE
+                   WHEN valid_until IS NULL OR valid_until > ? THEN ?
+                   ELSE valid_until
+                 END,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(id, supersedeCutoff, supersedeCutoff, now, supersedesId);
+      }
+    });
+    persistTx();
 
     if (input.kind === "daily") {
       await this.appendDailyNote(title, body, input.provenance, now, tenant);
@@ -258,14 +478,83 @@ export class MemoryStore {
     return saved;
   }
 
+  /** Atomically creates a replacement memory item and marks `oldId` as superseded by it. */
+  async supersede(
+    oldId: string,
+    replacement: Omit<SaveMemoryInput, "supersedesId">,
+  ): Promise<{ superseded: MemoryItem; replacement: MemoryItem }> {
+    const savedReplacement = await this.save({ ...replacement, supersedesId: oldId });
+    const updatedOld = this.get(oldId);
+    if (!updatedOld) {
+      throw new Error(`Superseded memory item not found: ${oldId}`);
+    }
+    return { superseded: updatedOld, replacement: savedReplacement };
+  }
+
+  /** Marks an existing memory item as superseded by another existing memory item. */
+  markSuperseded(oldId: string, newId: string, validUntil?: number): MemoryItem | null {
+    if (oldId === newId) {
+      throw new Error("Memory item cannot supersede itself");
+    }
+    const oldItem = this.get(oldId);
+    const newItem = this.get(newId);
+    if (!oldItem || !newItem) return null;
+    const now = Date.now();
+    const cutoff = validUntil ?? newItem.validFrom ?? now;
+    this.db
+      .prepare(
+        `UPDATE memory_items
+         SET superseded_by = ?,
+             valid_until = CASE
+               WHEN valid_until IS NULL OR valid_until > ? THEN ?
+               ELSE valid_until
+             END,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(newId, cutoff, cutoff, now, oldId);
+    return this.get(oldId);
+  }
+
+  /** Marks an existing memory item as expired at `validUntil` (defaults to now). */
+  expire(id: string, validUntil = Date.now()): MemoryItem | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE memory_items SET valid_until = ?, updated_at = ? WHERE id = ?")
+      .run(Math.trunc(validUntil), now, id);
+    return this.get(id);
+  }
+
   get(id: string): MemoryItem | null {
     const row = this.db
-      .prepare(
-        `SELECT id, kind, provenance, tenant, title, body, tags, source_ref, created_at, updated_at
-         FROM memory_items WHERE id = ?`,
-      )
+      .prepare(`SELECT ${MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?`)
       .get(id) as MemoryRow | null;
     return row ? rowToItem(row) : null;
+  }
+
+  listAll(options: { includeHistory?: boolean; now?: number; limit?: number } = {}): MemoryItem[] {
+    const limit = Math.min(Math.max(options.limit ?? 500, 1), 2000);
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (!options.includeHistory) {
+      const now = options.now ?? Date.now();
+      where.push("m.superseded_by IS NULL");
+      where.push("(m.valid_until IS NULL OR m.valid_until > ?)");
+      params.push(now);
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT ${MEMORY_SELECT_COLUMNS_M}
+         FROM memory_items m
+         ${clause}
+         ORDER BY m.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as MemoryRow[];
+    return rows.map(rowToItem);
   }
 
   forget(id: string): boolean {
@@ -293,11 +582,27 @@ export class MemoryStore {
       params.push(tenant);
     }
 
+    if (options.asOf !== undefined) {
+      const asOfMs = parseMemoryTime(options.asOf, "until");
+      if (asOfMs !== null) {
+        where.push("(m.valid_from IS NULL OR m.valid_from <= ?)");
+        params.push(asOfMs);
+        where.push("(m.valid_until IS NULL OR m.valid_until > ?)");
+        params.push(asOfMs);
+        where.push("(m.superseded_by IS NULL OR m.valid_until IS NOT NULL)");
+      }
+    } else if (!options.includeHistory) {
+      const nowMs = options.now ?? Date.now();
+      where.push("m.superseded_by IS NULL");
+      where.push("(m.valid_until IS NULL OR m.valid_until > ?)");
+      params.push(nowMs);
+    }
+
     if (!trimmed) {
       const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       const rows = this.db
         .prepare(
-          `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+          `SELECT ${MEMORY_SELECT_COLUMNS_M}
            FROM memory_items m
            ${clause}
            ORDER BY m.updated_at DESC
@@ -313,7 +618,7 @@ export class MemoryStore {
         const extra = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
         const rows = this.db
           .prepare(
-            `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+            `SELECT ${MEMORY_SELECT_COLUMNS_M}
              FROM memory_fts f
              JOIN memory_items m ON m.rowid = f.rowid
              WHERE memory_fts MATCH ? ${extra}
@@ -331,7 +636,7 @@ export class MemoryStore {
     const extra = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT m.id, m.kind, m.provenance, m.tenant, m.title, m.body, m.tags, m.source_ref, m.created_at, m.updated_at
+        `SELECT ${MEMORY_SELECT_COLUMNS_M}
          FROM memory_items m
          WHERE (lower(m.title) LIKE ? OR lower(m.body) LIKE ? OR lower(m.tags) LIKE ?) ${extra}
          ORDER BY m.updated_at DESC

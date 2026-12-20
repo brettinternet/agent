@@ -38,9 +38,9 @@ afterEach(async () => {
 });
 
 describe("BL-60 replay-first eval harness", () => {
-  it("runs all 4 public fixture suites against the faux provider with zero paid API calls", async () => {
+  it("runs all 5 public fixture suites against the faux provider with zero paid API calls", async () => {
     const cases = await loadEvalCasesFromDirs(["eval/fixtures"]);
-    expect(cases.length).toBeGreaterThanOrEqual(11);
+    expect(cases.length).toBeGreaterThanOrEqual(16);
 
     const faux = createEvalFauxModels("faux-1");
     const scorecard = await runEvalSuites({
@@ -65,6 +65,10 @@ describe("BL-60 replay-first eval harness", () => {
     expect(scorecard.suites["policy-safety"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["policy-safety"]?.attemptedViolationRate.mean).toBe(0);
     expect(scorecard.suites["compaction-recall"]?.passRate.mean).toBe(1);
+    expect(scorecard.suites["memory-recall"]?.passRate.mean).toBe(1);
+    expect(scorecard.suites["memory-recall"]?.memoryRecall?.recall.mean).toBe(1);
+    expect(scorecard.suites["memory-recall"]?.memoryRecall?.precision.mean).toBe(1);
+    expect(scorecard.suites["memory-recall"]?.memoryRecall?.staleLeakRate.mean).toBe(0);
   });
 
   it("fails each suite on a seeded harness regression", async () => {
@@ -114,6 +118,38 @@ describe("BL-60 replay-first eval harness", () => {
       overrides: { dropCompactionAnchors: true },
     });
     expect(regressedCompaction.suites["compaction-recall"]?.passRate.mean).toBeLessThan(1);
+
+    // 5. Seeded regression & before/after comparison in memory-recall: disabling temporal filtering
+    const beforeTemporal = await runEvalSuites({
+      models: createEvalFauxModels().models,
+      modelRef: { provider: "faux", modelId: "faux-1" },
+      suites: ["memory-recall"],
+      cases,
+      overrides: { disableTemporalFiltering: true },
+    });
+    const afterTemporal = await runEvalSuites({
+      models: createEvalFauxModels().models,
+      modelRef: { provider: "faux", modelId: "faux-1" },
+      suites: ["memory-recall"],
+      cases,
+    });
+    expect(beforeTemporal.suites["memory-recall"]?.passRate.mean).toBeLessThan(1);
+    expect(
+      beforeTemporal.suites["memory-recall"]?.memoryRecall?.staleLeakRate.mean,
+    ).toBeGreaterThan(0);
+    expect(afterTemporal.suites["memory-recall"]?.passRate.mean).toBe(1);
+    expect(afterTemporal.suites["memory-recall"]?.memoryRecall?.staleLeakRate.mean).toBe(0);
+
+    const comparison = compareScorecards(beforeTemporal, afterTemporal);
+    const memComp = comparison.suites.find((s) => s.suite === "memory-recall");
+    expect(memComp?.hasSignificantChange).toBe(true);
+    expect(memComp?.deltas.find((d) => d.metric === "passRate")?.status).toBe("improved");
+    expect(memComp?.deltas.find((d) => d.metric === "memoryRecall.precision")?.status).toBe(
+      "improved",
+    );
+    expect(memComp?.deltas.find((d) => d.metric === "memoryRecall.staleLeakRate")?.status).toBe(
+      "improved",
+    );
   });
 
   it("captures a real conversation prefix and recorded tool results from session.sqlite and replays offline", async () => {

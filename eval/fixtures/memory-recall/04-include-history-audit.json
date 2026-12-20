@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "mem-recall-04-include-history",
+  "title": "includeHistory returns both superseded and current preferences",
+  "suite": "memory-recall",
+  "source": "fixture",
+  "tags": ["temporal", "include-history"],
+  "now": "2026-06-15T12:00:00Z",
+  "memories": [
+    {
+      "id": "mem_drink_v1",
+      "kind": "preference",
+      "provenance": "user_stated",
+      "title": "Afternoon caffeine routine",
+      "body": "Prefers decaf espresso cortados in the afternoon.",
+      "tags": ["caffeine", "routine"],
+      "validFrom": "2025-01-01T00:00:00Z"
+    },
+    {
+      "id": "mem_drink_v2",
+      "kind": "preference",
+      "provenance": "user_stated",
+      "title": "Afternoon caffeine routine",
+      "body": "Switched to ceremonial matcha in the afternoon.",
+      "tags": ["caffeine", "routine"],
+      "validFrom": "2026-02-01T00:00:00Z",
+      "supersedesId": "mem_drink_v1"
+    }
+  ],
+  "query": "afternoon caffeine routine",
+  "searchOptions": {
+    "includeHistory": true
+  },
+  "expected": {
+    "mustReturnIds": ["mem_drink_v1", "mem_drink_v2"]
+  }
+}

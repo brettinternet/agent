@@ -3,11 +3,24 @@ import { z } from "zod";
 import type { AgentExtension, MutationValidation } from "../extensions/types.ts";
 import { createMemoryTools } from "./tools.ts";
 
+export const MemoryHygieneConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  schedule: z.string().min(1).default("0 9 * * 0"),
+  timezone: z.string().min(1).default("UTC"),
+});
+
+export type MemoryHygieneConfig = z.infer<typeof MemoryHygieneConfigSchema>;
+
 export const MemoryConfigSchema = z.object({
   core_files: z
     .array(z.string().regex(/^[a-zA-Z0-9._-]+\.md$/))
     .default(["profile.md", "preferences.md", "projects.md", "people.md", "notifications.md"]),
   max_core_chars: z.number().int().positive().max(32_000).default(4000),
+  hygiene: MemoryHygieneConfigSchema.default({
+    enabled: false,
+    schedule: "0 9 * * 0",
+    timezone: "UTC",
+  }),
 });
 
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
@@ -90,20 +103,85 @@ export const memoryExtension: AgentExtension<MemoryConfig> = {
   labels: {
     memory_search: { integrity: "trusted", confidentiality: "private" },
     memory_read_core: { integrity: "trusted", confidentiality: "private" },
+    memory_hygiene_propose: { integrity: "trusted", confidentiality: "private" },
     memory_save: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     memory_forget: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     memory_update_core: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    memory_hygiene_apply: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     history_recall: { integrity: "trusted", confidentiality: "private" },
     history_read: { integrity: "trusted", confidentiality: "private" },
   },
+  mutatingTools: ["memory_hygiene_apply"],
   toolGroups: [
     {
       id: "memory_admin",
-      summary: "Save/forget durable memories and read/edit core profile files",
-      tools: ["memory_save", "memory_forget", "memory_read_core", "memory_update_core"],
+      summary: "Save/forget durable memories, run memory hygiene, and read/edit core profile files",
+      tools: [
+        "memory_save",
+        "memory_forget",
+        "memory_read_core",
+        "memory_update_core",
+        "memory_hygiene_propose",
+        "memory_hygiene_apply",
+      ],
     },
   ],
+  formatApproval(toolName, args) {
+    if (toolName !== "memory_hygiene_apply") return null;
+    const ops = Array.isArray(args.operations) ? args.operations : [];
+    const coreUpdates = Array.isArray(args.core_updates) ? args.core_updates : [];
+    const coreFiles = coreUpdates
+      .map((u) =>
+        u && typeof u === "object" && "file" in u && typeof u.file === "string" ? u.file : "",
+      )
+      .filter(Boolean);
+    const parts: string[] = [];
+    if (ops.length > 0) parts.push(`${ops.length} memory_items op(s)`);
+    if (coreFiles.length > 0) parts.push(`core file(s): ${coreFiles.join(", ")}`);
+    const detail = parts.length > 0 ? parts.join("; ") : "no changes";
+    const diffSummary =
+      typeof args.diff_summary === "string" && args.diff_summary.trim()
+        ? args.diff_summary.trim().slice(0, 600)
+        : undefined;
+    return {
+      summary: `Apply memory hygiene diff (${detail})`,
+      hostBadge: "local",
+      title: "Approve memory hygiene diff",
+      previewArgs: {
+        operations: ops.length,
+        ...(coreFiles.length > 0 ? { core_files: coreFiles } : {}),
+        ...(diffSummary ? { diff_summary: diffSummary } : {}),
+      },
+    };
+  },
   validateMutation(toolName, args, ctx): MutationValidation {
+    if (toolName === "memory_hygiene_apply") {
+      const ops = Array.isArray(args.operations) ? args.operations : [];
+      const coreUpdates = Array.isArray(args.core_updates) ? args.core_updates : [];
+      if (ops.length === 0 && coreUpdates.length === 0) {
+        return {
+          ok: false,
+          reason: "memory_hygiene_apply requires at least one operation or core_updates entry.",
+        };
+      }
+      const allowedFiles = new Set(ctx.config?.core_files ?? []);
+      for (const update of coreUpdates) {
+        const file =
+          update &&
+          typeof update === "object" &&
+          "file" in update &&
+          typeof update.file === "string"
+            ? update.file
+            : "";
+        if (!file || (allowedFiles.size > 0 && !allowedFiles.has(file))) {
+          return {
+            ok: false,
+            reason: `Memory core file not allowlisted for hygiene update: ${file || "(empty)"}`,
+          };
+        }
+      }
+      return { ok: true };
+    }
     if (toolName !== "memory_save") return { ok: true };
     const restrictedHosts = ctx.restrictedHosts;
     if (!restrictedHosts || restrictedHosts.size === 0) return { ok: true };
@@ -116,5 +194,16 @@ export const memoryExtension: AgentExtension<MemoryConfig> = {
       };
     }
     return { ok: true };
+  },
+  statusSummary(config) {
+    return {
+      coreFiles: config.core_files,
+      maxCoreChars: config.max_core_chars,
+      hygiene: {
+        enabled: config.hygiene.enabled,
+        schedule: config.hygiene.schedule,
+        timezone: config.hygiene.timezone,
+      },
+    };
   },
 };
