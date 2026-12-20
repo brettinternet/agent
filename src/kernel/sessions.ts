@@ -482,6 +482,16 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
         },
         record.id,
       );
+      deps.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: `msg_handoff_${randomUUID().slice(0, 8)}`,
+          role: "system",
+          origin: "user",
+          parts: [{ type: "text", text: seedText }],
+        },
+        record.id,
+      );
     }
     emitSessionChange({ type: "created", session: record });
     return record;
