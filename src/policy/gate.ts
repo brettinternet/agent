@@ -29,7 +29,9 @@ import {
 } from "../telemetry/conventions.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "../telemetry/sqlite-adapter.ts";
 import {
+  type ApprovalProvenance,
   accumulateContextLabel,
+  buildApprovalProvenance,
   type ContentLabel,
   type ContextLabelState,
   ContextLabelStore,
@@ -41,13 +43,16 @@ import {
   joinContentLabel,
   type LabelEscalationOutcome,
   labelForInboundEvent,
+  mergeApprovalProvenance,
   type PolicyLabelMode,
   type PolicyRunMode,
+  resolveApprovalRisk,
   resolveToolLabel,
   type ToolLabel,
 } from "./labels.ts";
 
 export type {
+  ApprovalProvenance,
   ConfidentialityLabel,
   ContentLabel,
   ContextLabelState,
@@ -60,6 +65,7 @@ export type {
   ToolLabel,
   ToolSink,
 } from "./labels.ts";
+export { buildApprovalProvenance, resolveApprovalRisk };
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -118,6 +124,7 @@ export interface ApprovalRecord {
   title: string;
   hostBadge: string | null;
   warnings: string[];
+  provenance?: ApprovalProvenance;
   previewJson: string;
   status: "pending" | "approved" | "denied" | "consumed" | "expired" | "withdrawn";
   createdAt: number;
@@ -573,6 +580,7 @@ interface ApprovalRow {
   title: string;
   host_badge: string | null;
   warnings_json: string;
+  provenance_json?: string | null;
   preview_json: string;
   status: ApprovalRecord["status"];
   created_at: number;
@@ -591,7 +599,34 @@ function parseWarningsJson(raw: string | null | undefined): string[] {
   }
 }
 
+function parseProvenanceJson(raw: string | null | undefined): ApprovalProvenance | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainRecord(parsed) || !isIntegrityLabel(parsed.integrity)) {
+      return undefined;
+    }
+    const confidentiality = isConfidentialityLabel(parsed.confidentiality)
+      ? parsed.confidentiality
+      : undefined;
+    const sources = Array.isArray(parsed.sources)
+      ? parsed.sources
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => item.trim())
+          .slice(0, 16)
+      : undefined;
+    return {
+      integrity: parsed.integrity,
+      ...(confidentiality ? { confidentiality } : {}),
+      ...(sources !== undefined ? { sources } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToApproval(row: ApprovalRow): ApprovalRecord {
+  const provenance = parseProvenanceJson(row.provenance_json);
   return {
     id: row.id,
     sessionId: row.session_id?.trim() || "main",
@@ -603,6 +638,7 @@ function rowToApproval(row: ApprovalRow): ApprovalRecord {
     title: row.title || row.summary,
     hostBadge: row.host_badge ?? null,
     warnings: parseWarningsJson(row.warnings_json),
+    ...(provenance ? { provenance } : {}),
     previewJson: row.preview_json || "{}",
     status: row.status,
     createdAt: row.created_at,
@@ -814,6 +850,7 @@ export class PolicyGate {
         title TEXT NOT NULL DEFAULT '',
         host_badge TEXT,
         warnings_json TEXT NOT NULL DEFAULT '[]',
+        provenance_json TEXT,
         preview_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -842,6 +879,9 @@ export class PolicyGate {
     }
     if (!columns.has("warnings_json")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!columns.has("provenance_json")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN provenance_json TEXT");
     }
     if (!columns.has("preview_json")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'");
@@ -1359,12 +1399,15 @@ export class PolicyGate {
       sessionId?: string;
       evalContext?: PolicyEvalContext;
       presentation?: Partial<ApprovalPresentation>;
+      provenance?: ApprovalProvenance;
     } = {},
   ): ApprovalRecord {
     this.expireStale(now);
     const sessionId = options.sessionId?.trim() || "main";
     const argsHash = hashToolInvocation(toolName, args);
     const mcpMeta = this.mcpToolPolicies.get(toolName);
+    const provenance =
+      options.provenance ?? buildApprovalProvenance(options.evalContext?.contextLabels);
     const derived = buildApprovalPresentation(
       toolName,
       args,
@@ -1399,12 +1442,28 @@ export class PolicyGate {
         !existing.summary.startsWith("CROSS-HOST WARNING");
       const mergedWarnings = dedupeWarnings([...existingRecord.warnings, ...presentation.warnings]);
       const warningsChanged = mergedWarnings.length !== existingRecord.warnings.length;
-      if (upgradeSummary || warningsChanged) {
+      const mergedProvenance = mergeApprovalProvenance(existingRecord.provenance, provenance);
+      const provenanceChanged =
+        JSON.stringify(mergedProvenance ?? null) !==
+        JSON.stringify(existingRecord.provenance ?? null);
+      if (upgradeSummary || warningsChanged || provenanceChanged) {
         const nextSummary = upgradeSummary ? summary : existingRecord.summary;
         this.db
-          .prepare("UPDATE approvals SET summary = ?, warnings_json = ? WHERE id = ?")
-          .run(nextSummary, JSON.stringify(mergedWarnings), existing.id);
-        return { ...existingRecord, summary: nextSummary, warnings: mergedWarnings };
+          .prepare(
+            "UPDATE approvals SET summary = ?, warnings_json = ?, provenance_json = ? WHERE id = ?",
+          )
+          .run(
+            nextSummary,
+            JSON.stringify(mergedWarnings),
+            mergedProvenance ? JSON.stringify(mergedProvenance) : null,
+            existing.id,
+          );
+        return {
+          ...existingRecord,
+          summary: nextSummary,
+          warnings: mergedWarnings,
+          ...(mergedProvenance ? { provenance: mergedProvenance } : {}),
+        };
       }
       return existingRecord;
     }
@@ -1420,6 +1479,7 @@ export class PolicyGate {
       title: presentation.title,
       hostBadge: presentation.hostBadge,
       warnings: presentation.warnings,
+      ...(provenance ? { provenance } : {}),
       previewJson: presentation.previewJson,
       status: "pending",
       createdAt: now,
@@ -1430,10 +1490,10 @@ export class PolicyGate {
       .prepare(
         `INSERT INTO approvals (
            id, session_id, tool_name, args_json, args_hash, summary,
-           title, host_badge, warnings_json, preview_json,
+           title, host_badge, warnings_json, provenance_json, preview_json,
            status, created_at, expires_at, resolved_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.id,
@@ -1445,6 +1505,7 @@ export class PolicyGate {
         record.title,
         record.hostBadge,
         JSON.stringify(record.warnings),
+        record.provenance ? JSON.stringify(record.provenance) : null,
         record.previewJson,
         record.status,
         record.createdAt,

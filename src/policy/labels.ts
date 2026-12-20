@@ -24,6 +24,13 @@ export interface ContextLabelState extends ContentLabel {
   readonly restrictedSources: readonly string[];
 }
 
+/** Structured approval provenance metadata aligned with USP `ApprovalProvenanceSchema`. */
+export interface ApprovalProvenance {
+  readonly integrity: IntegrityLabel;
+  readonly confidentiality?: ConfidentialityLabel;
+  readonly sources?: readonly string[];
+}
+
 export type PolicyLabelRule =
   | "restricted_egress_deny"
   | "untrusted_egress_background_deny"
@@ -161,6 +168,66 @@ export function formatProvenanceWarning(sources: readonly string[]): string {
     return "PROVENANCE WARNING: untrusted content in context";
   }
   return `PROVENANCE WARNING: untrusted content in context (sources: ${unique.join(", ")})`;
+}
+
+/** Derives structured approval provenance from a run's accumulated context labels. */
+export function buildApprovalProvenance(
+  contextLabels: ContextLabelState | undefined,
+): ApprovalProvenance | undefined {
+  if (!contextLabels) return undefined;
+  let sources: string[] = [];
+  for (const source of contextLabels.untrustedSources) {
+    sources = appendBoundedUnique(sources, source);
+  }
+  for (const source of contextLabels.restrictedSources) {
+    sources = appendBoundedUnique(sources, source);
+  }
+  return {
+    integrity: contextLabels.integrity,
+    confidentiality: contextLabels.confidentiality,
+    sources,
+  };
+}
+
+/** Joins two approval provenance records, preserving the highest risk/taint across both. */
+export function mergeApprovalProvenance(
+  existing: ApprovalProvenance | undefined,
+  incoming: ApprovalProvenance | undefined,
+): ApprovalProvenance | undefined {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  const confidentiality =
+    existing.confidentiality && incoming.confidentiality
+      ? joinConfidentiality(existing.confidentiality, incoming.confidentiality)
+      : (existing.confidentiality ?? incoming.confidentiality);
+  let sources: string[] = [];
+  for (const source of existing.sources ?? []) {
+    sources = appendBoundedUnique(sources, source);
+  }
+  for (const source of incoming.sources ?? []) {
+    sources = appendBoundedUnique(sources, source);
+  }
+  return {
+    integrity: joinIntegrity(existing.integrity, incoming.integrity),
+    ...(confidentiality ? { confidentiality } : {}),
+    sources,
+  };
+}
+
+/** Computes approval risk level; untrusted provenance always elevates risk to `"high"`. */
+export function resolveApprovalRisk(input: {
+  readonly warnings?: readonly string[];
+  readonly summary?: string;
+  readonly provenance?: ApprovalProvenance;
+}): "normal" | "high" {
+  if (
+    (input.warnings && input.warnings.length > 0) ||
+    input.summary?.startsWith("CROSS-HOST WARNING") ||
+    input.provenance?.integrity === "untrusted"
+  ) {
+    return "high";
+  }
+  return "normal";
 }
 
 /**
