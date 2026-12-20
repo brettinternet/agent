@@ -12,9 +12,13 @@ import { openService } from "./service.ts";
 
 async function smoke() {
   const config = loadConfig(process.cwd(), process.env);
-  const primary = resolveModelSelection(process.env, config.model);
-  const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
-  const compaction = resolveCompactionModelSelection(process.env, primary, config.model.compaction);
+  const primary = resolveModelSelection(process.env, config.models.primary);
+  const deep = resolveDeepModelSelection(process.env, primary, config.models.deep);
+  const compaction = resolveCompactionModelSelection(
+    process.env,
+    primary,
+    config.models.compaction,
+  );
   const { model, thinkingLevel } = primary;
   if (model.provider === "faux") {
     throw new Error("Real provider must be explicitly selected for smoke check");

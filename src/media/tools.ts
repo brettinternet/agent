@@ -1,6 +1,5 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { MediaConfig } from "../config.ts";
 import {
   formatUntrustedMediaOutput,
   MediaClient,
@@ -11,6 +10,7 @@ import {
   SEERR_REQUEST_FILTERS,
   TAUTULLI_ACTIONS,
 } from "./client.ts";
+import type { MediaConfig } from "./integration.ts";
 
 export const MEDIA_SUBSYSTEMS = ["plex", "tautulli", "seerr"] as const;
 export type MediaSubsystem = (typeof MEDIA_SUBSYSTEMS)[number];

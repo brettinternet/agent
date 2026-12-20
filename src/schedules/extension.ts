@@ -70,6 +70,7 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
   kind: "builtin",
   optionalConfig: true,
   configSchema: SchedulesConfigSchema,
+  defaultApproveTools: ["schedule_create", "schedule_update"],
   extension(ctx) {
     if (!ctx.schedules) {
       return defineExtension({ name: "schedules", tools: [] });

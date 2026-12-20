@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { SystemConfigSchema } from "../config.ts";
 import type { CommandExecOptions, CommandRunner } from "../macos/runner.ts";
+import { SystemConfigSchema } from "./extension.ts";
 import {
   formatBluetoothBattery,
   formatListeningPorts,

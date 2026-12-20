@@ -11,11 +11,12 @@ import {
 import { basename } from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { SystemConfig, TrustProfile } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
 import { runDoctorChecks } from "../doctor.ts";
 import { extractFirstSafeUrl, redactInboxText } from "../inbox/store.ts";
 import { redactLogText } from "../logs.ts";
 import { brokeredCommandRunner, type CommandRunner, runJxa } from "../macos/runner.ts";
+import type { SystemConfig } from "./extension.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const SLOW_TIMEOUT_MS = 15_000;

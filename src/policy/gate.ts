@@ -5,14 +5,7 @@ import { type ToolCall, validateToolArguments } from "@earendil-works/pi-ai";
 import { hook, type ToolRegistration, ToolTask } from "@earendil-works/pi-durable";
 import { extractArtifactHandleUris, parseArtifactHandleUri } from "../artifacts/handles.ts";
 import type { ArtifactStore } from "../artifacts/store.ts";
-import type {
-  AgentConfig,
-  GithubConfig,
-  HomeAssistantConfig,
-  McpServerConfig,
-  McpServerConfigInput,
-  TrustProfile,
-} from "../config.ts";
+import type { AgentConfig, TrustProfile } from "../config.ts";
 import {
   AGENT_EXTENSIONS,
   collectExtensionLabels,
@@ -23,7 +16,10 @@ import {
   getExtensionMutatingToolNames,
 } from "../extensions/registry.ts";
 import type { AgentExtension } from "../extensions/types.ts";
+import type { GithubConfig } from "../github/config.ts";
+import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
+import type { McpServerConfig, McpServerConfigInput } from "../mcp/config.ts";
 import { findRestrictedHostInMemoryArgs } from "../memory/extension.ts";
 import {
   AGENT_ATTRS,
@@ -643,7 +639,10 @@ export class PolicyGate {
 
   constructor(
     db: Database,
-    policy: Omit<AgentConfig["policy"], "labels"> & { labels?: AgentConfig["policy"]["labels"] },
+    policy: Omit<AgentConfig["policy"], "labels" | "hosts"> & {
+      labels?: AgentConfig["policy"]["labels"];
+      hosts?: AgentConfig["policy"]["hosts"];
+    },
     options: {
       ttlMs?: number;
       onApprovalRequested?: ApprovalRequestHandler;

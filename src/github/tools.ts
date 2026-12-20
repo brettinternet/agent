@@ -1,12 +1,12 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { GithubConfig } from "../config.ts";
 import {
   formatUntrustedGithubOutput,
   GITHUB_REACTIONS,
   GithubClient,
   type GithubClientOptions,
 } from "./client.ts";
+import type { GithubConfig } from "./config.ts";
 
 export const GITHUB_MUTATING_TOOLS = [
   "github_comment_create",

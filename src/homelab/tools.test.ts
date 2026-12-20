@@ -3,8 +3,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentConfigSchema, HomelabConfigSchema } from "../config.ts";
+import { AgentConfigSchema } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { PolicyGate } from "../policy/gate.ts";
+import { HomelabConfigSchema, homelabIntegration } from "./integration.ts";
 import {
   createHomelabTools,
   demuxDockerLogs,
@@ -643,15 +645,19 @@ describe("homelab_health read-only probes", () => {
     expect(createHomelabTools({ config: HomelabConfigSchema.parse({}) })).toHaveLength(0);
 
     const parsed = AgentConfigSchema.parse({
-      homelab: {
-        enabled: true,
-        docker: {
+      extensions: {
+        homelab: {
           enabled: true,
-          base_url: "https://docker.example.ts.net",
+          docker: {
+            enabled: true,
+            base_url: "https://docker.example.ts.net",
+          },
         },
       },
     });
-    const tools = createHomelabTools({ config: parsed.homelab });
+    const tools = createHomelabTools({
+      config: getExtensionConfig(parsed.extensions, homelabIntegration),
+    });
     expect(tools.map((t) => t.name)).toEqual(["homelab_health"]);
 
     const db = new Database(":memory:");

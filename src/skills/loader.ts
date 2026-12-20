@@ -2,8 +2,9 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import { resolveLocalPath, type SkillsConfig } from "../config.ts";
+import { resolveLocalPath } from "../config-primitives.ts";
 import type { BuiltinSkill } from "../extensions/types.ts";
+import type { SkillsConfig } from "./extension.ts";
 
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 const SAFE_SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;

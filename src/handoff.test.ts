@@ -285,12 +285,16 @@ describe("portable handoff artifacts (/handoff, create_handoff, and session seed
   it("omits restricted-host content from /handoff and create_handoff when a session touched a restricted host", async () => {
     const directory = await testDirectory();
     const config = AgentConfigSchema.parse({
-      hosts: {
-        "work-a": { trust_profile: "restricted" },
+      policy: {
+        hosts: {
+          "work-a": { trust_profile: "restricted" },
+        },
       },
-      herdr: {
-        restricted_read_roots: {
-          "work-a": ["/srv/restricted-corp"],
+      extensions: {
+        herdr: {
+          restricted_read_roots: {
+            "work-a": ["/srv/restricted-corp"],
+          },
         },
       },
     });

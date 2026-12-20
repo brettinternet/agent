@@ -563,11 +563,17 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
   it("defaults policy.labels.mode to shadow in config and allows toggling to enforce", async () => {
     const dir = await testDirectory();
     tempDirs.push(dir);
-    await Bun.write(join(dir, "agent.yaml"), "policy:\n  allow_reminder_lists: [Agent]\n");
+    await Bun.write(
+      join(dir, "agent.yaml"),
+      "schema_version: 2\npolicy:\n  allow_reminder_lists: [Agent]\n",
+    );
     const defaultCfg = loadConfig(dir);
     expect(defaultCfg.policy.labels.mode).toBe("shadow");
 
-    await Bun.write(join(dir, "agent.local.yaml"), "policy:\n  labels:\n    mode: enforce\n");
+    await Bun.write(
+      join(dir, "agent.local.yaml"),
+      "schema_version: 2\npolicy:\n  labels:\n    mode: enforce\n",
+    );
     const enforcedCfg = loadConfig(dir);
     expect(enforcedCfg.policy.labels.mode).toBe("enforce");
   });
@@ -606,8 +612,7 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        tools: { lazy_loading: false },
-        context: { keep_recent_tokens: 1000 },
+        context: { keep_recent_tokens: 1000, lazy_loading: false },
         policy: { labels: { mode: "enforce" } },
       }),
       onApprovalRequested: (approval) => {
@@ -709,11 +714,13 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        tools: { lazy_loading: false },
-        hosts: {
-          "work-a": { trust_profile: "restricted" },
+        context: { lazy_loading: false },
+        policy: {
+          hosts: {
+            "work-a": { trust_profile: "restricted" },
+          },
+          labels: { mode: "enforce" },
         },
-        policy: { labels: { mode: "enforce" } },
       }),
       onApprovalRequested: (approval) => {
         approvals.push(approval);

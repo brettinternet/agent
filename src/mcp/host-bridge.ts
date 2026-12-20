@@ -11,19 +11,24 @@ import {
   collectRestrictedHosts,
   loadConfig,
   resolveLocalPath,
-  resolveNotesVaultDir,
 } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { HerdrClient } from "../herdr/client.ts";
+import { herdrExtension } from "../herdr/extension.ts";
 import { createHerdrTools } from "../herdr/tools.ts";
 import {
   HerdrWatcher,
   mapHerdrWatchAlertToInboxEvent,
   type WatchAlertHandler,
 } from "../herdr/watcher.ts";
+import { macosExtension } from "../macos/extension.ts";
+import { resolveNotesVaultDir } from "../macos/notes-extension.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
+import { reposExtension } from "../repos/extension.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
 import { createCalendarAgendaTool } from "../watch/calendar.ts";
+import { watchExtension } from "../watch/extension.ts";
 import { WatchStore } from "../watch/store.ts";
 import { createWatchTools } from "../watch/tools.ts";
 
@@ -425,9 +430,13 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const runner = options.runner ?? bunCommandRunner;
   const config = options.config ?? loadConfig(rootDir, options.env ?? process.env, { platform });
 
+  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
+  const herdrConfig = getExtensionConfig(config.extensions, herdrExtension);
+  const macosConfig = getExtensionConfig(config.extensions, macosExtension);
+  const reposConfig = getExtensionConfig(config.extensions, reposExtension);
   const hostTrustProfiles = collectHostTrustProfiles(config);
   const restrictedHosts = collectRestrictedHosts(config);
-  const localWatchPath = resolveLocalPath(rootDir, config.watch.local_path);
+  const localWatchPath = resolveLocalPath(rootDir, watchConfig.local_path);
   const deniedTools = new Set(config.policy.deny);
   const allowToolsFilter =
     options.allowTools !== undefined && options.allowTools !== null
@@ -438,7 +447,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     ? createHerdrInboxForwarder(options.herdrInbox)
     : undefined;
   const wantHerdrWatcher =
-    config.herdr.enabled &&
+    herdrConfig.enabled &&
     (selectedGroups.has("herdr") ||
       Boolean(herdrInboxHandler) ||
       Boolean(options.startHerdrWatcher));
@@ -462,10 +471,10 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const candidateTools: AnyHostTool[] = [];
 
   if (selectedGroups.has("macos")) {
-    const notesVaultDir = resolveNotesVaultDir(rootDir, config);
+    const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
     candidateTools.push(
       ...createMacosTools({
-        config: config.macos,
+        config: macosConfig,
         platform,
         allowReminderLists: config.policy.allow_reminder_lists,
         allowCalendars: config.policy.allow_calendars,
@@ -479,9 +488,9 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   if (selectedGroups.has("macos") || selectedGroups.has("watch")) {
     candidateTools.push(
       ...createCalendarAgendaTool({
-        macosCalendarEnabled: selectedGroups.has("macos") && isDarwin && config.macos.calendar,
+        macosCalendarEnabled: selectedGroups.has("macos") && isDarwin && macosConfig.calendar,
         localWatchPath: selectedGroups.has("watch") ? localWatchPath : null,
-        pullSources: selectedGroups.has("watch") ? config.watch.pull_sources : [],
+        pullSources: selectedGroups.has("watch") ? watchConfig.pull_sources : [],
         runner,
       }),
     );
@@ -489,8 +498,8 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
 
   if (selectedGroups.has("watch") && db) {
     const watchStore = new WatchStore(db, {
-      retentionDays: config.watch.retention_days,
-      restrictedRetentionDays: config.watch.restricted_retention_days,
+      retentionDays: watchConfig.retention_days,
+      restrictedRetentionDays: watchConfig.restricted_retention_days,
       restrictedHosts,
       localWatchPath,
     });
@@ -499,11 +508,11 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
 
   let herdrWatcher: HerdrWatcher | null = null;
   if (wantHerdrWatcher && db) {
-    const client = new HerdrClient(config.herdr, runner, { hostTrustProfiles });
+    const client = new HerdrClient(herdrConfig, runner, { hostTrustProfiles });
     herdrWatcher = new HerdrWatcher(db, client, {
-      ignoreFocused: config.herdr.ignore_focused,
-      autoWatchBlocked: config.herdr.auto_watch_blocked,
-      autoWatchDwellMs: config.herdr.auto_watch_dwell_seconds * 1000,
+      ignoreFocused: herdrConfig.ignore_focused,
+      autoWatchBlocked: herdrConfig.auto_watch_blocked,
+      autoWatchDwellMs: herdrConfig.auto_watch_dwell_seconds * 1000,
       onAlert: herdrInboxHandler,
       socketPath: options.herdrSocketPath,
       remotePollIntervalMs: options.herdrRemotePollIntervalMs,
@@ -518,11 +527,9 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     candidateTools.push(...createTellTools(tell));
   }
 
-  if (selectedGroups.has("repos") && config.repos.enabled) {
+  if (selectedGroups.has("repos") && reposConfig.enabled) {
     const repoAllowedRoots =
-      config.repos.allowed_roots.length > 0
-        ? config.repos.allowed_roots
-        : config.herdr.allowed_roots;
+      reposConfig.allowed_roots.length > 0 ? reposConfig.allowed_roots : herdrConfig.allowed_roots;
     candidateTools.push(...createGitInspectTools(repoAllowedRoots, runner));
   }
 

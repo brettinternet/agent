@@ -10,7 +10,8 @@ import type { z } from "zod";
 import type { ArtifactStore } from "../artifacts/store.ts";
 import type { TellNotifier } from "../channels/tell.ts";
 import type { CreateVisualToolsOptions, VisualSender } from "../channels/visuals.ts";
-import type { AgentConfig, TrustProfile } from "../config.ts";
+import type { AgentConfig } from "../config.ts";
+import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
 import type { HerdrClient } from "../herdr/client.ts";
 import type { HerdrWatcher } from "../herdr/watcher.ts";
 import type { CommandRunner } from "../macos/runner.ts";
@@ -144,6 +145,10 @@ export interface AgentExtension<TConfig = any> {
   readonly configSchema: z.ZodType<TConfig>;
   /** Optional environment-variable overrides applied during `loadConfig` after YAML parsing. */
   readonly applyEnvOverrides?: (config: TConfig, env: Record<string, string | undefined>) => void;
+  /** Optional platform-specific overrides applied during `loadConfig` (e.g. disabling Darwin-only flags on Linux). */
+  readonly applyPlatformOverrides?: (config: TConfig, platform: NodeJS.Platform) => void;
+  /** Optional per-host trust profile declarations contributed by this extension (strictest-wins). */
+  readonly hostTrustEntries?: (config: TConfig) => readonly HostTrustEntry[];
   /** Tools, prompt sections, hooks, and tasks, installed directly in the Pi Durable registry. */
   readonly extension: (ctx: ExtensionRuntimeContext<TConfig>) => Extension;
   /** One label per tool. A tool without one fails closed as untrusted, egress-capable, and mutating. */
@@ -152,6 +157,8 @@ export interface AgentExtension<TConfig = any> {
   readonly toolGroups?: readonly ToolGroupSpec[];
   /** Tool names that always require Tier-2 approval (even when context is trusted). */
   readonly mutatingTools?: readonly string[];
+  /** Tool names included in the default `policy.approve` list (may still be conditionally allowlisted). */
+  readonly defaultApproveTools?: readonly string[];
   /** Format approval summary, badge, title, warnings, and bounded preview fields for mutating tools. */
   readonly formatApproval?: (
     toolName: string,

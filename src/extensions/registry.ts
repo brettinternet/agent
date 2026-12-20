@@ -1,5 +1,6 @@
 import type { Extension } from "@earendil-works/pi-durable";
 import { visualsExtension } from "../channels/visuals-extension.ts";
+import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
 import { githubIntegration } from "../github/integration.ts";
 import { herdrExtension } from "../herdr/extension.ts";
 import { homeAssistantIntegration } from "../home-assistant/integration.ts";
@@ -7,6 +8,12 @@ import { homelabIntegration } from "../homelab/integration.ts";
 import { commsExtension } from "../macos/comms-extension.ts";
 import { macosExtension } from "../macos/extension.ts";
 import { notesExtension } from "../macos/notes-extension.ts";
+import {
+  collectMcpHostTrustEntries,
+  MCP_SERVER_ID_RE,
+  McpServerConfigSchema,
+  validateMcpHostTrust,
+} from "../mcp/config.ts";
 import { mealieIntegration } from "../mealie/integration.ts";
 import { mediaIntegration } from "../media/integration.ts";
 import { memoryExtension } from "../memory/extension.ts";
@@ -76,6 +83,92 @@ export type ExtensionConfigBag = Record<string, unknown>;
 
 export function getExtensionConfigKey(ext: AgentExtension): string {
   return ext.configKey ?? ext.id;
+}
+
+export function getExtensionConfig<TConfig>(
+  extensionsConfig: ExtensionConfigBag,
+  ext: AgentExtension<TConfig>,
+): TConfig {
+  const key = getExtensionConfigKey(ext);
+  const existing = extensionsConfig[key];
+  if (existing !== undefined) {
+    return existing as TConfig;
+  }
+  return ext.configSchema.parse({});
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validates the `extensions` config map by delegating every `extensions.<id>` block
+ * to its owning `AgentExtension.configSchema` (or `McpServerConfigSchema` when
+ * `type: "mcp_remote"`), failing closed on unknown extension IDs and populating
+ * defaults for omitted built-in extensions.
+ */
+export function parseExtensionsConfig(
+  rawExtensions: Record<string, unknown>,
+  addIssue: (path: (string | number)[], message: string) => void,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): ExtensionConfigBag {
+  const byKey = new Map<string, AgentExtension>();
+  for (const ext of extensions) {
+    byKey.set(getExtensionConfigKey(ext), ext);
+  }
+
+  const parsed: ExtensionConfigBag = {};
+  for (const [id, rawValue] of Object.entries(rawExtensions)) {
+    const isMcpRemote = isPlainRecord(rawValue) && rawValue.type === "mcp_remote";
+    if (isMcpRemote) {
+      if (!MCP_SERVER_ID_RE.test(id)) {
+        addIssue([id], `invalid mcp_remote extension id "${id}"`);
+        continue;
+      }
+      if (byKey.has(id)) {
+        addIssue([id], `mcp_remote extension id "${id}" collides with built-in extension "${id}"`);
+        continue;
+      }
+      const res = McpServerConfigSchema.safeParse(rawValue);
+      if (!res.success) {
+        for (const issue of res.error.issues) {
+          addIssue(
+            [id, ...issue.path.filter((p): p is string | number => typeof p !== "symbol")],
+            issue.message,
+          );
+        }
+        continue;
+      }
+      parsed[id] = res.data;
+      continue;
+    }
+
+    const owner = byKey.get(id);
+    if (!owner) {
+      addIssue([id], `unknown extension "${id}" (for a remote MCP server, set type: mcp_remote)`);
+      continue;
+    }
+    const res = owner.configSchema.safeParse(rawValue ?? {});
+    if (!res.success) {
+      for (const issue of res.error.issues) {
+        addIssue(
+          [id, ...issue.path.filter((p): p is string | number => typeof p !== "symbol")],
+          issue.message,
+        );
+      }
+      continue;
+    }
+    parsed[id] = res.data;
+  }
+
+  for (const ext of extensions) {
+    const key = getExtensionConfigKey(ext);
+    if (!(key in parsed)) {
+      parsed[key] = ext.configSchema.parse({});
+    }
+  }
+
+  return parsed;
 }
 
 export interface InstantiateExtensionsContext
@@ -151,6 +244,21 @@ export function getExtensionMutatingToolNames(
 ): string[] {
   const names = new Set<string>();
   for (const ext of extensions) {
+    for (const toolName of ext.mutatingTools ?? []) {
+      names.add(toolName);
+    }
+  }
+  return [...names];
+}
+
+export function getExtensionDefaultApproveToolNames(
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): string[] {
+  const names = new Set<string>();
+  for (const ext of extensions) {
+    for (const toolName of ext.defaultApproveTools ?? []) {
+      names.add(toolName);
+    }
     for (const toolName of ext.mutatingTools ?? []) {
       names.add(toolName);
     }
@@ -259,6 +367,44 @@ export function applyExtensionEnvOverrides(
     if (cfg === undefined) continue;
     ext.applyEnvOverrides(cfg, env);
   }
+}
+
+export function applyExtensionPlatformOverrides(
+  config: ExtensionConfigBag,
+  platform: NodeJS.Platform,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): void {
+  for (const ext of extensions) {
+    if (!ext.applyPlatformOverrides) continue;
+    const key = getExtensionConfigKey(ext);
+    const cfg = config[key];
+    if (cfg === undefined) continue;
+    ext.applyPlatformOverrides(cfg, platform);
+  }
+}
+
+export function collectExtensionHostTrustEntries(
+  config: ExtensionConfigBag,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): HostTrustEntry[] {
+  const entries: HostTrustEntry[] = [];
+  for (const ext of extensions) {
+    if (!ext.hostTrustEntries) continue;
+    const key = getExtensionConfigKey(ext);
+    const cfg = config[key];
+    if (cfg === undefined) continue;
+    entries.push(...ext.hostTrustEntries(cfg));
+  }
+  entries.push(...collectMcpHostTrustEntries(config));
+  return entries;
+}
+
+export function validateExtensionsWithHostTrust(
+  config: ExtensionConfigBag,
+  hostTrustProfiles: ReadonlyMap<string, TrustProfile>,
+  addIssue: (path: (string | number)[], message: string) => void,
+): void {
+  validateMcpHostTrust(config, hostTrustProfiles, addIssue);
 }
 
 export function collectExtensionSkills(

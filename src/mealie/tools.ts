@@ -1,12 +1,12 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { MealieConfig } from "../config.ts";
 import {
   formatUntrustedMealieOutput,
   MEALIE_ENTRY_TYPES,
   MealieClient,
   type MealieClientOptions,
 } from "./client.ts";
+import type { MealieConfig } from "./integration.ts";
 
 export const MEALIE_MUTATING_TOOLS = ["mealie_mealplan_add", "mealie_shopping_item_add"] as const;
 

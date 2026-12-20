@@ -1,12 +1,12 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import type { SparkyFitnessConfig } from "../config.ts";
 import {
   formatUntrustedSparkyFitnessOutput,
   SPARKYFITNESS_SCALAR_ENTRY_TYPES,
   SparkyFitnessClient,
   type SparkyFitnessClientOptions,
 } from "./client.ts";
+import type { SparkyFitnessConfig } from "./integration.ts";
 
 export const SPARKYFITNESS_MUTATING_TOOLS = [
   "sparkyfitness_log_entry",

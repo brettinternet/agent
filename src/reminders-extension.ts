@@ -2,6 +2,7 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension, ApprovalFormatting } from "./extensions/types.ts";
 import { trimApprovalText } from "./integrations/helpers.ts";
+import { type MacosConfig, MacosConfigSchema } from "./macos/extension.ts";
 import { createMacosTools } from "./macos/tools.ts";
 import { createReminderTools } from "./reminders.ts";
 
@@ -45,6 +46,7 @@ export const remindersExtension: AgentExtension<RemindersConfig> = {
   kind: "builtin",
   optionalConfig: true,
   configSchema: RemindersConfigSchema,
+  defaultApproveTools: ["reminders_add", "reminders_complete"],
   extension(ctx) {
     const tools = [];
     const tasks = [];
@@ -57,9 +59,11 @@ export const remindersExtension: AgentExtension<RemindersConfig> = {
       tasks.push(ctx.reminders.task);
     }
     if (ctx.fullConfig) {
+      const macosConfig =
+        (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
       tools.push(
         ...createMacosTools({
-          config: ctx.fullConfig.macos,
+          config: macosConfig,
           platform: ctx.platform,
           allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
           allowCalendars: ctx.fullConfig.policy.allow_calendars,

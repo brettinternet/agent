@@ -2,8 +2,9 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, relative, resolve } from "node:path";
-import type { AgentConfig, TrustProfile } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
+import type { HerdrConfig } from "./extension.ts";
 
 export type HerdrAgentKind = "pi" | "claude" | "codex";
 export type HerdrAgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
@@ -210,7 +211,7 @@ export function isRemoteCwdAllowed(
 }
 
 export type HerdrClientConfig = Omit<
-  AgentConfig["herdr"],
+  HerdrConfig,
   | "machine_trust_profiles"
   | "restricted_read_roots"
   | "auto_watch_blocked"
@@ -218,7 +219,7 @@ export type HerdrClientConfig = Omit<
 > &
   Partial<
     Pick<
-      AgentConfig["herdr"],
+      HerdrConfig,
       | "machine_trust_profiles"
       | "restricted_read_roots"
       | "auto_watch_blocked"

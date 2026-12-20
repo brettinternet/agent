@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { McpServerConfigSchema } from "../config.ts";
 import {
   discoverOAuthMetadata,
   inspectMcpAuthStore,
@@ -11,6 +10,7 @@ import {
   openMcpAuthStore,
   refreshOAuthCredential,
 } from "./auth.ts";
+import { McpServerConfigSchema } from "./config.ts";
 
 describe("MCP auth store and OAuth 2.1 PKCE", () => {
   it("enforces owner-only 0600 permissions and rejects symlinks or loose files", async () => {

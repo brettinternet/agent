@@ -18,6 +18,8 @@
  * Exits 78 (noop) when Watch ingest or pull_sources are not configured.
  */
 import { loadConfig, resolveHostTrustProfile } from "../src/config.ts";
+import { getExtensionConfig } from "../src/extensions/registry.ts";
+import { watchExtension } from "../src/watch/extension.ts";
 import {
   buildLeaseRenewArgs,
   buildRemoteReadArgs,
@@ -57,7 +59,8 @@ async function main() {
   const bestEffort = args.has("--best-effort");
 
   const config = loadConfig(process.cwd(), process.env);
-  if (config.watch.pull_sources.length === 0 || (!dryRun && !config.watch.ingest_enabled)) {
+  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
+  if (watchConfig.pull_sources.length === 0 || (!dryRun && !watchConfig.ingest_enabled)) {
     process.exit(NOOP_EXIT_CODE);
   }
 
@@ -66,10 +69,10 @@ async function main() {
     throw new Error("WATCH_INGEST_TOKEN must be at least 16 characters");
   }
 
-  const ingestUrl = `http://${config.watch.ingest_bind}:${config.watch.ingest_port}/v1/watch/snapshot`;
+  const ingestUrl = `http://${watchConfig.ingest_bind}:${watchConfig.ingest_port}/v1/watch/snapshot`;
 
   const cycle = await runWatchPullCycle({
-    sources: config.watch.pull_sources,
+    sources: watchConfig.pull_sources,
     resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
     skipLeaseRenewal: dryRun,
     deliverSnapshot: async (snapshot, source) => {

@@ -17,7 +17,9 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadConfig } from "../src/config.ts";
+import { getExtensionConfig } from "../src/extensions/registry.ts";
 import { appBundlePaths, ensureMacosAppBundle } from "../src/macos/app-bundle.ts";
+import { macosExtension } from "../src/macos/extension.ts";
 import { type HostBridgeToolGroup, parseHostBridgeGroups } from "../src/mcp/host-bridge.ts";
 
 export const SERVICE_LABEL = "com.local.agent";
@@ -813,8 +815,9 @@ async function main() {
         chmodSync(logFile, 0o600);
       }
       const config = loadConfig(repoRoot);
+      const macosConfig = getExtensionConfig(config.extensions, macosExtension);
       const bundle = ensureMacosAppBundle({
-        appName: config.macos.app_name,
+        appName: macosConfig.app_name,
         bundleId: SERVICE_LABEL,
       });
       const miseBin = findMiseBin();
@@ -920,7 +923,8 @@ async function main() {
       const mode = installed ? detectInstalledMode(readFileSync(plist, "utf8")) : null;
       const parsed = parseLaunchctlStatus(runLaunchctl(["print", serviceTarget]));
       const config = loadConfig(repoRoot);
-      const bundle = appBundlePaths({ appName: config.macos.app_name });
+      const macosConfig = getExtensionConfig(config.extensions, macosExtension);
+      const bundle = appBundlePaths({ appName: macosConfig.app_name });
       process.stdout.write(
         `${JSON.stringify(
           {

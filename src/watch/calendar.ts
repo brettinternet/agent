@@ -3,10 +3,12 @@ import { join } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import type { AgentConfig, TrustProfile } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { queryAppleCalendarEvents } from "../macos/tools.ts";
 import { type McpBridgeHandle, normalizeMcpToolName, resolveMcpToolPolicy } from "../mcp/bridge.ts";
+import type { McpServerConfig } from "../mcp/config.ts";
+import type { WatchPullSourceConfig } from "./extension.ts";
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const WORKSPACE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -47,10 +49,7 @@ const BridgedAppleCalendarOutputSchema = z.array(BridgedAppleCalendarEventSchema
 const MCP_PROVENANCE_PREFIX_RE = /^\[host=[^\n]+\]\n/;
 const BRIDGED_CALENDAR_LIMIT = 50;
 
-export type WatchPullSource = Pick<
-  AgentConfig["watch"]["pull_sources"][number],
-  "host" | "ssh" | "path"
->;
+export type WatchPullSource = Pick<WatchPullSourceConfig, "host" | "ssh" | "path">;
 
 export interface CalendarSourceStatus {
   source: string;
@@ -134,7 +133,7 @@ export interface CalendarAgendaOptions {
  * and `calendar_free_slots`. Respects `policy.deny` and explicit approval/deny MCP rules.
  */
 export function resolveBridgedAppleCalendarSource(
-  servers: AgentConfig["mcp"]["servers"],
+  servers: Record<string, McpServerConfig>,
   policyDeny: readonly string[],
   hostTrustProfiles: ReadonlyMap<string, TrustProfile>,
   mcpBridge: Pick<McpBridgeHandle, "hasTool" | "callTool">,

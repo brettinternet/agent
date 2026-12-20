@@ -103,7 +103,7 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       });
       const config = AgentConfigSchema.parse({});
       const installed = instantiateAgentExtensions({
-        config,
+        config: config.extensions,
         memory,
         restrictedHosts: new Set(["work-a"]),
       });
@@ -541,17 +541,16 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       ]);
 
       const config = AgentConfigSchema.parse({
-        tools: { lazy_loading: false },
-        mcp: {
-          servers: {
-            pilot: {
-              enabled: true,
-              transport: "http",
-              url: `http://127.0.0.1:${server.port}/mcp`,
-              host: "remote-box",
-              allow_tools: ["ping_status", "write_note"],
-              approve_tools: ["write_note"],
-            },
+        context: { lazy_loading: false },
+        extensions: {
+          pilot: {
+            type: "mcp_remote",
+            enabled: true,
+            transport: "http",
+            url: `http://127.0.0.1:${server.port}/mcp`,
+            host: "remote-box",
+            allow_tools: ["ping_status", "write_note"],
+            approve_tools: ["write_note"],
           },
         },
       });

@@ -23,6 +23,7 @@ import type { AgentExtension } from "./extensions/types.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
 import { HttpMcpClient } from "./mcp/bridge.ts";
+import { getMcpRemoteServers } from "./mcp/config.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
   resolveCompactionModelSelection,
@@ -206,13 +207,14 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
   // 4. Model provider & credentials
   try {
-    const primary = resolveModelSelection(env, config.model);
+    const primary = resolveModelSelection(env, config.models.primary);
     const { model, thinkingLevel } = primary;
     if (model.provider === "faux") {
       checks.push({
         name: "model",
         status: "warn",
-        detail: "provider=faux (synthetic responses; set model.provider in agent.local.yaml)",
+        detail:
+          "provider=faux (synthetic responses; set models.primary.provider in agent.local.yaml)",
       });
     } else if (model.provider === "openai-codex") {
       const credPath = join(stateDir, "credentials.json");
@@ -236,9 +238,9 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       });
     }
 
-    const deep = resolveDeepModelSelection(env, primary, config.model.deep);
+    const deep = resolveDeepModelSelection(env, primary, config.models.deep);
     if (
-      config.model.deep ||
+      config.models.deep ||
       deep.model.provider !== model.provider ||
       deep.model.modelId !== model.modelId
     ) {
@@ -267,11 +269,11 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
     if (
       config.inbox.triage.enabled ||
-      config.model.triage ||
+      config.models.triage ||
       env.AGENT_TRIAGE_PROVIDER ||
       env.AGENT_TRIAGE_MODEL
     ) {
-      const triage = resolveTriageModelSelection(env, primary, config.model.triage);
+      const triage = resolveTriageModelSelection(env, primary, config.models.triage);
       if (triage.model.provider === "faux" || triage.model.provider === "openai-codex") {
         const hasCred =
           triage.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
@@ -296,12 +298,12 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
 
     if (
-      config.model.compaction ||
+      config.models.compaction ||
       env.AGENT_COMPACTION_PROVIDER ||
       env.AGENT_COMPACTION_MODEL ||
       env.AGENT_COMPACTION_THINKING
     ) {
-      const compaction = resolveCompactionModelSelection(env, primary, config.model.compaction);
+      const compaction = resolveCompactionModelSelection(env, primary, config.models.compaction);
       if (compaction.model.provider === "faux" || compaction.model.provider === "openai-codex") {
         const hasCred =
           compaction.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
@@ -560,7 +562,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
   // 8. Registered AgentExtensions (built-in domains + remote MCP servers)
   const mcpExtensions = createMcpRemoteExtensions({
-    servers: config.mcp.servers,
+    servers: getMcpRemoteServers(config.extensions),
     hostTrustProfiles,
   });
   let mcpAuthSummaries: ReadonlyMap<string, McpAuthSummary> | undefined;
@@ -579,7 +581,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   checks.push(
     ...(await runExtensionDoctorChecks(
       {
-        config,
+        config: config.extensions,
         fullConfig: config,
         env,
         rootDir,
@@ -595,7 +597,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   );
 
   // 8b. Compute sandbox sidecar isolation probes (inside-sidecar egress, state mounts, env secrets)
-  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+  for (const [serverName, srv] of Object.entries(getMcpRemoteServers(config.extensions))) {
     if (!srv.enabled || !srv.sandbox || srv.allow_tools.length === 0) continue;
     const sandboxCheckName = `sandbox:${serverName}`;
     if (offline) {
@@ -649,7 +651,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   }
 
   // 8c. Browser sidecar egress-block probes (proves deny-private egress proxy from inside sidecar)
-  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+  for (const [serverName, srv] of Object.entries(getMcpRemoteServers(config.extensions))) {
     if (!srv.enabled || !srv.browser || srv.allow_tools.length === 0) continue;
     const browserCheckName = `browser:${serverName}`;
     const disallowed = srv.allow_tools.filter((tool) => !isBrowserAllowedTool(tool));

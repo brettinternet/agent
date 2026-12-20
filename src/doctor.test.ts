@@ -2,26 +2,88 @@ import { describe, expect, it } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CONFIG_V2_MAPPING_DOC } from "./config.ts";
 import { runDoctorChecks } from "./doctor.ts";
 import { openMcpAuthStore } from "./mcp/auth.ts";
 import { startSandboxServer } from "./sandbox/server.ts";
 
 describe("doctor health checks", () => {
+  it("fails closed on v1 config with mapping doc reference and validates a migrated v2 config", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-v2-"));
+    try {
+      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      const v1Checks = await runDoctorChecks({ rootDir: dir, offline: true, env: {} });
+      expect(v1Checks).toHaveLength(1);
+      expect(v1Checks[0]?.name).toBe("config");
+      expect(v1Checks[0]?.status).toBe("fail");
+      expect(v1Checks[0]?.detail).toContain(CONFIG_V2_MAPPING_DOC);
+
+      // Migrate to v2
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openrouter",
+          "    id: anthropic/claude-sonnet-4.6",
+          "    thinking: low",
+          "budgets:",
+          "  daily_usd: 5.0",
+          "context:",
+          "  idle_rollover_minutes: 240",
+          "policy:",
+          "  labels:",
+          "    mode: shadow",
+          "channels:",
+          "  tell:",
+          "    enabled: false",
+          "extensions:",
+          "  memory:",
+          "    core_files: [profile.md]",
+        ].join("\n"),
+      );
+      await writeFile(join(dir, "agent.local.yaml"), "schema_version: 2\n");
+      const envPath = join(dir, ".env.local");
+      await writeFile(envPath, "");
+      await chmod(envPath, 0o600);
+
+      const v2Checks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        platform: "linux",
+        env: { OPENROUTER_API_KEY: "test-placeholder" },
+      });
+      const byName = new Map(v2Checks.map((c) => [c.name, c]));
+      expect(v2Checks.filter((c) => c.status === "fail")).toHaveLength(0);
+      expect(byName.get("config")?.status).toBe("pass");
+      expect(byName.get("model")?.status).toBe("pass");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("flags provider key mismatch, malformed telegram config, short ingest token, and loose .env.local perms", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-doctor-fail-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
-          "model:",
-          "  provider: openrouter",
-          "  id: google/gemini-4-neon",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openrouter",
+          "    id: google/gemini-4-neon",
           "channels:",
           "  telegram:",
           "    enabled: true",
-          "watch:",
-          "  ingest_enabled: true",
+          "extensions:",
+          "  watch:",
+          "    ingest_enabled: true",
         ].join("\n"),
       );
       const envPath = join(dir, ".env.local");
@@ -50,25 +112,31 @@ describe("doctor health checks", () => {
   it("passes cleanly when provider, telegram, and watch ingest are validly configured", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-doctor-pass-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
-          "model:",
-          "  provider: openrouter",
-          "  id: google/gemini-4-neon",
-          "  thinking: medium",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openrouter",
+          "    id: google/gemini-4-neon",
+          "    thinking: medium",
           "channels:",
           "  telegram:",
           "    enabled: true",
           "  tell:",
           "    enabled: false",
-          "watch:",
-          "  ingest_enabled: true",
-          "  pull_sources:",
-          "    - host: box1",
-          "      ssh: box1",
-          "      path: ~/dev/watch",
+          "extensions:",
+          "  watch:",
+          "    ingest_enabled: true",
+          "    pull_sources:",
+          "      - host: box1",
+          "        ssh: box1",
+          "        path: ~/dev/watch",
         ].join("\n"),
       );
       const envPath = join(dir, ".env.local");
@@ -124,40 +192,47 @@ describe("doctor health checks", () => {
       });
       await authStore.close();
 
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  tell:",
           "    enabled: false",
-          "mcp:",
-          "  servers:",
-          "    oauth_valid:",
-          "      enabled: true",
-          "      url: https://mcp.example.com/mcp",
-          "      auth:",
-          "        type: oauth",
-          "      allow_tools: [get_accounts]",
-          "    oauth_expired:",
-          "      enabled: true",
-          "      url: https://mcp.example.com/mcp",
-          "      auth:",
-          "        type: oauth",
-          "      allow_tools: [get_accounts]",
-          "    oauth_missing:",
-          "      enabled: true",
-          "      url: https://mcp.example.com/mcp",
-          "      auth:",
-          "        type: oauth",
-          "      allow_tools: [get_accounts]",
-          "    bearer_env:",
-          "      enabled: true",
-          "      url: https://api.example.com/mcp",
-          "      auth:",
-          "        type: bearer",
-          "        token_env: PRIVATE_API_TOKEN",
-          "      allow_tools: [search]",
+          "extensions:",
+          "  oauth_valid:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    url: https://mcp.example.com/mcp",
+          "    auth:",
+          "      type: oauth",
+          "    allow_tools: [get_accounts]",
+          "  oauth_expired:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    url: https://mcp.example.com/mcp",
+          "    auth:",
+          "      type: oauth",
+          "    allow_tools: [get_accounts]",
+          "  oauth_missing:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    url: https://mcp.example.com/mcp",
+          "    auth:",
+          "      type: oauth",
+          "    allow_tools: [get_accounts]",
+          "  bearer_env:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    url: https://api.example.com/mcp",
+          "    auth:",
+          "      type: bearer",
+          "      token_env: PRIVATE_API_TOKEN",
+          "    allow_tools: [search]",
         ].join("\n"),
       );
       const envPath = join(dir, ".env.local");
@@ -188,33 +263,38 @@ describe("doctor health checks", () => {
   it("reports per-host trust profiles in hosts:trust, watch:pull, and MCP checks", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-doctor-trust-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
-          "hosts:",
-          "  work-phi:",
-          "    trust_profile: restricted",
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    work-phi:",
+          "      trust_profile: restricted",
           "channels:",
           "  tell:",
           "    enabled: false",
-          "watch:",
-          "  ingest_enabled: true",
-          "  pull_sources:",
-          "    - host: work-a",
-          "      ssh: work-a",
-          "      path: ~/dev/watch",
-          "    - host: work-phi",
-          "      ssh: work-phi",
-          "      path: ~/dev/watch",
-          "mcp:",
-          "  servers:",
-          "    work_phi:",
-          "      enabled: true",
-          "      host: work-phi",
-          "      command: [sh]",
-          "      allow_tools: [watch_status, draft_send]",
-          "      approve_tools: [draft_send]",
+          "extensions:",
+          "  watch:",
+          "    ingest_enabled: true",
+          "    pull_sources:",
+          "      - host: work-a",
+          "        ssh: work-a",
+          "        path: ~/dev/watch",
+          "      - host: work-phi",
+          "        ssh: work-phi",
+          "        path: ~/dev/watch",
+          "  work_phi:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: work-phi",
+          "    command: [sh]",
+          "    allow_tools: [watch_status, draft_send]",
+          "    approve_tools: [draft_send]",
         ].join("\n"),
       );
       const envPath = join(dir, ".env.local");
@@ -238,7 +318,7 @@ describe("doctor health checks", () => {
     }
   });
 
-  it("succeeds cleanly on non-Darwin with macos.* auto-disabled and validates Unharness static_dir", async () => {
+  it("succeeds cleanly on non-Darwin with extensions.macos.* auto-disabled and validates Unharness static_dir", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-doctor-linux-"));
     try {
       const pwaDir = join(dir, "pwa-dist");
@@ -246,18 +326,24 @@ describe("doctor health checks", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: openrouter",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openrouter",
           "channels:",
           "  tell:",
           "    enabled: false",
-          "macos:",
-          "  calendar: true",
-          "  reminders: true",
-          "  imessage_read: true",
+          "extensions:",
+          "  macos:",
+          "    calendar: true",
+          "    reminders: true",
+          "    imessage_read: true",
         ].join("\n"),
       );
-      await writeFile(join(dir, "agent.local.yaml"), "model:\n  provider: openrouter\n");
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: openrouter\n",
+      );
       const envPath = join(dir, ".env.local");
       await writeFile(envPath, "");
       await chmod(envPath, 0o600);
@@ -307,19 +393,18 @@ describe("doctor health checks", () => {
   it("validates inbox notification-proxy config, warnings, and fail-closed token requirements", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-doctor-inbox-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       const envPath = join(dir, ".env.local");
       await writeFile(envPath, "");
       await chmod(envPath, 0o600);
 
-      // Risky notification-proxy configuration:
-      // - inbox adapters enabled without AGENT_INBOX_TOKENS (fail-closed)
-      // - allow_query_token=true with non-loopback bind
-      // - fail_open_high_urgency=true with no outbound channel enabled
-      // - unrestricted external webhook source trust profile
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  telegram:",
           "    enabled: false",
@@ -358,17 +443,14 @@ describe("doctor health checks", () => {
       expect(riskyByName.get("inbox:trust")?.status).toBe("warn");
       expect(riskyByName.get("inbox:trust")?.detail).toContain("healthchecks");
 
-      // Hardened notification-proxy configuration:
-      // - valid AGENT_INBOX_TOKENS (never leaked in output)
-      // - allow_query_token=false (or loopback bind)
-      // - outbound channel enabled (unharness)
-      // - webhook clients marked trust_profile=restricted (via inbox.sources or hosts)
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
-          "hosts:",
-          "  uptime-kuma:",
-          "    trust_profile: restricted",
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    uptime-kuma:",
+          "      trust_profile: restricted",
           "channels:",
           "  telegram:",
           "    enabled: false",
@@ -415,10 +497,10 @@ describe("doctor health checks", () => {
       expect(serialized).not.toContain(secretTokenA);
       expect(serialized).not.toContain(secretTokenB);
 
-      // Loopback bind with allow_query_token=true should not warn on query_token.
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",
@@ -456,6 +538,7 @@ describe("doctor health checks", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",
@@ -467,7 +550,6 @@ describe("doctor health checks", () => {
         ].join("\n"),
       );
 
-      // Without credentials -> warn with provider, transports, and unresolved status.
       const missingChecks = await runDoctorChecks({
         rootDir: dir,
         platform: "linux",
@@ -480,7 +562,6 @@ describe("doctor health checks", () => {
       expect(missingLv?.detail).toContain("transports=websocket,webrtc");
       expect(missingLv?.detail).toContain("unresolved");
 
-      // With LIVE_VOICE_API_KEY -> pass with resolved status.
       const okChecks = await runDoctorChecks({
         rootDir: dir,
         platform: "linux",
@@ -493,10 +574,10 @@ describe("doctor health checks", () => {
       expect(okLv?.detail).toContain("transports=websocket,webrtc");
       expect(okLv?.detail).toContain("credentials=resolved (LIVE_VOICE_API_KEY)");
 
-      // Self-hosted with base_url -> pass without requiring an API key.
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    live_voice:",
@@ -544,28 +625,31 @@ describe("doctor health checks", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: faux",
-          "mcp:",
-          "  servers:",
-          "    compute:",
-          "      enabled: true",
-          "      transport: http",
-          "      host: local",
-          "      sandbox: true",
-          `      url: ${cleanSidecar.url}`,
-          "      allow_insecure_local: true",
-          "      allow_tools: [run_script, check_isolation]",
-          "      auto_allow_tools: [run_script, check_isolation]",
-          "    leaky:",
-          "      enabled: true",
-          "      transport: http",
-          "      host: local",
-          "      sandbox: true",
-          `      url: ${leakySidecar.url}`,
-          "      allow_insecure_local: true",
-          "      allow_tools: [run_script, check_isolation]",
-          "      auto_allow_tools: [run_script, check_isolation]",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: faux",
+          "extensions:",
+          "  compute:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    transport: http",
+          "    host: local",
+          "    sandbox: true",
+          `    url: ${cleanSidecar.url}`,
+          "    allow_insecure_local: true",
+          "    allow_tools: [run_script, check_isolation]",
+          "    auto_allow_tools: [run_script, check_isolation]",
+          "  leaky:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    transport: http",
+          "    host: local",
+          "    sandbox: true",
+          `    url: ${leakySidecar.url}`,
+          "    allow_insecure_local: true",
+          "    allow_tools: [run_script, check_isolation]",
+          "    auto_allow_tools: [run_script, check_isolation]",
         ].join("\n"),
       );
 
@@ -685,26 +769,29 @@ describe("doctor health checks", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: faux",
-          "mcp:",
-          "  servers:",
-          "    browser_ok:",
-          "      enabled: true",
-          "      transport: http",
-          "      host: local",
-          "      browser: true",
-          `      url: http://127.0.0.1:${isolatedBrowser.port}/mcp`,
-          "      allow_insecure_local: true",
-          "      allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
-          "    browser_leaky:",
-          "      enabled: true",
-          "      transport: http",
-          "      host: local",
-          "      browser: true",
-          `      url: http://127.0.0.1:${leakyBrowser.port}/mcp`,
-          "      allow_insecure_local: true",
-          "      allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: faux",
+          "extensions:",
+          "  browser_ok:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    transport: http",
+          "    host: local",
+          "    browser: true",
+          `    url: http://127.0.0.1:${isolatedBrowser.port}/mcp`,
+          "    allow_insecure_local: true",
+          "    allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
+          "  browser_leaky:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    transport: http",
+          "    host: local",
+          "    browser: true",
+          `    url: http://127.0.0.1:${leakyBrowser.port}/mcp`,
+          "    allow_insecure_local: true",
+          "    allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
         ].join("\n"),
       );
 

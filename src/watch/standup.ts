@@ -1,9 +1,10 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import type { AgentConfig, TrustProfile } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
 import { type McpBridgeHandle, normalizeMcpToolName, resolveMcpToolPolicy } from "../mcp/bridge.ts";
+import type { McpServerConfig } from "../mcp/config.ts";
 
 const STANDUP_TOOL = "standup_report";
 const MCP_PROVENANCE_PREFIX_RE = /^\[host=[^\n]+\]\n/;
@@ -45,7 +46,7 @@ export interface StandupHostResult {
  * Respects `policy.deny` and explicit approval/deny MCP rules.
  */
 export function resolveStandupSources(
-  servers: AgentConfig["mcp"]["servers"],
+  servers: Record<string, McpServerConfig>,
   policyDeny: readonly string[],
   hostTrustProfiles: ReadonlyMap<string, TrustProfile>,
   mcpBridge: Pick<McpBridgeHandle, "hasTool" | "callTool">,

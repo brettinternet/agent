@@ -32,6 +32,9 @@ describe("declarative integrations registry parity", () => {
 
     expect(INTEGRATIONS.length).toBeGreaterThanOrEqual(8);
 
+    const agentExtensions = (agentYaml.extensions ?? {}) as Record<string, unknown>;
+    const exampleExtensions = (exampleYaml.extensions ?? {}) as Record<string, unknown>;
+
     for (const mod of INTEGRATIONS) {
       const key = mod.configKey ?? mod.id;
       expect(ids.has(mod.id)).toBe(false);
@@ -40,10 +43,10 @@ describe("declarative integrations registry parity", () => {
       expect(configKeys.has(key)).toBe(false);
       configKeys.add(key);
 
-      expect(Object.hasOwn(agentYaml, key)).toBe(true);
-      expect(Object.hasOwn(exampleYaml, key)).toBe(true);
-      expect(Object.hasOwn(parsedConfig, key)).toBe(true);
-      expect(() => mod.configSchema.parse(exampleYaml[key])).not.toThrow();
+      expect(Object.hasOwn(agentExtensions, key)).toBe(true);
+      expect(Object.hasOwn(exampleExtensions, key)).toBe(true);
+      expect(Object.hasOwn(parsedConfig.extensions, key)).toBe(true);
+      expect(() => mod.configSchema.parse(exampleExtensions[key])).not.toThrow();
 
       // Default config parses fail-closed (disabled) with zero tools registered.
       const defaultCfg = mod.configSchema.parse({});
@@ -77,7 +80,7 @@ describe("declarative integrations registry parity", () => {
         },
         {
           integrations: {
-            home_assistant: defaultParsed.home_assistant,
+            home_assistant: defaultParsed.extensions.home_assistant,
           },
         },
       );
@@ -142,10 +145,12 @@ describe("declarative integrations registry parity", () => {
 
   test("registry helpers produce disabled defaults cleanly for tools, doctor checks, and status summaries", async () => {
     const config = AgentConfigSchema.parse({});
-    expect(createIntegrationTools({ config })).toEqual([]);
-    expect(await runIntegrationDoctorChecks({ config, env: {}, rootDir: REPO_ROOT })).toEqual([]);
+    expect(createIntegrationTools({ config: config.extensions })).toEqual([]);
+    expect(
+      await runIntegrationDoctorChecks({ config: config.extensions, env: {}, rootDir: REPO_ROOT }),
+    ).toEqual([]);
 
-    const status = getIntegrationStatusSummary(config);
+    const status = getIntegrationStatusSummary(config.extensions);
     expect(Object.keys(status).sort()).toEqual([
       "github",
       "homeAssistant",

@@ -1,6 +1,5 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { HomeAssistantConfig } from "../config.ts";
 import {
   assertSafeHomelabUrl,
   type DnsResolver,
@@ -12,6 +11,7 @@ import {
   validateHomelabEndpointUrl,
 } from "../integrations/http.ts";
 import { frameTaggedUntrustedOutput } from "../integrations/output.ts";
+import type { HomeAssistantConfig } from "./integration.ts";
 
 export const HA_DOMAIN_RE = /^[a-z0-9_]{1,64}$/;
 export const HA_SERVICE_NAME_RE = /^[a-z0-9_]{1,64}$/;

@@ -151,12 +151,14 @@ describe("Durable Pi escalation timers", () => {
     const dir = await testDirectory();
     const recorded = makeRecordingTellRunner();
     const config = AgentConfigSchema.parse({
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
-        imessage_send: true,
+      extensions: {
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+          imessage_send: true,
+        },
       },
       channels: {
         tell: {

@@ -3,8 +3,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import { resolveHostTrustProfile, resolveLocalPath } from "../config.ts";
+import { resolveHostTrustProfile } from "../config.ts";
+import { resolveLocalPath } from "../config-primitives.ts";
 import type { AgentExtension, DoctorCheck } from "../extensions/types.ts";
+import { getMcpRemoteServers } from "../mcp/config.ts";
 import { resolveWatchIngestCredentials } from "./ingest.ts";
 import { createStandupTool, resolveStandupSources } from "./standup.ts";
 import { createWatchTools } from "./tools.ts";
@@ -89,6 +91,23 @@ export const watchExtension: AgentExtension<WatchConfig> = {
   kind: "builtin",
   configKey: "watch",
   configSchema: WatchConfigSchema,
+  applyEnvOverrides(config, env) {
+    if (env.WATCH_INGEST_BIND) config.ingest_bind = env.WATCH_INGEST_BIND;
+    if (env.WATCH_INGEST_PORT) {
+      const port = Number(env.WATCH_INGEST_PORT);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("Invalid WATCH_INGEST_PORT");
+      }
+      config.ingest_port = port;
+    }
+  },
+  hostTrustEntries(config) {
+    return config.pull_sources.map((src) => ({
+      host: src.host,
+      trustProfile: src.trust_profile,
+      source: "watch:pull",
+    }));
+  },
   extension(ctx) {
     const tools = [];
     if (ctx.watch) {
@@ -96,7 +115,7 @@ export const watchExtension: AgentExtension<WatchConfig> = {
     }
     if (ctx.fullConfig && ctx.mcpBridge) {
       const standupSources = resolveStandupSources(
-        ctx.fullConfig.mcp.servers,
+        getMcpRemoteServers(ctx.fullConfig.extensions),
         ctx.fullConfig.policy.deny,
         ctx.hostTrustProfiles ?? new Map(),
         ctx.mcpBridge,

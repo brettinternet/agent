@@ -28,6 +28,19 @@ export const macosExtension: AgentExtension<MacosConfig> = {
   kind: "builtin",
   configKey: "macos",
   configSchema: MacosConfigSchema,
+  applyPlatformOverrides(config, platform) {
+    // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
+    // `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain usable cross-platform.
+    if (platform !== "darwin") {
+      config.calendar = false;
+      config.reminders = false;
+      config.contacts = false;
+      config.notes = false;
+      config.mail = false;
+      config.imessage_read = false;
+      config.imessage_send = false;
+    }
+  },
   extension(ctx) {
     return defineExtension({
       name: "macos",

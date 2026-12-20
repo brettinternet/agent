@@ -1,12 +1,6 @@
 import { existsSync } from "node:fs";
 import { defineExtension, type ToolRegistration } from "@earendil-works/pi-durable";
-import {
-  type McpServerConfig,
-  type McpServerConfigInput,
-  McpServerConfigSchema,
-  resolveLocalPath,
-  type TrustProfile,
-} from "../config.ts";
+import { resolveLocalPath, type TrustProfile } from "../config-primitives.ts";
 import type {
   AgentExtension,
   ApprovalFormatting,
@@ -21,6 +15,11 @@ import {
   type McpResolvedToolPolicy,
   resolveMcpToolPolicy,
 } from "./bridge.ts";
+import {
+  type McpServerConfig,
+  type McpServerConfigInput,
+  McpServerConfigSchema,
+} from "./config.ts";
 
 function cleanMcpServerId(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_");

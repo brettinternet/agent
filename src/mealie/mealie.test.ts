@@ -3,10 +3,12 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentConfigSchema, loadConfig, MealieConfigSchema } from "../config.ts";
+import { AgentConfigSchema, loadConfig } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { formatUntrustedMealieOutput, MealieClient, type MealieFetchFn } from "./client.ts";
+import { MealieConfigSchema, mealieIntegration } from "./integration.ts";
 import { createMealieTools, MEALIE_MUTATING_TOOLS } from "./tools.ts";
 
 function extractEnvelopeJson(text: string): Record<string, unknown> {
@@ -79,9 +81,14 @@ describe("MealieConfigSchema & loadConfig", () => {
   it("supports validated MEALIE_BASE_URL env override in loadConfig", () => {
     const dir = mkdtempSync(join(tmpdir(), "agent-mealie-cfg-"));
     try {
-      writeFileSync(join(dir, "agent.yaml"), "mealie:\n  enabled: true\n");
+      writeFileSync(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  mealie:\n    enabled: true\n",
+      );
       const cfg = loadConfig(dir, { MEALIE_BASE_URL: "https://recipes.example.com" });
-      expect(cfg.mealie.base_url).toBe("https://recipes.example.com");
+      expect(getExtensionConfig(cfg.extensions, mealieIntegration).base_url).toBe(
+        "https://recipes.example.com",
+      );
 
       expect(() => loadConfig(dir, { MEALIE_BASE_URL: "http://recipes.example.com" })).toThrow(
         /Invalid MEALIE_BASE_URL/,
@@ -468,7 +475,7 @@ describe("Doctor Mealie check", () => {
     try {
       writeFileSync(
         join(dir, "agent.yaml"),
-        "mealie:\n  enabled: true\n  base_url: https://mealie.example.com\n",
+        "schema_version: 2\nextensions:\n  mealie:\n    enabled: true\n    base_url: https://mealie.example.com\n",
       );
       const missingToken = await runDoctorChecks({ rootDir: dir, env: {}, offline: true });
       const checkMissing = missingToken.find((c) => c.name === "mealie");

@@ -56,7 +56,6 @@ import {
   listHostTrustProfiles,
   loadSoulPrompt,
   resolveLocalPath,
-  resolveNotesVaultDir,
 } from "./config.ts";
 import {
   attachVolatileTurnEnvelopeToMessages,
@@ -90,6 +89,7 @@ import {
 import {
   AGENT_EXTENSIONS,
   collectExtensionSkills,
+  getExtensionConfig,
   getExtensionStatusSummary,
   instantiateAgentExtensions,
 } from "./extensions/registry.ts";
@@ -104,10 +104,15 @@ import {
   redactHandoffArtifact,
 } from "./handoff.ts";
 import { HerdrClient } from "./herdr/client.ts";
+import { herdrExtension } from "./herdr/extension.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
+import { macosExtension } from "./macos/extension.ts";
+import { resolveNotesVaultDir } from "./macos/notes-extension.ts";
 import type { CommandRunner } from "./macos/runner.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
+import { getMcpRemoteServers } from "./mcp/config.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
+import { memoryExtension } from "./memory/extension.ts";
 import {
   analyzeMemoryHygiene,
   buildMemoryHygieneWorkerGoal,
@@ -133,8 +138,10 @@ import {
   QuestionStore,
 } from "./questions/store.ts";
 import { createQuestionTools } from "./questions/tools.ts";
+import { readerExtension } from "./reader/extension.ts";
 import { type BoundExtractHelper, createExtractHelper } from "./reader/extract.ts";
 import { createReminderTask, type ReminderNotifyFn, scheduleReminder } from "./reminders.ts";
+import { reposExtension } from "./repos/extension.ts";
 import { resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
 import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
 import {
@@ -157,8 +164,10 @@ import {
   generateSessionTitle,
   SessionRegistry,
 } from "./sessions.ts";
+import { skillsExtension } from "./skills/extension.ts";
 import { SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
+import { systemExtension } from "./system/extension.ts";
 import type { SystemToolsOptions } from "./system/tools.ts";
 import type { PerMillionTokenRates, TelemetryCaller } from "./telemetry/conventions.ts";
 import { TelemetryHookCoordinator } from "./telemetry/hooks.ts";
@@ -175,7 +184,9 @@ import {
   type UspRunTraceResponse,
 } from "./telemetry/usp-traces.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
+import { watchExtension } from "./watch/extension.ts";
 import { WatchStore } from "./watch/store.ts";
+import { webExtension } from "./web/extension.ts";
 
 export const RUNTIME_SAFETY_INSTRUCTIONS = [
   "You are running locally on the host with only the explicitly registered tools.",
@@ -536,6 +547,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const platform = options.platform ?? process.platform;
   const isDarwin = platform === "darwin";
   const config = options.config ?? AgentConfigSchema.parse({});
+  const skillsConfig = getExtensionConfig(config.extensions, skillsExtension);
+  const memoryConfig = getExtensionConfig(config.extensions, memoryExtension);
+  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
+  const herdrConfig = getExtensionConfig(config.extensions, herdrExtension);
+  const macosConfig = getExtensionConfig(config.extensions, macosExtension);
+  const reposConfig = getExtensionConfig(config.extensions, reposExtension);
+  const webConfig = getExtensionConfig(config.extensions, webExtension);
+  const systemConfig = getExtensionConfig(config.extensions, systemExtension);
+  const mcpServers = getMcpRemoteServers(config.extensions);
   const defaultThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
   const deepModel: ModelRef = options.deepModel ?? options.model;
   const deepThinkingLevel: ModelThinkingLevel = options.deepThinkingLevel ?? defaultThinkingLevel;
@@ -543,14 +563,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const compactionThinkingLevel: ModelThinkingLevel = options.compactionThinkingLevel ?? "off";
   const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
-  const skills = new SkillCatalog(rootDir, config.skills, collectExtensionSkills(AGENT_EXTENSIONS));
+  const skills = new SkillCatalog(rootDir, skillsConfig, collectExtensionSkills(AGENT_EXTENSIONS));
 
   const store = await openStore(options.directory);
   const telemetry = new SqliteTelemetryContext(store.appDb, nowFn);
-  telemetry.pruneRetention(config.telemetry, nowFn());
+  telemetry.pruneRetention(config.budgets.telemetry, nowFn());
   const telemetryRetentionTimer = setInterval(() => {
     try {
-      telemetry.pruneRetention(config.telemetry, nowFn());
+      telemetry.pruneRetention(config.budgets.telemetry, nowFn());
     } catch {
       // Passive retention sweep must not crash daemon.
     }
@@ -692,21 +712,21 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return withdrawn;
   };
   const memory = new MemoryStore(store.appDb, store.memoryDir, {
-    coreFiles: config.memory.core_files,
-    maxCoreChars: config.memory.max_core_chars,
+    coreFiles: memoryConfig.core_files,
+    maxCoreChars: memoryConfig.max_core_chars,
   });
   const transcriptIndex = new TranscriptIndex(store.appDb);
   const hostTrustProfiles = collectHostTrustProfiles(config);
   const restrictedHosts = collectRestrictedHosts(config);
-  const localWatchPath = resolveLocalPath(rootDir, config.watch.local_path);
+  const localWatchPath = resolveLocalPath(rootDir, watchConfig.local_path);
   const watch = new WatchStore(store.appDb, {
-    retentionDays: config.watch.retention_days,
-    restrictedRetentionDays: config.watch.restricted_retention_days,
+    retentionDays: watchConfig.retention_days,
+    restrictedRetentionDays: watchConfig.restricted_retention_days,
     restrictedHosts,
     localWatchPath,
   });
   const mcpBridge = await openMcpBridge(
-    config.mcp.servers,
+    mcpServers,
     rootDir,
     (message) => {
       process.stderr.write(`${message}\n`);
@@ -738,7 +758,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const runtimeExtensions = [
     ...AGENT_EXTENSIONS,
     ...createMcpRemoteExtensions({
-      servers: config.mcp.servers,
+      servers: mcpServers,
       bridge: mcpBridge,
       hostTrustProfiles,
     }),
@@ -747,7 +767,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const effectiveApproveTools = [
     ...new Set([
       ...config.policy.approve,
-      ...collectMcpApprovalTools(config.mcp.servers, hostTrustProfiles),
+      ...collectMcpApprovalTools(mcpServers, hostTrustProfiles),
       ...mcpBridge.approvalTools,
     ]),
   ];
@@ -760,10 +780,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     {
       onApprovalRequested: options.onApprovalRequested,
-      mcpServers: config.mcp.servers,
+      mcpServers,
       hostTrustProfiles,
-      herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
-      integrations: config,
+      herdrRestrictedReadRoots: herdrConfig.restricted_read_roots,
+      integrations: config.extensions,
       extensions: runtimeExtensions,
       artifacts,
       telemetry,
@@ -830,14 +850,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
   });
 
-  const notesVaultDir = resolveNotesVaultDir(rootDir, config);
+  const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
   let herdr: { client: HerdrClient; watcher: HerdrWatcher } | null = null;
-  if (config.herdr.enabled) {
-    const client = new HerdrClient(config.herdr, options.runner, { hostTrustProfiles });
+  if (herdrConfig.enabled) {
+    const client = new HerdrClient(herdrConfig, options.runner, { hostTrustProfiles });
     const watcher = new HerdrWatcher(store.appDb, client, {
-      ignoreFocused: config.herdr.ignore_focused,
-      autoWatchBlocked: config.herdr.auto_watch_blocked,
-      autoWatchDwellMs: config.herdr.auto_watch_dwell_seconds * 1000,
+      ignoreFocused: herdrConfig.ignore_focused,
+      autoWatchBlocked: herdrConfig.auto_watch_blocked,
+      autoWatchDwellMs: herdrConfig.auto_watch_dwell_seconds * 1000,
       onAlert: options.onHerdrAlert,
     });
     herdr = { client, watcher };
@@ -857,10 +877,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
   };
 
-  const repoAllowedRoots = config.repos.enabled
-    ? config.repos.allowed_roots.length > 0
-      ? config.repos.allowed_roots
-      : config.herdr.allowed_roots
+  const repoAllowedRoots = reposConfig.enabled
+    ? reposConfig.allowed_roots.length > 0
+      ? reposConfig.allowed_roots
+      : herdrConfig.allowed_roots
     : [];
 
   const systemServiceCallbacks: NonNullable<
@@ -888,7 +908,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         thinking: deepThinkingLevel,
       },
       tools: {
-        lazyLoading: config.tools.lazy_loading,
+        lazyLoading: config.context.lazy_loading,
         coreTools: catalogRef?.coreTools ?? [],
         groups: catalogRef?.groups.map((g) => g.id) ?? [],
         groupTools: Object.fromEntries(
@@ -898,11 +918,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       context: {
         maxTokens: config.context.max_tokens,
         keepRecentTokens: config.context.keep_recent_tokens,
-        idleResetHours: config.context.idle_reset_hours,
+        idleResetHours: config.context.idle_rollover_minutes / 60,
       },
       memory: {
-        coreFiles: config.memory.core_files,
-        maxCoreChars: config.memory.max_core_chars,
+        coreFiles: memoryConfig.core_files,
+        maxCoreChars: memoryConfig.max_core_chars,
       },
       policy: {
         deny: config.policy.deny,
@@ -921,42 +941,42 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       integrations: {
         macos: {
-          calendar: isDarwin && config.macos.calendar,
-          reminders: isDarwin && config.macos.reminders,
-          contacts: isDarwin && config.macos.contacts,
-          notes: isDarwin && config.macos.notes,
-          mail: isDarwin && config.macos.mail,
-          imessageRead: isDarwin && config.macos.imessage_read,
-          imessageSend: isDarwin && config.macos.imessage_send,
+          calendar: isDarwin && macosConfig.calendar,
+          reminders: isDarwin && macosConfig.reminders,
+          contacts: isDarwin && macosConfig.contacts,
+          notes: isDarwin && macosConfig.notes,
+          mail: isDarwin && macosConfig.mail,
+          imessageRead: isDarwin && macosConfig.imessage_read,
+          imessageSend: isDarwin && macosConfig.imessage_send,
           notesVault: Boolean(notesVaultDir),
         },
         watch: {
           localEnabled: Boolean(localWatchPath),
-          ingestEnabled: config.watch.ingest_enabled,
-          pullSourceCount: config.watch.pull_sources.length,
-          retentionDays: config.watch.retention_days,
-          restrictedRetentionDays: config.watch.restricted_retention_days,
+          ingestEnabled: watchConfig.ingest_enabled,
+          pullSourceCount: watchConfig.pull_sources.length,
+          retentionDays: watchConfig.retention_days,
+          restrictedRetentionDays: watchConfig.restricted_retention_days,
         },
         herdr: {
-          enabled: config.herdr.enabled,
-          defaultKind: config.herdr.default_kind,
-          defaultWorktree: config.herdr.default_worktree,
-          ignoreFocused: config.herdr.ignore_focused,
-          allowedKinds: config.herdr.allowed_kinds,
-          allowedMachineCount: config.herdr.allowed_machines.length,
-          restrictedReadRootCount: Object.values(config.herdr.restricted_read_roots).reduce(
+          enabled: herdrConfig.enabled,
+          defaultKind: herdrConfig.default_kind,
+          defaultWorktree: herdrConfig.default_worktree,
+          ignoreFocused: herdrConfig.ignore_focused,
+          allowedKinds: herdrConfig.allowed_kinds,
+          allowedMachineCount: herdrConfig.allowed_machines.length,
+          restrictedReadRootCount: Object.values(herdrConfig.restricted_read_roots).reduce(
             (sum, roots) => sum + roots.length,
             0,
           ),
         },
         repos: {
-          enabled: config.repos.enabled,
+          enabled: reposConfig.enabled,
           allowedRootCount: repoAllowedRoots.length,
           selfRepoPath: resolveSelfRepoDisplayPath(rootDir, repoAllowedRoots),
         },
         web: {
-          searchEnabled: config.web.search_enabled,
-          fetchEnabled: config.web.fetch_enabled,
+          searchEnabled: webConfig.search_enabled,
+          fetchEnabled: webConfig.fetch_enabled,
         },
         inbox: {
           enabled: config.inbox.enabled,
@@ -986,13 +1006,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           })),
         },
         system: {
-          enabled: config.system.enabled,
-          allowActions: config.system.allow_actions,
-          outdatedPackages: config.system.outdated_packages,
-          allowedLaunchdLabels: config.system.allowed_launchd_labels,
+          enabled: systemConfig.enabled,
+          allowActions: systemConfig.allow_actions,
+          outdatedPackages: systemConfig.outdated_packages,
+          allowedLaunchdLabels: systemConfig.allowed_launchd_labels,
         },
-        ...getExtensionStatusSummary(config, runtimeExtensions),
-        mcpServers: Object.entries(config.mcp.servers)
+        ...getExtensionStatusSummary(config.extensions, runtimeExtensions),
+        mcpServers: Object.entries(mcpServers)
           .filter(([, srv]) => srv.enabled)
           .map(([name, srv]) => {
             const hostKey = (srv.host ?? name).trim().toLowerCase();
@@ -1287,9 +1307,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
+  const readerCfg = getExtensionConfig(config.extensions, readerExtension);
   let modelsRef: Models | null = null;
   const readerModelRef: ModelRef = (() => {
-    const raw = config.reader.model?.trim();
+    const raw = readerCfg.model?.trim();
     if (raw) {
       const slash = raw.indexOf("/");
       if (slash > 0 && slash < raw.length - 1) {
@@ -1301,7 +1322,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
   const installedAgentExtensions = instantiateAgentExtensions(
     {
-      config,
+      config: config.extensions,
       fullConfig: config,
       rootDir,
       env: process.env,
@@ -1316,7 +1337,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       artifacts,
       models: () => modelsRef ?? undefined,
       readerModelRef,
-      readerThinkingLevel: config.reader.thinking,
+      readerThinkingLevel: readerCfg.thinking,
       telemetry,
       spendGuard,
       resolveSessionId: resolveSessionIdForConversation,
@@ -1465,7 +1486,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "run_deep_task",
       "deep_task_status",
     ],
-    Object.keys(config.mcp.servers),
+    Object.keys(mcpServers),
     runtimeExtensions,
   );
   catalogRef = catalog;
@@ -1474,15 +1495,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     ConversationId,
     { jobId: string; sessionId: string; runId: string; thinkingLevel: ModelThinkingLevel }
   >();
-  const mcpServerNames = Object.keys(config.mcp.servers).sort((a, b) => b.length - a.length);
+  const mcpServerNames = Object.keys(mcpServers).sort((a, b) => b.length - a.length);
   const restrictedMcpServers = new Set<string>();
-  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+  for (const [serverName, srv] of Object.entries(mcpServers)) {
     const backingHost = (srv.host ?? serverName).toLowerCase();
     if (srv.trust_profile === "restricted" || restrictedHosts.has(backingHost)) {
       restrictedMcpServers.add(serverName.toLowerCase());
     }
   }
-  const restrictedReadRoots = Object.values(config.herdr.restricted_read_roots).flat();
+  const restrictedReadRoots = Object.values(herdrConfig.restricted_read_roots).flat();
   const resolveMcpServer = (toolName: string): string | undefined => {
     for (const server of mcpServerNames) {
       if (toolName.startsWith(`mcp_${server}_`)) return server;
@@ -1790,7 +1811,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
   const coreToolSet = new Set(catalog.coreTools);
-  const rootTools = config.tools.lazy_loading
+  const rootTools = config.context.lazy_loading
     ? allTools.filter((t) => coreToolSet.has(t.name))
     : allTools;
 
@@ -1803,7 +1824,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       "When a task requires multiple coordinated approval-gated writes with fixed arguments, batch them into a single `propose_plan` call so the operator can review and approve them once.",
       "Use `create_handoff` when asked to hand off a thread to another coding backend.",
     ];
-    if (config.tools.lazy_loading) {
+    if (config.context.lazy_loading) {
       lines.push(
         "For quick one-off actions requiring a tool outside your core loadout, call `enable_tools` with the needed group IDs (they attach immediately on the next step).",
       );
@@ -1994,7 +2015,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const waitController = new ProviderWaitController({
     db: store.appDb,
     bus: events,
-    config: config.model.wait,
+    config: config.models.wait,
     sessionId: DEFAULT_SESSION_ID,
     now: nowFn,
     isClosing: () => closing,
@@ -2042,7 +2063,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         now: options.now,
         settings: {
           extensions: allExtensions,
-          retry: config.model.wait.enabled ? { enabled: false, maxRetries: 0 } : { maxRetries: 1 },
+          retry: config.models.wait.enabled ? { enabled: false, maxRetries: 0 } : { maxRetries: 1 },
           compaction: {
             enabled: true,
             keepRecentTokens: config.context.keep_recent_tokens,
@@ -2532,7 +2553,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       withdrawOpenQuestions(sessionId);
       await conv.reset(note || undefined, context);
       policy.clearConversationLabels(conv.id);
-      if (config.tools.lazy_loading) {
+      if (config.context.lazy_loading) {
         await conv.configure({ tools: rootTools }, context);
       }
       events.emitDurable(
@@ -2691,7 +2712,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ) {
         const sub = await harness.submission(completed.state.outcome.result.submissionId, context);
         await sub?.wait(context);
-        if (config.tools.lazy_loading) {
+        if (config.context.lazy_loading) {
           await conv.configure({ tools: rootTools }, context);
         }
         const after = await contextStats(sessionId);
@@ -2824,7 +2845,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         if (existing === undefined) {
           const stats = await contextStats(sessionId);
           const nowMs = submitOptions.receivedAt ?? nowFn();
-          const idleMs = config.context.idle_reset_hours * 3_600_000;
+          const idleMs = config.context.idle_rollover_minutes * 60_000;
           if (
             idleMs > 0 &&
             stats.lastUserTimestamp !== null &&
@@ -2836,7 +2857,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
             if (live?.run === undefined) {
               await conv.reset(IDLE_ROLLOVER_HANDOFF, context);
               policy.clearConversationLabels(conv.id);
-              if (config.tools.lazy_loading) {
+              if (config.context.lazy_loading) {
                 await conv.configure({ tools: rootTools }, context);
               }
               events.emitDurable(
@@ -3311,7 +3332,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       }
 
       // Fallback for tools requiring Harness ToolExecutionApi (e.g. reminder/deep/history tasks).
-      if (config.tools.lazy_loading) {
+      if (config.context.lazy_loading) {
         await targetConv.commit(async (tx) => {
           const state = await tx.doc(AgentDoc, targetConv.id);
           if (Array.isArray(state.tools) && !state.tools.includes(resolved.toolName)) {
@@ -3431,10 +3452,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return { proposal, job };
     }
 
-    if (config.memory.hygiene.enabled) {
+    if (memoryConfig.hygiene.enabled) {
       const hygieneSpec = parseScheduleInput({
-        cron: config.memory.hygiene.schedule,
-        timezone: config.memory.hygiene.timezone,
+        cron: memoryConfig.hygiene.schedule,
+        timezone: memoryConfig.hygiene.timezone,
       });
       const scheduleNextHygiene = (afterMs: number) => {
         if (closing) return;
@@ -3481,11 +3502,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       extract: createExtractHelper({
         models,
         modelRef: readerModelRef,
-        thinkingLevel: config.reader.thinking,
+        thinkingLevel: readerCfg.thinking,
         artifacts,
-        maxInputChars: config.reader.max_input_chars,
-        maxTokens: config.reader.max_tokens,
-        timeoutMs: config.reader.timeout_ms,
+        maxInputChars: readerCfg.max_input_chars,
+        maxTokens: readerCfg.max_tokens,
+        timeoutMs: readerCfg.timeout_ms,
         telemetry,
         spendGuard,
         now: nowFn,
@@ -3527,7 +3548,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       deepThinkingLevel,
       compactionModel,
       compactionThinkingLevel,
-      lazyToolsEnabled: config.tools.lazy_loading,
+      lazyToolsEnabled: config.context.lazy_loading,
       registeredToolNames: allTools.map((t) => t.name),
       listSessions: (opts) => sessions.list(opts),
       getSession: (sessionId) => sessions.get(sessionId),

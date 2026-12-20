@@ -163,15 +163,17 @@ describe("Host MCP Bridge", () => {
     await symlink(join(dir, "outside.md"), join(vaultDir, "escape.md"));
 
     const config = AgentConfigSchema.parse({
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: true,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-        notes_vault_dir: vaultDir,
+      extensions: {
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: true,
+          mail: false,
+          imessage_read: false,
+          imessage_send: false,
+          notes_vault_dir: vaultDir,
+        },
       },
     });
     const bridge = createHostMcpBridge({
@@ -302,14 +304,18 @@ describe("Host MCP Bridge", () => {
     });
 
     const config = AgentConfigSchema.parse({
-      hosts: { "work-a": { trust_profile: "restricted" } },
-      herdr: {
-        enabled: true,
-        session: "test-session",
-        allowed_roots: [allowedDir],
-        allowed_machines: ["work-a"],
-        restricted_read_roots: { "work-a": ["/srv/public"] },
-        ignore_focused: true,
+      policy: {
+        hosts: { "work-a": { trust_profile: "restricted" } },
+      },
+      extensions: {
+        herdr: {
+          enabled: true,
+          session: "test-session",
+          allowed_roots: [allowedDir],
+          allowed_machines: ["work-a"],
+          restricted_read_roots: { "work-a": ["/srv/public"] },
+          ignore_focused: true,
+        },
       },
     });
     const bridge = createHostMcpBridge({
@@ -394,18 +400,20 @@ describe("Host MCP Bridge", () => {
     await writeFile(
       join(dir, "agent.yaml"),
       [
-        "macos:",
-        "  calendar: false",
-        "  reminders: false",
-        "  contacts: false",
-        "  notes: true",
-        "  mail: false",
-        "  imessage_read: false",
-        "  imessage_send: false",
-        `  notes_vault_dir: "${vaultDir}"`,
+        "schema_version: 2",
         "channels:",
         "  tell:",
         "    enabled: false",
+        "extensions:",
+        "  macos:",
+        "    calendar: false",
+        "    reminders: false",
+        "    contacts: false",
+        "    notes: true",
+        "    mail: false",
+        "    imessage_read: false",
+        "    imessage_send: false",
+        `    notes_vault_dir: "${vaultDir}"`,
       ].join("\n"),
     );
 
@@ -565,7 +573,9 @@ describe("Host MCP Bridge", () => {
       const disabledBridge = createHostMcpBridge({
         groups: ["repos"],
         config: AgentConfigSchema.parse({
-          repos: { enabled: false, allowed_roots: [allowedRoot] },
+          extensions: {
+            repos: { enabled: false, allowed_roots: [allowedRoot] },
+          },
         }),
       });
       expect(disabledBridge.toolNames).toEqual([]);
@@ -575,7 +585,9 @@ describe("Host MCP Bridge", () => {
       const bridge = createHostMcpBridge({
         groups: ["repos"],
         config: AgentConfigSchema.parse({
-          repos: { enabled: true, allowed_roots: [allowedRoot] },
+          extensions: {
+            repos: { enabled: true, allowed_roots: [allowedRoot] },
+          },
         }),
       });
       try {
@@ -691,11 +703,13 @@ describe("Host MCP Bridge", () => {
     }));
 
     const config = AgentConfigSchema.parse({
-      herdr: {
-        enabled: true,
-        session: "test",
-        allowed_machines: ["work-a"],
-        ignore_focused: true,
+      extensions: {
+        herdr: {
+          enabled: true,
+          session: "test",
+          allowed_machines: ["work-a"],
+          ignore_focused: true,
+        },
       },
     });
 
@@ -807,17 +821,19 @@ describe("Host MCP Bridge", () => {
     await writeFile(
       join(dir, "agent.yaml"),
       [
-        "macos:",
-        "  calendar: false",
-        "  reminders: false",
-        "  contacts: false",
-        "  notes: false",
-        "  mail: false",
-        "  imessage_read: false",
-        "  imessage_send: false",
+        "schema_version: 2",
         "channels:",
         "  tell:",
         "    enabled: false",
+        "extensions:",
+        "  macos:",
+        "    calendar: false",
+        "    reminders: false",
+        "    contacts: false",
+        "    notes: false",
+        "    mail: false",
+        "    imessage_read: false",
+        "    imessage_send: false",
       ].join("\n"),
     );
 
@@ -1249,18 +1265,22 @@ describe("Host MCP Bridge", () => {
     });
 
     const config = AgentConfigSchema.parse({
-      hosts: { "work-phi": { trust_profile: "restricted" } },
-      herdr: {
-        enabled: true,
-        session: "default",
-        allowed_roots: [allowedRoot],
-        allowed_machines: ["work-a", "work-phi"],
-        restricted_read_roots: { "work-phi": ["/srv/public"] },
-        ignore_focused: true,
+      policy: {
+        hosts: { "work-phi": { trust_profile: "restricted" } },
       },
-      repos: {
-        enabled: true,
-        allowed_roots: [allowedRoot],
+      extensions: {
+        herdr: {
+          enabled: true,
+          session: "default",
+          allowed_roots: [allowedRoot],
+          allowed_machines: ["work-a", "work-phi"],
+          restricted_read_roots: { "work-phi": ["/srv/public"] },
+          ignore_focused: true,
+        },
+        repos: {
+          enabled: true,
+          allowed_roots: [allowedRoot],
+        },
       },
     });
 

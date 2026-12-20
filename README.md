@@ -55,10 +55,13 @@ HOME_ASSISTANT_TOKEN=...           # optional integration tokens (see Integratio
 ```
 
 ```yaml
-# agent.local.yaml (deep-merges over agent.yaml; lists replace)
-model:
-  provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
-  thinking: low
+# agent.local.yaml (schema_version: 2; deep-merges over agent.yaml; lists replace)
+# See docs/config-v2.md for the full schema and v1-to-v2 key mapping.
+schema_version: 2
+models:
+  primary:
+    provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
+    thinking: low
   deep: { thinking: high } # background worker for `/deep` & `run_deep_task`
   triage: { provider: openrouter, id: google/gemini-2.5-flash, thinking: off }
   compaction:
@@ -67,13 +70,14 @@ channels:
   unharness: { enabled: true }
   telegram: { enabled: false }
   tell: { enabled: true }
-notes:
-  vault_dir: ../notes # cross-platform read-only Markdown vault (macOS & Linux)
-herdr:
-  enabled: true
-  allowed_roots: [~/dev]
-  default_kind: pi
-  default_worktree: true
+extensions:
+  macos:
+    notes_vault_dir: ../notes # cross-platform read-only Markdown vault (macOS & Linux)
+  herdr:
+    enabled: true
+    allowed_roots: [~/dev]
+    default_kind: pi
+    default_worktree: true
 ```
 
 ## Channels & commands
@@ -216,7 +220,7 @@ resolve:
 No generic `bash` tool exists. Every tool call passes through `PolicyGate`
 (`beforeTool` hook), binding Tier-2 approvals to
 `SHA-256(toolName + canonicalArgs)` and executing approved calls directly in
-host code. With `tools.lazy_loading: true` (default), core tools load up front
+host code. With `context.lazy_loading: true` (default), core tools load up front
 and domain groups activate on demand via `enable_tools`:
 
 | Group            | Tier 1 — Auto                                                                                                                                                                                                                                 | Tier 2 — Approve                                                        |
@@ -246,8 +250,9 @@ and domain groups activate on demand via `enable_tools`:
   a report of completed, failed, and unrun steps.
 - **Tier 3 — Deny:** Anything in `policy.deny`, unregistered tools (`bash`), and
   raw Herdr terminal injection (`pane send-text` / `pane run`).
-- **Skills (`skills.allow`):** Fail-closed read-only `SKILL.md` loading via
-  `skill_read`; only explicitly allowlisted skill directory names are visible.
+- **Skills (`extensions.skills.allow`):** Fail-closed read-only `SKILL.md`
+  loading via `skill_read`; only explicitly allowlisted skill directory names
+  are visible.
 
 ### Optional service integrations
 
@@ -274,8 +279,9 @@ Watch/Inbox turn from host `X` attempting a write on host `Y !== X` forces
 Tier-2 approval with a `CROSS-HOST WARNING (source: X -> target: Y)` banner.
 
 For sensitive (PHI-bearing) hosts, set `trust_profile: restricted` under
-`hosts.<name>` (or on `watch.pull_sources[]`, `mcp.servers.<name>`,
-`herdr.machine_trust_profiles`, or `inbox.sources.<client>`; resolved
+`policy.hosts.<name>` (or on `extensions.watch.pull_sources[]`,
+`extensions.<id>` with `type: mcp_remote`,
+`extensions.herdr.machine_trust_profiles`, or `inbox.sources.<client>`; resolved
 strictest-wins and inspected via `task doctor` / `system_info`):
 
 | Subsystem       | `trust_profile: restricted` enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -353,7 +359,7 @@ tainting the acting context (`src/reader/extract.ts`,
 ## Context, compaction & transcript recall
 
 ```yaml
-model:
+models:
   compaction: # optional (overridable via AGENT_COMPACTION_PROVIDER/MODEL/THINKING)
     provider: openrouter
     id: google/gemini-2.5-flash
@@ -361,7 +367,7 @@ model:
 context:
   max_tokens: 100000 # background compaction trigger (0 disables)
   keep_recent_tokens: 12000
-  idle_reset_hours: 8 # resets after real-turn silence when no approvals are pending
+  idle_rollover_minutes: 480 # resets after real-turn silence when no approvals are pending
 ```
 
 - **Crash-safe compaction (`src/compaction.ts`):** Pi Durable `beforeCompact`
@@ -471,18 +477,21 @@ consolidate LAN machines:
     bun scripts/watch-push.ts /path/to/watch --best-effort
   ```
 
-- **Built-in PQ SSH pull + consumer lease:** Configure `watch.pull_sources` and
-  `watch.pull_interval_seconds` (or run `task watch:pull` / `agent watch-pull`).
-  Enforces `BatchMode=yes`, `StrictHostKeyChecking=yes`, and
-  `KexAlgorithms=mlkem768x25519-sha256`, renewing remote consumer leases after
-  each ingest.
-- **Proactive triage & durable escalation:** Enable `watch.proactive_triage` and
-  `channels.tell.escalation` to wake on new/escalated deltas (`NO_REPLY` stays
-  silent) and auto-escalate unacknowledged `high`/`emergency` alerts (cancelled
-  automatically on reply, approval resolution, or `/ack`).
+- **Built-in PQ SSH pull + consumer lease:** Configure
+  `extensions.watch.pull_sources` and `extensions.watch.pull_interval_seconds`
+  (or run `task watch:pull` / `agent watch-pull`). Enforces `BatchMode=yes`,
+  `StrictHostKeyChecking=yes`, and `KexAlgorithms=mlkem768x25519-sha256`,
+  renewing remote consumer leases after each ingest.
+- **Proactive triage & durable escalation:** Enable
+  `extensions.watch.proactive_triage` and `channels.tell.escalation` to wake on
+  new/escalated deltas (`NO_REPLY` stays silent) and auto-escalate
+  unacknowledged `high`/`emergency` alerts (cancelled automatically on reply,
+  approval resolution, or `/ack`).
 
 ## Further documentation
 
+- [docs/config-v2.md](docs/config-v2.md) — Config v2 (`schema_version: 2`)
+  top-level schema, v1-to-v2 key mapping table, and manual migration steps.
 - [docs/architecture.md](docs/architecture.md) — runtime diagram, SQLite
   durability, Unharness (`usp/1`) protocol & artifacts, compaction & FTS5
   recall, threat model, SSH MCP gateways, integration registry, and macOS

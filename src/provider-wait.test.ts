@@ -140,7 +140,7 @@ describe("durable provider wait lifecycle", () => {
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        model: {
+        models: {
           wait: {
             enabled: true,
             base_delay_ms: 50,
@@ -227,7 +227,7 @@ describe("durable provider wait lifecycle", () => {
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        model: {
+        models: {
           wait: {
             enabled: true,
             base_delay_ms: 80,
@@ -269,7 +269,7 @@ describe("durable provider wait lifecycle", () => {
   test("waiting turn survives a restart mid-wait and completes after the reset", async () => {
     const dir = await testDirectory();
     const waitConfig = AgentConfigSchema.parse({
-      model: {
+      models: {
         wait: {
           enabled: true,
           base_delay_ms: 100,
@@ -362,7 +362,7 @@ describe("durable provider wait lifecycle", () => {
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        model: {
+        models: {
           wait: {
             enabled: true,
             base_delay_ms: 50,
@@ -498,7 +498,7 @@ describe("durable provider wait lifecycle", () => {
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        model: {
+        models: {
           wait: {
             enabled: true,
             base_delay_ms: 50,
@@ -550,7 +550,7 @@ describe("durable provider wait lifecycle", () => {
       buildModels: () => models2,
       model: model2,
       config: AgentConfigSchema.parse({
-        model: {
+        models: {
           wait: {
             enabled: true,
             base_delay_ms: 50,

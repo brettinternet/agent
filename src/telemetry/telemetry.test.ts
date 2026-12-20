@@ -509,10 +509,12 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       model: f.model,
       config: AgentConfigSchema.parse({
         channels: { tell: { enabled: false } },
-        telemetry: {
-          retention_days: 30,
-          max_spans: 100,
-          max_ledger_rows: 100,
+        budgets: {
+          telemetry: {
+            retention_days: 30,
+            max_spans: 100,
+            max_ledger_rows: 100,
+          },
         },
       }),
       now: () => nowMs,
