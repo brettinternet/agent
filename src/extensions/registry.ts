@@ -4,14 +4,21 @@ import { githubIntegration } from "../github/integration.ts";
 import { herdrExtension } from "../herdr/extension.ts";
 import { homeAssistantIntegration } from "../home-assistant/integration.ts";
 import { homelabIntegration } from "../homelab/integration.ts";
+import { commsExtension } from "../macos/comms-extension.ts";
+import { macosExtension } from "../macos/extension.ts";
+import { notesExtension } from "../macos/notes-extension.ts";
 import { mealieIntegration } from "../mealie/integration.ts";
 import { mediaIntegration } from "../media/integration.ts";
 import { memoryExtension } from "../memory/extension.ts";
 import { linkdingIntegration } from "../reading/linkding.ts";
 import { minifluxIntegration } from "../reading/miniflux.ts";
+import { remindersExtension } from "../reminders-extension.ts";
 import { reposExtension } from "../repos/extension.ts";
+import { schedulesExtension } from "../schedules/extension.ts";
 import { skillsExtension } from "../skills/extension.ts";
 import { sparkyFitnessIntegration } from "../sparkyfitness/integration.ts";
+import { systemExtension } from "../system/extension.ts";
+import { calendarExtension } from "../watch/calendar-extension.ts";
 import { watchExtension } from "../watch/extension.ts";
 import { webExtension } from "../web/extension.ts";
 import type {
@@ -47,11 +54,18 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   mediaIntegration,
   memoryExtension,
   webExtension,
+  remindersExtension,
+  schedulesExtension,
+  calendarExtension,
+  notesExtension,
+  commsExtension,
   watchExtension,
   herdrExtension,
   reposExtension,
+  systemExtension,
   skillsExtension,
   visualsExtension,
+  macosExtension,
 ];
 
 export type ExtensionConfigBag = Record<string, unknown>;

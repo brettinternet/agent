@@ -27,67 +27,6 @@ const CORE_TOOL_NAMES = new Set([
   "deep_task_status",
 ]);
 
-const STATIC_GROUPS: ReadonlyArray<{
-  readonly id: string;
-  readonly summary: string;
-  readonly tools: readonly string[];
-}> = [
-  {
-    id: "reminders",
-    summary: "List/cancel durable agent follow-ups and complete Apple Reminders",
-    tools: ["reminder_list", "reminder_cancel", "reminders_complete"],
-  },
-  {
-    id: "schedules",
-    summary: "List, update, pause, resume, delete, or trigger recurring durable schedules",
-    tools: [
-      "schedule_list",
-      "schedule_update",
-      "schedule_pause",
-      "schedule_resume",
-      "schedule_delete",
-      "schedule_run_now",
-    ],
-  },
-  {
-    id: "calendar",
-    summary:
-      "List calendars, search/query Apple Calendar events, find free slots, and create/edit/delete events",
-    tools: [
-      "calendar_list",
-      "calendar_events",
-      "calendar_search",
-      "calendar_free_slots",
-      "calendar_create",
-      "calendar_update",
-      "calendar_delete",
-    ],
-  },
-  {
-    id: "notes",
-    summary: "Search Apple Notes, read local Markdown vault notes, append to Apple Notes",
-    tools: ["notes_search", "notes_read_vault", "notes_append"],
-  },
-  {
-    id: "comms",
-    summary: "Search Contacts, read Apple Mail, read or send iMessages",
-    tools: ["contacts_search", "mail_list", "mail_read", "imessage_recent", "imessage_send"],
-  },
-  {
-    id: "system",
-    summary:
-      "Host health/diagnostics (system_info), gated host controls (system_action), clock, Tell notifications, agent logs",
-    tools: [
-      "host_time",
-      "system_info",
-      "system_action",
-      "tell_notify",
-      "tell_cancel_alert",
-      "agent_logs",
-    ],
-  },
-];
-
 function cleanMcpServerId(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_");
 }
@@ -122,7 +61,7 @@ export function buildToolCatalog(
     }
   }
 
-  for (const spec of [...STATIC_GROUPS, ...getExtensionToolGroups(extensions)]) {
+  for (const spec of getExtensionToolGroups(extensions)) {
     const present = spec.tools.filter((name) => registeredSet.has(name));
     if (present.length === 0) continue;
     for (const name of present) assigned.add(name);

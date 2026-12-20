@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
   type CredentialStore,
@@ -46,7 +45,7 @@ import {
 } from "./channels/escalation.ts";
 import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
 import { validateUserInput } from "./channels/media.ts";
-import { createTellTools, TellNotifier } from "./channels/tell.ts";
+import { TellNotifier } from "./channels/tell.ts";
 import type { VisualSender } from "./channels/visuals.ts";
 import { createCompactionHook, extractTranscriptAnchors } from "./compaction.ts";
 import {
@@ -106,9 +105,7 @@ import {
 } from "./handoff.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
-import { createLogTools } from "./logs.ts";
 import type { CommandRunner } from "./macos/runner.ts";
-import { createMacosTools } from "./macos/tools.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
@@ -136,19 +133,13 @@ import {
   QuestionStore,
 } from "./questions/store.ts";
 import { createQuestionTools } from "./questions/tools.ts";
-import {
-  createReminderTask,
-  createReminderTools,
-  type ReminderNotifyFn,
-  scheduleReminder,
-} from "./reminders.ts";
+import { createReminderTask, type ReminderNotifyFn, scheduleReminder } from "./reminders.ts";
 import { resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
 import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
 import {
   type CreateScheduleInput,
   createSchedule,
   createScheduleTask,
-  createScheduleTools,
   deleteSchedule,
   listSchedules,
   pauseSchedule,
@@ -167,7 +158,7 @@ import {
 } from "./sessions.ts";
 import { SkillCatalog } from "./skills/loader.ts";
 import { type OwnedStore, openStore } from "./storage/store.ts";
-import { createSystemTools } from "./system/tools.ts";
+import type { SystemToolsOptions } from "./system/tools.ts";
 import type { PerMillionTokenRates, TelemetryCaller } from "./telemetry/conventions.ts";
 import { TelemetryHookCoordinator } from "./telemetry/hooks.ts";
 import {
@@ -183,7 +174,6 @@ import {
   type UspRunTraceResponse,
 } from "./telemetry/usp-traces.ts";
 import { buildToolCatalog, createEnableToolsTool, type ToolCatalog } from "./tool-groups.ts";
-import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./watch/calendar.ts";
 import { WatchStore } from "./watch/store.ts";
 
 export const RUNTIME_SAFETY_INSTRUCTIONS = [
@@ -857,18 +847,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   let allToolsRef: readonly ToolRegistration[] = [];
   let catalogRef: ToolCatalog | null = null;
 
+  const extensionDisposables: Array<() => void> = [];
+  const disposeExtensions = () => {
+    for (const dispose of extensionDisposables) {
+      dispose();
+    }
+  };
+
   const repoAllowedRoots = config.repos.enabled
     ? config.repos.allowed_roots.length > 0
       ? config.repos.allowed_roots
       : config.herdr.allowed_roots
     : [];
 
-  const systemTools = createSystemTools({
-    config: config.system,
-    rootDir,
-    runner: options.runner,
-    platform,
-    now: nowFn,
+  const systemServiceCallbacks: NonNullable<
+    Pick<SystemToolsOptions, "getServiceMeta" | "getServiceConfig" | "getInboxRecent">
+  > = {
     getServiceMeta: async () => ({
       pendingApprovals: policy.listPending().length,
       activeDeepJobs: rootRef
@@ -1104,189 +1098,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
 
       return { events, feedback };
     },
-  });
-
-  const bridgedAppleCalendar =
-    isDarwin && config.macos.calendar
-      ? null
-      : resolveBridgedAppleCalendarSource(
-          config.mcp.servers,
-          config.policy.deny,
-          hostTrustProfiles,
-          mcpBridge,
-        );
-
-  const installedAgentExtensions = instantiateAgentExtensions(
-    {
-      config,
-      fullConfig: config,
-      rootDir,
-      env: process.env,
-      platform,
-      runner: options.runner,
-      now: nowFn,
-      memory,
-      transcriptIndex,
-      restrictedHosts,
-      hostTrustProfiles,
-      mcpBridge,
-      watch,
-      localWatchPath,
-      herdr,
-      skills,
-      visuals: {
-        enabled: Boolean(options.onSendVisual || config.channels.unharness.enabled),
-        sender: options.onSendVisual,
-        saveArtifact: async ({ png, title, caption }) => {
-          const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
-          const record = await artifacts.put({
-            sessionId: DEFAULT_SESSION_ID,
-            kind: "image",
-            title,
-            mimeType: "image/png",
-            data: png,
-            integrity: artLabels.integrity,
-            confidentiality: artLabels.confidentiality,
-            ...(caption ? { inlinePreview: caption } : {}),
-          });
-          events.emitDurable(
-            {
-              type: "artifact.created",
-              artifactId: record.id,
-              ...(sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
-                ? { runId: sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
-                : {}),
-              kind: record.kind,
-              title: record.title,
-              mimeType: record.mimeType,
-              byteSize: record.sizeBytes,
-              etag: record.etag,
-              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-            },
-            DEFAULT_SESSION_ID,
-          );
-          return { artifactId: record.id };
-        },
-      },
-    },
-    runtimeExtensions,
-  );
-  const extensionTools = installedAgentExtensions.flatMap((ext) => [...(ext.tools ?? [])]);
-
-  const baseTools = [
-    ...createReminderTools(reminderTask, {
-      abortTask: (taskId, ctx) => {
-        if (!harnessRef) throw new Error("Agent harness not initialized");
-        return harnessRef.abortTask(taskId, ctx);
-      },
-    }),
-    ...createCalendarAgendaTool({
-      macosCalendarEnabled: isDarwin && config.macos.calendar,
-      bridgedAppleCalendar,
-      localWatchPath,
-      pullSources: config.watch.pull_sources,
-      runner: options.runner,
-    }),
-    ...createMacosTools({
-      config: config.macos,
-      platform,
-      allowReminderLists: config.policy.allow_reminder_lists,
-      allowCalendars: config.policy.allow_calendars,
-      notesVaultDir,
-      chatDbPath: options.chatDbPath,
-      runner: options.runner,
-    }),
-    ...systemTools.tools,
-    ...createTellTools(tell),
-    ...createDraftTools({
-      saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
-        const targetSessionId = resolveSessionIdForConversation(conversationId);
-        const artLabels = getSessionArtifactLabels(targetSessionId);
-        const record = await artifacts.put({
-          sessionId: targetSessionId,
-          kind: "draft",
-          title,
-          mimeType: "text/plain; charset=utf-8",
-          data: body,
-          inlinePreview: body,
-          integrity: artLabels.integrity,
-          confidentiality: artLabels.confidentiality,
-        });
-        const runId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
-        events.emitDurable(
-          {
-            type: "artifact.created",
-            artifactId: record.id,
-            toolCallId: callId,
-            ...(runId ? { runId } : {}),
-            kind: record.kind,
-            title: record.title,
-            mimeType: record.mimeType,
-            byteSize: record.sizeBytes,
-            etag: record.etag,
-            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-            draft,
-          },
-          targetSessionId,
-        );
-        if (!conversationToSession.has(conversationId)) {
-          const list = childConversationArtifactIds.get(conversationId) ?? [];
-          list.push(record.id);
-          childConversationArtifactIds.set(conversationId, list);
-        }
-        return { artifactId: record.id };
-      },
-      sendDraft: options.onSendDraft,
-    }),
-    ...createLogTools(join(rootDir, ".local", "logs")),
-    ...createQuestionTools(
-      (params) =>
-        askQuestion({
-          prompt: params.prompt,
-          options: params.options,
-          allowText: params.allowText,
-          expiresAt: params.expiresAt,
-          sessionId: resolveSessionIdForConversation(params.conversationId),
-        }),
-      { now: nowFn },
-    ),
-    createProposePlanTool(policy, { getContext: () => context }),
-    createHandoffTool(async (draft, conversationId) => {
-      if (!createHandoffRef) {
-        throw new Error("Handoff service is not ready");
-      }
-      const targetSessionId = resolveSessionIdForConversation(conversationId);
-      const res = await createHandoffRef({
-        sessionId: targetSessionId,
-        draft,
-        runId: sessionBridges.get(targetSessionId)?.getCurrentRunId(),
-      });
-      return { artifactId: res.artifact.id, handoff: res.handoff };
-    }),
-  ];
-
-  const scheduleToolNames = [
-    "schedule_create",
-    "schedule_update",
-    "schedule_list",
-    "schedule_pause",
-    "schedule_resume",
-    "schedule_delete",
-    "schedule_run_now",
-  ];
-  const catalog = buildToolCatalog(
-    [
-      ...baseTools.map((t) => t.name),
-      ...extensionTools.map((t) => t.name),
-      ...scheduleToolNames,
-      "enable_tools",
-      "run_deep_task",
-      "deep_task_status",
-    ],
-    Object.keys(config.mcp.servers),
-    runtimeExtensions,
-  );
-  catalogRef = catalog;
+  };
 
   let ensureScheduleSessionRef:
     | ((scheduleId: string, label: string) => Promise<AgentSessionRecord>)
@@ -1329,7 +1141,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
     deepModel,
     deepThinkingLevel,
-    catalog,
+    catalog: () => {
+      if (!catalogRef) throw new Error("Tool catalog not initialized");
+      return catalogRef;
+    },
     getAgentBindings: () => {
       if (allExtensionsRef.length === 0) throw new Error("Agent extensions not initialized");
       return { extensions: allExtensionsRef, tools: allToolsRef };
@@ -1469,14 +1284,169 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
-  const scheduleTools = createScheduleTools(scheduleTask, {
-    getRoot: () => {
-      if (!rootRef) throw new Error("Agent root conversation not initialized");
-      return rootRef;
+  const installedAgentExtensions = instantiateAgentExtensions(
+    {
+      config,
+      fullConfig: config,
+      rootDir,
+      env: process.env,
+      platform,
+      runner: options.runner,
+      now: nowFn,
+      memory,
+      transcriptIndex,
+      restrictedHosts,
+      hostTrustProfiles,
+      mcpBridge,
+      watch,
+      localWatchPath,
+      herdr,
+      skills,
+      tell,
+      notesVaultDir,
+      chatDbPath: options.chatDbPath,
+      reminders: {
+        task: reminderTask,
+        abortTask: (taskId, ctx) => {
+          if (!harnessRef) throw new Error("Agent harness not initialized");
+          return harnessRef.abortTask(taskId, ctx);
+        },
+      },
+      schedules: {
+        task: scheduleTask,
+        getRoot: () => {
+          if (!rootRef) throw new Error("Agent root conversation not initialized");
+          return rootRef;
+        },
+        getCatalog: () => {
+          if (!catalogRef) throw new Error("Tool catalog not initialized");
+          return catalogRef;
+        },
+        minIntervalMinutes: options.scheduleMinIntervalMinutes,
+        abortTask: scheduleMutationOptions.abortTask,
+      },
+      system: systemServiceCallbacks,
+      onDispose: (dispose) => {
+        extensionDisposables.push(dispose);
+      },
+      visuals: {
+        enabled: Boolean(options.onSendVisual || config.channels.unharness.enabled),
+        sender: options.onSendVisual,
+        saveArtifact: async ({ png, title, caption }) => {
+          const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
+          const record = await artifacts.put({
+            sessionId: DEFAULT_SESSION_ID,
+            kind: "image",
+            title,
+            mimeType: "image/png",
+            data: png,
+            integrity: artLabels.integrity,
+            confidentiality: artLabels.confidentiality,
+            ...(caption ? { inlinePreview: caption } : {}),
+          });
+          events.emitDurable(
+            {
+              type: "artifact.created",
+              artifactId: record.id,
+              ...(sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
+                ? { runId: sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
+                : {}),
+              kind: record.kind,
+              title: record.title,
+              mimeType: record.mimeType,
+              byteSize: record.sizeBytes,
+              etag: record.etag,
+              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+            },
+            DEFAULT_SESSION_ID,
+          );
+          return { artifactId: record.id };
+        },
+      },
     },
-    catalog,
-    ...scheduleMutationOptions,
-  });
+    runtimeExtensions,
+  );
+  const extensionTools = installedAgentExtensions.flatMap((ext) => [...(ext.tools ?? [])]);
+
+  const baseTools = [
+    ...createDraftTools({
+      saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
+        const targetSessionId = resolveSessionIdForConversation(conversationId);
+        const artLabels = getSessionArtifactLabels(targetSessionId);
+        const record = await artifacts.put({
+          sessionId: targetSessionId,
+          kind: "draft",
+          title,
+          mimeType: "text/plain; charset=utf-8",
+          data: body,
+          inlinePreview: body,
+          integrity: artLabels.integrity,
+          confidentiality: artLabels.confidentiality,
+        });
+        const runId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
+        events.emitDurable(
+          {
+            type: "artifact.created",
+            artifactId: record.id,
+            toolCallId: callId,
+            ...(runId ? { runId } : {}),
+            kind: record.kind,
+            title: record.title,
+            mimeType: record.mimeType,
+            byteSize: record.sizeBytes,
+            etag: record.etag,
+            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+            draft,
+          },
+          targetSessionId,
+        );
+        if (!conversationToSession.has(conversationId)) {
+          const list = childConversationArtifactIds.get(conversationId) ?? [];
+          list.push(record.id);
+          childConversationArtifactIds.set(conversationId, list);
+        }
+        return { artifactId: record.id };
+      },
+      sendDraft: options.onSendDraft,
+    }),
+    ...createQuestionTools(
+      (params) =>
+        askQuestion({
+          prompt: params.prompt,
+          options: params.options,
+          allowText: params.allowText,
+          expiresAt: params.expiresAt,
+          sessionId: resolveSessionIdForConversation(params.conversationId),
+        }),
+      { now: nowFn },
+    ),
+    createProposePlanTool(policy, { getContext: () => context }),
+    createHandoffTool(async (draft, conversationId) => {
+      if (!createHandoffRef) {
+        throw new Error("Handoff service is not ready");
+      }
+      const targetSessionId = resolveSessionIdForConversation(conversationId);
+      const res = await createHandoffRef({
+        sessionId: targetSessionId,
+        draft,
+        runId: sessionBridges.get(targetSessionId)?.getCurrentRunId(),
+      });
+      return { artifactId: res.artifact.id, handoff: res.handoff };
+    }),
+  ];
+
+  const catalog = buildToolCatalog(
+    [
+      ...baseTools.map((t) => t.name),
+      ...extensionTools.map((t) => t.name),
+      "enable_tools",
+      "run_deep_task",
+      "deep_task_status",
+    ],
+    Object.keys(config.mcp.servers),
+    runtimeExtensions,
+  );
+  catalogRef = catalog;
 
   const deepWorkerConversations = new Map<
     ConversationId,
@@ -1792,7 +1762,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     thinkingLevel: deepThinkingLevel,
     now: nowFn,
   });
-  const coreTools = [...baseTools, ...scheduleTools, enableToolsTool, ...deepWorkerTools];
+  const coreTools = [...baseTools, enableToolsTool, ...deepWorkerTools];
   const allTools = [...coreTools, ...extensionTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
@@ -1970,7 +1940,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const coreExtension = defineExtension({
     name: "agent",
     tools: coreTools,
-    tasks: [reminderTask, deepWorkerTask, scheduleTask, escalationTask],
+    tasks: [deepWorkerTask, escalationTask],
     hooks: [
       telemetryHooks.createSpendGuardToolHook(),
       policy.createHook({
@@ -3620,7 +3590,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           memoryHygieneTimer = null;
         }
         autoTitleAbort.abort();
-        systemTools.controller.dispose();
+        disposeExtensions();
         herdr?.watcher.stop();
         for (const bridge of sessionBridges.values()) {
           await bridge.stop().catch(() => {});
@@ -3643,7 +3613,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       memoryHygieneTimer = null;
     }
     autoTitleAbort.abort();
-    systemTools.controller.dispose();
+    disposeExtensions();
     for (const bridge of sessionBridges.values()) {
       await bridge.stop().catch(() => {});
     }

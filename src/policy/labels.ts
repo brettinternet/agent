@@ -184,9 +184,9 @@ export function labelForInboundEvent(
 }
 
 /**
- * Static tool label table for unmigrated core domains (BL-75 will move the remaining
- * domains onto AgentExtension definitions). Migrated extensions (the eight integrations,
- * memory, web, and mcp_remote servers) own their labels on `AgentExtension.labels`.
+ * Static tool label table for kernel primitive tools (and external browser sidecar tools
+ * when referenced directly). Every built-in domain and remote MCP server owns its labels
+ * on `AgentExtension.labels`.
  */
 export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   // Browser sidecar tools (§10.3)
@@ -194,62 +194,13 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   browser_snapshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
   browser_take_screenshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
 
-  // Comms (Apple Mail, iMessage, Contacts)
-  mail_list: { integrity: "untrusted", confidentiality: "private" },
-  mail_read: { integrity: "untrusted", confidentiality: "private" },
-  imessage_recent: { integrity: "untrusted", confidentiality: "private" },
-  imessage_send: {
-    integrity: "trusted",
-    confidentiality: "private",
-    sink: ["egress", "mutation"],
-  },
-  contacts_search: { integrity: "trusted", confidentiality: "private" },
-
-  // Apple Calendar
-  calendar_list: { integrity: "trusted", confidentiality: "private" },
-  calendar_events: { integrity: "trusted", confidentiality: "private" },
-  calendar_search: { integrity: "trusted", confidentiality: "private" },
-  calendar_free_slots: { integrity: "trusted", confidentiality: "private" },
-  calendar_agenda: { integrity: "trusted", confidentiality: "private" },
-  calendar_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  calendar_update: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  calendar_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-
-  // Reminders & Follow-ups
-  reminders_list: { integrity: "trusted", confidentiality: "private" },
-  reminder_list: { integrity: "trusted", confidentiality: "private" },
-  reminders_add: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  reminders_complete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  reminder_schedule: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  reminder_cancel: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-
-  // Notes
-  notes_search: { integrity: "trusted", confidentiality: "private" },
-  notes_read_vault: { integrity: "trusted", confidentiality: "private" },
-  notes_append: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-
-  // Schedules
-  schedule_list: { integrity: "trusted", confidentiality: "private" },
-  schedule_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  schedule_update: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  schedule_pause: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  schedule_resume: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  schedule_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  schedule_run_now: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-
-  // System, Meta, Planning, Deep Worker
-  host_time: { integrity: "trusted", confidentiality: "public" },
-  system_info: { integrity: "trusted", confidentiality: "private" },
-  agent_logs: { integrity: "trusted", confidentiality: "private" },
+  // Kernel primitives (tool loading, questions, drafts, handoffs, deep worker, batch plans)
   enable_tools: { integrity: "trusted", confidentiality: "public" },
   ask_user: { integrity: "trusted", confidentiality: "private" },
   create_draft: { integrity: "trusted", confidentiality: "private" },
   create_handoff: { integrity: "trusted", confidentiality: "private" },
   deep_task_status: { integrity: "trusted", confidentiality: "private" },
   run_deep_task: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  system_action: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  tell_notify: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
-  tell_cancel_alert: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   propose_plan: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
 };
 

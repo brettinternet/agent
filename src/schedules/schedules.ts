@@ -268,7 +268,7 @@ export interface CreateScheduleTaskOptions {
   };
   readonly deepModel: ModelRef;
   readonly deepThinkingLevel: ModelThinkingLevel;
-  readonly catalog: ToolCatalog;
+  readonly catalog: ToolCatalog | (() => ToolCatalog);
   readonly getAgentBindings: () => {
     readonly extensions: readonly Extension[];
     readonly tools: readonly ToolRegistration[];
@@ -440,8 +440,10 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
             ? item.thinkingLevel
             : defaultThinking;
 
+        const resolvedCatalog =
+          typeof options.catalog === "function" ? options.catalog() : options.catalog;
         const workerToolNames = new Set(
-          buildScheduleWorkerToolNames(options.catalog, item.toolGroups),
+          buildScheduleWorkerToolNames(resolvedCatalog, item.toolGroups),
         );
         const { extensions: agentExtensions, tools: allRegisteredTools } =
           options.getAgentBindings();
@@ -1191,7 +1193,7 @@ function serializeScheduleForTool(record: ScheduleRecord) {
 
 export interface ScheduleToolsOptions {
   readonly getRoot: () => Conversation;
-  readonly catalog: ToolCatalog;
+  readonly catalog: ToolCatalog | (() => ToolCatalog);
   readonly now?: () => number;
   readonly minIntervalMinutes?: number;
   readonly abortTask?: (taskId: TaskId, ctx: Context) => Promise<"marked" | "terminal">;
@@ -1305,7 +1307,9 @@ export function createScheduleTools(
         throw new Error("Invalid ISO-8601 timestamp for ends_at_iso");
       }
       const requestedGroups = (args.tool_groups ?? []).map((g) => g.trim()).filter(Boolean);
-      const { unknown } = options.catalog.resolveGroups(requestedGroups);
+      const resolvedCatalog =
+        typeof options.catalog === "function" ? options.catalog() : options.catalog;
+      const { unknown } = resolvedCatalog.resolveGroups(requestedGroups);
       const thinkingLevel =
         args.thinking && isThinkingLevel(args.thinking) ? args.thinking : undefined;
 

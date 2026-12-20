@@ -1,0 +1,113 @@
+import { defineExtension } from "@earendil-works/pi-durable";
+import { z } from "zod";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
+import { trimApprovalText } from "../integrations/helpers.ts";
+import { createScheduleTools } from "./schedules.ts";
+
+export const SchedulesConfigSchema = z.object({});
+export type SchedulesConfig = z.infer<typeof SchedulesConfigSchema>;
+
+function formatSchedulesApproval(
+  toolName: string,
+  args: Record<string, unknown>,
+): ApprovalFormatting | null {
+  switch (toolName) {
+    case "schedule_create": {
+      const label = String(args.label ?? "?");
+      const cadence =
+        typeof args.cron === "string" && args.cron.trim()
+          ? `cron "${args.cron.trim()}"${typeof args.timezone === "string" && args.timezone.trim() ? ` (${args.timezone.trim()})` : ""}`
+          : typeof args.every_minutes === "number"
+            ? `every ${args.every_minutes}m`
+            : "?";
+      const modelSuffix = args.model === "deep" ? " [deep]" : "";
+      const goalPreview = args.goal ? ` — "${String(args.goal).slice(0, 140)}"` : "";
+      return {
+        summary: `Create recurring schedule "${label}" (${cadence})${modelSuffix}${goalPreview}`,
+        title: `Create schedule "${trimApprovalText(label, 64)}"`,
+        hostBadge: "local",
+        previewArgs: {
+          label: args.label,
+          cron: args.cron,
+          timezone: args.timezone,
+          every_minutes: args.every_minutes,
+          model: args.model,
+          goal: args.goal,
+        },
+      };
+    }
+    case "schedule_update": {
+      const id = String(args.id ?? "?");
+      const fields: string[] = [];
+      if (args.label !== undefined) fields.push(`label="${String(args.label)}"`);
+      if (typeof args.cron === "string") fields.push(`cron="${args.cron}"`);
+      if (typeof args.timezone === "string") fields.push(`tz=${args.timezone}`);
+      if (typeof args.every_minutes === "number") fields.push(`every ${args.every_minutes}m`);
+      if (args.model !== undefined) fields.push(`model=${String(args.model)}`);
+      if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
+      return {
+        summary: `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`,
+        title: `Update schedule ${trimApprovalText(id, 48)}`,
+        hostBadge: "local",
+        previewArgs: {
+          id: args.id,
+          label: args.label,
+          cron: args.cron,
+          timezone: args.timezone,
+          every_minutes: args.every_minutes,
+          model: args.model,
+          goal: args.goal,
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export const schedulesExtension: AgentExtension<SchedulesConfig> = {
+  id: "schedules",
+  kind: "builtin",
+  optionalConfig: true,
+  configSchema: SchedulesConfigSchema,
+  extension(ctx) {
+    if (!ctx.schedules) {
+      return defineExtension({ name: "schedules", tools: [] });
+    }
+    return defineExtension({
+      name: "schedules",
+      tools: createScheduleTools(ctx.schedules.task, {
+        getRoot: ctx.schedules.getRoot,
+        catalog: ctx.schedules.getCatalog,
+        now: ctx.now,
+        minIntervalMinutes: ctx.schedules.minIntervalMinutes,
+        abortTask: ctx.schedules.abortTask,
+      }),
+      tasks: [ctx.schedules.task],
+    });
+  },
+  labels: {
+    schedule_list: { integrity: "trusted", confidentiality: "private" },
+    schedule_create: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_update: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_pause: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_resume: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_run_now: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+  },
+  toolGroups: [
+    {
+      id: "schedules",
+      summary: "List, update, pause, resume, delete, or trigger recurring durable schedules",
+      tools: [
+        "schedule_list",
+        "schedule_update",
+        "schedule_pause",
+        "schedule_resume",
+        "schedule_delete",
+        "schedule_run_now",
+      ],
+    },
+  ],
+  formatApproval: formatSchedulesApproval,
+};

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
@@ -12,7 +12,6 @@ import {
   loadConfig,
   resolveHostTrustProfile,
   resolveLocalPath,
-  resolveNotesVaultDir,
 } from "./config.ts";
 import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
 import type { AgentExtension } from "./extensions/types.ts";
@@ -550,54 +549,6 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   } else {
     checks.push({ name: "inbox", status: "info", detail: "disabled" });
-  }
-
-  // 7. Optional integrations
-  if (config.channels.tell.enabled) {
-    const tellBin = Bun.which("tell");
-    checks.push({
-      name: "tell",
-      status: tellBin ? "pass" : "warn",
-      detail: tellBin
-        ? "tell CLI found on PATH"
-        : "channels.tell.enabled=true but `tell` not on PATH",
-    });
-  }
-
-  if (platform !== "darwin") {
-    checks.push({
-      name: "macos",
-      status: "info",
-      detail: `disabled on non-macOS (${platform})`,
-    });
-  }
-
-  const configuredVaultDir = config.notes.vault_dir.trim() || config.macos.notes_vault_dir.trim();
-  const vaultDir = resolveNotesVaultDir(rootDir, config);
-  if (vaultDir) {
-    checks.push({
-      name: "notes:vault",
-      status: existsSync(vaultDir) ? "pass" : "warn",
-      detail: existsSync(vaultDir) ? `${configuredVaultDir} exists` : `${vaultDir} not found`,
-    });
-  }
-
-  if (platform === "darwin" && config.macos.imessage_read) {
-    const chatDb = join(homedir(), "Library", "Messages", "chat.db");
-    let readable = false;
-    try {
-      accessSync(chatDb, constants.R_OK);
-      readable = true;
-    } catch {
-      readable = false;
-    }
-    checks.push({
-      name: "macos:imessage",
-      status: readable ? "pass" : "warn",
-      detail: readable
-        ? "chat.db readable"
-        : "imessage_read=true but ~/Library/Messages/chat.db is not readable (needs Full Disk Access)",
-    });
   }
 
   // 8. MCP servers

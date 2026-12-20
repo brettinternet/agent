@@ -54,11 +54,18 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       "media",
       "memory",
       "web",
+      "reminders",
+      "schedules",
+      "calendar",
+      "notes",
+      "comms",
       "watch",
       "herdr",
       "repos",
+      "system",
       "skills",
       "visuals",
+      "macos",
     ];
     expect(AGENT_EXTENSIONS.map((e) => e.id)).toEqual(expectedIds);
 

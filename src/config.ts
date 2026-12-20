@@ -25,6 +25,8 @@ import {
   HomelabHealthchecksConfigSchema,
   HomelabResticConfigSchema,
 } from "./homelab/integration.ts";
+import { type MacosConfig, MacosConfigSchema } from "./macos/extension.ts";
+import { type NotesConfig, NotesConfigSchema } from "./macos/notes-extension.ts";
 import {
   type MealieConfig,
   MealieConfigSchema,
@@ -52,6 +54,7 @@ import {
   SparkyFitnessConfigSchema,
   validateSparkyFitnessBaseUrl,
 } from "./sparkyfitness/integration.ts";
+import { type SystemConfig, SystemConfigSchema } from "./system/extension.ts";
 import {
   type WatchConfig,
   WatchConfigSchema,
@@ -604,38 +607,19 @@ export const InboxConfigSchema = z.object({
 
 export type InboxConfig = z.infer<typeof InboxConfigSchema>;
 
-const LAUNCHD_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-
-export const SystemConfigSchema = z.object({
-  enabled: z.boolean().default(true),
-  outdated_packages: z.boolean().default(false),
-  allow_actions: z.boolean().default(false),
-  allowed_launchd_labels: z
-    .array(z.string().regex(LAUNCHD_LABEL_RE, "invalid launchd label"))
-    .max(32)
-    .default(["com.local.agent"]),
-  disk_paths: z
-    .array(
-      z
-        .string()
-        .min(1)
-        .max(256)
-        .regex(/^\/[^\0]*$/, "disk path must be an absolute path")
-        .refine((p) => !p.includes(".."), "disk path must not contain '..'"),
-    )
-    .max(16)
-    .default(["/"]),
-});
-
-export type SystemConfig = z.infer<typeof SystemConfigSchema>;
-
 export {
   type HerdrConfig,
   HerdrConfigSchema,
+  type MacosConfig,
+  MacosConfigSchema,
+  type NotesConfig,
+  NotesConfigSchema,
   type ReposConfig,
   ReposConfigSchema,
   type SkillsConfig,
   SkillsConfigSchema,
+  type SystemConfig,
+  SystemConfigSchema,
   type WatchConfig,
   WatchConfigSchema,
   type WatchPullSourceConfig,
@@ -809,32 +793,6 @@ export const UnharnessChannelConfigSchema = z.object({
 });
 
 export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
-
-export const NotesConfigSchema = z.object({
-  vault_dir: z.string().default(""),
-});
-
-export type NotesConfig = z.infer<typeof NotesConfigSchema>;
-
-export const MacosConfigSchema = z.object({
-  app_name: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/, "invalid macOS app name")
-    .refine((name) => !name.includes(".."), "app_name must not contain '..'")
-    .default("Personal Agent"),
-  calendar: z.boolean().default(true),
-  reminders: z.boolean().default(true),
-  contacts: z.boolean().default(true),
-  notes: z.boolean().default(true),
-  mail: z.boolean().default(false),
-  imessage_read: z.boolean().default(false),
-  imessage_send: z.boolean().default(false),
-  notes_vault_dir: z.string().default(""),
-});
-
-export type MacosConfig = z.infer<typeof MacosConfigSchema>;
 
 export const AgentConfigSchema = z
   .object({

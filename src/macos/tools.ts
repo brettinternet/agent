@@ -1233,6 +1233,8 @@ export function queryRecentIMessages(
   }
 }
 
+export type MacosToolDomain = "host_time" | "calendar" | "reminders" | "notes" | "comms";
+
 export interface MacosToolsOptions {
   config: AgentConfig["macos"];
   platform?: NodeJS.Platform;
@@ -1241,9 +1243,13 @@ export interface MacosToolsOptions {
   notesVaultDir?: string | null;
   chatDbPath?: string;
   runner?: CommandRunner;
+  /** Optional subset of macOS tool domains to register (defaults to all domains). */
+  domains?: readonly MacosToolDomain[];
 }
 
 export function createMacosTools(options: MacosToolsOptions) {
+  const allowedDomains = options.domains ? new Set<MacosToolDomain>(options.domains) : null;
+  const includeDomain = (domain: MacosToolDomain) => !allowedDomains || allowedDomains.has(domain);
   const runner = options.runner ?? bunCommandRunner;
   const isDarwin = (options.platform ?? process.platform) === "darwin";
   const cfg: AgentConfig["macos"] = isDarwin
@@ -1282,9 +1288,9 @@ export function createMacosTools(options: MacosToolsOptions) {
     },
   });
 
-  const tools = [hostTime];
+  const tools = includeDomain("host_time") ? [hostTime] : [];
 
-  if (cfg.calendar) {
+  if (includeDomain("calendar") && cfg.calendar) {
     const allowCals = options.allowCalendars?.filter((name) => name.trim().length > 0) ?? [];
     const calAllowHint =
       allowCals.length > 0
@@ -1735,7 +1741,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     );
   }
 
-  if (cfg.reminders) {
+  if (includeDomain("reminders") && cfg.reminders) {
     const allowLists = options.allowReminderLists?.filter((name) => name.trim().length > 0) ?? [];
     const allowHint =
       allowLists.length > 0
@@ -1814,7 +1820,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     );
   }
 
-  if (cfg.contacts) {
+  if (includeDomain("comms") && cfg.contacts) {
     tools.push(
       defineTool({
         name: "contacts_search",
@@ -1838,7 +1844,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     );
   }
 
-  if (cfg.notes || options.notesVaultDir) {
+  if (includeDomain("notes") && (cfg.notes || options.notesVaultDir)) {
     tools.push(
       defineTool({
         name: "notes_search",
@@ -1920,7 +1926,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     }
   }
 
-  if (cfg.mail) {
+  if (includeDomain("comms") && cfg.mail) {
     tools.push(
       defineTool({
         name: "mail_list",
@@ -1967,7 +1973,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     );
   }
 
-  if (cfg.imessage_read) {
+  if (includeDomain("comms") && cfg.imessage_read) {
     tools.push(
       defineTool({
         name: "imessage_recent",
@@ -1994,7 +2000,7 @@ export function createMacosTools(options: MacosToolsOptions) {
     );
   }
 
-  if (cfg.imessage_send) {
+  if (includeDomain("comms") && cfg.imessage_send) {
     tools.push(
       defineTool({
         name: "imessage_send",

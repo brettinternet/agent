@@ -1,4 +1,3 @@
-import type { Context } from "@earendil-works/chord";
 import type { Conversation, Extension, Harness } from "@earendil-works/pi-durable";
 import type { z } from "zod";
 import type { TellNotifier } from "../channels/tell.ts";
@@ -84,20 +83,14 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   };
   readonly reminders?: {
     readonly task: ReturnType<typeof createReminderTask>;
-    readonly abortTask?: (
-      taskId: Parameters<Harness["abortTask"]>[0],
-      ctx: Context,
-    ) => Promise<void>;
+    readonly abortTask?: Harness["abortTask"];
   };
   readonly schedules?: {
     readonly task: ReturnType<typeof createScheduleTask>;
     readonly getRoot: () => Conversation;
     readonly getCatalog: () => ToolCatalog;
     readonly minIntervalMinutes?: number;
-    readonly abortTask?: (
-      taskId: Parameters<Harness["abortTask"]>[0],
-      ctx: Context,
-    ) => Promise<void>;
+    readonly abortTask?: Harness["abortTask"];
   };
   readonly system?: {
     readonly getServiceMeta?: SystemToolsOptions["getServiceMeta"];
