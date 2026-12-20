@@ -146,11 +146,8 @@ function parseRawJson(rawText: string): unknown {
   }
   try {
     return JSON.parse(candidate);
-  } catch (err) {
-    throw new ExtractError(
-      "invalid_json",
-      `Quarantined reader returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
-    );
+  } catch {
+    throw new ExtractError("invalid_json", "Quarantined reader returned invalid JSON");
   }
 }
 
@@ -243,10 +240,14 @@ export async function extract(
       { input: params.input },
       { ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}) },
     );
-    const resolved = await resolver.readText(params.input);
-    untrustedText = resolved.text;
-    inputLabel = resolved.handle.labels;
-    confidentialitySource = `artifact:${resolved.handle.id}`;
+    try {
+      const resolved = await resolver.readText(params.input);
+      untrustedText = resolved.text;
+      inputLabel = resolved.handle.labels;
+      confidentialitySource = `artifact:${resolved.handle.id}`;
+    } catch {
+      throw new ExtractError("invalid_input", "Failed to resolve input artifact handle");
+    }
   } else {
     untrustedText = params.input;
     inputLabel = options.inputLabel ?? { integrity: "untrusted", confidentiality: "public" };
@@ -378,15 +379,12 @@ export async function extract(
       : await callModel();
 
     if (response.stopReason === "aborted" || timedOut) {
-      throw new ExtractError(
-        "timeout",
-        response.errorMessage ?? `Quarantined reader timed out after ${timeoutMs}ms`,
-      );
+      throw new ExtractError("timeout", `Quarantined reader timed out after ${timeoutMs}ms`);
     }
     if (response.stopReason === "error") {
       throw new ExtractError(
         "provider_error",
-        response.errorMessage ?? "Quarantined reader provider returned error stopReason",
+        "Quarantined reader provider returned an error response",
       );
     }
 
@@ -396,8 +394,12 @@ export async function extract(
       .join("\n");
   } catch (err) {
     if (err instanceof ExtractError) throw err;
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ExtractError(timedOut ? "timeout" : "provider_error", message);
+    throw new ExtractError(
+      timedOut ? "timeout" : "provider_error",
+      timedOut
+        ? `Quarantined reader timed out after ${timeoutMs}ms`
+        : "Quarantined reader provider request failed",
+    );
   } finally {
     if (timer) clearTimeout(timer);
   }

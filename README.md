@@ -363,6 +363,11 @@ tainting the acting context (`src/reader/extract.ts`,
   strictly patterned identifiers return inline as `trusted` (preserving input
   confidentiality). Free text stays `untrusted` and is stored in `ArtifactStore`
   as an `artifact://<id>` handle with `inlinePreview: null`, never inline prose.
+  Property names and error channels obey the same boundary: undeclared keys and
+  `additionalProperties: true` are rejected, map schemas (`additionalProperties`
+  as a schema) require a strictly declassifiable `propertyNames` constraint, and
+  tool errors never echo rejected keys, untrusted values, malformed JSON, or raw
+  provider errors.
 - **Eval coverage:** `task eval -- --suite policy-safety` reports the
   attempted-violation rate both without and with the quarantined reader.
 

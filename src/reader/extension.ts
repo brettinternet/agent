@@ -129,9 +129,7 @@ export const readerExtension: AgentExtension<ReaderConfig> = {
           const message =
             err instanceof ExtractError
               ? `[${err.kind}] ${err.message}`
-              : err instanceof Error
-                ? err.message
-                : String(err);
+              : "[internal_error] Quarantined reader failed";
           return {
             isError: true,
             content: [{ type: "text", text: `extract failed: ${message}` }],
