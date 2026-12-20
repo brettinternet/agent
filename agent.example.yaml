@@ -103,24 +103,10 @@ inbox:
   #   max_feedback_examples: 5
 
 channels:
-  telegram:
-    # Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in .env.local before enabling.
-    enabled: false
-    voice:
-      enabled: true
-      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
-      allow_cloud_fallback: false
-  tell:
-    enabled: true
-    # Escalate unacknowledged high/emergency proactive Watch alerts via Tell after a delay:
-    # escalation:
-    #   enabled: true
-    #   high_delay_minutes: 15
-    #   emergency_delay_minutes: 5
   unharness:
-    # Optional Unharness Session Protocol (usp/1 at /usp/v1) channel (works standalone or alongside Telegram).
-    # Mint a 90s single-use pairing link with `task pair`.
-    enabled: false
+    # Recommended primary client: Unharness Session Protocol (usp/1 at /usp/v1).
+    # Works standalone with Telegram disabled. Mint a 90s single-use pairing link with `task pair`.
+    enabled: true
     # bind: 127.0.0.1
     # port: 4174
     # public_origin: https://agent.example.ts.net
@@ -139,6 +125,20 @@ channels:
     #   idle_timeout_seconds: 180
     #   max_call_minutes: 60
     #   daily_budget_minutes: 60
+  telegram:
+    # Optional fallback channel. Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in .env.local before enabling.
+    enabled: false
+    voice:
+      enabled: true
+      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
+      allow_cloud_fallback: false
+  tell:
+    enabled: true
+    # Escalate unacknowledged high/emergency proactive Watch alerts via Tell after a delay:
+    # escalation:
+    #   enabled: true
+    #   high_delay_minutes: 15
+    #   emergency_delay_minutes: 5
 
 extensions:
   watch:

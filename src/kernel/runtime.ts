@@ -563,10 +563,16 @@ export async function assembleKernelRuntime(
   });
   options.onTelemetryHooksReady?.(telemetryHooks);
 
+  const activeChannels = {
+    unharness: config.channels.unharness.enabled,
+    telegram: config.channels.telegram.enabled,
+  };
+
   const deepWorkerTask = createDeepWorkerTask({
     deepModel: options.deepModel,
     deepThinkingLevel: options.deepThinkingLevel,
     catalog,
+    channels: activeChannels,
     getAgentBindings: () => {
       if (allExtensionsRef.length === 0) throw new Error("Agent extensions not initialized");
       return { extensions: allExtensionsRef, tools: allToolsRef };
@@ -767,7 +773,7 @@ export async function assembleKernelRuntime(
   policy.setTools(allToolsByName);
   const rootTools = allTools;
 
-  const routingInstructions = buildRoutingInstructions({ catalog });
+  const routingInstructions = buildRoutingInstructions({ catalog, channels: activeChannels });
 
   const configuredTimezone =
     options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);

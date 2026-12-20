@@ -743,6 +743,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }),
     deepModel,
     deepThinkingLevel,
+    channels: {
+      unharness: config.channels.unharness.enabled,
+      telegram: config.channels.telegram.enabled,
+    },
     catalog: () => {
       if (!catalogRef) throw new Error("Tool catalog not initialized");
       return catalogRef;
