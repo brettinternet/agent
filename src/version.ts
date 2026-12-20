@@ -6,6 +6,12 @@ export interface ResolveAgentVersionOptions {
   readonly appRoot?: string;
 }
 
+const FULL_GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function normalizeVersion(raw: string): string {
+  return FULL_GIT_SHA_RE.test(raw) ? raw.slice(0, 7) : raw;
+}
+
 function parseVersionFile(raw: string): string | null {
   const line = raw.trim().split(/\r?\n/)[0]?.trim() ?? "";
   if (!line) return null;
@@ -17,7 +23,7 @@ export function resolveAgentVersion(options: ResolveAgentVersionOptions = {}): s
   const env = options.env ?? process.env;
   const fromEnv = env.AGENT_VERSION?.trim() || env.AGENT_GIT_SHA?.trim();
   if (fromEnv) {
-    return fromEnv;
+    return normalizeVersion(fromEnv);
   }
 
   const appRoot = options.appRoot ?? resolve(import.meta.dir, "..");
@@ -26,7 +32,7 @@ export function resolveAgentVersion(options: ResolveAgentVersionOptions = {}): s
     try {
       const parsed = parseVersionFile(readFileSync(versionPath, "utf8"));
       if (parsed) {
-        return parsed;
+        return normalizeVersion(parsed);
       }
     } catch {
       // Fall through to git / dev fallback.

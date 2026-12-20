@@ -28,10 +28,23 @@ describe("resolveAgentVersion", () => {
     );
   });
 
-  test("reads .version file and strips leading agent prefix", () => {
+  test("reads .version file, strips leading agent prefix, and shortens full 40-char Git SHAs", () => {
     const dir = makeTempDir();
     writeFileSync(join(dir, ".version"), "agent a1b2c3d\n", "utf8");
     expect(resolveAgentVersion({ appRoot: dir, env: {} })).toBe("a1b2c3d");
+
+    writeFileSync(
+      join(dir, ".version"),
+      "agent 0123456789abcdef0123456789abcdef01234567\n",
+      "utf8",
+    );
+    expect(resolveAgentVersion({ appRoot: dir, env: {} })).toBe("0123456");
+    expect(
+      resolveAgentVersion({
+        appRoot: dir,
+        env: { AGENT_GIT_SHA: "fedcba9876543210fedcba9876543210fedcba98" },
+      }),
+    ).toBe("fedcba9");
   });
 
   test("falls back to dev outside a git checkout without .version", () => {
