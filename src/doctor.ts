@@ -16,8 +16,8 @@ import {
 import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
 import type { AgentExtension } from "./extensions/types.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
-import { inspectMcpAuthStore } from "./mcp/auth.ts";
-import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
+import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
+import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
   resolveCompactionModelSelection,
   resolveDeepModelSelection,
@@ -551,9 +551,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     checks.push({ name: "inbox", status: "info", detail: "disabled" });
   }
 
-  // 8. MCP servers
-  const enabledMcpServers = Object.entries(config.mcp.servers).filter(([, srv]) => srv.enabled);
-  if (enabledMcpServers.length > 0) {
+  // 8. Registered AgentExtensions (built-in domains + remote MCP servers)
+  const mcpExtensions = createMcpRemoteExtensions({
+    servers: config.mcp.servers,
+    hostTrustProfiles,
+  });
+  let mcpAuthSummaries: ReadonlyMap<string, McpAuthSummary> | undefined;
+  if (mcpExtensions.length > 0) {
     const authInspection = await inspectMcpAuthStore(stateDir);
     if (!authInspection.ok) {
       checks.push({
@@ -562,161 +566,9 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         detail: `invalid .state/mcp-auth.json: ${authInspection.error}`,
       });
     }
-    const storedSummaries = authInspection.ok ? authInspection.summaries : new Map();
-
-    for (const [serverName, srv] of enabledMcpServers) {
-      const checkName = `mcp:${serverName}`;
-      if (srv.allow_tools.length === 0) {
-        checks.push({
-          name: checkName,
-          status: "warn",
-          detail: `${srv.transport} enabled with empty allow_tools (fail-closed; skipped at startup)`,
-        });
-        continue;
-      }
-
-      const hostKey = (srv.host ?? serverName).trim().toLowerCase();
-      const hostTrust = hostTrustProfiles.get(hostKey);
-      const effectiveTrust =
-        srv.trust_profile === "restricted" || hostTrust === "restricted"
-          ? "restricted"
-          : "standard";
-      const approvalCount = srv.allow_tools.filter(
-        (tool) => resolveMcpToolPolicy(serverName, srv, tool, hostTrust).tier === "approve",
-      ).length;
-      const hostTag = srv.host ? ` @ ${srv.host}` : "";
-      const trustTag = effectiveTrust === "restricted" ? ", trust=restricted" : "";
-      const delegationTag = srv.delegation ? `, rung=${srv.delegation}` : "";
-      const lazyTag = srv.lazy ? ", lazy" : "";
-      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${trustTag}${delegationTag}${lazyTag}${hostTag}`;
-      const stored = storedSummaries.get(serverName);
-
-      if (srv.transport === "stdio") {
-        const bin = srv.command?.[0] ?? "";
-        const binExists = bin
-          ? bin.includes("/")
-            ? existsSync(resolveLocalPath(rootDir, bin) ?? bin)
-            : Boolean(Bun.which(bin))
-          : false;
-        const missingMapped = Object.entries(srv.env_map)
-          .filter(([, sourceVar]) => !env[sourceVar]?.trim())
-          .map(([, sourceVar]) => sourceVar);
-        if (!binExists) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `stdio command "${bin}" not found (${toolsSummary})`,
-          });
-        } else if (missingMapped.length > 0) {
-          checks.push({
-            name: checkName,
-            status: "warn",
-            detail: `stdio ready, missing env_map var(s): ${missingMapped.join(", ")} (${toolsSummary})`,
-          });
-        } else {
-          const envNote =
-            stored?.type === "env" ? `; ${stored.envNames?.length ?? 0} stored secret var(s)` : "";
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `stdio ready (${toolsSummary}${envNote})`,
-          });
-        }
-        continue;
-      }
-
-      // HTTP transport
-      if (srv.auth.type === "none") {
-        checks.push({
-          name: checkName,
-          status: "pass",
-          detail: `http ready (auth=none; ${toolsSummary})`,
-        });
-      } else if (srv.auth.type === "bearer") {
-        const hasEnv = Boolean(srv.auth.token_env && env[srv.auth.token_env]?.trim());
-        const hasStored = stored?.type === "bearer";
-        if (hasEnv || hasStored) {
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=bearer via ${hasEnv ? srv.auth.token_env : ".state/mcp-auth.json"}; ${toolsSummary})`,
-          });
-        } else {
-          const hint = srv.auth.token_env
-            ? `set ${srv.auth.token_env} or run \`task mcp:login -- ${serverName}\``
-            : `run \`task mcp:login -- ${serverName}\``;
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http missing bearer token (${hint})`,
-          });
-        }
-      } else if (srv.auth.type === "headers") {
-        const storedHeaderSet = new Set(
-          stored?.type === "headers" ? (stored.headerNames ?? []) : [],
-        );
-        const missing = Object.entries(srv.auth.header_envs)
-          .filter(
-            ([headerName, envVar]) => !env[envVar]?.trim() && !storedHeaderSet.has(headerName),
-          )
-          .map(([headerName, envVar]) => `${headerName} (${envVar})`);
-        const totalConfigured = Object.keys(srv.auth.header_envs).length + storedHeaderSet.size;
-        if (missing.length > 0) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http missing auth header(s): ${missing.join(", ")}`,
-          });
-        } else if (totalConfigured === 0) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http auth=headers has no headers configured (run \`task mcp:login -- ${serverName}\`)`,
-          });
-        } else {
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=headers; ${toolsSummary})`,
-          });
-        }
-      } else if (srv.auth.type === "oauth") {
-        if (stored?.type !== "oauth") {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http OAuth not logged in (run \`task mcp:login -- ${serverName}\`)`,
-          });
-        } else if (stored.expiresAt !== undefined && stored.expiresAt <= Date.now()) {
-          if (stored.hasRefreshToken) {
-            checks.push({
-              name: checkName,
-              status: "warn",
-              detail: `http OAuth access token expired (refresh token present; will auto-refresh; ${toolsSummary})`,
-            });
-          } else {
-            checks.push({
-              name: checkName,
-              status: "fail",
-              detail: `http OAuth token expired with no refresh token (run \`task mcp:login -- ${serverName}\`)`,
-            });
-          }
-        } else {
-          const mins =
-            stored.expiresAt !== undefined
-              ? Math.max(0, Math.round((stored.expiresAt - Date.now()) / 60_000))
-              : null;
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=oauth${mins !== null ? `, ~${mins}m left` : ""}; ${toolsSummary})`,
-          });
-        }
-      }
-    }
+    mcpAuthSummaries = authInspection.ok ? authInspection.summaries : new Map();
   }
 
-  // 8b. Registered AgentExtensions (src/extensions/registry.ts)
   checks.push(
     ...(await runExtensionDoctorChecks(
       {
@@ -729,8 +581,9 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         offline,
         fetchImpl: fetchImpl as typeof fetch,
         hostTrustProfiles,
+        mcpAuthSummaries,
       },
-      options.extensions ?? AGENT_EXTENSIONS,
+      [...(options.extensions ?? AGENT_EXTENSIONS), ...mcpExtensions],
     )),
   );
 

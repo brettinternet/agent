@@ -443,6 +443,7 @@ export interface AgentService {
   readonly compactionModel: ModelRef;
   readonly compactionThinkingLevel: ModelThinkingLevel;
   readonly lazyToolsEnabled: boolean;
+  readonly registeredToolNames: readonly string[];
   listSessions(options?: { includeArchived?: boolean }): AgentSessionRecord[];
   getSession(sessionId: string): AgentSessionRecord | null;
   createSession(input?: CreateAgentSessionInput): Promise<AgentSessionRecord>;
@@ -3494,6 +3495,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       compactionModel,
       compactionThinkingLevel,
       lazyToolsEnabled: config.tools.lazy_loading,
+      registeredToolNames: allTools.map((t) => t.name),
       listSessions: (opts) => sessions.list(opts),
       getSession: (sessionId) => sessions.get(sessionId),
       createSession,

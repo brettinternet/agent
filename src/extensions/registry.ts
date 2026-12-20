@@ -52,7 +52,6 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   minifluxIntegration,
   linkdingIntegration,
   mediaIntegration,
-  memoryExtension,
   webExtension,
   remindersExtension,
   schedulesExtension,
@@ -66,6 +65,9 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   skillsExtension,
   visualsExtension,
   macosExtension,
+  // Curated core memory installs last so static prompt sections (`identity`, `safety`,
+  // `routing`, `skills`) stay ahead of mutable core memory for prompt-cache stability (§6.1).
+  memoryExtension,
 ];
 
 export type ExtensionConfigBag = Record<string, unknown>;
@@ -208,11 +210,13 @@ export async function runExtensionDoctorChecks(
     if (!ext.doctorChecks) continue;
     const key = getExtensionConfigKey(ext);
     const cfg =
-      configBag[key] !== undefined
-        ? configBag[key]
-        : ext.optionalConfig
-          ? ext.configSchema.parse({})
-          : undefined;
+      ext.kind === "mcp_remote"
+        ? (configBag[key] ?? {})
+        : configBag[key] !== undefined
+          ? configBag[key]
+          : ext.optionalConfig
+            ? ext.configSchema.parse({})
+            : undefined;
     if (cfg === undefined) continue;
     const extChecks = await ext.doctorChecks({
       ...shared,

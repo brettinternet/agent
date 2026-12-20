@@ -489,13 +489,15 @@ egress-capable, and mutating), lazy `toolGroups`, `mutatingTools`,
 `statusSummary`.
 
 The eight optional service integrations (`home_assistant`, `mealie`,
-`sparkyfitness`, `homelab`, `github`, `miniflux`, `linkding`, `media`) plus the
-`memory` and `web` core domains register in `AGENT_EXTENSIONS`
-(`src/extensions/registry.ts`), and configured MCP servers register dynamically
-as `kind: "mcp_remote"` extensions via `createMcpRemoteExtensions`
-(`src/mcp/extension.ts`). HTTP integrations continue to share
-SSRF/timeout/redaction primitives (`src/integrations/http.ts`) and bounded
-`<external_data>` output framing (`src/integrations/output.ts`).
+`sparkyfitness`, `homelab`, `github`, `miniflux`, `linkding`, `media`) and all
+built-in core domains (`memory`, `web`, `reminders`, `schedules`, `calendar`,
+`notes`, `comms`, `watch`, `herdr`, `repos`, `system`, `skills`, `visuals`,
+`macos`) register in `AGENT_EXTENSIONS` (`src/extensions/registry.ts`), and
+configured remote MCP servers register dynamically as `kind: "mcp_remote"`
+extensions via `createMcpRemoteExtensions` (`src/mcp/extension.ts`). HTTP
+integrations continue to share SSRF/timeout/redaction primitives
+(`src/integrations/http.ts`) and bounded `<external_data>` output framing
+(`src/integrations/output.ts`).
 
 When deciding where a new capability belongs:
 
