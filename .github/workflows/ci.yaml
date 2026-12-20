@@ -54,3 +54,29 @@ jobs:
       - name: Run CI gate
         working-directory: agent
         run: task ci
+
+  sidecars:
+    name: Sidecar images and isolation probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out agent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: agent
+          persist-credentials: false
+
+      - name: Check out unharness sibling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/unharness
+          path: unharness
+          ssh-key: ${{ secrets.UNHARNESS_DEPLOY_KEY }}
+          token: ${{ secrets.UNHARNESS_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Build sidecars and run inside-network doctor and proxy probes
+        working-directory: agent
+        env:
+          UNHARNESS_DIR: ${{ github.workspace }}/unharness
+        run: bash scripts/verify-sidecars.sh

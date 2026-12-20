@@ -610,6 +610,11 @@ describe("doctor health checks", () => {
         uid: 10001,
         probeTcp: async () => ({ connected: false, reason: "ENETUNREACH" }),
         pathExists: () => false,
+        probeInnerSandbox: () => ({
+          ok: true,
+          kind: "landlock",
+          detail: "Linux Landlock LSM per-request sandbox active (landlock-abi=4)",
+        }),
       },
     });
     const leakySidecar = startSandboxServer({
@@ -618,6 +623,11 @@ describe("doctor health checks", () => {
         uid: 10001,
         probeTcp: async () => ({ connected: true, reason: "connected" }),
         pathExists: (p) => p === "/app/.state",
+        probeInnerSandbox: () => ({
+          ok: false,
+          kind: "none",
+          detail: "per-request sandbox cannot start (bwrap: EPERM; landlock: ENOSYS)",
+        }),
       },
     });
 
@@ -670,6 +680,7 @@ describe("doctor health checks", () => {
       expect(byName.get("sandbox:leaky")?.detail).toContain("egress");
       expect(byName.get("sandbox:leaky")?.detail).toContain("state_mounts");
       expect(byName.get("sandbox:leaky")?.detail).toContain("env_secrets");
+      expect(byName.get("sandbox:leaky")?.detail).toContain("inner_sandbox");
       expect(byName.get("sandbox:leaky")?.detail).not.toContain("test-placeholder-never-leaked");
 
       // Offline mode skips live sidecar probes cleanly.
@@ -803,7 +814,7 @@ describe("doctor health checks", () => {
       });
       const byName = new Map(checks.map((c) => [c.name, c]));
       expect(byName.get("browser:browser_ok")?.status).toBe("pass");
-      expect(byName.get("browser:browser_ok")?.detail).toContain("4/4 private targets blocked");
+      expect(byName.get("browser:browser_ok")?.detail).toContain("8/8 private targets blocked");
 
       expect(byName.get("browser:browser_leaky")?.status).toBe("fail");
       expect(byName.get("browser:browser_leaky")?.detail).toContain("private egress NOT blocked");

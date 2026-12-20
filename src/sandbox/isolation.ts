@@ -1,13 +1,15 @@
 import { accessSync, constants, existsSync } from "node:fs";
 import net from "node:net";
 import { resolve } from "node:path";
+import { type InnerSandboxProbeResult, probeInnerSandbox } from "./runner.ts";
 
 export type SandboxIsolationCheckName =
   | "egress"
   | "state_mounts"
   | "env_secrets"
   | "unprivileged_user"
-  | "container_runtime";
+  | "container_runtime"
+  | "inner_sandbox";
 
 export interface SandboxIsolationCheck {
   readonly name: SandboxIsolationCheckName;
@@ -44,6 +46,7 @@ export interface IsolationCheckOptions {
   readonly statePaths?: readonly string[];
   readonly containerSocketPaths?: readonly string[];
   readonly pathExists?: (path: string) => boolean;
+  readonly probeInnerSandbox?: () => InnerSandboxProbeResult;
 }
 
 export const DEFAULT_EGRESS_PROBE_TARGETS: readonly EgressProbeTarget[] = [
@@ -131,6 +134,7 @@ function defaultPathAccessible(targetPath: string): boolean {
  * 3. No secret environment variables are present
  * 4. Process runs as an unprivileged user (uid > 0)
  * 5. No container runtime sockets are accessible
+ * 6. Per-request inner sandbox (bubblewrap or Landlock LSM) can start
  */
 export async function runSandboxIsolationChecks(
   options: IsolationCheckOptions = {},
@@ -222,6 +226,16 @@ export async function runSandboxIsolationChecks(
       accessibleSockets.length === 0
         ? "no container runtime sockets accessible"
         : `container runtime socket(s) accessible: ${accessibleSockets.join(", ")}`,
+  });
+
+  // 6. Per-request inner sandbox check (fail-closed)
+  const innerSandbox = options.probeInnerSandbox
+    ? options.probeInnerSandbox()
+    : probeInnerSandbox({ platform });
+  checks.push({
+    name: "inner_sandbox",
+    ok: innerSandbox.ok,
+    detail: innerSandbox.detail,
   });
 
   return {

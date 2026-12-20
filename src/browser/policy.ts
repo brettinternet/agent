@@ -62,6 +62,10 @@ export const BROWSER_DOCTOR_BLOCKED_PROBES: ReadonlyArray<{
   { label: "metadata", url: "http://169.254.169.254/latest/meta-data/" },
   { label: "cgnat", url: "http://100.64.0.1/" },
   { label: "mdns-local", url: "http://probe.local/" },
+  { label: "ipv4-compatible-v6", url: "http://[::127.0.0.1]/" },
+  { label: "test-net-2", url: "http://198.51.100.1/" },
+  { label: "test-net-3", url: "http://203.0.113.5/" },
+  { label: "ipv6-doc", url: "http://[2001:db8::1]/" },
 ];
 
 const BLOCKED_NAVIGATION_MARKERS = [

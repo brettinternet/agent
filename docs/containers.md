@@ -1918,18 +1918,23 @@ a container runtime, or any way to start containers (`docs/harness-2027.md`
 
 - **Separate long-lived MCP sidecar:** built from
   [Dockerfile.sandbox](../Dockerfile.sandbox) (`oven/bun:1.4.5-slim` + Python 3
-  - matplotlib/numpy/pandas/Pillow/pypdf + `bubblewrap`), running as dedicated
-    unprivileged user `sandbox` (UID `10001`).
+  - DuckDB + matplotlib/numpy/pandas/Pillow/pypdf + `poppler-utils` +
+    `tesseract-ocr` + `bubblewrap`), running as dedicated unprivileged user
+    `sandbox` (UID `10001`).
 - **Zero outbound network, zero mounts, zero secrets:** attached solely to an
   `internal: true` Docker network (`sandbox`), with `read_only: true`,
   `cap_drop: [ALL]`, `no-new-privileges: true`, `pids_limit`, `mem_limit`,
   `cpus`, and a bounded `tmpfs` scratch mount (`/sandbox/work`). Enable
   `runtime: runsc` on hosts with gVisor installed.
-- **Per-request isolation:** every `run_script` call gets a fresh `0700` working
-  directory (`inputs/`, `outputs/`, `tmp/`), a stripped environment, POSIX
-  `ulimit` + process-group watchdog enforcement for CPU, memory, processes,
-  wall-clock time, and scratch bytes, and an optional Linux `bubblewrap` layer
-  when supported by the host kernel.
+- **Fail-closed per-request isolation:** every `run_script` call gets a fresh
+  `0700` working directory (`inputs/`, `outputs/`, `tmp/`), a stripped
+  environment, POSIX `ulimit` + process-group watchdog enforcement for CPU,
+  memory, processes, wall-clock time, and scratch bytes, and a mandatory Linux
+  per-request inner sandbox (`bubblewrap` where unprivileged user namespaces are
+  permitted, or Linux Landlock LSM inside hardened `cap_drop: ALL` /
+  `no-new-privileges: true` containers). If no per-request inner sandbox can
+  start, the sidecar refuses to run requests and `check_isolation` reports
+  `inner_sandbox` as failed.
 - **Artifact-handle data plane:** inputs are accepted strictly as
   `artifact://<id>` handles (raw inline data and host paths are rejected), and
   files written to `$SANDBOX_OUTPUT_DIR` (`outputs/`) return as artifacts
@@ -2011,44 +2016,25 @@ extensions:
     timeout_ms: 35000
 ```
 
-### Local macOS development (same image, no second code path)
+### Local verification on internal-only networks
 
-Build and run the same `Dockerfile.sandbox` image locally under Apple
-`container` or Docker bound strictly to loopback with no outbound network:
-
-```sh
-# Build the sidecar image
-docker build -f Dockerfile.sandbox -t personal-agent-sandbox:local .
-
-# Run under Docker on an internal-only network (or Apple `container`)
-docker run --rm --name agent-sandbox \
-  --read-only \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
-  --pids-limit=64 \
-  --memory=768m \
-  --cpus=1.0 \
-  --tmpfs /sandbox/work:size=128m,nosuid,nodev,uid=10001,gid=10001,mode=0700 \
-  -p 127.0.0.1:8780:8780 \
-  personal-agent-sandbox:local
-
-# Or with Apple `container` CLI on macOS 26+:
-# container build -f Dockerfile.sandbox -t personal-agent-sandbox:local .
-# container run --rm --name agent-sandbox -p 127.0.0.1:8780:8780 personal-agent-sandbox:local
-```
-
-Then point `extensions.sandbox.url` in `agent.local.yaml` at
-`http://127.0.0.1:8780/mcp` and verify isolation from inside the sidecar with
-`task doctor`:
+Never run `compute-sandbox` on Docker's default `bridge` network or publish it
+with `-p 127.0.0.1:8780:8780`: the default bridge provides outbound internet
+egress, which violates the zero-egress invariant and fails `check_isolation`.
+Always run the sidecar on an `internal: true` Compose network alongside `agent`
+(or probe it from inside the Compose network):
 
 ```sh
-# Probes check_isolation inside the running sidecar (egress, state mounts, env secrets, uid, sockets)
-task doctor
+# Build compute-sandbox and browser-egress-proxy, pull the pinned Playwright MCP image,
+# start the compose sidecars, and run real doctor + isolation + redirect probes from
+# inside the internal Docker networks:
+task ci:sidecars
 ```
 
 `task doctor` fails `sandbox:<name>` if outbound TCP egress succeeds, any agent
 state/config path is accessible, any secret environment variable is present, the
-sidecar runs as root, or a container runtime socket is visible.
+sidecar runs as root, a container runtime socket is visible, or the per-request
+inner sandbox (`bubblewrap` or Linux Landlock LSM) cannot start.
 
 ## Browser verification sidecar (Playwright MCP + deny-private egress proxy)
 
@@ -2071,8 +2057,10 @@ enforced by the deployment topology and the agent's policy gate:
   refuses loopback (`127.0.0.0/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`,
   `192.168/16`), link-local and cloud metadata (`169.254/16`, `fe80::/10`,
   `*.internal`), CGNAT and Tailscale (`100.64/10`, `fc00::/7`, `*.ts.net`),
-  IPv4-mapped IPv6 (`::ffff:0:0/96`), `.local`, and single-label internal
-  service names on **every hop including HTTP 3xx redirects**.
+  IPv4-mapped IPv6 (`::ffff:0:0/96`), IPv4-compatible IPv6 (`::/96`),
+  documentation and test ranges (`192.0.2.0/24`, `198.51.100.0/24`,
+  `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), `.local`, and single-label
+  internal service names on **every hop including HTTP 3xx redirects**.
 - **Fresh isolated context per navigation:** Playwright MCP runs `--headless`
   and `--isolated` (in-memory profile, never persisted to disk), and the agent's
   `HttpMcpClient` terminates the prior MCP session before each
@@ -2145,7 +2133,7 @@ services:
       - --port
       - "8931"
       - --allowed-hosts
-      - playwright-browser,localhost,127.0.0.1
+      - playwright-browser:8931,localhost:8931,127.0.0.1:8931
     environment:
       HTTP_PROXY: "http://browser-egress-proxy:3128"
       HTTPS_PROXY: "http://browser-egress-proxy:3128"
@@ -2186,7 +2174,8 @@ Verify the deny-private egress block from inside the running sidecar with
 `task doctor`:
 
 ```sh
-# Probes browser_navigate against loopback, 169.254.169.254, 100.64.0.1, and probe.local
+# Probes browser_navigate against loopback, metadata, CGNAT, probe.local,
+# IPv4-compatible IPv6 (::127.0.0.1), and documentation/test ranges
 task doctor
 ```
 

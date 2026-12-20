@@ -4,8 +4,8 @@
 # Deployment invariants (docs/harness-2027.md §10.3):
 #   - Dual-homed on `browser_internal` (`internal: true`) and `browser_egress` (outbound internet).
 #   - Resolves DNS itself and refuses loopback, RFC 1918, link-local/metadata, 100.64/10,
-#     IPv4-mapped IPv6, tailnet (.ts.net), and .local/.internal destinations on every hop
-#     including redirects.
+#     IPv4-mapped IPv6, IPv4-compatible IPv6 (::/96), documentation/test ranges,
+#     tailnet (.ts.net), and .local/.internal destinations on every hop including redirects.
 #   - Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges: true`, unprivileged UID 10002.
 #
 # Build:
@@ -14,8 +14,8 @@
 FROM oven/bun:1.4.5-slim
 WORKDIR /app
 
-RUN groupadd --gid 10002 proxy \
-    && useradd --uid 10002 --gid 10002 --no-create-home --shell /bin/sh proxy \
+RUN groupadd --gid 10002 egress \
+    && useradd --uid 10002 --gid 10002 --no-create-home --shell /bin/sh egress \
     && mkdir -p /app/src/browser \
     && chown -R root:root /app
 
@@ -25,7 +25,7 @@ ENV NODE_ENV=production \
     EGRESS_PROXY_BIND=0.0.0.0 \
     EGRESS_PROXY_PORT=3128
 
-USER proxy
+USER egress
 EXPOSE 3128
 STOPSIGNAL SIGTERM
 

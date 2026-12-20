@@ -15,8 +15,10 @@ import { isIP, connect as netConnect, type Socket } from "node:net";
  * Security invariants:
  * - Resolves DNS itself and refuses loopback, RFC 1918, link-local and cloud metadata
  *   (169.254/16, fe80::/10), CGNAT/Tailscale (100.64/10, fd7a:115c:a1e0::/48, fc00::/7),
- *   ALL IPv4-mapped IPv6 (::ffff:0:0/96 in both dotted and hex notation), NAT64, multicast,
- *   tailnet (*.ts.net), *.local, *.internal, *.localhost, and single-label internal hosts.
+ *   ALL IPv4-mapped IPv6 (::ffff:0:0/96 in both dotted and hex notation), IPv4-compatible
+ *   IPv6 (::/96), documentation and test ranges (192.0.2/24, 198.51.100/24, 203.0.113/24,
+ *   2001:db8::/32, 3fff::/20), NAT64, multicast, tailnet (*.ts.net), *.local, *.internal,
+ *   *.localhost, and single-label internal hosts.
  * - Connects directly to the validated resolved IP address (preventing DNS rebinding).
  * - Validates every hop including HTTP 3xx redirect `Location` targets before returning
  *   responses to the browser.
@@ -89,16 +91,19 @@ export function isBlockedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a = 0, b = 0] = parts;
+  const [a = 0, b = 0, c = 0] = parts;
   if (a === 0) return true; // 0.0.0.0/8 (unspecified / current network)
   if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
   if (a === 127) return true; // 127.0.0.0/8 (loopback)
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
-  if (a === 192 && b === 0) return true; // 192.0.0.0/24 & 192.0.2.0/24 (reserved)
+  if (a === 192 && b === 0) return true; // 192.0.0.0/24 & 192.0.2.0/24 (TEST-NET-1 / reserved)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (deprecated 6to4 relay anycast)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2, RFC 5737)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3, RFC 5737)
   if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
   return false;
 }
@@ -152,31 +157,23 @@ export function parseIpv6Hextets(raw: string): readonly number[] | null {
 
 /**
  * Returns true if an IPv6 address is non-public:
- * - :: (unspecified), ::1 (loopback)
+ * - ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible IPv6 ::w.x.y.z)
  * - ::ffff:0:0/96 (ALL IPv4-mapped IPv6, dotted or hex)
  * - ::ffff:0:0:0/96 (IPv4-translated)
  * - 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64)
  * - fc00::/7 (ULA, including Tailscale IPv6 fd7a:115c:a1e0::/48)
  * - fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+ * - 2001::/32 (Teredo), 2001:2::/48 (benchmarking), 2001:db8::/32 & 3fff::/20 (documentation)
  * - 2002::/16 (6to4), 100::/64 (discard-only)
  */
 export function isBlockedIpv6(ip: string): boolean {
   const hextets = parseIpv6Hextets(ip);
   if (!hextets) return true;
 
-  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = hextets;
+  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0] = hextets;
 
-  // :: (unspecified) and ::1 (loopback)
-  if (
-    h0 === 0 &&
-    h1 === 0 &&
-    h2 === 0 &&
-    h3 === 0 &&
-    h4 === 0 &&
-    h5 === 0 &&
-    h6 === 0 &&
-    (h7 === 0 || h7 === 1)
-  ) {
+  // ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible IPv6 ::w.x.y.z)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
     return true;
   }
 
@@ -198,8 +195,20 @@ export function isBlockedIpv6(ip: string): boolean {
   // 100::/64 (discard-only)
   if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
 
+  // 2001::/32 (Teredo tunneling)
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+
+  // 2001:2::/48 (benchmarking, RFC 5180)
+  if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true;
+
+  // 2001:db8::/32 (documentation, RFC 3849)
+  if (h0 === 0x2001 && h1 === 0x0db8) return true;
+
   // 2002::/16 (6to4 — can embed private IPv4)
   if (h0 === 0x2002) return true;
+
+  // 3fff::/20 (documentation, RFC 9637)
+  if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) return true;
 
   // fc00::/7 (ULA — includes Tailscale fd7a:115c:a1e0::/48)
   if ((h0 & 0xfe00) === 0xfc00) return true;
