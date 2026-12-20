@@ -14,13 +14,16 @@ import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
+import { getExtensionConfig } from "./extensions/registry.ts";
 import { ProactiveFeedbackStore } from "./feedback/store.ts";
+import { herdrExtension } from "./herdr/extension.ts";
 import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
 import { DeskPresenceTracker } from "./inbox/presence.ts";
 import { InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
 import { InboxTriageRunner } from "./inbox/triage.ts";
+import { getMcpRemoteServers } from "./mcp/config.ts";
 import {
   buildAgentModels,
   resolveCompactionModelSelection,
@@ -29,6 +32,7 @@ import {
   resolveTriageModelSelection,
 } from "./models.ts";
 import { openService } from "./service.ts";
+import { watchExtension } from "./watch/extension.ts";
 import {
   createProactiveWatchDeltaHandler,
   createWatchInboxRouterHandler,
@@ -41,12 +45,19 @@ import { hasWatchDelta, type WatchIngestDelta } from "./watch/store.ts";
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
-  const primary = resolveModelSelection(process.env, config.model);
-  const deep = resolveDeepModelSelection(process.env, primary, config.model.deep);
-  const compaction = resolveCompactionModelSelection(process.env, primary, config.model.compaction);
+  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
+  const herdrConfig = getExtensionConfig(config.extensions, herdrExtension);
+  const mcpServers = getMcpRemoteServers(config.extensions);
+  const primary = resolveModelSelection(process.env, config.models.primary);
+  const deep = resolveDeepModelSelection(process.env, primary, config.models.deep);
+  const compaction = resolveCompactionModelSelection(
+    process.env,
+    primary,
+    config.models.compaction,
+  );
   const triage =
-    (config.inbox.enabled || config.herdr.enabled) && config.inbox.triage.enabled
-      ? resolveTriageModelSelection(process.env, primary, config.model.triage)
+    (config.inbox.enabled || herdrConfig.enabled) && config.inbox.triage.enabled
+      ? resolveTriageModelSelection(process.env, primary, config.models.triage)
       : null;
   const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
@@ -130,7 +141,7 @@ async function main() {
   const report = (value: object) => process.stdout.write(`${JSON.stringify(value)}\n`);
 
   const periodicWatchPullEnabled =
-    config.watch.pull_interval_seconds > 0 && config.watch.pull_sources.length > 0;
+    watchConfig.pull_interval_seconds > 0 && watchConfig.pull_sources.length > 0;
   let inboxStore: InboxStore | null = null;
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
@@ -151,9 +162,9 @@ async function main() {
       }
     : undefined;
   const directWatchDeltaHandler =
-    config.watch.proactive_triage && (config.watch.ingest_enabled || periodicWatchPullEnabled)
+    watchConfig.proactive_triage && (watchConfig.ingest_enabled || periodicWatchPullEnabled)
       ? createProactiveWatchDeltaHandler({
-          minPriority: config.watch.proactive_min_priority,
+          minPriority: watchConfig.proactive_min_priority,
           submitAndWait: async (requestId, prompt, sourceHost) => {
             const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
             return service.waitForReply(submission);
@@ -174,10 +185,10 @@ async function main() {
     ? (delta: WatchIngestDelta) => {
         if (config.inbox.enabled && inboxStore && inboxRouter) {
           inboxWatchDeltaHandler ??= createWatchInboxRouterHandler({
-            minPriority: config.watch.proactive_min_priority,
+            minPriority: watchConfig.proactive_min_priority,
             store: inboxStore,
             router: inboxRouter,
-            mcpServers: config.mcp.servers,
+            mcpServers,
             onEscalatableAlert: onEscalatableWatchAlert,
           });
           return inboxWatchDeltaHandler(delta);
@@ -187,11 +198,11 @@ async function main() {
     : undefined;
 
   let watchServer: WatchIngestServer | null = null;
-  if (config.watch.ingest_enabled) {
+  if (watchConfig.ingest_enabled) {
     const credentials = resolveWatchIngestCredentials(process.env);
     watchServer = startWatchIngestServer({
-      bind: config.watch.ingest_bind,
-      port: config.watch.ingest_port,
+      bind: watchConfig.ingest_bind,
+      port: watchConfig.ingest_port,
       credentials,
       store: service.watch,
       onDelta: onWatchDelta,
@@ -201,8 +212,8 @@ async function main() {
   let watchPuller: WatchPullScheduler | null = null;
   if (periodicWatchPullEnabled) {
     watchPuller = new WatchPullScheduler({
-      sources: config.watch.pull_sources,
-      intervalSeconds: config.watch.pull_interval_seconds,
+      sources: watchConfig.pull_sources,
+      intervalSeconds: watchConfig.pull_interval_seconds,
       resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
       deliverSnapshot: (snapshot) => {
         const stored = service.watch.ingest(snapshot);
@@ -619,11 +630,11 @@ async function main() {
     deepProvider: deep.model.provider,
     deepModel: deep.model.modelId,
     deepThinkingLevel: deep.thinkingLevel,
-    lazyTools: config.tools.lazy_loading,
+    lazyTools: config.context.lazy_loading,
     telegram: Boolean(telegram),
     unharness: unharness ? unharness.url : false,
     watchIngest: watchServer ? watchServer.url : false,
-    watchPullIntervalSeconds: watchPuller ? config.watch.pull_interval_seconds : 0,
+    watchPullIntervalSeconds: watchPuller ? watchConfig.pull_interval_seconds : 0,
     inbox: inboxServer ? inboxServer.mcpUrl : false,
     herdr: Boolean(service.herdr),
   });

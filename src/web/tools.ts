@@ -2,7 +2,7 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { WebConfig } from "../config.ts";
+import type { WebConfig } from "./extension.ts";
 
 const OPENROUTER_RESPONSES_URL = "https://openrouter.ai/api/v1/responses";
 const MAX_FETCH_DOWNLOAD_BYTES = 256 * 1024;

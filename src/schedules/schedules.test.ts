@@ -69,7 +69,7 @@ describe("durable recurring schedules", () => {
       buildModels: () => f.models,
       model: f.model,
       config: AgentConfigSchema.parse({
-        tools: { lazy_loading: true },
+        context: { lazy_loading: true },
         channels: { tell: { enabled: false } },
       }),
       onApprovalRequested: (a) => {

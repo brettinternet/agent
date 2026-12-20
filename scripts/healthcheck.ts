@@ -10,6 +10,8 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, resolveLocalPath } from "../src/config.ts";
+import { getExtensionConfig } from "../src/extensions/registry.ts";
+import { watchExtension } from "../src/watch/extension.ts";
 
 function probeHostFor(bind: string): string {
   if (bind === "0.0.0.0" || bind === "::" || bind === "[::]") {
@@ -50,12 +52,13 @@ export async function runHealthcheck(
   env: Record<string, string | undefined> = process.env,
 ): Promise<boolean> {
   const config = loadConfig(rootDir, env);
+  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
 
   if (config.channels.unharness.enabled) {
     return probeHttpHealth(config.channels.unharness.bind, config.channels.unharness.port);
   }
-  if (config.watch.ingest_enabled) {
-    return probeHttpHealth(config.watch.ingest_bind, config.watch.ingest_port);
+  if (watchConfig.ingest_enabled) {
+    return probeHttpHealth(watchConfig.ingest_bind, watchConfig.ingest_port);
   }
   if (config.inbox.enabled) {
     return probeHttpHealth(config.inbox.bind, config.inbox.port);

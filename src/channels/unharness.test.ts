@@ -213,11 +213,13 @@ describe("UnharnessChannel (USP v0)", () => {
       channels: {
         tell: { enabled: false },
       },
-      macos: {
-        calendar: false,
-        reminders: true,
-        contacts: false,
-        notes: false,
+      extensions: {
+        macos: {
+          calendar: false,
+          reminders: true,
+          contacts: false,
+          notes: false,
+        },
       },
     });
     const fakeRunner: CommandRunner = {
@@ -448,7 +450,7 @@ describe("UnharnessChannel (USP v0)", () => {
       now: () => clock,
       config: AgentConfigSchema.parse({
         channels: { tell: { enabled: false } },
-        context: { idle_reset_hours: 8 },
+        context: { idle_rollover_minutes: 480 },
       }),
     });
     const channel = new UnharnessChannel({
@@ -651,7 +653,9 @@ describe("UnharnessChannel (USP v0)", () => {
       model,
       config: AgentConfigSchema.parse({
         channels: { tell: { enabled: false } },
-        macos: { calendar: false, reminders: true, contacts: false, notes: false },
+        extensions: {
+          macos: { calendar: false, reminders: true, contacts: false, notes: false },
+        },
       }),
       runner: fakeRunner,
       platform: "darwin",
@@ -1942,7 +1946,9 @@ describe("UnharnessChannel (USP v0)", () => {
       model,
       config: AgentConfigSchema.parse({
         channels: { telegram: { enabled: false }, tell: { enabled: false } },
-        herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
+        extensions: {
+          herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
+        },
       }),
       runner: {
         async exec(argv) {
@@ -2316,22 +2322,24 @@ describe("UnharnessChannel (USP v0)", () => {
     };
 
     const config = AgentConfigSchema.parse({
-      tools: { lazy_loading: false },
-      herdr: { enabled: true },
+      context: { lazy_loading: false },
       policy: { approve: ["herdr_snapshot", "herdr_read"] },
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-      },
-      web: { search_enabled: false, fetch_enabled: false },
-      system: { enabled: false },
-      repos: { enabled: false },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
+      extensions: {
+        herdr: { enabled: true },
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+          mail: false,
+          imessage_read: false,
+          imessage_send: false,
+        },
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
     });
 
     const service = await openService({
@@ -2462,10 +2470,12 @@ describe("UnharnessChannel (USP v0)", () => {
     const dir = await testDirectory();
     const model = fake([() => fauxAssistantMessage(fauxText("unused"))]);
     const config = AgentConfigSchema.parse({
-      web: { search_enabled: false, fetch_enabled: false },
-      system: { enabled: false },
-      repos: { enabled: false },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
+      extensions: {
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
     });
 
     const service1 = await openService({
@@ -3224,7 +3234,9 @@ describe("UnharnessChannel (USP v0)", () => {
     let nowMs = 1_750_000_000_000;
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },
-      macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
     });
     const pushedDoorbells: PushSendInput[] = [];
     const mockPushTransport = async (input: PushSendInput) => {
@@ -4321,7 +4333,9 @@ describe("UnharnessChannel (USP v0)", () => {
     const nowMs = Date.UTC(2026, 11, 17, 22, 0, 0); // 17:00 EST / 14:00 PST
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },
-      macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
     });
 
     const observedUserMessages: string[] = [];
@@ -4871,7 +4885,9 @@ describe("UnharnessChannel (USP v0)", () => {
       model,
       config: AgentConfigSchema.parse({
         channels: { tell: { enabled: false } },
-        macos: { calendar: false, reminders: true, contacts: false, notes: true },
+        extensions: {
+          macos: { calendar: false, reminders: true, contacts: false, notes: true },
+        },
       }),
       runner: fakeRunner,
       platform: "darwin",
@@ -5368,29 +5384,30 @@ describe("UnharnessChannel (USP v0)", () => {
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        hosts: {
-          "work-a": { trust_profile: "restricted" },
-        },
-        herdr: {
-          machine_trust_profiles: {
-            "work-a": "restricted",
-          },
-          restricted_read_roots: {
-            "work-a": ["/Users/example/work-secret"],
-          },
-        },
-        mcp: {
-          servers: {
-            work_docs: {
-              enabled: false,
-              transport: "http",
-              url: "https://mcp.work.example.com",
-              host: "work-a",
-              trust_profile: "restricted",
-            },
+        policy: {
+          hosts: {
+            "work-a": { trust_profile: "restricted" },
           },
         },
         channels: { tell: { enabled: false } },
+        extensions: {
+          herdr: {
+            machine_trust_profiles: {
+              "work-a": "restricted",
+            },
+            restricted_read_roots: {
+              "work-a": ["/Users/example/work-secret"],
+            },
+          },
+          work_docs: {
+            type: "mcp_remote",
+            enabled: false,
+            transport: "http",
+            url: "https://mcp.work.example.com",
+            host: "work-a",
+            trust_profile: "restricted",
+          },
+        },
       }),
     });
     const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });

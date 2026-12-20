@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
-import type { WatchPullSourceConfig } from "../config.ts";
+import type { WatchPullSourceConfig } from "./extension.ts";
 import {
   buildLeaseRenewArgs,
   buildRemoteReadArgs,

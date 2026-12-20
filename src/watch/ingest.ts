@@ -1,8 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { McpServerConfig } from "../config.ts";
 import type { InboxRouter } from "../inbox/router.ts";
 import { type InboxEventInput, type InboxStore, isNoReply } from "../inbox/store.ts";
 import { normalizeMcpToolName } from "../mcp/bridge.ts";
+import type { McpServerConfig } from "../mcp/config.ts";
 import {
   filterQualifyingDelta,
   formatWatchDeltaPrompt,

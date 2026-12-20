@@ -81,9 +81,12 @@ deploy/
 Example scoped `deploy/member-a/agent.local.yaml`:
 
 ```yaml
-model:
-  provider: anthropic
-  thinking: medium
+schema_version: 2
+
+models:
+  primary:
+    provider: anthropic
+    thinking: medium
 
 channels:
   tell:
@@ -93,16 +96,16 @@ channels:
     backend_id: member-a-agent
     display_name: Member A Assistant
 
-mcp:
-  servers:
-    home_calendar:
-      enabled: true
-      url: https://calendar-mcp.acme.example.com/mcp
-      auth:
-        type: oauth
-      allow_tools:
-        - list_events
-        - create_event
+extensions:
+  home_calendar:
+    type: mcp_remote
+    enabled: true
+    url: https://calendar-mcp.acme.example.com/mcp
+    auth:
+      type: oauth
+    allow_tools:
+      - list_events
+      - create_event
       approve_tools:
         - create_event
 ```
@@ -134,12 +137,13 @@ volumes:
   - "${MEMBER_A_NOTES_DIR:-./deploy/member-a/notes}:/app/notes:ro"
 ```
 
-2. Point `notes.vault_dir` at the mount in `deploy/member-a/agent.local.yaml`
-   (`notes.vault_dir` takes precedence over legacy `macos.notes_vault_dir`):
+2. Point `extensions.macos.notes_vault_dir` at the mount in
+   `deploy/member-a/agent.local.yaml`:
 
 ```yaml
-notes:
-  vault_dir: /app/notes
+extensions:
+  macos:
+    notes_vault_dir: /app/notes
 ```
 
 Both `notes_search` and `notes_read_vault` enforce `O_NOFOLLOW` confinement,
@@ -310,26 +314,26 @@ post-quantum `mlkem768x25519-sha256` key exchange (the forced command in
 `authorized_keys` handles `--connect-socket` automatically):
 
 ```yaml
-mcp:
-  servers:
-    mac_host:
-      enabled: true
-      host: mac-host
-      trust_profile: standard
-      macos_bridge: true
-      lazy: true
-      command:
-        - ssh
-        - -o
-        - BatchMode=yes
-        - -o
-        - StrictHostKeyChecking=yes
-        - -o
-        - KexAlgorithms=mlkem768x25519-sha256
-        - -i
-        - /home/bun/.ssh/id_ed25519
-        - mac-host.example.ts.net
-      allow_tools:
+extensions:
+  mac_host:
+    type: mcp_remote
+    enabled: true
+    host: mac-host
+    trust_profile: standard
+    macos_bridge: true
+    lazy: true
+    command:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - KexAlgorithms=mlkem768x25519-sha256
+      - -i
+      - /home/bun/.ssh/id_ed25519
+      - mac-host.example.ts.net
+    allow_tools:
         # Read-only host tools (classified as read -> Tier-1 auto-allow)
         - host_time
         - calendar_events
@@ -451,27 +455,30 @@ gitignored `agent.local.yaml` with the remote Herdr machines and strictness
 policies you want supervised:
 
 ```yaml
-hosts:
-  work-phi:
-    trust_profile: restricted
+schema_version: 2
 
-herdr:
-  enabled: true
-  session: default
-  allowed_roots:
-    - /home/example/dev
-  allowed_machines:
-    - work-a
-    - work-phi
-  restricted_read_roots:
+policy:
+  hosts:
     work-phi:
-      - /srv/public
-  ignore_focused: true
+      trust_profile: restricted
 
-repos:
-  enabled: true
-  allowed_roots:
-    - /home/example/dev
+extensions:
+  herdr:
+    enabled: true
+    session: default
+    allowed_roots:
+      - /home/example/dev
+    allowed_machines:
+      - work-a
+      - work-phi
+    restricted_read_roots:
+      work-phi:
+        - /srv/public
+    ignore_focused: true
+  repos:
+    enabled: true
+    allowed_roots:
+      - /home/example/dev
 ```
 
 In gitignored `.env.local` on the Linux host, point `HerdrWatcher` at the
@@ -554,25 +561,25 @@ restrict,command="/home/example/.local/share/mise/shims/bun /home/example/dev/ag
 Register `linux_herdr` in the container's `deploy/member-a/agent.local.yaml`:
 
 ```yaml
-mcp:
-  servers:
-    linux_herdr:
-      enabled: true
-      host: linux-host
-      trust_profile: standard
-      lazy: true
-      command:
-        - ssh
-        - -o
-        - BatchMode=yes
-        - -o
-        - StrictHostKeyChecking=yes
-        - -o
-        - KexAlgorithms=mlkem768x25519-sha256
-        - -i
-        - /home/bun/.ssh/id_ed25519_herdr
-        - homelab.example.ts.net
-      allow_tools:
+extensions:
+  linux_herdr:
+    type: mcp_remote
+    enabled: true
+    host: linux-host
+    trust_profile: standard
+    lazy: true
+    command:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - KexAlgorithms=mlkem768x25519-sha256
+      - -i
+      - /home/bun/.ssh/id_ed25519_herdr
+      - homelab.example.ts.net
+    allow_tools:
         - herdr_snapshot
         - herdr_read
         - herdr_watch
@@ -604,32 +611,32 @@ volumes:
 Then connect directly without SSH using the image's bundled bridge client:
 
 ```yaml
-mcp:
-  servers:
-    linux_herdr:
-      enabled: true
-      host: linux-host
-      trust_profile: standard
-      lazy: true
-      command:
-        - bun
-        - /app/scripts/host-mcp-bridge.ts
-        - --connect-socket
-        - /run/agent-bridge/host-mcp-bridge.sock
-      allow_tools:
-        - herdr_snapshot
-        - herdr_read
-        - herdr_watch
-        - herdr_open
-        - herdr_agent_start
-        - herdr_agent_prompt
-        - herdr_pane_close
-        - git_inspect
-      approve_tools:
-        - herdr_open
-        - herdr_agent_start
-        - herdr_agent_prompt
-        - herdr_pane_close
+extensions:
+  linux_herdr:
+    type: mcp_remote
+    enabled: true
+    host: linux-host
+    trust_profile: standard
+    lazy: true
+    command:
+      - bun
+      - /app/scripts/host-mcp-bridge.ts
+      - --connect-socket
+      - /run/agent-bridge/host-mcp-bridge.sock
+    allow_tools:
+      - herdr_snapshot
+      - herdr_read
+      - herdr_watch
+      - herdr_open
+      - herdr_agent_start
+      - herdr_agent_prompt
+      - herdr_pane_close
+      - git_inspect
+    approve_tools:
+      - herdr_open
+      - herdr_agent_start
+      - herdr_agent_prompt
+      - herdr_pane_close
 ```
 
 Because `herdr_snapshot`, `herdr_read`, and `git_inspect` are read-only
@@ -709,24 +716,28 @@ The daemon ingests directly into `WatchStore` and triggers proactive triage
 deltas without requiring `watch.ingest_enabled: true` or `WATCH_INGEST_TOKEN`:
 
 ```yaml
-hosts:
-  work-phi:
-    trust_profile: restricted
+schema_version: 2
 
-watch:
-  pull_interval_seconds: 300
-  proactive_triage: true
-  proactive_min_priority: normal
-  pull_sources:
-    - host: work-a
-      ssh: work-a
-      path: ~/dev/watch
-      lease_ttl_seconds: 900
-      passthrough_priority: emergency
-    - host: work-phi
-      ssh: work-phi
-      path: ~/dev/watch
+policy:
+  hosts:
+    work-phi:
       trust_profile: restricted
+
+extensions:
+  watch:
+    pull_interval_seconds: 300
+    proactive_triage: true
+    proactive_min_priority: normal
+    pull_sources:
+      - host: work-a
+        ssh: work-a
+        path: ~/dev/watch
+        lease_ttl_seconds: 900
+        passthrough_priority: emergency
+      - host: work-phi
+        ssh: work-phi
+        path: ~/dev/watch
+        trust_profile: restricted
       lease_ttl_seconds: 900
       passthrough_priority: emergency
       # Optional hybrid PQ fallback for OpenSSH 9.0-9.8 remote servers:
@@ -866,6 +877,8 @@ In `deploy/member-a/agent.local.yaml`, explicitly allowlist mounted skills
 (or keep Telegram off until cutover), and enable built-in periodic Watch pulls:
 
 ```yaml
+schema_version: 2
+
 channels:
   telegram:
     enabled: false
@@ -875,15 +888,15 @@ channels:
     port: 4174
     public_origin: https://agent-a.example.com
 
-skills:
-  dirs:
-    - /app/skills
-  allow:
-    - triage-playbook
-    - weekly-review
-
-watch:
-  pull_interval_seconds: 300
+extensions:
+  skills:
+    dirs:
+      - /app/skills
+    allow:
+      - triage-playbook
+      - weekly-review
+  watch:
+    pull_interval_seconds: 300
   proactive_triage: true
   proactive_min_priority: normal
 ```
@@ -1208,27 +1221,28 @@ deployments.
    member container if desired):
 
    ```yaml
-   home_assistant:
-     enabled: true
-     # Prefer HTTPS (e.g. Tailscale Serve or reverse proxy). Plaintext http:// is
-     # rejected unless loopback or `allow_insecure_local: true` on a private LAN/tailnet IP.
-     base_url: https://ha.example.ts.net
-     allow_insecure_local: false
-     token_env: HOME_ASSISTANT_TOKEN
-     timeout_ms: 10000
-     max_output_chars: 8000
-     # Optional read scope (empty = all domains)
-     allowed_domains:
-       - light
-       - climate
-       - sensor
-       - binary_sensor
-       - person
-     # Fail-closed mutating service allowlist (empty = read-only; ha_call_service is not exposed)
-     allow_services:
-       - light.turn_on
-       - light.turn_off
-       - climate.set_temperature
+   extensions:
+     home_assistant:
+       enabled: true
+       # Prefer HTTPS (e.g. Tailscale Serve or reverse proxy). Plaintext http:// is
+       # rejected unless loopback or `allow_insecure_local: true` on a private LAN/tailnet IP.
+       base_url: https://ha.example.ts.net
+       allow_insecure_local: false
+       token_env: HOME_ASSISTANT_TOKEN
+       timeout_ms: 10000
+       max_output_chars: 8000
+       # Optional read scope (empty = all domains)
+       allowed_domains:
+         - light
+         - climate
+         - sensor
+         - binary_sensor
+         - person
+       # Fail-closed mutating service allowlist (empty = read-only; ha_call_service is not exposed)
+       allow_services:
+         - light.turn_on
+         - light.turn_off
+         - climate.set_temperature
      # Optional entity allowlist for mutating service calls
      allow_entities:
        - light.living_room
@@ -1276,17 +1290,18 @@ MEALIE_API_TOKEN=<mealie-api-token>
    `agent.local.yaml`):
 
 ```yaml
-mealie:
-  enabled: true
-  base_url: https://mealie.example.com
-  # Set true only when reaching Mealie over a private Docker network or trusted LAN http:// URL:
-  allow_insecure_local: false
-  # Keep false for strictly read-only access; set true to expose Tier-2 approval-gated mutations:
-  allow_mutations: false
-  # Optional bounds & custom token variable name (defaults shown):
-  token_env: MEALIE_API_TOKEN
-  timeout_ms: 15000
-  max_output_chars: 12000
+extensions:
+  mealie:
+    enabled: true
+    base_url: https://mealie.example.com
+    # Set true only when reaching Mealie over a private Docker network or trusted LAN http:// URL:
+    allow_insecure_local: false
+    # Keep false for strictly read-only access; set true to expose Tier-2 approval-gated mutations:
+    allow_mutations: false
+    # Optional bounds & custom token variable name (defaults shown):
+    token_env: MEALIE_API_TOKEN
+    timeout_ms: 15000
+    max_output_chars: 12000
 ```
 
 3. Optional grocery-list bridging with Reminders: add your grocery Reminders
@@ -1336,17 +1351,18 @@ SPARKYFITNESS_API_KEY=<sparkyfitness-api-key>
    `agent.local.yaml`):
 
 ```yaml
-sparkyfitness:
-  enabled: true
-  base_url: https://fitness.example.com
-  # Set true only when reaching SparkyFitness over a private Docker network or trusted LAN http:// URL:
-  allow_insecure_local: false
-  # Keep false for strictly read-only summaries; set true to expose Tier-2 approval-gated logging:
-  allow_mutations: false
-  # Optional bounds & custom API key variable name (defaults shown):
-  api_key_env: SPARKYFITNESS_API_KEY
-  timeout_ms: 15000
-  max_output_chars: 12000
+extensions:
+  sparkyfitness:
+    enabled: true
+    base_url: https://fitness.example.com
+    # Set true only when reaching SparkyFitness over a private Docker network or trusted LAN http:// URL:
+    allow_insecure_local: false
+    # Keep false for strictly read-only summaries; set true to expose Tier-2 approval-gated logging:
+    allow_mutations: false
+    # Optional bounds & custom API key variable name (defaults shown):
+    api_key_env: SPARKYFITNESS_API_KEY
+    timeout_ms: 15000
+    max_output_chars: 12000
 ```
 
 Tools exposed under the `sparkyfitness` tool group:
@@ -1474,24 +1490,25 @@ ADGUARD_PASSWORD=<adguard-password>
 Enable only the subsystems present in your homelab in `agent.local.yaml`:
 
 ```yaml
-homelab:
-  enabled: true
-  timeout_ms: 8000
-  max_output_chars: 8000
-  docker:
+extensions:
+  homelab:
     enabled: true
-    base_url: http://docker-socket-proxy:2375
-    allow_insecure_local: true
-  scrutiny:
-    enabled: true
-    base_url: https://scrutiny.example.ts.net
-  restic:
-    enabled: true
-    status_file: /app/homelab/restic-status.json
-    max_age_hours: 36
-  adguard:
-    enabled: true
-    base_url: https://adguard.example.ts.net
+    timeout_ms: 8000
+    max_output_chars: 8000
+    docker:
+      enabled: true
+      base_url: http://docker-socket-proxy:2375
+      allow_insecure_local: true
+    scrutiny:
+      enabled: true
+      base_url: https://scrutiny.example.ts.net
+    restic:
+      enabled: true
+      status_file: /app/homelab/restic-status.json
+      max_age_hours: 36
+    adguard:
+      enabled: true
+      base_url: https://adguard.example.ts.net
     username_env: ADGUARD_USERNAME
     password_env: ADGUARD_PASSWORD
 ```
@@ -1545,24 +1562,25 @@ SEERR_API_KEY=<seerr-api-key>
 2. Enable only the subsystems you run in `agent.local.yaml`:
 
 ```yaml
-media:
-  enabled: true
-  timeout_ms: 10000
-  max_output_chars: 12000
-  plex:
+extensions:
+  media:
     enabled: true
-    base_url: https://plex.example.ts.net
-    token_env: PLEX_TOKEN
-  tautulli:
-    enabled: true
-    base_url: https://tautulli.example.ts.net
-    token_env: TAUTULLI_API_KEY
-  seerr:
-    enabled: true
-    base_url: https://seerr.example.ts.net
-    token_env: SEERR_API_KEY
-    # Opt in to Tier-2 approval-gated Seerr writes (`seerr_request_create`, `seerr_request_modify`):
-    allow_mutations: false
+    timeout_ms: 10000
+    max_output_chars: 12000
+    plex:
+      enabled: true
+      base_url: https://plex.example.ts.net
+      token_env: PLEX_TOKEN
+    tautulli:
+      enabled: true
+      base_url: https://tautulli.example.ts.net
+      token_env: TAUTULLI_API_KEY
+    seerr:
+      enabled: true
+      base_url: https://seerr.example.ts.net
+      token_env: SEERR_API_KEY
+      # Opt in to Tier-2 approval-gated Seerr writes (`seerr_request_create`, `seerr_request_modify`):
+      allow_mutations: false
 ```
 
 For services reachable only over an internal Docker Compose bridge or trusted
@@ -1778,20 +1796,21 @@ GITHUB_TOKEN=github_pat_...
    `deploy/member-a/agent.local.yaml` (or host `agent.local.yaml`):
 
 ```yaml
-github:
-  enabled: true
-  # Fail-closed: at least one owner or owner/repo entry is required.
-  allowed_owners:
-    - example-user
-  allowed_repos:
-    - example-org/personal-project
-  # Keep false for strictly read-only inspection; set true to expose Tier-2 approval-gated writes:
-  allow_mutations: false
-  # Optional overrides (defaults shown):
-  api_base_url: https://api.github.com
-  token_env: GITHUB_TOKEN
-  timeout_ms: 15000
-  max_output_chars: 12000
+extensions:
+  github:
+    enabled: true
+    # Fail-closed: at least one owner or owner/repo entry is required.
+    allowed_owners:
+      - example-user
+    allowed_repos:
+      - example-org/personal-project
+    # Keep false for strictly read-only inspection; set true to expose Tier-2 approval-gated writes:
+    allow_mutations: false
+    # Optional overrides (defaults shown):
+    api_base_url: https://api.github.com
+    token_env: GITHUB_TOKEN
+    timeout_ms: 15000
+    max_output_chars: 12000
 ```
 
 Security & guardrails:
@@ -1842,24 +1861,25 @@ or tag, compile daily digests, and optionally organize bookmarks.
    and disabled by default):
 
    ```yaml
-   miniflux:
-     enabled: true
-     base_url: https://miniflux.example.ts.net
-     # Set true only for private Docker/LAN/tailnet http:// URLs:
-     allow_insecure_local: false
-     token_env: MINIFLUX_API_TOKEN
-     timeout_ms: 10000
-     max_output_chars: 10000
+   extensions:
+     miniflux:
+       enabled: true
+       base_url: https://miniflux.example.ts.net
+       # Set true only for private Docker/LAN/tailnet http:// URLs:
+       allow_insecure_local: false
+       token_env: MINIFLUX_API_TOKEN
+       timeout_ms: 10000
+       max_output_chars: 10000
 
-   linkding:
-     enabled: true
-     base_url: https://linkding.example.ts.net
-     allow_insecure_local: false
-     # Opt in to Tier-2 approval-gated bookmark writes (default false):
-     allow_mutations: false
-     token_env: LINKDING_API_TOKEN
-     timeout_ms: 10000
-     max_output_chars: 10000
+     linkding:
+       enabled: true
+       base_url: https://linkding.example.ts.net
+       allow_insecure_local: false
+       # Opt in to Tier-2 approval-gated bookmark writes (default false):
+       allow_mutations: false
+       token_env: LINKDING_API_TOKEN
+       timeout_ms: 10000
+       max_output_chars: 10000
    ```
 
 Security & guardrails:
@@ -1973,22 +1993,22 @@ Wire the sidecar in `agent.local.yaml` like any other HTTP MCP server (no second
 code path in the agent):
 
 ```yaml
-mcp:
-  servers:
-    sandbox:
-      enabled: true
-      transport: http
-      host: local
-      sandbox: true
-      url: http://compute-sandbox:8780/mcp
-      allow_insecure_local: true
-      allow_tools:
-        - run_script
-        - check_isolation
-      auto_allow_tools:
-        - run_script
-        - check_isolation
-      timeout_ms: 35000
+extensions:
+  sandbox:
+    type: mcp_remote
+    enabled: true
+    transport: http
+    host: local
+    sandbox: true
+    url: http://compute-sandbox:8780/mcp
+    allow_insecure_local: true
+    allow_tools:
+      - run_script
+      - check_isolation
+    auto_allow_tools:
+      - run_script
+      - check_isolation
+    timeout_ms: 35000
 ```
 
 ### Local macOS development (same image, no second code path)
@@ -2017,7 +2037,7 @@ docker run --rm --name agent-sandbox \
 # container run --rm --name agent-sandbox -p 127.0.0.1:8780:8780 personal-agent-sandbox:local
 ```
 
-Then point `mcp.servers.sandbox.url` in `agent.local.yaml` at
+Then point `extensions.sandbox.url` in `agent.local.yaml` at
 `http://127.0.0.1:8780/mcp` and verify isolation from inside the sidecar with
 `task doctor`:
 
@@ -2146,20 +2166,20 @@ networks:
 Wire the sidecar in `agent.local.yaml`:
 
 ```yaml
-mcp:
-  servers:
-    browser:
-      enabled: true
-      transport: http
-      host: local
-      browser: true
-      url: http://playwright-browser:8931/mcp
-      allow_insecure_local: true
-      allow_tools:
-        - browser_navigate
-        - browser_snapshot
-        - browser_take_screenshot
-      timeout_ms: 30000
+extensions:
+  browser:
+    type: mcp_remote
+    enabled: true
+    transport: http
+    host: local
+    browser: true
+    url: http://playwright-browser:8931/mcp
+    allow_insecure_local: true
+    allow_tools:
+      - browser_navigate
+      - browser_snapshot
+      - browser_take_screenshot
+    timeout_ms: 30000
 ```
 
 Verify the deny-private egress block from inside the running sidecar with

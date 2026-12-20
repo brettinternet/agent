@@ -1,106 +1,83 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
-import { BROWSER_ALLOWED_TOOLS, isBrowserAllowedTool } from "./browser/policy.ts";
+import {
+  HOST_LABEL_RE,
+  type HostConfig,
+  HostConfigSchema,
+  type HostTrustEntry,
+  isLoopbackHost,
+  resolveLocalPath,
+  TRUST_PROFILES,
+  type TrustProfile,
+  TrustProfileSchema,
+} from "./config-primitives.ts";
 import {
   applyExtensionEnvOverrides,
-  getExtensionMutatingToolNames,
+  applyExtensionPlatformOverrides,
+  collectExtensionHostTrustEntries,
+  getExtensionDefaultApproveToolNames,
+  parseExtensionsConfig,
+  validateExtensionsWithHostTrust,
 } from "./extensions/registry.ts";
-import {
-  type GithubConfig,
-  GithubConfigSchema,
-  validateGithubApiBaseUrl,
-  validateGithubOwner,
-  validateGithubRepoRef,
-} from "./github/config.ts";
-import { type HerdrConfig, HerdrConfigSchema } from "./herdr/extension.ts";
-import {
-  type HomeAssistantConfig,
-  HomeAssistantConfigSchema,
-} from "./home-assistant/integration.ts";
-import {
-  HomelabAdguardConfigSchema,
-  type HomelabConfig,
-  HomelabConfigSchema,
-  HomelabDockerConfigSchema,
-  HomelabHealthchecksConfigSchema,
-  HomelabResticConfigSchema,
-} from "./homelab/integration.ts";
-import { type MacosConfig, MacosConfigSchema } from "./macos/extension.ts";
-import { type NotesConfig, NotesConfigSchema } from "./macos/notes-extension.ts";
-import {
-  type MealieConfig,
-  MealieConfigSchema,
-  validateMealieBaseUrl,
-} from "./mealie/integration.ts";
-import {
-  type MediaConfig,
-  MediaConfigSchema,
-  MediaSeerrConfigSchema,
-} from "./media/integration.ts";
-import { type MemoryConfig, MemoryConfigSchema } from "./memory/extension.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
-import { type ReaderConfig, ReaderConfigSchema } from "./reader/extension.ts";
-import { type LinkdingConfig, LinkdingConfigSchema } from "./reading/linkding.ts";
-import { type MinifluxConfig, MinifluxConfigSchema } from "./reading/miniflux.ts";
-import { type ReposConfig, ReposConfigSchema } from "./repos/extension.ts";
 import {
   isValidTimezone,
   parseScheduleInput,
   type ScheduleSpec,
   validateScheduleSpec,
 } from "./schedules/cron.ts";
-import { type SkillsConfig, SkillsConfigSchema } from "./skills/extension.ts";
-import {
-  type SparkyFitnessConfig,
-  SparkyFitnessConfigSchema,
-  validateSparkyFitnessBaseUrl,
-} from "./sparkyfitness/integration.ts";
-import { type SystemConfig, SystemConfigSchema } from "./system/extension.ts";
-import {
-  type WatchConfig,
-  WatchConfigSchema,
-  type WatchPullSourceConfig,
-  WatchPullSourceSchema,
-} from "./watch/extension.ts";
-import { type WebConfig, WebConfigSchema } from "./web/extension.ts";
 
 export {
-  type GithubConfig,
-  GithubConfigSchema,
-  type HomeAssistantConfig,
-  HomeAssistantConfigSchema,
-  HomelabAdguardConfigSchema,
-  type HomelabConfig,
-  HomelabConfigSchema,
-  HomelabDockerConfigSchema,
-  HomelabHealthchecksConfigSchema,
-  HomelabResticConfigSchema,
-  type LinkdingConfig,
-  LinkdingConfigSchema,
-  type MealieConfig,
-  MealieConfigSchema,
-  type MediaConfig,
-  MediaConfigSchema,
-  MediaSeerrConfigSchema,
-  type MemoryConfig,
-  MemoryConfigSchema,
-  type MinifluxConfig,
-  MinifluxConfigSchema,
-  type ReaderConfig,
-  ReaderConfigSchema,
-  type SparkyFitnessConfig,
-  SparkyFitnessConfigSchema,
-  validateGithubApiBaseUrl,
-  validateGithubOwner,
-  validateGithubRepoRef,
-  validateMealieBaseUrl,
-  validateSparkyFitnessBaseUrl,
-  type WebConfig,
-  WebConfigSchema,
+  HOST_LABEL_RE,
+  type HostConfig,
+  HostConfigSchema,
+  type HostTrustEntry,
+  isLoopbackHost,
+  resolveLocalPath,
+  TRUST_PROFILES,
+  type TrustProfile,
+  TrustProfileSchema,
 };
 
+export const CONFIG_V2_MAPPING_DOC = "docs/config-v2.md";
+
+export const CONFIG_V2_TOP_LEVEL_KEYS = new Set<string>([
+  "schema_version",
+  "models",
+  "budgets",
+  "context",
+  "policy",
+  "inbox",
+  "channels",
+  "extensions",
+]);
+
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+export const ModelProfileSchema = z.object({
+  provider: z.enum(SUPPORTED_PROVIDERS).optional(),
+  id: z.string().min(1).optional(),
+  thinking: ThinkingSchema.optional(),
+});
+
+export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+export const PrimaryModelProfileSchema = z.object({
+  provider: z.enum(SUPPORTED_PROVIDERS).default("faux"),
+  id: z.string().min(1).optional(),
+  thinking: ThinkingSchema.optional(),
+});
+
+export type PrimaryModelProfile = z.infer<typeof PrimaryModelProfileSchema>;
+
+export const FallbackModelProfileSchema = z.object({
+  provider: z.enum(SUPPORTED_PROVIDERS),
+  id: z.string().min(1).optional(),
+  thinking: ThinkingSchema.optional(),
+});
+
+export type FallbackModelProfile = z.infer<typeof FallbackModelProfileSchema>;
 
 export const ProviderWaitConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -132,23 +109,16 @@ const DEFAULT_PROVIDER_WAIT_CONFIG: ProviderWaitConfig = {
   proactive_notify_threshold_ms: 15 * 60_000,
 };
 
-export const BudgetsConfigSchema = z.object({
-  per_turn_usd: z.number().min(0).max(1_000).default(0.5),
-  per_deep_job_usd: z.number().min(0).max(5_000).default(1.5),
-  daily_usd: z.number().min(0).max(10_000).default(10.0),
-  max_tool_steps_per_turn: z.number().int().min(0).max(500).default(25),
-  live_voice_daily_minutes: z.number().min(0).max(1_440).default(60),
+export const ModelsConfigSchema = z.object({
+  primary: PrimaryModelProfileSchema.default({ provider: "faux" }),
+  deep: ModelProfileSchema.optional(),
+  triage: ModelProfileSchema.optional(),
+  compaction: ModelProfileSchema.optional(),
+  fallbacks: z.array(FallbackModelProfileSchema).default([]),
+  wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
 });
 
-export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
-
-const DEFAULT_BUDGETS_CONFIG: BudgetsConfig = {
-  per_turn_usd: 0.5,
-  per_deep_job_usd: 1.5,
-  daily_usd: 10.0,
-  max_tool_steps_per_turn: 25,
-  live_voice_daily_minutes: 60,
-};
+export type ModelsConfig = z.infer<typeof ModelsConfigSchema>;
 
 export const TelemetryConfigSchema = z.object({
   retention_days: z.number().int().min(1).max(3_650).default(30),
@@ -162,6 +132,42 @@ const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
   retention_days: 30,
   max_spans: 50_000,
   max_ledger_rows: 10_000,
+};
+
+export const BudgetsConfigSchema = z.object({
+  per_turn_usd: z.number().min(0).max(1_000).default(0.5),
+  per_deep_job_usd: z.number().min(0).max(5_000).default(1.5),
+  daily_usd: z.number().min(0).max(10_000).default(10.0),
+  max_tool_steps_per_turn: z.number().int().min(0).max(500).default(25),
+  live_voice_daily_minutes: z.number().min(0).max(1_440).default(60),
+  telemetry: TelemetryConfigSchema.default(DEFAULT_TELEMETRY_CONFIG),
+});
+
+export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
+
+const DEFAULT_BUDGETS_CONFIG: BudgetsConfig = {
+  per_turn_usd: 0.5,
+  per_deep_job_usd: 1.5,
+  daily_usd: 10.0,
+  max_tool_steps_per_turn: 25,
+  live_voice_daily_minutes: 60,
+  telemetry: DEFAULT_TELEMETRY_CONFIG,
+};
+
+export const ContextConfigSchema = z.object({
+  max_tokens: z.number().int().min(0).max(500_000).default(100_000),
+  keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
+  idle_rollover_minutes: z.number().min(0).max(10_080).default(480),
+  lazy_loading: z.boolean().default(false),
+});
+
+export type ContextConfig = z.infer<typeof ContextConfigSchema>;
+
+const DEFAULT_CONTEXT_CONFIG: ContextConfig = {
+  max_tokens: 100_000,
+  keep_recent_tokens: 12_000,
+  idle_rollover_minutes: 480,
+  lazy_loading: false,
 };
 
 export const TelegramVoiceConfigSchema = z.object({
@@ -183,283 +189,6 @@ export const TelegramMediaConfigSchema = z.object({
 });
 
 export type TelegramMediaConfig = z.infer<typeof TelegramMediaConfigSchema>;
-
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-const MCP_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const HTTP_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,128}$/;
-const FORBIDDEN_MCP_HEADERS = new Set([
-  "host",
-  "content-length",
-  "transfer-encoding",
-  "connection",
-  "mcp-session-id",
-  "mcp-protocol-version",
-]);
-
-export function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "127.0.0.1" || host === "::1" || host === "localhost";
-}
-
-function validateHttpUrl(
-  rawUrl: string,
-  allowInsecureLocal: boolean,
-  label: string,
-): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return `${label} must be a valid URL`;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return `${label} must use https:// or http://`;
-  }
-  if (parsed.username || parsed.password) {
-    return `${label} must not contain embedded credentials`;
-  }
-  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && !allowInsecureLocal) {
-    return `${label} using http:// requires a loopback host or allow_insecure_local: true`;
-  }
-  return null;
-}
-
-export const McpAuthConfigSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("none"),
-  }),
-  z.object({
-    type: z.literal("bearer"),
-    token_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
-  }),
-  z.object({
-    type: z.literal("headers"),
-    header_envs: z
-      .record(
-        z
-          .string()
-          .regex(HTTP_HEADER_NAME_RE, "invalid HTTP header name")
-          .refine((h) => !FORBIDDEN_MCP_HEADERS.has(h.toLowerCase()), "forbidden HTTP header name"),
-        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
-      )
-      .default({}),
-  }),
-  z.object({
-    type: z.literal("oauth"),
-    client_id: z.string().min(1).max(256).optional(),
-    client_id_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
-    client_secret_env: z.string().regex(ENV_NAME_RE, "invalid env variable name").optional(),
-    scopes: z.array(z.string().min(1).max(128)).max(32).default([]),
-    authorization_url: z.string().min(1).max(2048).optional(),
-    token_url: z.string().min(1).max(2048).optional(),
-    registration_url: z.string().min(1).max(2048).optional(),
-    callback_port: z.number().int().min(1024).max(65535).optional(),
-  }),
-]);
-
-export type McpAuthConfig = z.infer<typeof McpAuthConfigSchema>;
-
-export const TRUST_PROFILES = ["standard", "restricted"] as const;
-export type TrustProfile = (typeof TRUST_PROFILES)[number];
-export const TrustProfileSchema = z.enum(TRUST_PROFILES);
-
-export const HostConfigSchema = z.object({
-  trust_profile: TrustProfileSchema.default("standard"),
-});
-export type HostConfig = z.infer<typeof HostConfigSchema>;
-
-export const MCP_DELEGATION_RUNGS = ["observe", "prepare", "approve", "bounded_auto"] as const;
-export type McpDelegationRung = (typeof MCP_DELEGATION_RUNGS)[number];
-
-const DELEGATION_NUMBER_MAP: Record<0 | 1 | 2 | 3, McpDelegationRung> = {
-  0: "observe",
-  1: "prepare",
-  2: "approve",
-  3: "bounded_auto",
-};
-
-export const McpDelegationRungSchema = z
-  .union([z.enum(MCP_DELEGATION_RUNGS), z.literal(0), z.literal(1), z.literal(2), z.literal(3)])
-  .transform(
-    (val): McpDelegationRung => (typeof val === "number" ? DELEGATION_NUMBER_MAP[val] : val),
-  );
-
-export const McpServerConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    host: z.string().regex(MCP_HOST_RE, "invalid MCP host label").optional(),
-    trust_profile: TrustProfileSchema.optional(),
-    delegation: McpDelegationRungSchema.optional(),
-    macos_bridge: z.boolean().default(false),
-    sandbox: z.boolean().default(false),
-    browser: z.boolean().default(false),
-    lazy: z.boolean().default(false),
-    transport: z.enum(["stdio", "http"]).optional(),
-    command: z.array(z.string().min(1)).min(1).optional(),
-    cwd: z.string().min(1).optional(),
-    url: z.string().min(1).max(2048).optional(),
-    allow_insecure_local: z.boolean().default(false),
-    auth: McpAuthConfigSchema.default({ type: "none" }),
-    allow_tools: z.array(z.string().min(1)).default([]),
-    approve_tools: z.array(z.string().min(1)).default([]),
-    auto_allow_tools: z.array(z.string().min(1)).default([]),
-    require_approval: z.array(z.string().min(1)).default([]),
-    timeout_ms: z.number().int().min(1000).max(120_000).default(20_000),
-    env_passthrough: z
-      .array(z.string().regex(ENV_NAME_RE, "invalid env variable name"))
-      .default([]),
-    env_map: z
-      .record(
-        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
-        z.string().regex(ENV_NAME_RE, "invalid env variable name"),
-      )
-      .default({}),
-  })
-  .superRefine((val, ctx) => {
-    const allowSet = new Set(val.allow_tools);
-    const approveSet = new Set([...val.approve_tools, ...val.require_approval]);
-    for (let i = 0; i < val.approve_tools.length; i++) {
-      const tool = val.approve_tools[i];
-      if (tool && !allowSet.has(tool)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["approve_tools", i],
-          message: `approve_tools entry "${tool}" must also be listed in allow_tools`,
-        });
-      }
-    }
-    if (val.delegation === "observe" && val.auto_allow_tools.length > 0) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["auto_allow_tools"],
-        message: 'delegation "observe" (Rung 0) is read-only and cannot set auto_allow_tools',
-      });
-    }
-    if (val.trust_profile === "restricted" && val.auto_allow_tools.length > 0) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["auto_allow_tools"],
-        message:
-          'trust_profile "restricted" disallows Tier-1 auto_allow_tools; use approve_tools instead',
-      });
-    }
-    for (let i = 0; i < val.auto_allow_tools.length; i++) {
-      const tool = val.auto_allow_tools[i];
-      if (!tool) continue;
-      if (!allowSet.has(tool)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["auto_allow_tools", i],
-          message: `auto_allow_tools entry "${tool}" must also be listed in allow_tools`,
-        });
-      }
-      if (approveSet.has(tool)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["auto_allow_tools", i],
-          message: `auto_allow_tools entry "${tool}" conflicts with approve_tools/require_approval`,
-        });
-      }
-    }
-    const transport = val.transport ?? (val.url && !val.command ? "http" : "stdio");
-    if (val.sandbox && val.browser) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["browser"],
-        message: "MCP server cannot set both sandbox and browser",
-      });
-    }
-    if (val.sandbox && transport !== "http") {
-      ctx.addIssue({
-        code: "custom",
-        path: ["transport"],
-        message: "sandbox MCP server must use http transport (separately deployed sidecar)",
-      });
-    }
-    if (val.browser && transport !== "http") {
-      ctx.addIssue({
-        code: "custom",
-        path: ["transport"],
-        message: "browser MCP server must use http transport (separately deployed sidecar)",
-      });
-    }
-    if (val.browser) {
-      for (let i = 0; i < val.allow_tools.length; i++) {
-        const tool = val.allow_tools[i];
-        if (tool && !isBrowserAllowedTool(tool)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["allow_tools", i],
-            message: `browser MCP tool "${tool}" is denied (only ${BROWSER_ALLOWED_TOOLS.join(", ")} may be allowlisted)`,
-          });
-        }
-      }
-    }
-    if (transport === "stdio") {
-      if (!val.command || val.command.length === 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["command"],
-          message: "stdio MCP server requires command",
-        });
-      }
-      if (val.url) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["url"],
-          message: "stdio MCP server cannot set url",
-        });
-      }
-      if (val.auth.type !== "none") {
-        ctx.addIssue({
-          code: "custom",
-          path: ["auth"],
-          message:
-            "stdio MCP server auth must be 'none' (use env_passthrough, env_map, or stored env secrets)",
-        });
-      }
-    } else {
-      if (!val.url) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["url"],
-          message: "http MCP server requires url",
-        });
-      } else {
-        const err = validateHttpUrl(val.url, val.allow_insecure_local, "MCP url");
-        if (err) {
-          ctx.addIssue({ code: "custom", path: ["url"], message: err });
-        }
-      }
-      if (val.command) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["command"],
-          message: "http MCP server cannot set command",
-        });
-      }
-      if (val.auth.type === "oauth") {
-        for (const [field, endpoint] of [
-          ["authorization_url", val.auth.authorization_url],
-          ["token_url", val.auth.token_url],
-          ["registration_url", val.auth.registration_url],
-        ] as const) {
-          if (!endpoint) continue;
-          const err = validateHttpUrl(endpoint, val.allow_insecure_local, `OAuth ${field}`);
-          if (err) {
-            ctx.addIssue({ code: "custom", path: ["auth", field], message: err });
-          }
-        }
-      }
-    }
-  })
-  .transform((val) => ({
-    ...val,
-    transport: val.transport ?? (val.url && !val.command ? ("http" as const) : ("stdio" as const)),
-  }));
-
-export type McpServerConfig = z.output<typeof McpServerConfigSchema>;
-export type McpServerConfigInput = z.input<typeof McpServerConfigSchema>;
 
 const HH_MM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const INBOX_CLIENT_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -646,25 +375,6 @@ export const InboxConfigSchema = z.object({
 
 export type InboxConfig = z.infer<typeof InboxConfigSchema>;
 
-export {
-  type HerdrConfig,
-  HerdrConfigSchema,
-  type MacosConfig,
-  MacosConfigSchema,
-  type NotesConfig,
-  NotesConfigSchema,
-  type ReposConfig,
-  ReposConfigSchema,
-  type SkillsConfig,
-  SkillsConfigSchema,
-  type SystemConfig,
-  SystemConfigSchema,
-  type WatchConfig,
-  WatchConfigSchema,
-  type WatchPullSourceConfig,
-  WatchPullSourceSchema,
-};
-
 export const TellEscalationConfigSchema = z.object({
   enabled: z.boolean().default(false),
   high_delay_minutes: z.number().positive().max(1440).default(15),
@@ -738,8 +448,6 @@ export const UnharnessLiveVoiceConfigSchema = z
       .max(16)
       .default(() => DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v }))),
     transports: z.array(z.enum(LIVE_VOICE_TRANSPORTS)).min(1).max(2).default(["websocket"]),
-    // WebRTC sends call audio over classical DTLS-SRTP directly from the device to the provider;
-    // requires an explicit opt-in in addition to listing "webrtc" in transports.
     allow_webrtc: z.boolean().default(false),
     idle_timeout_seconds: z.number().int().min(10).max(3600).default(180),
     disconnect_timeout_seconds: z.number().int().min(5).max(300).default(15),
@@ -833,81 +541,27 @@ export const UnharnessChannelConfigSchema = z.object({
 
 export type UnharnessChannelConfig = z.infer<typeof UnharnessChannelConfigSchema>;
 
+function defaultPolicyApproveTools(): string[] {
+  return [...new Set(["propose_plan", ...getExtensionDefaultApproveToolNames()])];
+}
+
 export const AgentConfigSchema = z
   .object({
-    hosts: z
-      .record(z.string().regex(MCP_HOST_RE, "invalid host label"), HostConfigSchema)
-      .default({}),
-    model: z
-      .object({
-        provider: z.enum(SUPPORTED_PROVIDERS).default("faux"),
-        id: z.string().min(1).optional(),
-        thinking: ThinkingSchema.optional(),
-        deep: z
-          .object({
-            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
-            id: z.string().min(1).optional(),
-            thinking: ThinkingSchema.optional(),
-          })
-          .optional(),
-        triage: z
-          .object({
-            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
-            id: z.string().min(1).optional(),
-            thinking: ThinkingSchema.optional(),
-          })
-          .optional(),
-        compaction: z
-          .object({
-            provider: z.enum(SUPPORTED_PROVIDERS).optional(),
-            id: z.string().min(1).optional(),
-            thinking: ThinkingSchema.optional(),
-          })
-          .optional(),
-        wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
-      })
-      .default({ provider: "faux", wait: DEFAULT_PROVIDER_WAIT_CONFIG }),
-    budgets: BudgetsConfigSchema.default(DEFAULT_BUDGETS_CONFIG),
-    telemetry: TelemetryConfigSchema.default(DEFAULT_TELEMETRY_CONFIG),
-    tools: z
-      .object({
-        lazy_loading: z.boolean().default(false),
-      })
-      .default({ lazy_loading: false }),
-    context: z
-      .object({
-        max_tokens: z.number().int().min(0).max(500_000).default(100_000),
-        keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
-        idle_reset_hours: z.number().min(0).max(168).default(8),
-      })
-      .default({
-        max_tokens: 100_000,
-        keep_recent_tokens: 12_000,
-        idle_reset_hours: 8,
-      }),
-    memory: MemoryConfigSchema.default(() => MemoryConfigSchema.parse({})),
+    schema_version: z.literal(2).default(2),
+    models: ModelsConfigSchema.default(() => ({
+      primary: { provider: "faux" as const },
+      fallbacks: [],
+      wait: { ...DEFAULT_PROVIDER_WAIT_CONFIG },
+    })),
+    budgets: BudgetsConfigSchema.default(() => ({
+      ...DEFAULT_BUDGETS_CONFIG,
+      telemetry: { ...DEFAULT_TELEMETRY_CONFIG },
+    })),
+    context: ContextConfigSchema.default(() => ({ ...DEFAULT_CONTEXT_CONFIG })),
     policy: z
       .object({
         deny: z.array(z.string().min(1)).default([]),
-        approve: z
-          .array(z.string().min(1))
-          .default(() => [
-            "imessage_send",
-            "calendar_create",
-            "calendar_update",
-            "calendar_delete",
-            "notes_append",
-            "reminders_add",
-            "reminders_complete",
-            "herdr_agent_start",
-            "herdr_agent_prompt",
-            "herdr_pane_close",
-            "system_action",
-            "schedule_create",
-            "schedule_update",
-            "propose_plan",
-            ...getExtensionMutatingToolNames(),
-          ]),
+        approve: z.array(z.string().min(1)).default(defaultPolicyApproveTools),
         allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
         allow_note_folders: z.array(z.string().min(1)).default([]),
         allow_calendars: z.array(z.string().min(1)).default([]),
@@ -916,32 +570,20 @@ export const AgentConfigSchema = z
             mode: z.enum(["shadow", "enforce"]).default("shadow"),
           })
           .default({ mode: "shadow" }),
+        hosts: z
+          .record(z.string().regex(HOST_LABEL_RE, "invalid host label"), HostConfigSchema)
+          .default({}),
       })
       .default(() => ({
         deny: [],
-        approve: [
-          "imessage_send",
-          "calendar_create",
-          "calendar_update",
-          "calendar_delete",
-          "notes_append",
-          "reminders_add",
-          "reminders_complete",
-          "herdr_agent_start",
-          "herdr_agent_prompt",
-          "herdr_pane_close",
-          "system_action",
-          "schedule_create",
-          "schedule_update",
-          "propose_plan",
-          ...getExtensionMutatingToolNames(),
-        ],
+        approve: defaultPolicyApproveTools(),
         allow_reminder_lists: ["Agent", "Watch"],
         allow_note_folders: [],
         allow_calendars: [],
         labels: { mode: "shadow" as const },
+        hosts: {},
       })),
-    watch: WatchConfigSchema.default(() => WatchConfigSchema.parse({})),
+    inbox: InboxConfigSchema.default(() => InboxConfigSchema.parse({})),
     channels: z
       .object({
         telegram: z
@@ -1009,37 +651,20 @@ export const AgentConfigSchema = z
               emergency_delay_minutes: 5,
             },
           }),
-        unharness: UnharnessChannelConfigSchema.default({
-          enabled: false,
-          bind: "127.0.0.1",
-          port: 4174,
-          backend_id: "personal-agent",
-          display_name: "Personal Assistant",
-          public_origin: "",
-          allowed_origins: [],
-          trust_cloudflare_headers: false,
-          vapid_subject: "",
-          static_dir: "",
-          when_busy: "steer",
-          max_attachment_mb: 10,
-          message_feedback: true,
-          live_voice: {
-            ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
-            voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
-            transports: [...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.transports],
-          },
-        }),
+        unharness: UnharnessChannelConfigSchema.default(() =>
+          UnharnessChannelConfigSchema.parse({}),
+        ),
       })
-      .default({
+      .default(() => ({
         telegram: {
           enabled: false,
           poll_timeout_seconds: 30,
           debounce_ms: 1200,
           adaptive_debounce: false,
-          when_busy: "steer",
+          when_busy: "steer" as const,
           voice: {
             enabled: true,
-            provider: "auto",
+            provider: "auto" as const,
             mlx_model: "mlx-community/whisper-small.en-mlx",
             openai_model: "gpt-4o-mini-transcribe",
             allow_cloud_fallback: false,
@@ -1052,119 +677,30 @@ export const AgentConfigSchema = z
         },
         tell: {
           enabled: true,
-          default_level: "normal",
+          default_level: "normal" as const,
           escalation: {
             enabled: false,
             high_delay_minutes: 15,
             emergency_delay_minutes: 5,
           },
         },
-        unharness: {
-          enabled: false,
-          bind: "127.0.0.1",
-          port: 4174,
-          backend_id: "personal-agent",
-          display_name: "Personal Assistant",
-          public_origin: "",
-          allowed_origins: [],
-          trust_cloudflare_headers: false,
-          vapid_subject: "",
-          static_dir: "",
-          when_busy: "steer",
-          max_attachment_mb: 10,
-          message_feedback: true,
-          live_voice: {
-            ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
-            voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
-            transports: [...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.transports],
-          },
-        },
-      }),
-    notes: NotesConfigSchema.default(() => NotesConfigSchema.parse({})),
-    macos: MacosConfigSchema.default(() => MacosConfigSchema.parse({})),
-    herdr: HerdrConfigSchema.default(() => HerdrConfigSchema.parse({})),
-    web: WebConfigSchema.default({
-      search_enabled: true,
-      fetch_enabled: true,
-      search_model: "openai/gpt-4o-mini",
-    }),
-    reader: ReaderConfigSchema.default(() => ReaderConfigSchema.parse({})),
-    mealie: MealieConfigSchema.default(() => MealieConfigSchema.parse({})),
-    sparkyfitness: SparkyFitnessConfigSchema.default(() => SparkyFitnessConfigSchema.parse({})),
-    github: GithubConfigSchema.default(() => GithubConfigSchema.parse({})),
-    mcp: z
-      .object({
-        servers: z
-          .record(z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/), McpServerConfigSchema)
-          .default({}),
-      })
-      .default({ servers: {} }),
-    inbox: InboxConfigSchema.default({
-      enabled: false,
-      bind: "127.0.0.1",
-      port: 8766,
-      rate_limit_per_minute: 10,
-      retention_days: 30,
-      adapters: {
-        gotify: false,
-        ntfy: false,
-        pushover: false,
-      },
-      allow_query_token: false,
-      sources: {},
-      budget: {
-        max_per_source_per_hour: 6,
-        max_total_per_day: 30,
-        fail_open_high_urgency: true,
-      },
-      digest: {
-        enabled: false,
-        schedule: "0 8,20 * * *",
-        max_events_per_digest: 50,
-        include_self_resolved: true,
-      },
-      triage: {
-        enabled: false,
-        timeout_ms: 15_000,
-        max_recent_events: 5,
-        max_prefs_chars: 4_000,
-        max_feedback_examples: 5,
-      },
-    }),
-    system: SystemConfigSchema.default({
-      enabled: true,
-      outdated_packages: false,
-      allow_actions: false,
-      allowed_launchd_labels: ["com.local.agent"],
-      disk_paths: ["/"],
-    }),
-    repos: ReposConfigSchema.default({
-      enabled: false,
-      allowed_roots: [],
-    }),
-    skills: SkillsConfigSchema.default({
-      dirs: [],
-      allow: [],
-      max_chars: 12_000,
-    }),
-    home_assistant: HomeAssistantConfigSchema.default(() => HomeAssistantConfigSchema.parse({})),
-    homelab: HomelabConfigSchema.default(() => HomelabConfigSchema.parse({})),
-    miniflux: MinifluxConfigSchema.default(() => MinifluxConfigSchema.parse({})),
-    linkding: LinkdingConfigSchema.default(() => LinkdingConfigSchema.parse({})),
-    media: MediaConfigSchema.default(() => MediaConfigSchema.parse({})),
+        unharness: UnharnessChannelConfigSchema.parse({}),
+      })),
+    extensions: z
+      .record(z.string(), z.unknown())
+      .default({})
+      .transform((raw, ctx) =>
+        parseExtensionsConfig(raw, (path, message) => {
+          ctx.addIssue({ code: "custom", path, message });
+        }),
+      ),
   })
+  .strict()
   .superRefine((val, ctx) => {
     const profiles = collectHostTrustProfiles(val);
-    for (const [serverName, srv] of Object.entries(val.mcp.servers)) {
-      const hostKey = (srv.host ?? serverName).trim().toLowerCase();
-      if (profiles.get(hostKey) === "restricted" && srv.auto_allow_tools.length > 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["mcp", "servers", serverName, "auto_allow_tools"],
-          message: `host "${srv.host ?? serverName}" has trust_profile "restricted" and cannot set auto_allow_tools`,
-        });
-      }
-    }
+    validateExtensionsWithHostTrust(val.extensions, profiles, (path, message) => {
+      ctx.addIssue({ code: "custom", path, message });
+    });
   });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
@@ -1175,13 +711,15 @@ export interface ResolvedHostTrustProfile {
   sources: string[];
 }
 
-type HostTrustConfigSlice = Pick<AgentConfig, "hosts" | "watch" | "mcp" | "herdr"> & {
+type HostTrustConfigSlice = {
+  policy: { hosts: Record<string, HostConfig> };
+  extensions: Record<string, unknown>;
   inbox?: Pick<InboxConfig, "sources">;
 };
 
 /**
- * Resolves effective per-host trust profiles across `hosts`, `watch.pull_sources`,
- * `mcp.servers`, `herdr` machines, and `inbox.sources` using strictest-wins (fail-closed)
+ * Resolves effective per-host trust profiles across `policy.hosts`, `inbox.sources`,
+ * and all registered extension host trust declarations using strictest-wins (fail-closed)
  * semantics: any `"restricted"` declaration for a host label wins over `"standard"`.
  */
 export function listHostTrustProfiles(config: HostTrustConfigSlice): ResolvedHostTrustProfile[] {
@@ -1210,21 +748,11 @@ export function listHostTrustProfiles(config: HostTrustConfigSlice): ResolvedHos
     existing.sources.add(source);
   };
 
-  for (const [host, cfg] of Object.entries(config.hosts)) {
-    record(host, cfg.trust_profile, "hosts");
+  for (const [host, cfg] of Object.entries(config.policy.hosts)) {
+    record(host, cfg.trust_profile, "policy:hosts");
   }
-  for (const src of config.watch.pull_sources) {
-    record(src.host, src.trust_profile, "watch:pull");
-  }
-  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
-    if (!srv.enabled && srv.trust_profile !== "restricted") continue;
-    record(srv.host ?? serverName, srv.trust_profile, `mcp:${serverName}`);
-  }
-  for (const machine of config.herdr.allowed_machines) {
-    record(machine, config.herdr.machine_trust_profiles[machine], "herdr");
-  }
-  for (const [machine, profile] of Object.entries(config.herdr.machine_trust_profiles)) {
-    record(machine, profile, "herdr");
+  for (const entry of collectExtensionHostTrustEntries(config.extensions)) {
+    record(entry.host, entry.trustProfile, entry.source);
   }
   if (config.inbox?.sources) {
     for (const [client, src] of Object.entries(config.inbox.sources)) {
@@ -1289,6 +817,50 @@ function parseYamlFile(path: string): unknown {
   return parsed ?? {};
 }
 
+function assertConfigV2File(
+  raw: unknown,
+  fileName: string,
+  requireSchemaVersion: boolean,
+): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new Error(
+      `Invalid ${fileName}: expected a YAML mapping with schema_version: 2 (see ${CONFIG_V2_MAPPING_DOC}).`,
+    );
+  }
+  const keys = Object.keys(raw);
+  if (keys.length === 0) {
+    if (requireSchemaVersion) {
+      throw new Error(
+        `Unsupported config in ${fileName}: missing schema_version: 2. Migrate v1 files using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
+      );
+    }
+    return raw;
+  }
+
+  const version = raw.schema_version;
+  const unknownKeys = keys.filter((key) => !CONFIG_V2_TOP_LEVEL_KEYS.has(key));
+
+  if (version !== undefined && version !== 2) {
+    throw new Error(
+      `Unsupported schema_version (${String(version)}) in ${fileName}: Config v2 requires schema_version: 2. Migrate v1 files using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
+    );
+  }
+
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `Unsupported top-level key(s) in ${fileName}: ${unknownKeys.join(", ")}. Config v1 files are no longer supported; migrate to schema_version: 2 using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
+    );
+  }
+
+  if (requireSchemaVersion && version !== 2) {
+    throw new Error(
+      `Missing schema_version: 2 in ${fileName}. Config v1 files are no longer supported; migrate using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
+    );
+  }
+
+  return raw;
+}
+
 export interface LoadConfigOptions {
   platform?: NodeJS.Platform;
 }
@@ -1328,33 +900,20 @@ export function loadConfig(
   const basePath = join(rootDir, "agent.yaml");
   const localPath = join(rootDir, "agent.local.yaml");
 
-  const base = existsSync(basePath) ? parseYamlFile(basePath) : {};
-  const local = existsSync(localPath) ? parseYamlFile(localPath) : {};
+  const hasBase = existsSync(basePath);
+  const hasLocal = existsSync(localPath);
+
+  const base = hasBase ? assertConfigV2File(parseYamlFile(basePath), "agent.yaml", true) : {};
+  const local = hasLocal
+    ? assertConfigV2File(parseYamlFile(localPath), "agent.local.yaml", !hasBase)
+    : {};
   const merged = deepMerge(base, local);
   const parsed = structuredClone(AgentConfigSchema.parse(merged));
 
-  // Gracefully disable Apple-native macOS integrations on non-Darwin hosts.
-  // `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain usable cross-platform as a plain read-only Markdown directory.
   const platform = options.platform ?? process.platform;
-  if (platform !== "darwin") {
-    parsed.macos.calendar = false;
-    parsed.macos.reminders = false;
-    parsed.macos.contacts = false;
-    parsed.macos.notes = false;
-    parsed.macos.mail = false;
-    parsed.macos.imessage_read = false;
-    parsed.macos.imessage_send = false;
-  }
+  applyExtensionPlatformOverrides(parsed.extensions, platform);
 
-  // Environment variables override bind/port/origin safely without placing secrets in YAML.
-  if (env.WATCH_INGEST_BIND) parsed.watch.ingest_bind = env.WATCH_INGEST_BIND;
-  if (env.WATCH_INGEST_PORT) {
-    const port = Number(env.WATCH_INGEST_PORT);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error("Invalid WATCH_INGEST_PORT");
-    }
-    parsed.watch.ingest_port = port;
-  }
+  // Core environment overrides (bind/port/origin/voice) without placing secrets in YAML.
   if (env.AGENT_INBOX_BIND) parsed.inbox.bind = env.AGENT_INBOX_BIND;
   if (env.AGENT_INBOX_PORT) {
     const port = Number(env.AGENT_INBOX_PORT);
@@ -1456,32 +1015,10 @@ export function loadConfig(
   if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
     parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
   }
-  applyExtensionEnvOverrides(parsed, env);
+
+  applyExtensionEnvOverrides(parsed.extensions, env);
 
   return parsed;
-}
-
-export function resolveLocalPath(rootDir: string, configured: string): string | null {
-  const trimmed = configured.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("~/")) {
-    const home = process.env.HOME;
-    if (!home) throw new Error("HOME is not set");
-    return resolve(home, trimmed.slice(2));
-  }
-  return resolve(rootDir, trimmed);
-}
-
-/**
- * Resolves the configured read-only Markdown notes vault directory.
- * Prefers platform-neutral `notes.vault_dir` and falls back to legacy `macos.notes_vault_dir`.
- */
-export function resolveNotesVaultDir(
-  rootDir: string,
-  config: Pick<AgentConfig, "notes" | "macos">,
-): string | null {
-  const configured = config.notes.vault_dir.trim() || config.macos.notes_vault_dir.trim();
-  return resolveLocalPath(rootDir, configured);
 }
 
 export function loadSoulPrompt(rootDir: string = process.cwd()): string {

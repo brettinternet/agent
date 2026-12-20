@@ -58,23 +58,24 @@ describe("Prompt-cache prefix stability and on-demand self-diagnosis skill (BL-6
     ]);
 
     const config = AgentConfigSchema.parse({
-      tools: { lazy_loading: true },
-      skills: { dirs: [resolve("skills")], allow: ["self-diagnosis"], max_chars: 12_000 },
-      context: { idle_reset_hours: 0 },
-      herdr: { enabled: false },
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-      },
-      web: { search_enabled: false, fetch_enabled: false },
-      system: { enabled: false },
-      repos: { enabled: false },
+      context: { idle_rollover_minutes: 0, lazy_loading: true },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
+      extensions: {
+        skills: { dirs: [resolve("skills")], allow: ["self-diagnosis"], max_chars: 12_000 },
+        herdr: { enabled: false },
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+          mail: false,
+          imessage_read: false,
+          imessage_send: false,
+        },
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
     });
 
     const service = await openService({
@@ -219,21 +220,23 @@ describe("Prompt-cache prefix stability and on-demand self-diagnosis skill (BL-6
     ]);
 
     const config = AgentConfigSchema.parse({
-      skills: { dirs: [resolve("skills")], allow: ["self-diagnosis"], max_chars: 12_000 },
-      herdr: { enabled: false },
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-      },
-      web: { search_enabled: false, fetch_enabled: false },
-      system: { enabled: false },
-      repos: { enabled: false },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
+      extensions: {
+        skills: { dirs: [resolve("skills")], allow: ["self-diagnosis"], max_chars: 12_000 },
+        herdr: { enabled: false },
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+          mail: false,
+          imessage_read: false,
+          imessage_send: false,
+        },
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
     });
 
     const service = await openService({

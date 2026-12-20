@@ -129,6 +129,25 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
   kind: "builtin",
   configKey: "herdr",
   configSchema: HerdrConfigSchema,
+  defaultApproveTools: ["herdr_agent_start", "herdr_agent_prompt", "herdr_pane_close"],
+  hostTrustEntries(config) {
+    const entries = [];
+    for (const machine of config.allowed_machines) {
+      entries.push({
+        host: machine,
+        trustProfile: config.machine_trust_profiles[machine],
+        source: "herdr",
+      });
+    }
+    for (const [machine, profile] of Object.entries(config.machine_trust_profiles)) {
+      entries.push({
+        host: machine,
+        trustProfile: profile,
+        source: "herdr",
+      });
+    }
+    return entries;
+  },
   extension(ctx) {
     if (!ctx.herdr) {
       return defineExtension({ name: "herdr", tools: [] });

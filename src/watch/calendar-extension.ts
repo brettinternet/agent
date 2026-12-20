@@ -2,8 +2,11 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
+import { type MacosConfig, MacosConfigSchema } from "../macos/extension.ts";
 import { createMacosTools } from "../macos/tools.ts";
+import { getMcpRemoteServers } from "../mcp/config.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./calendar.ts";
+import { type WatchConfig, WatchConfigSchema } from "./extension.ts";
 
 export const CalendarConfigSchema = z.object({});
 export type CalendarConfig = z.infer<typeof CalendarConfigSchema>;
@@ -153,16 +156,21 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
   kind: "builtin",
   optionalConfig: true,
   configSchema: CalendarConfigSchema,
+  defaultApproveTools: ["calendar_create", "calendar_update", "calendar_delete"],
   extension(ctx) {
     const tools = [];
     if (ctx.fullConfig) {
       const isDarwin = (ctx.platform ?? process.platform) === "darwin";
+      const macosConfig =
+        (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+      const watchConfig =
+        (ctx.fullConfig.extensions.watch as WatchConfig | undefined) ?? WatchConfigSchema.parse({});
       const bridgedAppleCalendar =
-        isDarwin && ctx.fullConfig.macos.calendar
+        isDarwin && macosConfig.calendar
           ? null
           : ctx.mcpBridge
             ? resolveBridgedAppleCalendarSource(
-                ctx.fullConfig.mcp.servers,
+                getMcpRemoteServers(ctx.fullConfig.extensions),
                 ctx.fullConfig.policy.deny,
                 ctx.hostTrustProfiles ?? new Map(),
                 ctx.mcpBridge,
@@ -170,14 +178,14 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
             : null;
       tools.push(
         ...createCalendarAgendaTool({
-          macosCalendarEnabled: isDarwin && ctx.fullConfig.macos.calendar,
+          macosCalendarEnabled: isDarwin && macosConfig.calendar,
           bridgedAppleCalendar,
           localWatchPath: ctx.localWatchPath ?? null,
-          pullSources: ctx.fullConfig.watch.pull_sources,
+          pullSources: watchConfig.pull_sources,
           runner: ctx.runner,
         }),
         ...createMacosTools({
-          config: ctx.fullConfig.macos,
+          config: macosConfig,
           platform: ctx.platform,
           allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
           allowCalendars: ctx.fullConfig.policy.allow_calendars,

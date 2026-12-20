@@ -3,7 +3,6 @@ import { type FileHandle, lstat, open, readdir, realpath } from "node:fs/promise
 import { basename, join } from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { HomelabConfig } from "../config.ts";
 import {
   assertSafeHomelabUrl,
   type DnsResolver,
@@ -15,6 +14,7 @@ import {
 } from "../integrations/http.ts";
 import { frameTaggedUntrustedOutput } from "../integrations/output.ts";
 import { redactLogText } from "../logs.ts";
+import type { HomelabConfig } from "./integration.ts";
 
 export { assertSafeHomelabUrl, redactHomelabText, validateHomelabEndpointUrl };
 

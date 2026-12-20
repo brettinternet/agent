@@ -5,6 +5,7 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension, ApprovalFormatting, DoctorCheck } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
+import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
 import { createMacosTools } from "./tools.ts";
 
 export const CommsConfigSchema = z.object({});
@@ -28,14 +29,17 @@ export const commsExtension: AgentExtension<CommsConfig> = {
   kind: "builtin",
   optionalConfig: true,
   configSchema: CommsConfigSchema,
+  defaultApproveTools: ["imessage_send"],
   extension(ctx) {
     if (!ctx.fullConfig) {
       return defineExtension({ name: "comms", tools: [] });
     }
+    const macosConfig =
+      (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
     return defineExtension({
       name: "comms",
       tools: createMacosTools({
-        config: ctx.fullConfig.macos,
+        config: macosConfig,
         platform: ctx.platform,
         allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
         allowCalendars: ctx.fullConfig.policy.allow_calendars,
@@ -66,7 +70,9 @@ export const commsExtension: AgentExtension<CommsConfig> = {
   ],
   formatApproval: formatCommsApproval,
   doctorChecks({ fullConfig, platform }): DoctorCheck[] {
-    if ((platform ?? process.platform) !== "darwin" || !fullConfig?.macos.imessage_read) {
+    const macosConfig =
+      (fullConfig?.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+    if ((platform ?? process.platform) !== "darwin" || !macosConfig.imessage_read) {
       return [];
     }
     const chatDb = join(homedir(), "Library", "Messages", "chat.db");

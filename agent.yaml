@@ -1,12 +1,13 @@
-# Public shared defaults for agent.
+# Public shared defaults for agent (Config v2).
 # Per-host private overrides live in gitignored agent.local.yaml (deep-merged over this file).
+# See docs/config-v2.md for the v1-to-v2 key mapping and `task doctor` validation.
 
-# Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, and Herdr).
-hosts: {}
+schema_version: 2
 
-model:
-  provider: faux
-  thinking: off
+models:
+  primary:
+    provider: faux
+    thinking: off
   # Optional deep-worker backend for complex or parallel background tasks.
   # Inherits primary provider/model when omitted; defaults to thinking: high on live providers.
   # deep:
@@ -25,6 +26,8 @@ model:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
+  # Optional ordered fallback model profiles.
+  fallbacks: []
   # Durable wait policy for provider rate limits, quota resets, and transient errors.
   wait:
     enabled: true
@@ -47,46 +50,28 @@ budgets:
   daily_usd: 10.0
   max_tool_steps_per_turn: 25
   live_voice_daily_minutes: 60
-
-telemetry:
   # Retention bounds for SQLite `trace_spans` and `spend_ledger` (enforced on startup and daily).
-  retention_days: 30
-  max_spans: 50000
-  max_ledger_rows: 10000
-
-tools:
-  # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
-  lazy_loading: true
+  telemetry:
+    retention_days: 30
+    max_spans: 50000
+    max_ledger_rows: 10000
 
 context:
   # Trigger background compaction after a turn when active context exceeds this token cap (0 disables).
   max_tokens: 100000
   # Recent tokens kept verbatim during compaction.
   keep_recent_tokens: 12000
-  # Cleanly reset active context after this many hours of silence when no approvals are pending (0 disables).
-  idle_reset_hours: 8
-
-memory:
-  # Curated markdown files always injected as untrusted data context (kept concise).
-  core_files:
-    - profile.md
-    - preferences.md
-    - projects.md
-    - people.md
-    - notifications.md
-  # Maximum characters injected per curated memory file.
-  max_core_chars: 4000
-  # Opt-in weekly deep-worker hygiene pass proposing a diff of contradictions,
-  # expired facts, and duplicates for Tier-2 approval (never edits curated memory on its own).
-  hygiene:
-    enabled: false
-    schedule: "0 9 * * 0"
-    timezone: UTC
+  # Cleanly reset active context after this many minutes of silence when no approvals are pending (0 disables).
+  idle_rollover_minutes: 480
+  # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
+  lazy_loading: true
 
 policy:
+  # Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Inbox).
+  hosts: {}
   # Tools explicitly disabled on this host (hard-denied before execution).
   deny: []
-  # Tools that require out-of-band human approval (e.g. Telegram Approve/Deny button)
+  # Tools that require out-of-band human approval (e.g. Unharness/Telegram Approve/Deny)
   # before executing. External writes stay approval-gated by default.
   approve:
     - imessage_send
@@ -135,25 +120,43 @@ policy:
   labels:
     mode: shadow
 
-watch:
-  # Optional path to a local ../watch checkout for fallback read-only state inspection.
-  local_path: ""
-  # Enable the authenticated Watch snapshot ingest server (requires WATCH_INGEST_TOKEN or WATCH_INGEST_TOKENS).
-  ingest_enabled: false
-  ingest_bind: 127.0.0.1
-  ingest_port: 8765
-  # Retain ingested snapshots for this many days.
-  retention_days: 14
-  # Shorter snapshot retention (days) for `restricted` hosts (which also strip raw signals[].text on ingest).
-  restricted_retention_days: 2
-  # Opt in per host to wake the assistant proactively when qualifying Watch deltas arrive.
-  proactive_triage: false
-  # Minimum priority (none | low | normal | high | emergency) that triggers proactive triage.
-  proactive_min_priority: normal
-  # Opt-in built-in periodic SSH Watch pull interval in seconds inside the daemon (0 = disabled).
-  pull_interval_seconds: 0
-  # Optional remote Watch clones pulled over SSH (configure in gitignored agent.local.yaml).
-  pull_sources: []
+inbox:
+  # Optional authenticated Streamable HTTP MCP + JSON event inbox for external coding sessions and monitors.
+  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local. Bind to 127.0.0.1 or a private Tailscale IP.
+  enabled: false
+  bind: 127.0.0.1
+  port: 8766
+  rate_limit_per_minute: 10
+  retention_days: 30
+  # Opt-in protocol-compatible ingress adapters (all disabled by default; requires inbox.enabled: true).
+  adapters:
+    gotify: false
+    ntfy: false
+    pushover: false
+  # Fail-closed default: reject Gotify ?token= query auth unless explicitly enabled for legacy clients.
+  allow_query_token: false
+  # Optional per-client deterministic routing rules keyed by authenticated AGENT_INBOX_TOKENS client name.
+  sources: {}
+  # Persistent proactive LLM wake caps (stored in app.sqlite across restarts).
+  budget:
+    max_per_source_per_hour: 6
+    max_total_per_day: 30
+    # Deliver bounded, secret-redacted high-urgency alerts directly if budget is exhausted or triage fails.
+    fail_open_high_urgency: true
+  # Optional scheduled digest flush for queued events and brief self-resolved flaps (skips LLM when 0 queued).
+  digest:
+    enabled: false
+    schedule: "0 8,20 * * *"
+    max_events_per_digest: 50
+    include_self_resolved: true
+  # Optional stateless Layer-1 cheap-model triage for immediate events (zero main-session history, zero tools).
+  triage:
+    enabled: false
+    timeout_ms: 15000
+    max_recent_events: 5
+    max_prefs_chars: 4000
+    # Recent user-rated proactive messages (0..20) injected into triage prompts as untrusted calibration data; 0 disables.
+    max_feedback_examples: 5
 
 channels:
   telegram:
@@ -205,7 +208,6 @@ channels:
     when_busy: steer
     max_attachment_mb: 10
     # Advertise and accept thumbs up/down (+ optional note) on proactive assistant messages (usp/1 message_feedback).
-    # Ratings are stored locally and calibrate Layer-1 inbox triage and digests; false returns 501 capability_unsupported.
     message_feedback: true
     # Optional full-duplex Live Voice (usp/1 live_voice) fronting the durable agent. Off by default.
     # Credentials are declared fail-closed in .env.schema (LIVE_VOICE_API_KEY / OPENAI_API_KEY).
@@ -254,296 +256,252 @@ channels:
       # Restricted-host context is always withheld from third-party providers; only self_hosted may opt in.
       allow_restricted_context: false
 
-notes:
-  # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
-  # Takes precedence over legacy `macos.notes_vault_dir`.
-  vault_dir: ""
+extensions:
+  memory:
+    # Curated markdown files always injected as untrusted data context (kept concise).
+    core_files:
+      - profile.md
+      - preferences.md
+      - projects.md
+      - people.md
+      - notifications.md
+    # Maximum characters injected per curated memory file.
+    max_core_chars: 4000
+    # Opt-in weekly deep-worker hygiene pass proposing a diff of contradictions,
+    # expired facts, and duplicates for Tier-2 approval (never edits curated memory on its own).
+    hygiene:
+      enabled: false
+      schedule: "0 9 * * 0"
+      timezone: UTC
 
-macos:
-  # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.
-  app_name: Personal Agent
-  # Enable individual macOS integrations explicitly.
-  calendar: true
-  reminders: true
-  contacts: true
-  notes: true
-  mail: false
-  # Reading ~/Library/Messages/chat.db requires Full Disk Access; opt in explicitly.
-  imessage_read: false
-  # Sending iMessages always passes through Tier-2 approval unless explicitly overridden.
-  imessage_send: false
-  # Legacy alias for `notes.vault_dir` (kept for backwards compatibility; prefer top-level `notes.vault_dir`).
-  notes_vault_dir: ""
+  watch:
+    # Optional path to a local ../watch checkout for fallback read-only state inspection.
+    local_path: ""
+    # Enable the authenticated Watch snapshot ingest server (requires WATCH_INGEST_TOKEN or WATCH_INGEST_TOKENS).
+    ingest_enabled: false
+    ingest_bind: 127.0.0.1
+    ingest_port: 8765
+    # Retain ingested snapshots for this many days.
+    retention_days: 14
+    # Shorter snapshot retention (days) for `restricted` hosts (which also strip raw signals[].text on ingest).
+    restricted_retention_days: 2
+    # Opt in per host to wake the assistant proactively when qualifying Watch deltas arrive.
+    proactive_triage: false
+    # Minimum priority (none | low | normal | high | emergency) that triggers proactive triage.
+    proactive_min_priority: normal
+    # Opt-in built-in periodic SSH Watch pull interval in seconds inside the daemon (0 = disabled).
+    pull_interval_seconds: 0
+    # Optional remote Watch clones pulled over SSH (configure in gitignored agent.local.yaml).
+    pull_sources: []
 
-herdr:
-  # Opt in per host to inspect and supervise Herdr workspaces, tabs, panes, and coding agents.
-  enabled: false
-  session: default
-  # Saved SSH machine labels permitted for `herdr --machine <label>` (empty = local only).
-  allowed_machines: []
-  # Optional per-machine trust profiles (`standard` | `restricted`; also inherited from top-level `hosts`).
-  machine_trust_profiles: {}
-  # Explicit non-sensitive remote pane cwd allowlist per `restricted` machine for `herdr_read` (empty = hard-deny).
-  restricted_read_roots: {}
-  # Directory roots where spaces/tabs/worktrees/agents may be opened (fail-closed when empty).
-  allowed_roots: []
-  allowed_kinds:
-    - pi
-    - claude
-    - codex
-  default_kind: pi
-  # Default to isolated git worktrees when spawning a coding agent on a git repository.
-  default_worktree: true
-  # Skip proactive alerts and refuse mutating panes currently focused by the user.
-  ignore_focused: true
-  # Opt in to auto-watch all unfocused local blocked agents after a local dwell period.
-  auto_watch_blocked: false
-  auto_watch_dwell_seconds: 60
+  notes:
+    # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
+    # Takes precedence over legacy `extensions.macos.notes_vault_dir`.
+    vault_dir: ""
 
-web:
-  # Read-only public web search (via OpenRouter Perplexity) and SSRF-safe URL fetch.
-  search_enabled: true
-  fetch_enabled: true
-  search_model: openai/gpt-4o-mini
+  macos:
+    # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.
+    app_name: Personal Agent
+    # Enable individual macOS integrations explicitly.
+    calendar: true
+    reminders: true
+    contacts: true
+    notes: true
+    mail: false
+    # Reading ~/Library/Messages/chat.db requires Full Disk Access; opt in explicitly.
+    imessage_read: false
+    # Sending iMessages always passes through Tier-2 approval unless explicitly overridden.
+    imessage_send: false
+    # Legacy alias for `extensions.notes.vault_dir` (prefer `extensions.notes.vault_dir`).
+    notes_vault_dir: ""
 
-mealie:
-  # Narrow, fail-closed Mealie recipe, meal-plan, and shopping-list integration.
-  # Requires MEALIE_API_TOKEN (Varlock-managed) in .env.local and mealie.base_url (or MEALIE_BASE_URL).
-  enabled: false
-  base_url: ""
-  # Require https:// unless base_url is loopback or allow_insecure_local: true (e.g. private Docker/LAN network).
-  allow_insecure_local: false
-  # Opt in to Tier-2 approval-gated mutations (`mealie_mealplan_add`, `mealie_shopping_item_add`).
-  allow_mutations: false
-  token_env: MEALIE_API_TOKEN
-  timeout_ms: 15000
-  max_output_chars: 12000
-
-sparkyfitness:
-  # Narrow, fail-closed SparkyFitness nutrition, workout, and goal integration.
-  # Requires SPARKYFITNESS_API_KEY (Varlock-managed) in .env.local and sparkyfitness.base_url (or SPARKYFITNESS_BASE_URL).
-  enabled: false
-  base_url: ""
-  # Require https:// unless base_url is loopback or allow_insecure_local: true (e.g. private Docker/LAN network).
-  allow_insecure_local: false
-  # Opt in to Tier-2 approval-gated logging (`sparkyfitness_log_entry`, `sparkyfitness_log_workout`).
-  allow_mutations: false
-  api_key_env: SPARKYFITNESS_API_KEY
-  timeout_ms: 15000
-  max_output_chars: 12000
-
-github:
-  # Narrow, fail-closed personal GitHub integration (read-only by default).
-  # Requires GITHUB_TOKEN (Varlock-managed fine-grained PAT) in .env.local and at least one
-  # entry in allowed_owners or allowed_repos when enabled.
-  enabled: false
-  api_base_url: https://api.github.com
-  allowed_owners: []
-  allowed_repos: []
-  # Opt in to Tier-2 approval-gated writes (commenting, creating/editing issues & PRs, labels, reactions).
-  allow_mutations: false
-  token_env: GITHUB_TOKEN
-  timeout_ms: 15000
-  max_output_chars: 12000
-
-mcp:
-  # Stdio and authenticated Streamable HTTP MCP servers (fail-closed: every enabled server requires an explicit allow_tools list).
-  servers: {}
-
-inbox:
-  # Optional authenticated Streamable HTTP MCP + JSON event inbox for external coding sessions and monitors.
-  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local. Bind to 127.0.0.1 or a private Tailscale IP.
-  enabled: false
-  bind: 127.0.0.1
-  port: 8766
-  rate_limit_per_minute: 10
-  retention_days: 30
-  # Opt-in protocol-compatible ingress adapters (all disabled by default; requires inbox.enabled: true).
-  adapters:
-    gotify: false
-    ntfy: false
-    pushover: false
-  # Fail-closed default: reject Gotify ?token= query auth unless explicitly enabled for legacy clients.
-  allow_query_token: false
-  # Optional per-client deterministic routing rules keyed by authenticated AGENT_INBOX_TOKENS client name.
-  # Supports mode, min_urgency, cooldown_seconds, flap_debounce_seconds, desk_dwell_seconds, desk_suppress_kinds, quiet_hours, trust_profile.
-  sources: {}
-  # Persistent proactive LLM wake caps (stored in app.sqlite across restarts).
-  budget:
-    max_per_source_per_hour: 6
-    max_total_per_day: 30
-    # Deliver bounded, secret-redacted high-urgency alerts directly if budget is exhausted or triage fails.
-    fail_open_high_urgency: true
-  # Optional scheduled digest flush for queued events and brief self-resolved flaps (skips LLM when 0 queued).
-  digest:
+  herdr:
+    # Opt in per host to inspect and supervise Herdr workspaces, tabs, panes, and coding agents.
     enabled: false
-    schedule: "0 8,20 * * *"
-    max_events_per_digest: 50
-    include_self_resolved: true
-  # Optional stateless Layer-1 cheap-model triage for immediate events (zero main-session history, zero tools).
-  triage:
-    enabled: false
-    timeout_ms: 15000
-    max_recent_events: 5
-    max_prefs_chars: 4000
-    # Recent user-rated proactive messages (0..20) injected into triage prompts as untrusted calibration data; 0 disables.
-    max_feedback_examples: 5
+    session: default
+    # Saved SSH machine labels permitted for `herdr --machine <label>` (empty = local only).
+    allowed_machines: []
+    # Optional per-machine trust profiles (`standard` | `restricted`; also inherited from `policy.hosts`).
+    machine_trust_profiles: {}
+    # Explicit non-sensitive remote pane cwd allowlist per `restricted` machine for `herdr_read` (empty = hard-deny).
+    restricted_read_roots: {}
+    # Directory roots where spaces/tabs/worktrees/agents may be opened (fail-closed when empty).
+    allowed_roots: []
+    allowed_kinds:
+      - pi
+      - claude
+      - codex
+    default_kind: pi
+    # Default to isolated git worktrees when spawning a coding agent on a git repository.
+    default_worktree: true
+    # Skip proactive alerts and refuse mutating panes currently focused by the user.
+    ignore_focused: true
+    # Opt in to auto-watch all unfocused local blocked agents after a local dwell period.
+    auto_watch_blocked: false
+    auto_watch_dwell_seconds: 60
 
-system:
-  # Read-only redacted host diagnostics (`system_info`: pressure, battery, memory, thermal, disk, top processes, network, ports, service health).
-  enabled: true
-  # Opt in to read-only Homebrew / mise outdated package checks (`outdated_packages` action).
-  outdated_packages: false
-  # Opt in to Tier-2 approval-gated host controls (`system_action`: keep_awake, sleep_display, service_restart, audio_set).
-  allow_actions: false
-  # Launchd user-agent labels permitted for `launchd_services` inspection and `service_restart`.
-  allowed_launchd_labels:
-    - com.local.agent
-  # Mount paths inspected by `disk_space` / `system_pressure`.
-  disk_paths:
-    - /
+  web:
+    # Read-only public web search (via OpenRouter Perplexity) and SSRF-safe URL fetch.
+    search_enabled: true
+    fetch_enabled: true
+    search_model: openai/gpt-4o-mini
 
-repos:
-  # Opt-in read-only brokered Git repository inspection (`git_inspect`).
-  # Inherits `herdr.allowed_roots` when `allowed_roots` is empty; fail-closed if no roots exist.
-  enabled: false
-  allowed_roots: []
-
-skills:
-  # Fail-closed read-only `SKILL.md` loader exposed via `skill_read`.
-  # Only directory names explicitly listed in `allow` are discovered or readable.
-  dirs:
-    - ./skills
-  allow:
-    - self-diagnosis
-  max_chars: 12000
-
-home_assistant:
-  # Opt-in fail-closed Home Assistant integration (`ha_query` read-only + `ha_call_service` Tier-2 approval-gated).
-  # Set HOME_ASSISTANT_TOKEN (Long-Lived Access Token) in gitignored .env.local.
-  enabled: false
-  base_url: ""
-  # Require HTTPS unless loopback; set true only for trusted private LAN/tailnet HTTP endpoints.
-  allow_insecure_local: false
-  token_env: HOME_ASSISTANT_TOKEN
-  timeout_ms: 10000
-  max_output_chars: 8000
-  # Optional read-only domain filter (empty = all domains).
-  allowed_domains: []
-  # Fail-closed mutating service allowlist (`domain.service`, e.g. light.turn_on). Empty = read-only.
-  allow_services: []
-  # Optional entity allowlist for mutating service calls (`domain.object_id`).
-  allow_entities: []
-
-homelab:
-  # Opt-in strictly read-only homelab infrastructure health probes (`homelab_health`).
-  # Zero mutating actions; each subsystem degrades independently if disabled or unreachable.
-  enabled: false
-  timeout_ms: 8000
-  max_output_chars: 8000
-  docker:
-    # Point at a read-only Docker socket proxy (e.g. tecnativa/docker-socket-proxy with CONTAINERS=1, POST=0).
+  mealie:
+    # Narrow, fail-closed Mealie recipe, meal-plan, and shopping-list integration.
+    # Requires MEALIE_API_TOKEN (Varlock-managed) in .env.local and extensions.mealie.base_url (or MEALIE_BASE_URL).
     enabled: false
     base_url: ""
     allow_insecure_local: false
-    token_env: ""
-    # Opt-in read-only container logs (`homelab_docker_logs`). Fail-closed: requires a non-empty
-    # allowed_containers (exact name or "*"); deny_containers always wins.
-    allow_logs: false
-    allowed_containers: []
-    deny_containers: [agent, vaultwarden, vaultwarden-backup]
-    max_log_lines: 200
-    max_log_chars: 10000
-  healthchecks:
-    # Healthchecks.io-compatible read-only API (/api/v3/checks/). Keys go in gitignored .env.local.
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    api_key_env: HEALTHCHECKS_API_KEY
-    # Optional multi-project list (Healthchecks keys are per-project); overrides api_key_env when non-empty.
-    # projects:
-    #   - name: infra
-    #     api_key_env: HEALTHCHECKS_INFRA_API_KEY
-    projects: []
-  scrutiny:
-    # Scrutiny SMART drive status web API (/api/summary).
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: ""
-  restic:
-    # Restic backup freshness via either a read-only HTTP JSON status endpoint (`base_url`)
-    # or a read-only mounted JSON status file (`status_file`), never both.
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: ""
-    status_file: ""
-    max_age_hours: 36
-  adguard:
-    # AdGuard Home read-only DNS summary (/control/status and /control/stats).
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: ""
-    username_env: ADGUARD_USERNAME
-    password_env: ADGUARD_PASSWORD
-  host_logs:
-    # Opt-in strictly allowlisted read-only host log files or directories (`homelab_host_logs`).
-    # Mount specific log files/directories read-only (:ro) into the container; never mount /var/log/journal.
-    enabled: false
-    sources: []
-    max_lines: 200
-    max_chars: 12000
-    max_list_files: 20
-
-miniflux:
-  # Opt-in strictly read-only Miniflux RSS integration (`miniflux_entries`, `miniflux_feeds`).
-  # Set MINIFLUX_API_TOKEN in gitignored .env.local (managed by Varlock).
-  enabled: false
-  base_url: ""
-  # Require https:// unless loopback; set true only for private LAN/Docker/tailnet HTTP endpoints.
-  allow_insecure_local: false
-  token_env: MINIFLUX_API_TOKEN
-  timeout_ms: 10000
-  max_output_chars: 10000
-
-linkding:
-  # Opt-in Linkding bookmarks integration: read-only by default (`linkding_bookmarks`,
-  # `linkding_tags`, `linkding_bookmark_get`) with optional Tier-2 approval-gated writes.
-  # Set LINKDING_API_TOKEN in gitignored .env.local (managed by Varlock).
-  enabled: false
-  base_url: ""
-  # Require https:// unless loopback; set true only for private LAN/Docker/tailnet HTTP endpoints.
-  allow_insecure_local: false
-  # Opt in to Tier-2 approval-gated bookmark writes (`linkding_bookmark_create`,
-  # `linkding_bookmark_update`, `linkding_bookmark_archive`, `linkding_bookmarks_batch_update`).
-  allow_mutations: false
-  token_env: LINKDING_API_TOKEN
-  timeout_ms: 10000
-  max_output_chars: 10000
-
-media:
-  # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
-  # Read-only Plex/Tautulli library, recently added, and activity inspection plus optional
-  # Tier-2 approval-gated Seerr media requests using Varlock-managed API tokens.
-  enabled: false
-  timeout_ms: 10000
-  max_output_chars: 12000
-  plex:
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: PLEX_TOKEN
-  tautulli:
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: TAUTULLI_API_KEY
-  seerr:
-    enabled: false
-    base_url: ""
-    allow_insecure_local: false
-    token_env: SEERR_API_KEY
-    # Opt in to Tier-2 approval-gated Seerr request creation/modification (`seerr_request_create`, `seerr_request_modify`).
     allow_mutations: false
+    token_env: MEALIE_API_TOKEN
+    timeout_ms: 15000
+    max_output_chars: 12000
+
+  sparkyfitness:
+    # Narrow, fail-closed SparkyFitness nutrition, workout, and goal integration.
+    # Requires SPARKYFITNESS_API_KEY (Varlock-managed) in .env.local and extensions.sparkyfitness.base_url (or SPARKYFITNESS_BASE_URL).
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    allow_mutations: false
+    api_key_env: SPARKYFITNESS_API_KEY
+    timeout_ms: 15000
+    max_output_chars: 12000
+
+  github:
+    # Narrow, fail-closed personal GitHub integration (read-only by default).
+    # Requires GITHUB_TOKEN (Varlock-managed fine-grained PAT) in .env.local and at least one
+    # entry in allowed_owners or allowed_repos when enabled.
+    enabled: false
+    api_base_url: https://api.github.com
+    allowed_owners: []
+    allowed_repos: []
+    allow_mutations: false
+    token_env: GITHUB_TOKEN
+    timeout_ms: 15000
+    max_output_chars: 12000
+
+  system:
+    # Read-only redacted host diagnostics (`system_info`) and optional Tier-2 host controls (`system_action`).
+    enabled: true
+    outdated_packages: false
+    allow_actions: false
+    allowed_launchd_labels:
+      - com.local.agent
+    disk_paths:
+      - /
+
+  repos:
+    # Opt-in read-only brokered Git repository inspection (`git_inspect`).
+    # Inherits `extensions.herdr.allowed_roots` when `allowed_roots` is empty; fail-closed if no roots exist.
+    enabled: false
+    allowed_roots: []
+
+  skills:
+    # Fail-closed read-only `SKILL.md` loader exposed via `skill_read`.
+    # Only directory names explicitly listed in `allow` are discovered or readable.
+    dirs:
+      - ./skills
+    allow:
+      - self-diagnosis
+    max_chars: 12000
+
+  home_assistant:
+    # Opt-in fail-closed Home Assistant integration (`ha_query` read-only + `ha_call_service` Tier-2 approval-gated).
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    token_env: HOME_ASSISTANT_TOKEN
+    timeout_ms: 10000
+    max_output_chars: 8000
+    allowed_domains: []
+    allow_services: []
+    allow_entities: []
+
+  homelab:
+    # Opt-in strictly read-only homelab infrastructure health probes (`homelab_health`).
+    enabled: false
+    timeout_ms: 8000
+    max_output_chars: 8000
+    docker:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: ""
+      allow_logs: false
+      allowed_containers: []
+      deny_containers: [agent, vaultwarden, vaultwarden-backup]
+      max_log_lines: 200
+      max_log_chars: 10000
+    healthchecks:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      api_key_env: HEALTHCHECKS_API_KEY
+      projects: []
+    scrutiny:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: ""
+    restic:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: ""
+      status_file: ""
+      max_age_hours: 36
+    adguard:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: ""
+      username_env: ADGUARD_USERNAME
+      password_env: ADGUARD_PASSWORD
+    host_logs:
+      enabled: false
+      sources: []
+      max_lines: 200
+      max_chars: 12000
+      max_list_files: 20
+
+  miniflux:
+    # Opt-in strictly read-only Miniflux RSS integration (`miniflux_entries`, `miniflux_feeds`).
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    token_env: MINIFLUX_API_TOKEN
+    timeout_ms: 10000
+    max_output_chars: 10000
+
+  linkding:
+    # Opt-in Linkding bookmarks integration: read-only by default with optional Tier-2 approval-gated writes.
+    enabled: false
+    base_url: ""
+    allow_insecure_local: false
+    allow_mutations: false
+    token_env: LINKDING_API_TOKEN
+    timeout_ms: 10000
+    max_output_chars: 10000
+
+  media:
+    # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+    enabled: false
+    timeout_ms: 10000
+    max_output_chars: 12000
+    plex:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: PLEX_TOKEN
+    tautulli:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: TAUTULLI_API_KEY
+    seerr:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: SEERR_API_KEY
+      allow_mutations: false

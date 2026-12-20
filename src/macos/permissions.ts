@@ -17,7 +17,10 @@ import {
 import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { type AgentConfig, loadConfig, resolveLocalPath } from "../config.ts";
+import { loadConfig, resolveLocalPath } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
+import { type MacosConfig, macosExtension } from "./extension.ts";
+import { notesExtension } from "./notes-extension.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
 
 export type PermissionStatus = "granted" | "denied" | "missing" | "error";
@@ -125,7 +128,7 @@ function run() {
 };
 
 export function buildMacosPermissionTargets(
-  config: AgentConfig["macos"],
+  config: MacosConfig,
   options: {
     rootDir?: string;
     includeAll?: boolean;
@@ -626,10 +629,12 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const repoRoot = resolve(process.cwd());
   const config = loadConfig(repoRoot);
-  const targets = buildMacosPermissionTargets(config.macos, {
+  const macosConfig = getExtensionConfig(config.extensions, macosExtension);
+  const notesConfig = getExtensionConfig(config.extensions, notesExtension);
+  const targets = buildMacosPermissionTargets(macosConfig, {
     rootDir: repoRoot,
     includeAll: opts.includeAll,
-    notesVaultDir: config.notes.vault_dir,
+    notesVaultDir: notesConfig.vault_dir,
   });
 
   if (targets.length === 0) {

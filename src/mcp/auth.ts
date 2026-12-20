@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, realpath, rename } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import type { McpAuthConfig, McpServerConfig } from "../config.ts";
+import type { McpAuthConfig, McpServerConfig } from "./config.ts";
 
 const MAX_AUTH_FILE_BYTES = 256 * 1024;
 const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;

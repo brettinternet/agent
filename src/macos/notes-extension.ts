@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import { resolveNotesVaultDir } from "../config.ts";
+import { resolveLocalPath } from "../config-primitives.ts";
 import type { AgentExtension, ApprovalFormatting, DoctorCheck } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
+import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
 import { createMacosTools } from "./tools.ts";
 
 export const NotesConfigSchema = z.object({
@@ -11,6 +12,21 @@ export const NotesConfigSchema = z.object({
 });
 
 export type NotesConfig = z.infer<typeof NotesConfigSchema>;
+
+/**
+ * Resolves the configured read-only Markdown notes vault directory.
+ * Prefers platform-neutral `extensions.notes.vault_dir` and falls back to legacy
+ * `extensions.macos.notes_vault_dir`.
+ */
+export function resolveNotesVaultDir(
+  rootDir: string,
+  extensions: Record<string, unknown>,
+): string | null {
+  const notesCfg = (extensions.notes as NotesConfig | undefined) ?? NotesConfigSchema.parse({});
+  const macosCfg = (extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+  const configured = notesCfg.vault_dir.trim() || macosCfg.notes_vault_dir.trim();
+  return resolveLocalPath(rootDir, configured);
+}
 
 function formatNotesApproval(
   toolName: string,
@@ -34,14 +50,17 @@ export const notesExtension: AgentExtension<NotesConfig> = {
   kind: "builtin",
   configKey: "notes",
   configSchema: NotesConfigSchema,
+  defaultApproveTools: ["notes_append"],
   extension(ctx) {
     if (!ctx.fullConfig) {
       return defineExtension({ name: "notes", tools: [] });
     }
+    const macosConfig =
+      (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
     return defineExtension({
       name: "notes",
       tools: createMacosTools({
-        config: ctx.fullConfig.macos,
+        config: macosConfig,
         platform: ctx.platform,
         allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
         allowCalendars: ctx.fullConfig.policy.allow_calendars,
@@ -67,8 +86,10 @@ export const notesExtension: AgentExtension<NotesConfig> = {
   formatApproval: formatNotesApproval,
   doctorChecks({ config, fullConfig, rootDir }): DoctorCheck[] {
     if (!fullConfig) return [];
-    const configuredVaultDir = config.vault_dir.trim() || fullConfig.macos.notes_vault_dir.trim();
-    const vaultDir = resolveNotesVaultDir(rootDir, fullConfig);
+    const macosConfig =
+      (fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+    const configuredVaultDir = config.vault_dir.trim() || macosConfig.notes_vault_dir.trim();
+    const vaultDir = resolveNotesVaultDir(rootDir, fullConfig.extensions);
     if (!vaultDir) return [];
     return [
       {

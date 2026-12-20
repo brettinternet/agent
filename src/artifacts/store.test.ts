@@ -361,21 +361,23 @@ describe("Artifact Store routing for visuals, create_draft artifacts, and oversi
     ]);
 
     const config = AgentConfigSchema.parse({
-      tools: { lazy_loading: false },
-      herdr: { enabled: false },
-      macos: {
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
-        mail: false,
-        imessage_read: false,
-        imessage_send: false,
-      },
-      web: { search_enabled: false, fetch_enabled: false },
-      system: { enabled: false },
-      repos: { enabled: false },
+      context: { lazy_loading: false },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
+      extensions: {
+        herdr: { enabled: false },
+        macos: {
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+          mail: false,
+          imessage_read: false,
+          imessage_send: false,
+        },
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
     });
 
     const service = await openService({

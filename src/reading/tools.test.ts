@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { LinkdingConfigSchema, MinifluxConfigSchema } from "../config.ts";
 import { buildToolCatalog } from "../tool-groups.ts";
 import type { DnsResolver, FetchFn } from "../web/tools.ts";
+import { LinkdingConfigSchema } from "./linkding.ts";
+import { MinifluxConfigSchema } from "./miniflux.ts";
 import {
   createLinkdingTools,
   createMinifluxTools,

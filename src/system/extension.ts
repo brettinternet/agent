@@ -81,6 +81,7 @@ export const systemExtension: AgentExtension<SystemConfig> = {
   kind: "builtin",
   configKey: "system",
   configSchema: SystemConfigSchema,
+  defaultApproveTools: ["system_action"],
   extension(ctx) {
     const tools = [];
     if (ctx.rootDir) {

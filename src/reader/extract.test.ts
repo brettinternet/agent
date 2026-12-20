@@ -17,6 +17,7 @@ import {
 } from "../artifacts/handles.ts";
 import { ArtifactStore } from "../artifacts/store.ts";
 import { AgentConfigSchema } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { readerExtension } from "./extension.ts";
 import { createExtractHelper, ExtractError, extract } from "./extract.ts";
@@ -388,7 +389,7 @@ describe("BL-77 quarantined reader extract() kernel & PolicyGate integration", (
         afterTool: (call: unknown, result: unknown, runtime: unknown) => Promise<unknown>;
       };
       const readerExt = readerExtension.extension({
-        config: AgentConfigSchema.parse({}).reader,
+        config: getExtensionConfig(AgentConfigSchema.parse({}).extensions, readerExtension),
         models,
         readerModelRef: { provider: "faux", modelId: "reader-faux" },
         artifacts,

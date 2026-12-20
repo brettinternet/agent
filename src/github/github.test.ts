@@ -3,7 +3,6 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type GithubConfig, GithubConfigSchema } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
 import { redactLogText } from "../logs.ts";
 import { PolicyGate } from "../policy/gate.ts";
@@ -13,6 +12,7 @@ import {
   type GithubFetchFn,
   redactGithubSecrets,
 } from "./client.ts";
+import { type GithubConfig, GithubConfigSchema } from "./config.ts";
 import { createGithubTools, GITHUB_MUTATING_TOOLS } from "./tools.ts";
 
 const TEST_TOKEN = [
@@ -613,13 +613,16 @@ describe("GitHub offline doctor check", () => {
       writeFileSync(
         join(dir, "agent.yaml"),
         `
-model:
-  provider: faux
-github:
-  enabled: true
-  allowed_owners:
-    - acme-user
-  allow_mutations: true
+schema_version: 2
+models:
+  primary:
+    provider: faux
+extensions:
+  github:
+    enabled: true
+    allowed_owners:
+      - acme-user
+    allow_mutations: true
 `,
       );
 

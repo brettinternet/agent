@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentConfigSchema, MediaConfigSchema } from "../config.ts";
+import { AgentConfigSchema } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { buildToolCatalog } from "../tool-groups.ts";
@@ -13,6 +13,7 @@ import {
   type MediaFetchFn,
   redactMediaText,
 } from "./client.ts";
+import { MediaConfigSchema } from "./integration.ts";
 import { createMediaTools, SEERR_MUTATING_TOOLS } from "./tools.ts";
 
 const TEST_ENV = {
@@ -772,15 +773,17 @@ describe("runDoctorChecks media integration", () => {
       writeFileSync(
         join(dir, "agent.yaml"),
         [
-          "media:",
-          "  enabled: true",
-          "  plex:",
+          "schema_version: 2",
+          "extensions:",
+          "  media:",
           "    enabled: true",
-          "    base_url: https://plex.example.ts.net",
-          "  seerr:",
-          "    enabled: true",
-          "    base_url: https://seerr.example.ts.net",
-          "    allow_mutations: true",
+          "    plex:",
+          "      enabled: true",
+          "      base_url: https://plex.example.ts.net",
+          "    seerr:",
+          "      enabled: true",
+          "      base_url: https://seerr.example.ts.net",
+          "      allow_mutations: true",
           "",
         ].join("\n"),
       );

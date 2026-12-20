@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { McpServerConfigSchema } from "../config.ts";
+import { McpServerConfigSchema } from "../mcp/config.ts";
 import { createStandupTool, queryStandup, resolveStandupSources } from "./standup.ts";
 
 function server(allow: string[], extra: Record<string, unknown> = {}) {

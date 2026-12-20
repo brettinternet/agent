@@ -5,8 +5,8 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ArtifactStore } from "../artifacts/store.ts";
-import { McpServerConfigSchema } from "../config.ts";
 import { openMcpBridge, resolveMcpToolPolicy } from "../mcp/bridge.ts";
+import { McpServerConfigSchema } from "../mcp/config.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import {
   accumulateContextLabel,

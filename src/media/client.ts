@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { MediaConfig } from "../config.ts";
 import {
   assertSafeHomelabUrl,
   type DnsResolver,
@@ -8,6 +7,7 @@ import {
   redactHomelabText,
 } from "../integrations/http.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
+import type { MediaConfig } from "./integration.ts";
 
 export type MediaFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 

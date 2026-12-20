@@ -9,13 +9,7 @@ import {
 } from "../artifacts/mcp.ts";
 import type { ArtifactRecord, ArtifactStore } from "../artifacts/store.ts";
 import { isBrowserAllowedTool } from "../browser/policy.ts";
-import {
-  type McpServerConfig,
-  type McpServerConfigInput,
-  McpServerConfigSchema,
-  resolveLocalPath,
-  type TrustProfile,
-} from "../config.ts";
+import { resolveLocalPath, type TrustProfile } from "../config-primitives.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import { resolveToolLabel } from "../policy/labels.ts";
 import {
@@ -24,6 +18,11 @@ import {
   type McpAuthStore,
   refreshOAuthCredential,
 } from "./auth.ts";
+import {
+  type McpServerConfig,
+  type McpServerConfigInput,
+  McpServerConfigSchema,
+} from "./config.ts";
 
 const MAX_MCP_OUTPUT_CHARS = 16_000;
 const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;

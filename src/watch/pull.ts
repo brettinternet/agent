@@ -1,4 +1,5 @@
-import type { TrustProfile, WatchPullSourceConfig } from "../config.ts";
+import type { TrustProfile } from "../config-primitives.ts";
+import type { WatchPullSourceConfig } from "./extension.ts";
 import { buildWatchSnapshot, type WatchSnapshot } from "./store.ts";
 
 /** Default post-quantum hybrid SSH key exchange algorithm (OpenSSH 9.9+). */

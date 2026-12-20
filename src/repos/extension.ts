@@ -1,6 +1,7 @@
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { AgentExtension } from "../extensions/types.ts";
+import { type HerdrConfig, HerdrConfigSchema } from "../herdr/extension.ts";
 import { createGitInspectTools } from "./git-inspect.ts";
 
 export const ReposConfigSchema = z.object({
@@ -16,10 +17,12 @@ export const reposExtension: AgentExtension<ReposConfig> = {
   configKey: "repos",
   configSchema: ReposConfigSchema,
   extension(ctx) {
+    const herdrConfig =
+      (ctx.fullConfig?.extensions.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
     const allowedRoots = ctx.config.enabled
       ? ctx.config.allowed_roots.length > 0
         ? ctx.config.allowed_roots
-        : (ctx.fullConfig?.herdr.allowed_roots ?? [])
+        : herdrConfig.allowed_roots
       : [];
     return defineExtension({
       name: "repos",

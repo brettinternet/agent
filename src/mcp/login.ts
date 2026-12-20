@@ -6,6 +6,7 @@ import {
   loginOAuthMcpServer,
   openMcpAuthStore,
 } from "./auth.ts";
+import { getMcpRemoteServers } from "./config.ts";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,128}$/;
@@ -137,7 +138,7 @@ async function handleStatus(rootDir: string, stateDir: string): Promise<void> {
     throw new Error(`MCP auth store error: ${inspected.error}`);
   }
 
-  const servers = Object.entries(config.mcp.servers);
+  const servers = Object.entries(getMcpRemoteServers(config.extensions));
   if (servers.length === 0 && inspected.summaries.size === 0) {
     process.stdout.write("No MCP servers configured.\n");
     return;
@@ -210,9 +211,10 @@ async function handleLogin(rootDir: string, stateDir: string, args: ParsedArgs):
   }
 
   const config = loadConfig(rootDir, process.env);
-  const serverCfg = config.mcp.servers[args.serverName];
+  const mcpServers = getMcpRemoteServers(config.extensions);
+  const serverCfg = mcpServers[args.serverName];
   if (!serverCfg) {
-    const known = Object.keys(config.mcp.servers);
+    const known = Object.keys(mcpServers);
     throw new Error(
       `MCP server "${args.serverName}" not found in agent.yaml / agent.local.yaml` +
         (known.length > 0 ? ` (configured: ${known.join(", ")})` : ""),

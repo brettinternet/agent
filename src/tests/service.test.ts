@@ -98,12 +98,14 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     };
     const config = AgentConfigSchema.parse({
-      macos: {
-        imessage_send: true,
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
+      extensions: {
+        macos: {
+          imessage_send: true,
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+        },
       },
     });
 
@@ -182,11 +184,13 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     };
     const config = AgentConfigSchema.parse({
-      macos: {
-        calendar: true,
-        reminders: false,
-        contacts: false,
-        notes: false,
+      extensions: {
+        macos: {
+          calendar: true,
+          reminders: false,
+          contacts: false,
+          notes: false,
+        },
       },
     });
     const f = fake([
@@ -686,7 +690,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       buildModels: () => f.models,
       model: f.model,
       config: AgentConfigSchema.parse({
-        tools: { lazy_loading: true },
+        context: { lazy_loading: true },
         channels: { tell: { enabled: false } },
       }),
       onReminderFired: async (r) => {
@@ -725,13 +729,15 @@ describe("AgentService core durability, security, and approval gates", () => {
     const directory = await testDirectory();
     let clock = Date.UTC(2026, 3, 21, 16, 0, 0); // 2026-04-21 16:00 UTC
     const config = AgentConfigSchema.parse({
-      context: { idle_reset_hours: 8, max_tokens: 0, keep_recent_tokens: 12_000 },
-      macos: {
-        imessage_send: true,
-        calendar: false,
-        reminders: false,
-        contacts: false,
-        notes: false,
+      context: { idle_rollover_minutes: 480, max_tokens: 0, keep_recent_tokens: 12_000 },
+      extensions: {
+        macos: {
+          imessage_send: true,
+          calendar: false,
+          reminders: false,
+          contacts: false,
+          notes: false,
+        },
       },
     });
     const f = fake([
@@ -832,7 +838,7 @@ describe("AgentService core durability, security, and approval gates", () => {
   it("supports /new, /compact, and proactive background compaction above context.max_tokens", async () => {
     const directory = await testDirectory();
     const config = AgentConfigSchema.parse({
-      context: { max_tokens: 14_000, keep_recent_tokens: 11_000, idle_reset_hours: 0 },
+      context: { max_tokens: 14_000, keep_recent_tokens: 11_000, idle_rollover_minutes: 0 },
     });
     const f = fake(Array.from({ length: 20 }, answer));
     const service = await openService({
@@ -898,13 +904,15 @@ describe("AgentService core durability, security, and approval gates", () => {
       },
     };
     const config = AgentConfigSchema.parse({
-      tools: { lazy_loading: true },
-      macos: {
-        imessage_send: true,
-        calendar: true,
-        reminders: true,
-        contacts: true,
-        notes: true,
+      context: { lazy_loading: true },
+      extensions: {
+        macos: {
+          imessage_send: true,
+          calendar: true,
+          reminders: true,
+          contacts: true,
+          notes: true,
+        },
       },
     });
     const f = fake([
@@ -969,7 +977,7 @@ describe("AgentService core durability, security, and approval gates", () => {
     const directory = await testDirectory();
     const completions: DeepJobCompletion[] = [];
     const config = AgentConfigSchema.parse({
-      tools: { lazy_loading: true },
+      context: { lazy_loading: true },
     });
 
     // Dynamic responder distinguishes root turns vs child deep-worker prompts.
@@ -1163,16 +1171,15 @@ describe("AgentService core durability, security, and approval gates", () => {
       fauxAssistantMessage("Approval requested before touching work-b."),
     ]);
     const config = AgentConfigSchema.parse({
-      mcp: {
-        servers: {
-          work_b: {
-            enabled: true,
-            host: "work-b",
-            delegation: "bounded_auto",
-            lazy: true,
-            command: ["echo"],
-            allow_tools: ["slack_mark_read"],
-          },
+      extensions: {
+        work_b: {
+          type: "mcp_remote",
+          enabled: true,
+          host: "work-b",
+          delegation: "bounded_auto",
+          lazy: true,
+          command: ["echo"],
+          allow_tools: ["slack_mark_read"],
         },
       },
     });

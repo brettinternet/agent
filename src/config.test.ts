@@ -1,19 +1,163 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
+  AgentConfigSchema,
+  CONFIG_V2_MAPPING_DOC,
   deepMerge,
   listHostTrustProfiles,
   loadConfig,
   resolveHostTrustProfile,
-  resolveNotesVaultDir,
 } from "./config.ts";
+import {
+  AGENT_EXTENSIONS,
+  getExtensionConfig,
+  getExtensionConfigKey,
+} from "./extensions/registry.ts";
+import { macosExtension } from "./macos/extension.ts";
+import { notesExtension, resolveNotesVaultDir } from "./macos/notes-extension.ts";
+import { getMcpRemoteServers } from "./mcp/config.ts";
+import { memoryExtension } from "./memory/extension.ts";
 import {
   resolveCompactionModelSelection,
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
+import { skillsExtension } from "./skills/extension.ts";
+import { watchExtension } from "./watch/extension.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+
+describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", () => {
+  it("core loader contains no extension-specific keys or imports and delegates extensions.<id> to owning schemas", async () => {
+    const configSource = readFileSync(resolve(REPO_ROOT, "src/config.ts"), "utf8");
+
+    // Boundary: AgentConfigSchema top-level shape has only core v2 keys, never extension keys.
+    const topLevelKeys = Object.keys(AgentConfigSchema.shape).sort();
+    expect(topLevelKeys).toEqual([
+      "budgets",
+      "channels",
+      "context",
+      "extensions",
+      "inbox",
+      "models",
+      "policy",
+      "schema_version",
+    ]);
+
+    // Boundary: src/config.ts must not import any extension or integration module directly.
+    const importLines = configSource
+      .split("\n")
+      .filter((line) => /^\s*import\b/.test(line) || /\bfrom\s+["']/.test(line));
+    for (const line of importLines) {
+      expect(line).not.toMatch(
+        /extension\.ts|integration\.ts|mcp\/config\.ts|github\/config\.ts|reading\/(linkding|miniflux)\.ts/,
+      );
+    }
+    for (const ext of AGENT_EXTENSIONS) {
+      const key = getExtensionConfigKey(ext);
+      expect(topLevelKeys).not.toContain(key);
+      // No extension-specific top-level property or schema symbol in src/config.ts.
+      const pascal = key
+        .split("_")
+        .map((part) => (part[0] ? part[0].toUpperCase() + part.slice(1) : ""))
+        .join("");
+      expect(configSource).not.toMatch(new RegExp(`\\b${pascal}ConfigSchema\\b`));
+      expect(configSource).not.toMatch(new RegExp(`\\bparsed\\.${key}\\.`));
+      expect(configSource).not.toMatch(new RegExp(`\\bconfig\\.${key}\\.`));
+    }
+    for (const forbidden of [
+      "McpServerConfigSchema",
+      "McpAuthConfigSchema",
+      "WATCH_INGEST_BIND",
+      "WATCH_INGEST_PORT",
+      "notes_vault_dir",
+      "resolveNotesVaultDir",
+    ]) {
+      expect(configSource).not.toContain(forbidden);
+    }
+
+    // Rejects unknown extension IDs fail-closed.
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-unknown-ext-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["schema_version: 2", "extensions:", "  nonexistent_ext:", "    enabled: true"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(/unknown extension.*nonexistent_ext/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates tracked agent.yaml and agent.example.yaml as schema_version: 2", () => {
+    const baseRaw = Bun.YAML.parse(readFileSync(resolve(REPO_ROOT, "agent.yaml"), "utf8"));
+    const exampleRaw = Bun.YAML.parse(
+      readFileSync(resolve(REPO_ROOT, "agent.example.yaml"), "utf8"),
+    );
+
+    const baseParsed = AgentConfigSchema.parse(baseRaw);
+    expect(baseParsed.schema_version).toBe(2);
+    expect(baseParsed.models.primary.provider).toBe("faux");
+    expect(baseParsed.budgets.daily_usd).toBeGreaterThan(0);
+    expect(baseParsed.context.idle_rollover_minutes).toBeGreaterThan(0);
+    expect(baseParsed.policy.labels.mode).toBe("shadow");
+    expect(baseParsed.inbox.enabled).toBe(false);
+    expect(baseParsed.channels.unharness.port).toBe(4174);
+    expect(
+      getExtensionConfig(baseParsed.extensions, memoryExtension).core_files.length,
+    ).toBeGreaterThan(0);
+
+    const mergedExample = AgentConfigSchema.parse(deepMerge(baseRaw, exampleRaw));
+    expect(mergedExample.schema_version).toBe(2);
+    expect(mergedExample.models.primary.provider).toBe("anthropic");
+    expect(mergedExample.models.deep?.thinking).toBe("high");
+    expect(getExtensionConfig(mergedExample.extensions, watchExtension).local_path).toBe(
+      "../watch",
+    );
+  });
+
+  it("fails closed on v1 YAML with a message naming the documented v1-to-v2 mapping", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-v1-"));
+    try {
+      // Missing schema_version + v1 keys in agent.yaml
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["model:", "  provider: anthropic", "watch:", "  local_path: ../watch"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(CONFIG_V2_MAPPING_DOC);
+
+      // Explicit schema_version: 1
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["schema_version: 1", "models:", "  primary:", "    provider: faux"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(CONFIG_V2_MAPPING_DOC);
+
+      // Valid v2 keys but missing schema_version in agent.yaml
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["models:", "  primary:", "    provider: faux"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(CONFIG_V2_MAPPING_DOC);
+
+      // Valid v2 agent.yaml + stale v1 agent.local.yaml must also fail closed
+      await writeFile(
+        join(dir, "agent.yaml"),
+        ["schema_version: 2", "models:", "  primary:", "    provider: faux"].join("\n"),
+      );
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        ["model:", "  provider: anthropic", "mcp:", "  servers: {}"].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow(CONFIG_V2_MAPPING_DOC);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("config loading and merging", () => {
   it("deep-merges objects and replaces arrays from agent.local.yaml", async () => {
@@ -22,38 +166,51 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: faux",
-          "  thinking: off",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: faux",
+          "    thinking: off",
+          "  fallbacks:",
+          "    - provider: openrouter",
+          "      id: anthropic/claude-sonnet-4.6",
           "policy:",
           "  approve: [imessage_send, calendar_create]",
           "  allow_reminder_lists: [Agent, Watch]",
           "  allow_calendars: []",
-          "macos:",
-          "  calendar: true",
-          "  mail: false",
+          "extensions:",
+          "  macos:",
+          "    calendar: true",
+          "    mail: false",
         ].join("\n"),
       );
       await writeFile(
         join(dir, "agent.local.yaml"),
         [
-          "model:",
-          "  provider: anthropic",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: anthropic",
           "policy:",
           "  allow_reminder_lists: [Personal]",
           "  allow_calendars: [Personal]",
-          "macos:",
-          "  mail: true",
+          "extensions:",
+          "  macos:",
+          "    mail: true",
         ].join("\n"),
       );
       const cfg = loadConfig(dir, {}, { platform: "darwin" });
-      expect(cfg.model.provider).toBe("anthropic");
-      expect(cfg.model.thinking).toBe("off");
+      expect(cfg.models.primary.provider).toBe("anthropic");
+      expect(cfg.models.primary.thinking).toBe("off");
+      expect(cfg.models.fallbacks).toEqual([
+        { provider: "openrouter", id: "anthropic/claude-sonnet-4.6" },
+      ]);
       expect(cfg.policy.approve).toEqual(["imessage_send", "calendar_create"]);
       expect(cfg.policy.allow_reminder_lists).toEqual(["Personal"]);
       expect(cfg.policy.allow_calendars).toEqual(["Personal"]);
-      expect(cfg.macos.calendar).toBe(true);
-      expect(cfg.macos.mail).toBe(true);
+      const macosCfg = getExtensionConfig(cfg.extensions, macosExtension);
+      expect(macosCfg.calendar).toBe(true);
+      expect(macosCfg.mail).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -62,7 +219,10 @@ describe("config loading and merging", () => {
   it("rejects path traversal in memory core_files", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-bad-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "memory:\n  core_files: [../secrets.md]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  memory:\n    core_files: [../secrets.md]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -76,48 +236,58 @@ describe("config loading and merging", () => {
     expect(base.a.y).toBe(2);
   });
 
-  it("rejects SSH flag injection and path traversal in watch.pull_sources", async () => {
+  it("rejects SSH flag injection and path traversal in extensions.watch.pull_sources", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-pull-"));
     try {
       await writeFile(
         join(dir, "agent.yaml"),
-        "watch:\n  pull_sources:\n    - host: a\n      ssh: -oProxyCommand=evil\n      path: ~/dev/watch\n",
+        "schema_version: 2\nextensions:\n  watch:\n    pull_sources:\n      - host: a\n        ssh: -oProxyCommand=evil\n        path: ~/dev/watch\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
       await writeFile(
         join(dir, "agent.yaml"),
-        "watch:\n  pull_sources:\n    - host: a\n      ssh: box\n      path: ~/dev/../etc\n",
+        "schema_version: 2\nextensions:\n  watch:\n    pull_sources:\n      - host: a\n        ssh: box\n        path: ~/dev/../etc\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
       await writeFile(
         join(dir, "agent.yaml"),
-        "watch:\n  pull_sources:\n    - host: a\n      ssh: box\n      path: ~/dev/watch\n      kex_algorithms: mlkem768x25519-sha256;id\n",
+        "schema_version: 2\nextensions:\n  watch:\n    pull_sources:\n      - host: a\n        ssh: box\n        path: ~/dev/watch\n        kex_algorithms: mlkem768x25519-sha256;id\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "watch:\n  pull_interval_seconds: -5\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  watch:\n    pull_interval_seconds: -5\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "watch:\n  pull_interval_seconds: 90000\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  watch:\n    pull_interval_seconds: 90000\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "watch:",
-          "  pull_interval_seconds: 300",
-          "  pull_sources:",
-          "    - host: work-a",
-          "      ssh: work-a",
-          "      path: ~/dev/watch",
-          "      kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
+          "schema_version: 2",
+          "extensions:",
+          "  watch:",
+          "    pull_interval_seconds: 300",
+          "    pull_sources:",
+          "      - host: work-a",
+          "        ssh: work-a",
+          "        path: ~/dev/watch",
+          "        kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
         ].join("\n"),
       );
-      const valid = loadConfig(dir, {});
-      expect(valid.watch.pull_interval_seconds).toBe(300);
-      expect(valid.watch.pull_sources[0]?.kex_algorithms).toBe(
+      const valid = loadConfig(dir, { WATCH_INGEST_PORT: "8769" });
+      const watchCfg = getExtensionConfig(valid.extensions, watchExtension);
+      expect(watchCfg.pull_interval_seconds).toBe(300);
+      expect(watchCfg.ingest_port).toBe(8769);
+      expect(watchCfg.pull_sources[0]?.kex_algorithms).toBe(
         "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com",
       );
     } finally {
@@ -125,67 +295,77 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("rejects flag-injection launchd labels and relative/traversal disk_paths in system config", async () => {
+  it("rejects flag-injection launchd labels and relative/traversal disk_paths in extensions.system", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-sys-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "system:\n  allowed_launchd_labels: [-evil]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  system:\n    allowed_launchd_labels: [-evil]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "system:\n  disk_paths: [relative/path]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  system:\n    disk_paths: [relative/path]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "system:\n  disk_paths: [/Volumes/../etc]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  system:\n    disk_paths: [/Volumes/../etc]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("validates HTTP MCP security constraints and infers transport cleanly", async () => {
+  it("validates HTTP and stdio mcp_remote extensions and infers transport cleanly", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-mcp-"));
     try {
       // Valid HTTPS OAuth HTTP MCP with inferred transport
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    finance:",
-          "      enabled: true",
-          "      url: https://mcp.example.com/mcp",
-          "      auth:",
-          "        type: oauth",
-          "      allow_tools: [get_accounts]",
+          "schema_version: 2",
+          "extensions:",
+          "  finance:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    url: https://mcp.example.com/mcp",
+          "    auth:",
+          "      type: oauth",
+          "    allow_tools: [get_accounts]",
         ].join("\n"),
       );
       const valid = loadConfig(dir, {});
-      expect(valid.mcp.servers.finance?.transport).toBe("http");
+      expect(getMcpRemoteServers(valid.extensions).finance?.transport).toBe("http");
 
       // Non-loopback http:// rejected unless allow_insecure_local: true
       await writeFile(
         join(dir, "agent.yaml"),
-        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: http://mcp.example.com/mcp\n      allow_tools: [ping]\n",
+        "schema_version: 2\nextensions:\n  bad:\n    type: mcp_remote\n    enabled: true\n    url: http://mcp.example.com/mcp\n    allow_tools: [ping]\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
       // Embedded credentials in URL rejected
       await writeFile(
         join(dir, "agent.yaml"),
-        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: https://user:pass@mcp.example.com/mcp\n      allow_tools: [ping]\n",
+        "schema_version: 2\nextensions:\n  bad:\n    type: mcp_remote\n    enabled: true\n    url: https://user:pass@mcp.example.com/mcp\n    allow_tools: [ping]\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
       // Forbidden hop-by-hop header name rejected
       await writeFile(
         join(dir, "agent.yaml"),
-        "mcp:\n  servers:\n    bad:\n      enabled: true\n      url: https://mcp.example.com/mcp\n      auth:\n        type: headers\n        header_envs:\n          Host: EVIL_HOST\n      allow_tools: [ping]\n",
+        "schema_version: 2\nextensions:\n  bad:\n    type: mcp_remote\n    enabled: true\n    url: https://mcp.example.com/mcp\n    auth:\n      type: headers\n      header_envs:\n        Host: EVIL_HOST\n    allow_tools: [ping]\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
       // OAuth auth on stdio rejected
       await writeFile(
         join(dir, "agent.yaml"),
-        "mcp:\n  servers:\n    bad:\n      enabled: true\n      command: [echo]\n      auth:\n        type: oauth\n      allow_tools: [ping]\n",
+        "schema_version: 2\nextensions:\n  bad:\n    type: mcp_remote\n    enabled: true\n    command: [echo]\n    auth:\n      type: oauth\n    allow_tools: [ping]\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
 
@@ -193,33 +373,36 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    home_server:",
-          "      enabled: true",
-          "      host: home-server",
-          "      lazy: true",
-          "      command: [ssh, -T, --, home-server, bun, run, relay:mcp]",
-          "      allow_tools: [hum_status, hum_restart]",
-          "      approve_tools: [hum_restart]",
+          "schema_version: 2",
+          "extensions:",
+          "  home_server:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: home-server",
+          "    lazy: true",
+          "    command: [ssh, -T, --, home-server, bun, run, relay:mcp]",
+          "    allow_tools: [hum_status, hum_restart]",
+          "    approve_tools: [hum_restart]",
         ].join("\n"),
       );
       const sshCfg = loadConfig(dir, {});
-      expect(sshCfg.mcp.servers.home_server?.host).toBe("home-server");
-      expect(sshCfg.mcp.servers.home_server?.lazy).toBe(true);
-      expect(sshCfg.mcp.servers.home_server?.approve_tools).toEqual(["hum_restart"]);
+      const sshServers = getMcpRemoteServers(sshCfg.extensions);
+      expect(sshServers.home_server?.host).toBe("home-server");
+      expect(sshServers.home_server?.lazy).toBe(true);
+      expect(sshServers.home_server?.approve_tools).toEqual(["hum_restart"]);
 
       // Fail-closed: approve_tools entry missing from allow_tools rejected
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    home_server:",
-          "      enabled: true",
-          "      command: [echo]",
-          "      allow_tools: [hum_status]",
-          "      approve_tools: [hum_restart]",
+          "schema_version: 2",
+          "extensions:",
+          "  home_server:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    command: [echo]",
+          "    allow_tools: [hum_status]",
+          "    approve_tools: [hum_restart]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/approve_tools/);
@@ -228,13 +411,14 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    home_server:",
-          "      enabled: true",
-          "      host: -bad-host",
-          "      command: [echo]",
-          "      allow_tools: [hum_status]",
+          "schema_version: 2",
+          "extensions:",
+          "  home_server:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: -bad-host",
+          "    command: [echo]",
+          "    allow_tools: [hum_status]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/host/);
@@ -243,34 +427,37 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    work_a:",
-          "      enabled: true",
-          "      host: work-a",
-          "      delegation: 3",
-          "      command: [echo]",
-          "      allow_tools: [watch_status, hum_restart, slack_reply_item]",
-          "      auto_allow_tools: [hum_restart]",
-          "      approve_tools: [slack_reply_item]",
+          "schema_version: 2",
+          "extensions:",
+          "  work_a:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: work-a",
+          "    delegation: 3",
+          "    command: [echo]",
+          "    allow_tools: [watch_status, hum_restart, slack_reply_item]",
+          "    auto_allow_tools: [hum_restart]",
+          "    approve_tools: [slack_reply_item]",
         ].join("\n"),
       );
       const rungCfg = loadConfig(dir, {});
-      expect(rungCfg.mcp.servers.work_a?.delegation).toBe("bounded_auto");
-      expect(rungCfg.mcp.servers.work_a?.auto_allow_tools).toEqual(["hum_restart"]);
+      const rungServers = getMcpRemoteServers(rungCfg.extensions);
+      expect(rungServers.work_a?.delegation).toBe("bounded_auto");
+      expect(rungServers.work_a?.auto_allow_tools).toEqual(["hum_restart"]);
 
       // Fail-closed: auto_allow_tools conflicting with approve_tools rejected
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    work_a:",
-          "      enabled: true",
-          "      command: [echo]",
-          "      allow_tools: [hum_restart]",
-          "      approve_tools: [hum_restart]",
-          "      auto_allow_tools: [hum_restart]",
+          "schema_version: 2",
+          "extensions:",
+          "  work_a:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    command: [echo]",
+          "    allow_tools: [hum_restart]",
+          "    approve_tools: [hum_restart]",
+          "    auto_allow_tools: [hum_restart]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/conflicts/);
@@ -279,14 +466,15 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    work_a:",
-          "      enabled: true",
-          "      delegation: observe",
-          "      command: [echo]",
-          "      allow_tools: [watch_status]",
-          "      auto_allow_tools: [watch_status]",
+          "schema_version: 2",
+          "extensions:",
+          "  work_a:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    delegation: observe",
+          "    command: [echo]",
+          "    allow_tools: [watch_status]",
+          "    auto_allow_tools: [watch_status]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/observe/);
@@ -295,66 +483,78 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("rejects path traversal and unsafe names in skills.allow", async () => {
+  it("rejects path traversal and unsafe names in extensions.skills.allow", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-skills-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [../secret]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  skills:\n    allow: [../secret]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [a/b]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  skills:\n    allow: [a/b]\n",
+      );
       expect(() => loadConfig(dir, {})).toThrow();
 
-      await writeFile(join(dir, "agent.yaml"), "skills:\n  allow: [user-voice]\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  skills:\n    allow: [user-voice]\n",
+      );
       const valid = loadConfig(dir, {});
-      expect(valid.skills.allow).toEqual(["user-voice"]);
-      expect(valid.skills.dirs).toEqual([]);
+      const skillsCfg = getExtensionConfig(valid.extensions, skillsExtension);
+      expect(skillsCfg.allow).toEqual(["user-voice"]);
+      expect(skillsCfg.dirs).toEqual([]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("supports per-host trust_profile across hosts, watch pulls, MCP servers, and Herdr machines with strictest-wins validation", async () => {
+  it("supports per-host trust_profile across policy.hosts, watch pulls, MCP servers, and Herdr machines with strictest-wins validation", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-trust-"));
     try {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "hosts:",
-          "  work-phi:",
-          "    trust_profile: restricted",
-          "watch:",
-          "  restricted_retention_days: 3",
-          "  pull_sources:",
-          "    - host: work-a",
-          "      ssh: work-a",
-          "      path: ~/dev/watch",
-          "    - host: work-phi",
-          "      ssh: work-phi",
-          "      path: ~/dev/watch",
-          "herdr:",
-          "  enabled: true",
-          "  allowed_machines:",
-          "    - work-a",
-          "    - work-phi",
-          "    - lab-phi",
-          "  machine_trust_profiles:",
-          "    lab-phi: restricted",
-          "  restricted_read_roots:",
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
           "    work-phi:",
-          "      - ~/public",
-          "mcp:",
-          "  servers:",
-          "    work_phi:",
-          "      enabled: true",
-          "      host: work-phi",
-          "      command: [echo]",
-          "      allow_tools: [watch_status, draft_send]",
-          "      approve_tools: [draft_send]",
+          "      trust_profile: restricted",
+          "extensions:",
+          "  watch:",
+          "    restricted_retention_days: 3",
+          "    pull_sources:",
+          "      - host: work-a",
+          "        ssh: work-a",
+          "        path: ~/dev/watch",
+          "      - host: work-phi",
+          "        ssh: work-phi",
+          "        path: ~/dev/watch",
+          "  herdr:",
+          "    enabled: true",
+          "    allowed_machines:",
+          "      - work-a",
+          "      - work-phi",
+          "      - lab-phi",
+          "    machine_trust_profiles:",
+          "      lab-phi: restricted",
+          "    restricted_read_roots:",
+          "      work-phi:",
+          "        - ~/public",
+          "  work_phi:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: work-phi",
+          "    command: [echo]",
+          "    allow_tools: [watch_status, draft_send]",
+          "    approve_tools: [draft_send]",
         ].join("\n"),
       );
 
       const cfg = loadConfig(dir, {});
-      expect(cfg.watch.restricted_retention_days).toBe(3);
+      expect(getExtensionConfig(cfg.extensions, watchExtension).restricted_retention_days).toBe(3);
       expect(resolveHostTrustProfile(cfg, "work-a")).toBe("standard");
       expect(resolveHostTrustProfile(cfg, "work-phi")).toBe("restricted");
       expect(resolveHostTrustProfile(cfg, "lab-phi")).toBe("restricted");
@@ -364,50 +564,58 @@ describe("config loading and merging", () => {
       expect(profiles.find((p) => p.host === "work-phi")).toEqual({
         host: "work-phi",
         trustProfile: "restricted",
-        sources: ["herdr", "hosts", "mcp:work_phi", "watch:pull"],
+        sources: ["herdr", "mcp:work_phi", "policy:hosts", "watch:pull"],
       });
 
       // Rejects auto_allow_tools on a direct restricted MCP server.
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "mcp:",
-          "  servers:",
-          "    phi:",
-          "      enabled: true",
-          "      trust_profile: restricted",
-          "      command: [echo]",
-          "      allow_tools: [slack_mark_read]",
-          "      auto_allow_tools: [slack_mark_read]",
+          "schema_version: 2",
+          "extensions:",
+          "  phi:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    trust_profile: restricted",
+          "    command: [echo]",
+          "    allow_tools: [slack_mark_read]",
+          "    auto_allow_tools: [slack_mark_read]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/restricted/);
 
-      // Rejects auto_allow_tools when host inherits restricted trust_profile from hosts map.
+      // Rejects auto_allow_tools when host inherits restricted trust_profile from policy.hosts map.
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "hosts:",
-          "  work-phi:",
-          "    trust_profile: restricted",
-          "mcp:",
-          "  servers:",
-          "    phi:",
-          "      enabled: true",
-          "      host: work-phi",
-          "      command: [echo]",
-          "      allow_tools: [slack_mark_read]",
-          "      auto_allow_tools: [slack_mark_read]",
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    work-phi:",
+          "      trust_profile: restricted",
+          "extensions:",
+          "  phi:",
+          "    type: mcp_remote",
+          "    enabled: true",
+          "    host: work-phi",
+          "    command: [echo]",
+          "    allow_tools: [slack_mark_read]",
+          "    auto_allow_tools: [slack_mark_read]",
         ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow(/restricted/);
 
-      // Rejects traversal and relative paths in herdr.restricted_read_roots.
+      // Rejects traversal and relative paths in extensions.herdr.restricted_read_roots.
       await writeFile(
         join(dir, "agent.yaml"),
-        ["herdr:", "  restricted_read_roots:", "    work-phi:", "      - ~/public/../phi"].join(
-          "\n",
-        ),
+        [
+          "schema_version: 2",
+          "extensions:",
+          "  herdr:",
+          "    restricted_read_roots:",
+          "      work-phi:",
+          "        - ~/public/../phi",
+        ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow();
     } finally {
@@ -415,40 +623,49 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping notes.vault_dir and legacy macos.notes_vault_dir", async () => {
+  it("auto-disables Apple-native macOS integrations on non-Darwin platforms while keeping extensions.notes.vault_dir and legacy extensions.macos.notes_vault_dir", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-linux-"));
     try {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "macos:",
-          "  calendar: true",
-          "  reminders: true",
-          "  contacts: true",
-          "  notes: true",
-          "  mail: true",
-          "  imessage_read: true",
-          "  imessage_send: true",
-          "  notes_vault_dir: ../legacy-vault",
+          "schema_version: 2",
+          "extensions:",
+          "  macos:",
+          "    calendar: true",
+          "    reminders: true",
+          "    contacts: true",
+          "    notes: true",
+          "    mail: true",
+          "    imessage_read: true",
+          "    imessage_send: true",
+          "    notes_vault_dir: ../legacy-vault",
         ].join("\n"),
       );
       const legacyCfg = loadConfig(dir, {}, { platform: "linux" });
-      expect(legacyCfg.macos.calendar).toBe(false);
-      expect(legacyCfg.macos.reminders).toBe(false);
-      expect(legacyCfg.macos.contacts).toBe(false);
-      expect(legacyCfg.macos.notes).toBe(false);
-      expect(legacyCfg.macos.mail).toBe(false);
-      expect(legacyCfg.macos.imessage_read).toBe(false);
-      expect(legacyCfg.macos.imessage_send).toBe(false);
-      expect(legacyCfg.notes.vault_dir).toBe("");
-      expect(legacyCfg.macos.notes_vault_dir).toBe("../legacy-vault");
-      expect(resolveNotesVaultDir(dir, legacyCfg)).toBe(join(dir, "..", "legacy-vault"));
+      const legacyMacos = getExtensionConfig(legacyCfg.extensions, macosExtension);
+      const legacyNotes = getExtensionConfig(legacyCfg.extensions, notesExtension);
+      expect(legacyMacos.calendar).toBe(false);
+      expect(legacyMacos.reminders).toBe(false);
+      expect(legacyMacos.contacts).toBe(false);
+      expect(legacyMacos.notes).toBe(false);
+      expect(legacyMacos.mail).toBe(false);
+      expect(legacyMacos.imessage_read).toBe(false);
+      expect(legacyMacos.imessage_send).toBe(false);
+      expect(legacyNotes.vault_dir).toBe("");
+      expect(legacyMacos.notes_vault_dir).toBe("../legacy-vault");
+      expect(resolveNotesVaultDir(dir, legacyCfg.extensions)).toBe(join(dir, "..", "legacy-vault"));
 
-      // Platform-neutral `notes.vault_dir` takes precedence over legacy `macos.notes_vault_dir`.
-      await writeFile(join(dir, "agent.local.yaml"), "notes:\n  vault_dir: /app/notes\n");
+      // Platform-neutral `extensions.notes.vault_dir` takes precedence over legacy `extensions.macos.notes_vault_dir`.
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        "schema_version: 2\nextensions:\n  notes:\n    vault_dir: /app/notes\n",
+      );
       const overrideCfg = loadConfig(dir, {}, { platform: "linux" });
-      expect(overrideCfg.notes.vault_dir).toBe("/app/notes");
-      expect(resolveNotesVaultDir(dir, overrideCfg)).toBe("/app/notes");
+      expect(getExtensionConfig(overrideCfg.extensions, notesExtension).vault_dir).toBe(
+        "/app/notes",
+      );
+      expect(resolveNotesVaultDir(dir, overrideCfg.extensions)).toBe("/app/notes");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -457,7 +674,10 @@ describe("config loading and merging", () => {
   it("applies and validates UNHARNESS_* container environment overrides", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-unharness-env-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: faux\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: faux\n",
+      );
       const cfg = loadConfig(
         dir,
         {
@@ -503,9 +723,11 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "hosts:",
-          "  work-phi:",
-          "    trust_profile: restricted",
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    work-phi:",
+          "      trust_profile: restricted",
           "inbox:",
           "  enabled: true",
           "  adapters:",
@@ -551,7 +773,7 @@ describe("config loading and merging", () => {
       expect(cfg.inbox.budget.max_per_source_per_hour).toBe(4);
       expect(cfg.inbox.budget.max_total_per_day).toBe(20);
       expect(cfg.inbox.digest.enabled).toBe(true);
-      // Strictest-wins: work-phi inherits restricted from top-level hosts even though source says standard.
+      // Strictest-wins: work-phi inherits restricted from policy.hosts even though source says standard.
       expect(resolveHostTrustProfile(cfg, "work-phi")).toBe("restricted");
       expect(resolveHostTrustProfile(cfg, "backups")).toBe("restricted");
       expect(resolveHostTrustProfile(cfg, "uptime-kuma")).toBe("standard");
@@ -560,6 +782,7 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "inbox:",
           "  sources:",
           "    bad-quiet:",
@@ -573,7 +796,13 @@ describe("config loading and merging", () => {
       // Invalid digest schedule rejected when enabled.
       await writeFile(
         join(dir, "agent.yaml"),
-        ["inbox:", "  digest:", "    enabled: true", '    schedule: "not a cron"'].join("\n"),
+        [
+          "schema_version: 2",
+          "inbox:",
+          "  digest:",
+          "    enabled: true",
+          '    schedule: "not a cron"',
+        ].join("\n"),
       );
       expect(() => loadConfig(dir, {})).toThrow();
     } finally {
@@ -581,10 +810,13 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("resolves optional model.triage, AGENT_TRIAGE_* overrides, and inbox.triage defaults cleanly", async () => {
+  it("resolves optional models.triage, AGENT_TRIAGE_* overrides, and inbox.triage defaults cleanly", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-triage-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: anthropic\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: anthropic\n",
+      );
       const defaults = loadConfig(dir, {});
       expect(defaults.inbox.triage).toEqual({
         enabled: false,
@@ -593,23 +825,27 @@ describe("config loading and merging", () => {
         max_prefs_chars: 4_000,
         max_feedback_examples: 5,
       });
-      expect(defaults.memory.core_files).toContain("notifications.md");
-      expect(defaults.model.triage).toBeUndefined();
+      expect(getExtensionConfig(defaults.extensions, memoryExtension).core_files).toContain(
+        "notifications.md",
+      );
+      expect(defaults.models.triage).toBeUndefined();
 
-      const primary = resolveModelSelection({}, defaults.model);
+      const primary = resolveModelSelection({}, defaults.models.primary);
       // Inherits primary provider/model and defaults thinking to "off".
-      const inherited = resolveTriageModelSelection({}, primary, defaults.model.triage);
+      const inherited = resolveTriageModelSelection({}, primary, defaults.models.triage);
       expect(inherited).toEqual({
         model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
         thinkingLevel: "off",
       });
 
-      // Explicit model.triage config and inbox.triage tuning.
+      // Explicit models.triage config and inbox.triage tuning.
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: anthropic",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: anthropic",
           "  triage:",
           "    provider: openrouter",
           "    id: google/gemini-2.5-flash",
@@ -630,7 +866,7 @@ describe("config loading and merging", () => {
         max_prefs_chars: 2_000,
         max_feedback_examples: 2,
       });
-      expect(resolveTriageModelSelection({}, primary, configured.model.triage)).toEqual({
+      expect(resolveTriageModelSelection({}, primary, configured.models.triage)).toEqual({
         model: { provider: "openrouter", modelId: "google/gemini-2.5-flash" },
         thinkingLevel: "off",
       });
@@ -644,7 +880,7 @@ describe("config loading and merging", () => {
             AGENT_TRIAGE_THINKING: "minimal",
           },
           primary,
-          configured.model.triage,
+          configured.models.triage,
         ),
       ).toEqual({
         model: { provider: "openai", modelId: "gpt-4o-mini" },
@@ -663,12 +899,12 @@ describe("config loading and merging", () => {
       expect(defaults.channels.unharness.message_feedback).toBe(true);
       await writeFile(
         join(dir, "agent.yaml"),
-        "channels:\n  unharness:\n    message_feedback: false\n",
+        "schema_version: 2\nchannels:\n  unharness:\n    message_feedback: false\n",
       );
       expect(loadConfig(dir, {}).channels.unharness.message_feedback).toBe(false);
       await writeFile(
         join(dir, "agent.yaml"),
-        "inbox:\n  triage:\n    max_feedback_examples: 21\n",
+        "schema_version: 2\ninbox:\n  triage:\n    max_feedback_examples: 21\n",
       );
       expect(() => loadConfig(dir, {})).toThrow();
     } finally {
@@ -676,15 +912,18 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("resolves optional model.compaction and AGENT_COMPACTION_* overrides defaulting to thinking=off", async () => {
+  it("resolves optional models.compaction and AGENT_COMPACTION_* overrides defaulting to thinking=off", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-compaction-"));
     try {
-      await writeFile(join(dir, "agent.yaml"), "model:\n  provider: anthropic\n  thinking: high\n");
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nmodels:\n  primary:\n    provider: anthropic\n    thinking: high\n",
+      );
       const defaults = loadConfig(dir, {});
-      expect(defaults.model.compaction).toBeUndefined();
+      expect(defaults.models.compaction).toBeUndefined();
 
-      const primary = resolveModelSelection({}, defaults.model);
-      expect(resolveCompactionModelSelection({}, primary, defaults.model.compaction)).toEqual({
+      const primary = resolveModelSelection({}, defaults.models.primary);
+      expect(resolveCompactionModelSelection({}, primary, defaults.models.compaction)).toEqual({
         model: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
         thinkingLevel: "off",
       });
@@ -692,15 +931,17 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
-          "model:",
-          "  provider: anthropic",
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: anthropic",
           "  compaction:",
           "    provider: openrouter",
           "    id: google/gemini-2.5-flash",
         ].join("\n"),
       );
       const configured = loadConfig(dir, {});
-      expect(resolveCompactionModelSelection({}, primary, configured.model.compaction)).toEqual({
+      expect(resolveCompactionModelSelection({}, primary, configured.models.compaction)).toEqual({
         model: { provider: "openrouter", modelId: "google/gemini-2.5-flash" },
         thinkingLevel: "off",
       });
@@ -713,7 +954,7 @@ describe("config loading and merging", () => {
             AGENT_COMPACTION_THINKING: "low",
           },
           primary,
-          configured.model.compaction,
+          configured.models.compaction,
         ),
       ).toEqual({
         model: { provider: "openai", modelId: "gpt-4o-mini" },
@@ -744,6 +985,7 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",
@@ -759,6 +1001,7 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",
@@ -774,6 +1017,7 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",
@@ -799,6 +1043,7 @@ describe("config loading and merging", () => {
       await writeFile(
         join(dir, "agent.yaml"),
         [
+          "schema_version: 2",
           "channels:",
           "  unharness:",
           "    enabled: true",

@@ -3,8 +3,9 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentConfigSchema, loadConfig, SparkyFitnessConfigSchema } from "../config.ts";
+import { AgentConfigSchema, loadConfig } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { redactLogText } from "../logs.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import {
@@ -15,6 +16,7 @@ import {
   SparkyFitnessClient,
   type SparkyFitnessFetchFn,
 } from "./client.ts";
+import { SparkyFitnessConfigSchema, sparkyFitnessIntegration } from "./integration.ts";
 import { createSparkyFitnessTools, SPARKYFITNESS_MUTATING_TOOLS } from "./tools.ts";
 
 function extractEnvelopeJson(text: string): Record<string, unknown> {
@@ -83,9 +85,14 @@ describe("SparkyFitnessConfigSchema & loadConfig", () => {
   it("applies SPARKYFITNESS_BASE_URL env override and validates it", () => {
     const dir = mkdtempSync(join(tmpdir(), "agent-sparky-cfg-"));
     try {
-      writeFileSync(join(dir, "agent.yaml"), "sparkyfitness:\n  enabled: true\n");
+      writeFileSync(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  sparkyfitness:\n    enabled: true\n",
+      );
       const cfg = loadConfig(dir, { SPARKYFITNESS_BASE_URL: "https://fit.example.com" });
-      expect(cfg.sparkyfitness.base_url).toBe("https://fit.example.com");
+      expect(getExtensionConfig(cfg.extensions, sparkyFitnessIntegration).base_url).toBe(
+        "https://fit.example.com",
+      );
 
       expect(() => loadConfig(dir, { SPARKYFITNESS_BASE_URL: "http://fit.example.com" })).toThrow(
         /Invalid SPARKYFITNESS_BASE_URL/,
@@ -561,13 +568,16 @@ describe("Doctor SparkyFitness check", () => {
   it("reports fail when base_url or API key is missing, and pass when configured", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agent-sparky-doc-"));
     try {
-      writeFileSync(join(dir, "agent.yaml"), "sparkyfitness:\n  enabled: true\n");
+      writeFileSync(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  sparkyfitness:\n    enabled: true\n",
+      );
       const missingUrl = await runDoctorChecks({ rootDir: dir, env: {}, offline: true });
       expect(missingUrl.find((c) => c.name === "sparkyfitness")?.status).toBe("fail");
 
       writeFileSync(
         join(dir, "agent.yaml"),
-        "sparkyfitness:\n  enabled: true\n  base_url: https://fitness.example.com\n",
+        "schema_version: 2\nextensions:\n  sparkyfitness:\n    enabled: true\n    base_url: https://fitness.example.com\n",
       );
       const missingKey = await runDoctorChecks({ rootDir: dir, env: {}, offline: true });
       expect(missingKey.find((c) => c.name === "sparkyfitness")?.status).toBe("fail");

@@ -1,15 +1,14 @@
-# Per-host private configuration. `task init` copies this to gitignored agent.local.yaml.
+# Per-host private configuration (Config v2). `task init` copies this to gitignored agent.local.yaml.
 # Deep-merges over agent.yaml (lists replace). Keep secrets in .env.local, never here.
+# See docs/config-v2.md for the v1-to-v2 key mapping and `task doctor` validation.
 
-# Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Memory):
-# hosts:
-#   work-phi:
-#     trust_profile: restricted
+schema_version: 2
 
-model:
-  provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
-  # id: claude-sonnet-4-6
-  thinking: low
+models:
+  primary:
+    provider: anthropic # faux | anthropic | openai | openai-codex | openrouter | google
+    # id: claude-sonnet-4-6
+    thinking: low
   deep:
     # Optional stronger model/provider for complex or parallel background tasks.
     # Inherits primary provider/model when omitted.
@@ -24,6 +23,9 @@ model:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
+  # fallbacks:
+  #   - provider: openrouter
+  #     id: anthropic/claude-sonnet-4.6
 
 # budgets:
 #   per_turn_usd: 0.5
@@ -31,16 +33,20 @@ model:
 #   daily_usd: 10.0
 #   max_tool_steps_per_turn: 25
 #   live_voice_daily_minutes: 60
+#   telemetry:
+#     retention_days: 30
+#     max_spans: 50000
+#     max_ledger_rows: 10000
 
-# telemetry:
-#   retention_days: 30
-#   max_spans: 50000
-#   max_ledger_rows: 10000
-
-tools:
+context:
+  idle_rollover_minutes: 480
   lazy_loading: true
 
 policy:
+  # Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Inbox):
+  # hosts:
+  #   work-phi:
+  #     trust_profile: restricted
   # Lists where the agent can create/complete reminders without asking.
   allow_reminder_lists:
     - Agent
@@ -53,29 +59,49 @@ policy:
   #   - Personal
   allow_calendars: []
 
-watch:
-  # Optional local ../watch checkout path for direct read-only fallback.
-  local_path: ../watch
-  # Enable HTTP snapshot ingestion from remote/local watch clones over LAN/Tailscale/SSH.
-  ingest_enabled: false
-  # ingest_bind: 127.0.0.1
-  # ingest_port: 8765
-  # Opt in to wake the assistant proactively when new/escalated Watch deltas arrive:
-  # proactive_triage: true
-  # proactive_min_priority: normal
-  # Opt in to built-in overlap-safe periodic SSH Watch pulls inside the daemon (0 = disabled):
-  # pull_interval_seconds: 300
-  # Optional SSH pull sources (keeps ingest_bind on 127.0.0.1 and tokens on this host):
-  # pull_sources:
-  #   - host: work-laptop
-  #     ssh: work-laptop
-  #     path: ~/dev/watch
-  #     # trust_profile: restricted # fail-closed: only reads .state/relay-{inbox,followups}.json
-  #     lease_ttl_seconds: 900
-  #     passthrough_priority: emergency
-  #     # bun_bin: /opt/homebrew/bin/bun
-  #     # kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com # default: mlkem768x25519-sha256
-  # restricted_retention_days: 2
+inbox:
+  # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents and monitors.
+  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local.
+  enabled: false
+  # bind: 127.0.0.1
+  # port: 8766
+  # rate_limit_per_minute: 10
+  # retention_days: 30
+  # adapters:
+  #   gotify: false
+  #   ntfy: false
+  #   pushover: false
+  # allow_query_token: false
+  # sources:
+  #   uptime-kuma:
+  #     mode: immediate # immediate | batch | digest | drop
+  #     min_urgency: normal # low | normal | high
+  #     cooldown_seconds: 300
+  #     flap_debounce_seconds: 90
+  #     quiet_hours:
+  #       start: "22:00"
+  #       end: "07:00"
+  #       timezone: America/New_York
+  #   healthchecks:
+  #     mode: immediate
+  #     min_urgency: normal
+  #     trust_profile: restricted
+  # budget:
+  #   max_per_source_per_hour: 6
+  #   max_total_per_day: 30
+  #   fail_open_high_urgency: true
+  # digest:
+  #   enabled: true
+  #   schedule: "0 8,20 * * *" # cron expression or interval (e.g. "every 6h")
+  #   timezone: America/New_York
+  #   max_events_per_digest: 50
+  #   include_self_resolved: true
+  # triage:
+  #   enabled: true
+  #   timeout_ms: 15000
+  #   max_recent_events: 5
+  #   max_prefs_chars: 4000
+  #   max_feedback_examples: 5
 
 channels:
   telegram:
@@ -100,7 +126,6 @@ channels:
     # port: 4174
     # public_origin: https://agent.example.ts.net
     # static_dir: ../unharness/apps/web/dist
-    # Accept thumbs up/down feedback on proactive messages (usp/1 message_feedback); false returns 501.
     # message_feedback: true
     # Optional full-duplex Live Voice (usp/1 live_voice); off by default.
     # Set LIVE_VOICE_API_KEY (or OPENAI_API_KEY for provider: openai) in .env.local.
@@ -111,358 +136,224 @@ channels:
     #   voice: marin
     #   transports:
     #     - websocket
-    #   # WebRTC sends audio over classical DTLS-SRTP directly from the phone; requires explicit opt-in:
-    #   # allow_webrtc: true
+    #   allow_webrtc: false
     #   idle_timeout_seconds: 180
     #   max_call_minutes: 60
     #   daily_budget_minutes: 60
 
-notes:
-  # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).
-  # vault_dir: ../notes
+extensions:
+  watch:
+    # Optional local ../watch checkout path for direct read-only fallback.
+    local_path: ../watch
+    # Enable HTTP snapshot ingestion from remote/local watch clones over LAN/Tailscale/SSH.
+    ingest_enabled: false
+    # ingest_bind: 127.0.0.1
+    # ingest_port: 8765
+    # proactive_triage: true
+    # proactive_min_priority: normal
+    # pull_interval_seconds: 300
+    # pull_sources:
+    #   - host: work-laptop
+    #     ssh: work-laptop
+    #     path: ~/dev/watch
+    #     # trust_profile: restricted # fail-closed: only reads .state/relay-{inbox,followups}.json
+    #     lease_ttl_seconds: 900
+    #     passthrough_priority: emergency
+    #     # bun_bin: /opt/homebrew/bin/bun
+    #     # kex_algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com
+    # restricted_retention_days: 2
 
-macos:
-  # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.
-  # app_name: Personal Agent
-  calendar: true
-  reminders: true
-  contacts: true
-  notes: true
-  mail: true
-  imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
-  imessage_send: false # always requires explicit approval before sending
-  # Legacy fallback for `notes.vault_dir`:
-  # notes_vault_dir: ../notes
+  notes:
+    # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).
+    # vault_dir: ../notes
 
-herdr:
-  enabled: false
-  session: default
-  # allowed_roots:
-  #   - ~/dev
-  # allowed_machines:
-  #   - home-server
-  # machine_trust_profiles:
-  #   work-phi: restricted
-  # restricted_read_roots:
-  #   work-phi:
-  #     - /srv/public
-  default_kind: pi
-  default_worktree: true
-  ignore_focused: true
+  macos:
+    # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.
+    # app_name: Personal Agent
+    calendar: true
+    reminders: true
+    contacts: true
+    notes: true
+    mail: true
+    imessage_read: false # requires Full Disk Access for ~/Library/Messages/chat.db
+    imessage_send: false # always requires explicit approval before sending
+    # Legacy fallback for `extensions.notes.vault_dir`:
+    # notes_vault_dir: ../notes
 
-web:
-  search_enabled: true
-  fetch_enabled: true
-  search_model: openai/gpt-4o-mini
+  herdr:
+    enabled: false
+    session: default
+    # allowed_roots:
+    #   - ~/dev
+    # allowed_machines:
+    #   - home-server
+    # machine_trust_profiles:
+    #   work-phi: restricted
+    # restricted_read_roots:
+    #   work-phi:
+    #     - /srv/public
+    default_kind: pi
+    default_worktree: true
+    ignore_focused: true
 
-mealie:
-  # Narrow, fail-closed Mealie recipe/meal-plan/shopping-list integration (requires MEALIE_API_TOKEN in .env.local).
-  enabled: false
-  # base_url: https://mealie.example.com
-  # allow_insecure_local: false # set true only for trusted private LAN/Docker http:// URLs
-  # allow_mutations: false # enables Tier-2 approval-gated mealie_mealplan_add / mealie_shopping_item_add
-  # token_env: MEALIE_API_TOKEN
-  # timeout_ms: 15000
-  # max_output_chars: 12000
+  web:
+    search_enabled: true
+    fetch_enabled: true
+    search_model: openai/gpt-4o-mini
 
-sparkyfitness:
-  # Narrow, fail-closed SparkyFitness nutrition/workout/goal integration (requires SPARKYFITNESS_API_KEY in .env.local).
-  enabled: false
-  # base_url: https://fitness.example.com
-  # allow_insecure_local: false # set true only for trusted private LAN/Docker http:// URLs
-  # allow_mutations: false # enables Tier-2 approval-gated sparkyfitness_log_entry / sparkyfitness_log_workout
-  # api_key_env: SPARKYFITNESS_API_KEY
-  # timeout_ms: 15000
-  # max_output_chars: 12000
+  mealie:
+    # Narrow, fail-closed Mealie recipe/meal-plan/shopping-list integration (requires MEALIE_API_TOKEN in .env.local).
+    enabled: false
+    # base_url: https://mealie.example.com
+    # allow_insecure_local: false
+    # allow_mutations: false
+    # token_env: MEALIE_API_TOKEN
 
-github:
-  # Narrow, fail-closed personal GitHub integration (requires GITHUB_TOKEN fine-grained PAT in .env.local).
-  enabled: false
-  # allowed_owners:
-  #   - octocat
-  # allowed_repos:
-  #   - octocat/hello-world
-  # allow_mutations: false # enables Tier-2 approval-gated issue/PR/comment/label/reaction writes
-  # api_base_url: https://api.github.com
-  # token_env: GITHUB_TOKEN
-  # timeout_ms: 15000
-  # max_output_chars: 12000
+  sparkyfitness:
+    # Narrow, fail-closed SparkyFitness nutrition/workout/goal integration (requires SPARKYFITNESS_API_KEY in .env.local).
+    enabled: false
+    # base_url: https://fitness.example.com
+    # allow_insecure_local: false
+    # allow_mutations: false
+    # api_key_env: SPARKYFITNESS_API_KEY
 
-mcp:
-  servers: {}
-  # Uncomment any stdio or authenticated Streamable HTTP MCP servers you want to expose
+  github:
+    # Narrow, fail-closed personal GitHub integration (requires GITHUB_TOKEN fine-grained PAT in .env.local).
+    enabled: false
+    # allowed_owners:
+    #   - octocat
+    # allowed_repos:
+    #   - octocat/hello-world
+    # allow_mutations: false
+
+  system:
+    enabled: true
+    outdated_packages: false
+    allow_actions: false
+    # allowed_launchd_labels:
+    #   - com.local.agent
+    # disk_paths:
+    #   - /
+
+  repos:
+    # Enable read-only brokered `git_inspect` (inherits extensions.herdr.allowed_roots when allowed_roots is empty).
+    enabled: false
+    # allowed_roots:
+    #   - ~/dev
+
+  skills:
+    # Opt-in fail-closed read-only skills exposed via `skill_read` (only `allow` entries are loaded).
+    dirs: []
+    allow: []
+
+  home_assistant:
+    # Opt-in Home Assistant integration (set HOME_ASSISTANT_TOKEN in .env.local).
+    enabled: false
+    # base_url: https://ha.example.ts.net
+    # allow_insecure_local: false
+    # token_env: HOME_ASSISTANT_TOKEN
+    # allowed_domains: [light, climate, sensor, binary_sensor, person]
+    # allow_services: [light.turn_on, light.turn_off, climate.set_temperature]
+    # allow_entities: []
+
+  homelab:
+    # Opt-in strictly read-only homelab infrastructure health probes (`homelab_health`).
+    enabled: false
+    # docker:
+    #   enabled: true
+    #   base_url: http://docker-socket-proxy:2375
+    #   allow_insecure_local: true
+    # scrutiny:
+    #   enabled: true
+    #   base_url: https://scrutiny.example.ts.net
+    # restic:
+    #   enabled: true
+    #   status_file: /app/homelab/restic-status.json
+    #   max_age_hours: 36
+    # adguard:
+    #   enabled: true
+    #   base_url: https://adguard.example.ts.net
+    #   username_env: ADGUARD_USERNAME
+    #   password_env: ADGUARD_PASSWORD
+
+  miniflux:
+    # Opt-in strictly read-only Miniflux RSS integration (requires MINIFLUX_API_TOKEN in .env.local).
+    enabled: false
+    # base_url: https://miniflux.example.ts.net
+    # allow_insecure_local: false
+    # token_env: MINIFLUX_API_TOKEN
+
+  linkding:
+    # Opt-in Linkding bookmarks integration (requires LINKDING_API_TOKEN in .env.local).
+    enabled: false
+    # base_url: https://linkding.example.ts.net
+    # allow_insecure_local: false
+    # allow_mutations: false
+    # token_env: LINKDING_API_TOKEN
+
+  media:
+    # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+    enabled: false
+    # plex:
+    #   enabled: true
+    #   base_url: https://plex.example.ts.net
+    #   token_env: PLEX_TOKEN
+    # tautulli:
+    #   enabled: true
+    #   base_url: https://tautulli.example.ts.net
+    #   token_env: TAUTULLI_API_KEY
+    # seerr:
+    #   enabled: true
+    #   base_url: https://seerr.example.ts.net
+    #   token_env: SEERR_API_KEY
+    #   allow_mutations: false
+
+  # Remote MCP servers register directly under `extensions.<id>` with `type: mcp_remote`
   # (every enabled server requires an explicit allow_tools list; store secrets in .state/mcp-auth.json via `task mcp:login -- <name>`):
-  # servers:
-  #   watch:
-  #     enabled: true
-  #     command: [mise, exec, bun, --, bun, ../watch/src/watch-mcp.ts, ../watch, --read-only]
-  #     allow_tools:
-  #       - inbox_recent
-  #       - inbox_get
-  #       - followups_list
-  #       - status
-  #       - owners_info
-  #       - slack_channels_list
-  #       - slack_conversations_history
-  #       - slack_conversations_search_messages
-  #   hum:
-  #     enabled: true
-  #     command: [hum, mcp]
-  #     allow_tools: [list, status, logs, events]
-  #   noon:
-  #     enabled: true
-  #     command: [noon, mcp]
-  #     allow_tools: [list_projects, status, list_jobs, list_runs, get_run]
-  #   # Hub-initiated SSH stdio MCP gateway to a remote LAN host's unified relay (`../watch` relay:mcp).
-  #   # Requires zero open ports or hub tokens on the remote host; `lazy: true` spawns on demand
-  #   # and transparently reconnects after SSH drops or laptop sleep.
-  #   home_server:
-  #     enabled: true
-  #     host: home-server
-  #     delegation: approve # Rung 0: observe | Rung 1: prepare | Rung 2: approve | Rung 3: bounded_auto
-  #     lazy: true
-  #     command:
-  #       - ssh
-  #       - -o
-  #       - BatchMode=yes
-  #       - -o
-  #       - ConnectTimeout=8
-  #       - -T
-  #       - --
-  #       - home-server
-  #       - mise
-  #       - exec
-  #       - bun
-  #       - --
-  #       - bun
-  #       - run
-  #       - --cwd
-  #       - ~/dev/watch
-  #       - relay:mcp
-  #     allow_tools:
-  #       - watch_inbox_recent
-  #       - watch_status
-  #       - bl_list
-  #       - bl_show
-  #       - bl_create
-  #       - bl_update
-  #       - hum_list
-  #       - hum_status
-  #       - hum_logs
-  #       - hum_restart
-  #       - noon_status
-  #       - noon_list_jobs
-  #       - noon_run_job
-  #     approve_tools:
-  #       - bl_create
-  #       - bl_update
-  #       - hum_restart
-  #       - noon_run_job
-  #     # Optional explicit Tier-1 opt-in for specific tools (e.g. under Rung 3 bounded_auto):
-  #     # auto_allow_tools:
-  #     #   - hum_restart
-  #     timeout_ms: 30000
-  #   # Example multi-host employer relay with progressive delegation (Rung 2 approve or Rung 3 bounded_auto):
-  #   # work_a:
-  #   #   enabled: true
-  #   #   host: work-a
-  #   #   delegation: approve # observe (0) | prepare (1) | approve (2) | bounded_auto (3)
-  #   #   lazy: true
-  #   #   command: [ssh, -o, BatchMode=yes, -o, ConnectTimeout=8, -T, --, work-a, mise, exec, bun, --, bun, run, --cwd, ~/dev/watch, relay:mcp]
-  #   #   allow_tools: [watch_status, draft_stage, draft_send, slack_reply_item, slack_mark_read, slack_react_item]
-  #   #   timeout_ms: 30000
-  #   # Remote Streamable HTTP MCP with OAuth 2.1 + PKCE (run `task mcp:login -- finance`):
-  #   finance:
-  #     enabled: true
-  #     transport: http
-  #     url: https://mcp.example.com/mcp
-  #     auth:
-  #       type: oauth
-  #     allow_tools: [get_accounts, get_transactions, get_budgets]
-  #     require_approval: [update_transaction]
-  #   # Remote Streamable HTTP MCP with Bearer token (`task mcp:login -- private_api` or token_env):
-  #   private_api:
-  #     enabled: true
-  #     transport: http
-  #     url: https://api.example.com/mcp
-  #     auth:
-  #       type: bearer
-  #     allow_tools: [search, get_item]
-  #   # Isolated compute sidecar (separate container on an internal network; see docs/containers.md):
-  #   sandbox:
-  #     enabled: true
-  #     transport: http
-  #     host: local
-  #     sandbox: true
-  #     url: http://compute-sandbox:8780/mcp
-  #     allow_insecure_local: true
-  #     allow_tools: [run_script, check_isolation]
-  #     auto_allow_tools: [run_script, check_isolation]
-  #     timeout_ms: 35000
-  #   # Pinned Playwright MCP browser sidecar behind deny-private egress proxy (see docs/containers.md):
-  #   browser:
-  #     enabled: true
-  #     transport: http
-  #     host: local
-  #     browser: true
-  #     url: http://playwright-browser:8931/mcp
-  #     allow_insecure_local: true
-  #     allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]
-  #     timeout_ms: 30000
-
-inbox:
-  # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents and monitors.
-  # Requires AGENT_INBOX_TOKENS ("client:token,...") in .env.local.
-  enabled: false
-  # bind: 127.0.0.1
-  # port: 8766
-  # rate_limit_per_minute: 10
-  # retention_days: 30
-  # Opt-in Gotify (/gotify/message), ntfy (/ntfy/:topic), and Pushover (/pushover/1/messages.json) adapters:
-  # adapters:
-  #   gotify: false
-  #   ntfy: false
-  #   pushover: false
-  # Reject Gotify ?token= query auth by default (set true only for legacy clients that cannot send X-Gotify-Key):
-  # allow_query_token: false
-  # Per-source deterministic routing keyed by authenticated AGENT_INBOX_TOKENS client name:
-  # sources:
-  #   uptime-kuma:
-  #     mode: immediate # immediate | batch | digest | drop
-  #     min_urgency: normal # low | normal | high
-  #     cooldown_seconds: 300
-  #     flap_debounce_seconds: 90
-  #     quiet_hours:
-  #       start: "22:00"
-  #       end: "07:00"
-  #       timezone: America/New_York
-  #   backups:
-  #     mode: digest
-  #     trust_profile: standard # standard | restricted (inherits strictest-wins from hosts)
-  #   # External SaaS webhooks (e.g. Healthchecks.io) should enforce trust_profile: restricted:
-  #   healthchecks:
-  #     mode: immediate
-  #     min_urgency: normal
-  #     trust_profile: restricted
-  # budget:
-  #   max_per_source_per_hour: 6
-  #   max_total_per_day: 30
-  #   fail_open_high_urgency: true
-  # digest:
+  # home_server:
+  #   type: mcp_remote
   #   enabled: true
-  #   schedule: "0 8,20 * * *" # cron expression or interval (e.g. "every 6h")
-  #   timezone: America/New_York
-  #   max_events_per_digest: 50
-  #   include_self_resolved: true
-  # triage:
-  #   # Stateless Layer-1 cheap-model triage for immediate events (zero main-session history, zero tools).
+  #   host: home-server
+  #   delegation: approve # Rung 0: observe | Rung 1: prepare | Rung 2: approve | Rung 3: bounded_auto
+  #   lazy: true
+  #   command: [ssh, -o, BatchMode=yes, -o, ConnectTimeout=8, -T, --, home-server, mise, exec, bun, --, bun, run, --cwd, ~/dev/watch, relay:mcp]
+  #   allow_tools: [watch_inbox_recent, watch_status, bl_list, bl_show, bl_create, bl_update, hum_list, hum_status, hum_restart]
+  #   approve_tools: [bl_create, bl_update, hum_restart]
+  #   timeout_ms: 30000
+  # finance:
+  #   type: mcp_remote
   #   enabled: true
-  #   timeout_ms: 15000
-  #   max_recent_events: 5
-  #   max_prefs_chars: 4000
-  #   # Recent user-rated proactive messages injected into triage prompts (0..20; 0 disables).
-  #   max_feedback_examples: 5
-
-system:
-  enabled: true
-  outdated_packages: false
-  # Enable approval-gated host actions (keep_awake, sleep_display, service_restart, audio_set).
-  allow_actions: false
-  # allowed_launchd_labels:
-  #   - com.local.agent
-  # disk_paths:
-  #   - /
-
-repos:
-  # Enable read-only brokered `git_inspect` (inherits herdr.allowed_roots when allowed_roots is empty).
-  enabled: false
-  # allowed_roots:
-  #   - ~/dev
-
-skills:
-  # Opt-in fail-closed read-only skills exposed via `skill_read` (only `allow` entries are loaded).
-  # dirs:
-  #   - ~/.agents/skills
-  # allow:
-  #   - user-voice
-  dirs: []
-  allow: []
-
-home_assistant:
-  # Opt-in Home Assistant integration (set HOME_ASSISTANT_TOKEN in .env.local).
-  enabled: false
-  # base_url: https://ha.example.ts.net
-  # allow_insecure_local: false
-  # token_env: HOME_ASSISTANT_TOKEN
-  # allowed_domains:
-  #   - light
-  #   - climate
-  #   - sensor
-  #   - binary_sensor
-  #   - person
-  # allow_services:
-  #   - light.turn_on
-  #   - light.turn_off
-  #   - climate.set_temperature
-  # allow_entities: []
-
-homelab:
-  # Opt-in strictly read-only homelab infrastructure health probes (`homelab_health`).
-  enabled: false
-  # timeout_ms: 8000
-  # max_output_chars: 8000
-  # docker:
+  #   transport: http
+  #   url: https://mcp.example.com/mcp
+  #   auth:
+  #     type: oauth
+  #   allow_tools: [get_accounts, get_transactions, get_budgets]
+  #   require_approval: [update_transaction]
+  # # Quarantined reader (`extract` tool; enabled by default):
+  # reader:
   #   enabled: true
-  #   base_url: http://docker-socket-proxy:2375
+  #   # model: openrouter/google/gemini-2.5-flash
+  #   thinking: off
+  # # Isolated compute sidecar (separate container on an internal network; see docs/containers.md):
+  # sandbox:
+  #   type: mcp_remote
+  #   enabled: true
+  #   transport: http
+  #   host: local
+  #   sandbox: true
+  #   url: http://compute-sandbox:8780/mcp
   #   allow_insecure_local: true
-  # scrutiny:
+  #   allow_tools: [run_script, check_isolation]
+  #   auto_allow_tools: [run_script, check_isolation]
+  #   timeout_ms: 35000
+  # # Pinned Playwright MCP browser sidecar behind deny-private egress proxy (see docs/containers.md):
+  # browser:
+  #   type: mcp_remote
   #   enabled: true
-  #   base_url: https://scrutiny.example.ts.net
-  # restic:
-  #   enabled: true
-  #   status_file: /app/homelab/restic-status.json
-  #   max_age_hours: 36
-  # adguard:
-  #   enabled: true
-  #   base_url: https://adguard.example.ts.net
-  #   username_env: ADGUARD_USERNAME
-  #   password_env: ADGUARD_PASSWORD
-
-miniflux:
-  # Opt-in strictly read-only Miniflux RSS integration (requires MINIFLUX_API_TOKEN in .env.local).
-  enabled: false
-  # base_url: https://miniflux.example.ts.net
-  # allow_insecure_local: false
-  # token_env: MINIFLUX_API_TOKEN
-
-linkding:
-  # Opt-in Linkding bookmarks integration (requires LINKDING_API_TOKEN in .env.local).
-  # Read-only by default; opt in to Tier-2 approval-gated writes with allow_mutations: true.
-  enabled: false
-  # base_url: https://linkding.example.ts.net
-  # allow_insecure_local: false
-  # allow_mutations: false # enables Tier-2 approval-gated linkding_bookmark_create / linkding_bookmark_update / linkding_bookmark_archive / linkding_bookmarks_batch_update
-  # token_env: LINKDING_API_TOKEN
-
-media:
-  # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
-  # Requires PLEX_TOKEN / TAUTULLI_API_KEY / SEERR_API_KEY in .env.local for enabled subsystems.
-  enabled: false
-  # timeout_ms: 10000
-  # max_output_chars: 12000
-  # plex:
-  #   enabled: true
-  #   base_url: https://plex.example.ts.net
-  #   allow_insecure_local: false
-  #   token_env: PLEX_TOKEN
-  # tautulli:
-  #   enabled: true
-  #   base_url: https://tautulli.example.ts.net
-  #   allow_insecure_local: false
-  #   token_env: TAUTULLI_API_KEY
-  # seerr:
-  #   enabled: true
-  #   base_url: https://seerr.example.ts.net
-  #   allow_insecure_local: false
-  #   token_env: SEERR_API_KEY
-  #   allow_mutations: false # enables Tier-2 approval-gated seerr_request_create / seerr_request_modify
+  #   transport: http
+  #   host: local
+  #   browser: true
+  #   url: http://playwright-browser:8931/mcp
+  #   allow_insecure_local: true
+  #   allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]
+  #   timeout_ms: 30000

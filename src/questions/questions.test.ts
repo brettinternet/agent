@@ -133,7 +133,9 @@ describe("ask_user tool & service integration", () => {
     ]);
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },
-      macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
     });
 
     const service = await openService({

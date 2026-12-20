@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { AgentConfig } from "../config.ts";
 import { isSensitivePathInRoot, isSensitiveRelativePath } from "../repos/sensitive-paths.ts";
+import type { MacosConfig } from "./extension.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
 
 const MAX_VAULT_FILE_BYTES = 64 * 1024;
@@ -1236,7 +1236,7 @@ export function queryRecentIMessages(
 export type MacosToolDomain = "host_time" | "calendar" | "reminders" | "notes" | "comms";
 
 export interface MacosToolsOptions {
-  config: AgentConfig["macos"];
+  config: MacosConfig;
   platform?: NodeJS.Platform;
   allowReminderLists?: readonly string[];
   allowCalendars?: readonly string[];
@@ -1252,7 +1252,7 @@ export function createMacosTools(options: MacosToolsOptions) {
   const includeDomain = (domain: MacosToolDomain) => !allowedDomains || allowedDomains.has(domain);
   const runner = options.runner ?? bunCommandRunner;
   const isDarwin = (options.platform ?? process.platform) === "darwin";
-  const cfg: AgentConfig["macos"] = isDarwin
+  const cfg: MacosConfig = isDarwin
     ? options.config
     : {
         ...options.config,

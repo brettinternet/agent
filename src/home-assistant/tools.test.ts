@@ -1,13 +1,15 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import {
-  AgentConfigSchema,
-  type HomeAssistantConfig,
-  HomeAssistantConfigSchema,
-} from "../config.ts";
+import { AgentConfigSchema } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { buildToolCatalog } from "../tool-groups.ts";
 import type { DnsResolver, FetchFn } from "../web/tools.ts";
+import {
+  type HomeAssistantConfig,
+  HomeAssistantConfigSchema,
+  homeAssistantIntegration,
+} from "./integration.ts";
 import {
   assertSafeHomeAssistantUrl,
   createHomeAssistantTools,
@@ -470,11 +472,15 @@ describe("Home Assistant mutating service calls and PolicyGate enforcement", () 
         // Even if policy.approve is emptied, PolicyGate must STILL require Tier-2 for ha_call_service
         approve: [],
       },
-      home_assistant: haConfig,
+      extensions: {
+        home_assistant: haConfig,
+      },
     });
 
     const db = new Database(":memory:");
-    const gate = new PolicyGate(db, parsed.policy, { homeAssistant: parsed.home_assistant });
+    const gate = new PolicyGate(db, parsed.policy, {
+      homeAssistant: getExtensionConfig(parsed.extensions, homeAssistantIntegration),
+    });
 
     // Read-only ha_query is Tier-1 auto-allow
     expect(gate.evaluate("ha_query", { action: "states" })).toEqual({ tier: "allow" });
