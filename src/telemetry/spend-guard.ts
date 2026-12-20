@@ -106,6 +106,10 @@ export interface SpendGuardOptions {
   readonly telemetry: SqliteTelemetryContext;
   readonly budgets: SpendGuardBudgets;
   readonly fallbackRates?: Readonly<Record<string, PerMillionTokenRates>>;
+  /** When set, `daily_usd` checks sum only spend recorded for this caller (e.g. `"shadow"`). */
+  readonly callerScope?: TelemetryCaller;
+  /** When set (and `callerScope` is unset), `daily_usd` checks exclude these callers. */
+  readonly excludeCallers?: readonly TelemetryCaller[];
   readonly now?: () => number;
 }
 
@@ -118,6 +122,8 @@ export class SpendGuard {
   private readonly telemetry: SqliteTelemetryContext;
   private readonly budgets: SpendGuardBudgets;
   private readonly fallbackRates?: Readonly<Record<string, PerMillionTokenRates>>;
+  private readonly callerScope?: TelemetryCaller;
+  private readonly excludeCallers?: readonly TelemetryCaller[];
   private readonly now: () => number;
   private readonly runs = new Map<ConversationId, ActiveRunBudgetState>();
   private readonly lastTrips = new Map<ConversationId, BudgetTrip>();
@@ -132,7 +138,19 @@ export class SpendGuard {
     this.telemetry = options.telemetry;
     this.budgets = options.budgets;
     this.fallbackRates = options.fallbackRates;
+    this.callerScope = options.callerScope;
+    this.excludeCallers = options.excludeCallers;
     this.now = options.now ?? Date.now;
+  }
+
+  private getScopedDailySpendUsd(utcDay: string): number {
+    if (this.callerScope) {
+      return this.telemetry.getDailySpendUsd(utcDay, { caller: this.callerScope });
+    }
+    if (this.excludeCallers && this.excludeCallers.length > 0) {
+      return this.telemetry.getDailySpendUsd(utcDay, { excludeCallers: this.excludeCallers });
+    }
+    return this.telemetry.getDailySpendUsd(utcDay);
   }
 
   getBudgets(): SpendGuardBudgets {
@@ -142,7 +160,7 @@ export class SpendGuard {
   /** Returns remaining UTC-day USD budget when `daily_usd > 0`, or `undefined` if unbounded. */
   getRemainingDailyBudgetUsd(nowMs = this.now()): number | undefined {
     if (this.budgets.daily_usd <= 0) return undefined;
-    const spent = this.telemetry.getDailySpendUsd(utcDayKey(nowMs));
+    const spent = this.getScopedDailySpendUsd(utcDayKey(nowMs));
     return Math.max(0, Number((this.budgets.daily_usd - spent).toFixed(6)));
   }
 
@@ -252,7 +270,7 @@ export class SpendGuard {
     }
 
     if (this.budgets.daily_usd > 0) {
-      const dailyUsd = this.telemetry.getDailySpendUsd(utcDayKey(nowMs));
+      const dailyUsd = this.getScopedDailySpendUsd(utcDayKey(nowMs));
       if (dailyUsd >= this.budgets.daily_usd) {
         const trip = makeBudgetTrip("daily_usd", dailyUsd, this.budgets.daily_usd, nowMs);
         if (conversationId !== undefined) this.markTrip(conversationId, trip);
@@ -401,7 +419,7 @@ export class SpendGuard {
       }
       if (this.budgets.daily_usd > 0) {
         const nowMs = this.now();
-        const dailyUsd = this.telemetry.getDailySpendUsd(utcDayKey(nowMs));
+        const dailyUsd = this.getScopedDailySpendUsd(utcDayKey(nowMs));
         if (dailyUsd >= this.budgets.daily_usd) {
           const trip = makeBudgetTrip("daily_usd", dailyUsd, this.budgets.daily_usd, nowMs);
           return makeBudgetExceededStream(model, trip);
@@ -413,7 +431,7 @@ export class SpendGuard {
     const wrappedCompleteSimple: Models["completeSimple"] = async (model, context, options) => {
       if (this.budgets.daily_usd > 0) {
         const nowMs = this.now();
-        const dailyUsd = this.telemetry.getDailySpendUsd(utcDayKey(nowMs));
+        const dailyUsd = this.getScopedDailySpendUsd(utcDayKey(nowMs));
         if (dailyUsd >= this.budgets.daily_usd) {
           const trip = makeBudgetTrip("daily_usd", dailyUsd, this.budgets.daily_usd, nowMs);
           throw new BudgetExceededError(trip);

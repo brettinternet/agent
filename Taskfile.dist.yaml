@@ -115,6 +115,12 @@ tasks:
       under eval/cases.local/
     cmd: mise exec bun -- bun eval/export-feedback.ts {{.CLI_ARGS}}
 
+  eval:shadow:
+    desc:
+      Compare shadow-run candidate models against primary on decisions, cost,
+      and latency over a chosen window (--days, --from, --to, --kind, --json)
+    cmd: mise exec bun -- bun eval/shadow-report.ts {{.CLI_ARGS}}
+
   macos:permissions:
     desc:
       Trigger and verify macOS TCC permissions for enabled integrations (launchd

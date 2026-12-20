@@ -38,6 +38,7 @@ task pair                    # mint a single-use 90s Unharness pairing URL
 task doctor                  # offline & live checks for config, env, trust profiles, and channels
 task traces -- --last 10     # inspect SQLite trace trees, summarize shadow policy spans (--shadow-summary --days 7), or export OTLP JSONL
 task eval -- --model faux/faux-1 --suite all --repeat 3 # run replay-first eval suites and write JSON/Markdown scorecards
+task eval:shadow -- --days 7 # compare shadow-run candidate models against primary on decisions, cost, and latency
 task service:install         # install reboot-safe macOS launchd LaunchAgent (`service:status|logs|restart`)
 task service:bridge:install  # install Host MCP Bridge (macOS LaunchAgent or Linux systemd user unit)
 task ci                      # Betterleaks, Biome, Prettier, ShellCheck, tsc, public-files, tests
@@ -228,6 +229,14 @@ before mutating prompts or runtime code:
 - **Export feedback (private):** `task eval:export-feedback` turns thumbs-down
   ratings in `proactive_message_feedback` into labeled `inbox-triage` cases
   under `eval/cases.local/` with secrets and identifying values stripped.
+- **Shadow-run candidate models (`models.shadow`):** sample a share of live
+  conversation turns and inbox triage evaluations (`sample_rate`), fork each
+  sampled run at its input, execute the candidate model with replayed primary
+  reads and non-executing mutations under a dedicated `SpendGuard` budget
+  (`models.shadow.budgets`), and deliver nothing to channels, memory, or
+  external systems. Inspect decision agreement (tool choice & triage action),
+  cost, and p50/p95 latency over any window with `task eval:shadow -- --days 7`
+  (or `--from YYYY-MM-DD --to YYYY-MM-DD`, `--kind turn|triage`, `--json`).
 - **Public CI fixtures:** `eval/fixtures/` holds a small public-safe fixture set
   that runs in `task test` against the `faux` provider with zero paid API calls.
 - **Retention (`telemetry`):** `retention_days`, `max_spans`, and

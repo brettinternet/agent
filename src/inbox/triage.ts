@@ -3,6 +3,7 @@ import type { ConversationId, ModelRef } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { InboxTriageConfig } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
+import type { ShadowTriageInput } from "../shadow/runner.ts";
 import {
   AGENT_ATTRS,
   computeCacheHitRatio,
@@ -283,6 +284,7 @@ export interface InboxTriageRunnerOptions {
   readonly telemetry?: SqliteTelemetryContext;
   readonly spendGuard?: SpendGuard;
   readonly conversationId?: ConversationId;
+  readonly onEvaluated?: (input: ShadowTriageInput) => void;
   readonly now?: () => number;
 }
 
@@ -302,6 +304,7 @@ export class InboxTriageRunner {
   private readonly telemetry?: SqliteTelemetryContext;
   private readonly spendGuard?: SpendGuard;
   private readonly conversationId?: ConversationId;
+  private readonly onEvaluated?: (input: ShadowTriageInput) => void;
   private readonly now: () => number;
 
   constructor(options: InboxTriageRunnerOptions) {
@@ -315,6 +318,7 @@ export class InboxTriageRunner {
     this.telemetry = options.telemetry;
     this.spendGuard = options.spendGuard;
     this.conversationId = options.conversationId;
+    this.onEvaluated = options.onEvaluated;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -406,6 +410,9 @@ export class InboxTriageRunner {
       ],
     };
 
+    const startedAt = this.now();
+    let recordedPrimaryCostUsd: number | null = null;
+
     const controller = new AbortController();
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -466,6 +473,7 @@ export class InboxTriageRunner {
                   nowMs: this.now(),
                 })
               : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
+            recordedPrimaryCostUsd = resolved.costUsd;
             const cacheMissReason = extractCacheMissReason(res);
             const cacheHitRatio = res.usage
               ? computeCacheHitRatio(res.usage.input, res.usage.cacheRead, res.usage.cacheWrite)
@@ -527,6 +535,44 @@ export class InboxTriageRunner {
       const parsed = parseTriageDecision(rawText);
       if (!parsed.ok) {
         return { ok: false, kind: "invalid_json", error: parsed.error };
+      }
+
+      if (this.onEvaluated) {
+        const primaryLatencyMs = Math.max(0, this.now() - startedAt);
+        const primaryCostUsd =
+          recordedPrimaryCostUsd ??
+          (this.spendGuard
+            ? this.spendGuard.resolveCost(
+                response.provider,
+                response.responseModel ?? response.model,
+                response.usage,
+              ).costUsd
+            : (response.usage?.cost?.total ?? 0));
+        try {
+          this.onEvaluated({
+            systemPrompt: TRIAGE_SYSTEM_PROMPT,
+            userPrompt,
+            primaryModel: `${response.provider}/${response.responseModel ?? response.model}`,
+            primaryDecision: {
+              action: parsed.decision.action,
+              urgency: parsed.decision.urgency,
+            },
+            primaryLatencyMs,
+            primaryCostUsd,
+            primaryInputTokens: response.usage?.input ?? 0,
+            primaryOutputTokens: response.usage?.output ?? 0,
+            parseDecision: (raw) => {
+              const res = parseTriageDecision(raw);
+              if (!res.ok) return res;
+              return {
+                ok: true,
+                decision: { action: res.decision.action, urgency: res.decision.urgency },
+              };
+            },
+          });
+        } catch {
+          // Shadow callback errors must never disrupt primary triage.
+        }
       }
 
       return { ok: true, decision: parsed.decision };

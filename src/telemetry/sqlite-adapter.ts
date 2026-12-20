@@ -1061,7 +1061,30 @@ export class SqliteTelemetryContext implements TelemetryContext {
   }
 
   /** Returns total USD recorded in `spend_ledger` for the given UTC day (default: today). */
-  getDailySpendUsd(utcDay = utcDayKey(this.now())): number {
+  getDailySpendUsd(
+    utcDay = utcDayKey(this.now()),
+    filter?: {
+      readonly caller?: string;
+      readonly excludeCallers?: readonly string[];
+    },
+  ): number {
+    if (filter?.caller) {
+      const row = this.db
+        .query(
+          "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM spend_ledger WHERE utc_day = ?1 AND caller = ?2",
+        )
+        .get(utcDay, filter.caller) as { total: number } | null;
+      return Number(row?.total ?? 0);
+    }
+    if (filter?.excludeCallers && filter.excludeCallers.length > 0) {
+      const placeholders = filter.excludeCallers.map((_, i) => `?${i + 2}`).join(", ");
+      const row = this.db
+        .query(
+          `SELECT COALESCE(SUM(cost_usd), 0) AS total FROM spend_ledger WHERE utc_day = ?1 AND caller NOT IN (${placeholders})`,
+        )
+        .get(utcDay, ...filter.excludeCallers) as { total: number } | null;
+      return Number(row?.total ?? 0);
+    }
     const row = this.db
       .query("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM spend_ledger WHERE utc_day = ?1")
       .get(utcDay) as { total: number } | null;

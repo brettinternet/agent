@@ -106,6 +106,54 @@ const DEFAULT_PROVIDER_WAIT_CONFIG: ProviderWaitConfig = {
   proactive_notify_threshold_ms: 15 * 60_000,
 };
 
+export const ShadowBudgetsConfigSchema = z.object({
+  per_turn_usd: z.number().min(0).max(100).default(0.25),
+  daily_usd: z.number().min(0).max(1_000).default(1.0),
+  max_tool_steps_per_turn: z.number().int().min(0).max(100).default(15),
+});
+
+export type ShadowBudgetsConfig = z.infer<typeof ShadowBudgetsConfigSchema>;
+
+const DEFAULT_SHADOW_BUDGETS_CONFIG: ShadowBudgetsConfig = {
+  per_turn_usd: 0.25,
+  daily_usd: 1.0,
+  max_tool_steps_per_turn: 15,
+};
+
+export const ShadowModelConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    sample_rate: z.number().min(0).max(1).default(0.1),
+    candidate: FallbackModelProfileSchema.optional(),
+    triage_candidate: FallbackModelProfileSchema.optional(),
+    timeout_ms: z.number().int().min(100).max(300_000).default(60_000),
+    max_concurrency: z.number().int().min(1).max(16).default(2),
+    retention_days: z.number().int().min(1).max(3_650).default(30),
+    max_runs: z.number().int().min(100).max(500_000).default(5_000),
+    budgets: ShadowBudgetsConfigSchema.default(() => ({ ...DEFAULT_SHADOW_BUDGETS_CONFIG })),
+  })
+  .superRefine((val, ctx) => {
+    if (val.enabled && !val.candidate && !val.triage_candidate) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["candidate"],
+        message: "models.shadow requires candidate or triage_candidate when enabled is true",
+      });
+    }
+  });
+
+export type ShadowModelConfig = z.infer<typeof ShadowModelConfigSchema>;
+
+const DEFAULT_SHADOW_MODEL_CONFIG: ShadowModelConfig = {
+  enabled: false,
+  sample_rate: 0.1,
+  timeout_ms: 60_000,
+  max_concurrency: 2,
+  retention_days: 30,
+  max_runs: 5_000,
+  budgets: { ...DEFAULT_SHADOW_BUDGETS_CONFIG },
+};
+
 export const ModelsConfigSchema = z.object({
   primary: PrimaryModelProfileSchema.default({ provider: "faux" }),
   deep: ModelProfileSchema.optional(),
@@ -113,6 +161,10 @@ export const ModelsConfigSchema = z.object({
   compaction: ModelProfileSchema.optional(),
   fallbacks: z.array(FallbackModelProfileSchema).default([]),
   wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
+  shadow: ShadowModelConfigSchema.default(() => ({
+    ...DEFAULT_SHADOW_MODEL_CONFIG,
+    budgets: { ...DEFAULT_SHADOW_BUDGETS_CONFIG },
+  })),
 });
 
 export type ModelsConfig = z.infer<typeof ModelsConfigSchema>;
@@ -616,6 +668,10 @@ export const AgentConfigSchema = z
       primary: { provider: "faux" as const },
       fallbacks: [],
       wait: { ...DEFAULT_PROVIDER_WAIT_CONFIG },
+      shadow: {
+        ...DEFAULT_SHADOW_MODEL_CONFIG,
+        budgets: { ...DEFAULT_SHADOW_BUDGETS_CONFIG },
+      },
     })),
     budgets: BudgetsConfigSchema.default(() => ({
       ...DEFAULT_BUDGETS_CONFIG,

@@ -254,6 +254,11 @@ async function main() {
           feedbackStore,
           telemetry: service.telemetry,
           spendGuard: service.spendGuard,
+          onEvaluated: service.shadow
+            ? (input) => {
+                service.shadow?.maybeScheduleShadowTriage(input);
+              }
+            : undefined,
           loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
         })
       : null;
