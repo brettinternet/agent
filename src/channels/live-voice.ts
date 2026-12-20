@@ -12,7 +12,7 @@ import {
   type StartWebSocketCallInput,
   type StartWebSocketCallResult,
 } from "@unharness/live-voice";
-import type { Attachment, LiveVoiceTransport } from "@unharness/protocol";
+import type { Attachment, LiveComposerPresence, LiveVoiceTransport } from "@unharness/protocol";
 import type { LiveVoiceProviderKind, UnharnessLiveVoiceConfig } from "../config.ts";
 
 // ---------------------------------------------------------------------------
@@ -599,6 +599,10 @@ export function createAgentLiveContextPolicy(
       attachments?: readonly Attachment[];
     }): LiveContextInjection | null {
       return basePolicy.evaluateStagedContext?.(input) ?? null;
+    },
+
+    evaluateComposerPresence(presence: LiveComposerPresence): LiveContextInjection | null {
+      return basePolicy.evaluateComposerPresence?.(presence) ?? null;
     },
   };
 }

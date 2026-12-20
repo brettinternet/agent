@@ -17,6 +17,7 @@ import {
   type ErrorCode,
   type KnownDurableEventEnvelope,
   LIVE_VOICE_CHANNEL,
+  LiveComposerPresenceSchema,
   type LiveVoiceAudioEncoding,
   type LiveVoiceCapability,
   type LiveVoiceTransport,
@@ -939,6 +940,9 @@ export class UnharnessLiveVoiceManager {
               onTranscript: (ev) => {
                 runtime.log.emitLiveTranscript(ev);
               },
+              onComposerPull: (ev) => {
+                runtime.log.emitLiveComposerPull(ev);
+              },
               onEnded: (ev) => {
                 unsubProviderLog();
                 if (ev.reason === "error" || ev.reason === "disconnected") {
@@ -1107,9 +1111,17 @@ export class UnharnessLiveVoiceManager {
       },
       req,
       async () => {
+        if (req.empty === true && req.pull_id !== undefined) {
+          activeCall.controller.resolveEmptyComposerPull(req.pull_id);
+          return {
+            call_id: callId,
+            empty: true,
+          };
+        }
         const staged = await activeCall.controller.stageContext({
           text: req.text,
           attachments: req.attachments,
+          pullId: req.pull_id,
         });
         return {
           staged_id: staged.stagedId,
@@ -1126,6 +1138,72 @@ export class UnharnessLiveVoiceManager {
     }
 
     return jsonResponse(execution.value, 202);
+  }
+
+  async handleUnstageContext(
+    sessionId: string,
+    callId: string,
+    stagedId: string,
+  ): Promise<Response> {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig?.context_staging) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice context staging is not enabled on this backend",
+      });
+    }
+
+    if (!this.deps.getSessionRuntime(sessionId)) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+
+    const activeCall = this.activeLiveCalls.get(callId);
+    if (!activeCall || activeCall.sessionId !== sessionId || activeCall.controller.isEnded()) {
+      return problemResponse(404, "not_found", {
+        detail: `Active Live Voice call "${callId}" not found`,
+      });
+    }
+
+    activeCall.controller.unstageContext(stagedId);
+    return new Response(null, { status: 204 });
+  }
+
+  async handleUpdateComposerPresence(
+    sessionId: string,
+    callId: string,
+    request: Request,
+  ): Promise<Response> {
+    if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig?.context_staging) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Live Voice context staging is not enabled on this backend",
+      });
+    }
+
+    if (!this.deps.getSessionRuntime(sessionId)) {
+      return problemResponse(404, "not_found", {
+        detail: `Session "${sessionId}" not found`,
+      });
+    }
+
+    const activeCall = this.activeLiveCalls.get(callId);
+    if (!activeCall || activeCall.sessionId !== sessionId || activeCall.controller.isEnded()) {
+      return problemResponse(404, "not_found", {
+        detail: `Active Live Voice call "${callId}" not found`,
+      });
+    }
+
+    const body = await this.deps.readJsonBody(request, 64 * 1024);
+    if (!body.ok) return body.response;
+
+    const parsed = LiveComposerPresenceSchema.safeParse(body.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", {
+        detail: parsed.error.message,
+      });
+    }
+
+    await activeCall.controller.updateComposerPresence(parsed.data);
+    return new Response(null, { status: 204 });
   }
 
   async handleEndCall(sessionId: string, callId: string): Promise<Response> {

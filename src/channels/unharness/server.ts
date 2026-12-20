@@ -1470,6 +1470,42 @@ export class UnharnessChannel {
       );
     }
 
+    const liveCallContextItemMatch =
+      /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)\/context\/([^/]+)$/.exec(subPath);
+    if (
+      method === "DELETE" &&
+      liveCallContextItemMatch?.[1] &&
+      liveCallContextItemMatch[2] &&
+      liveCallContextItemMatch[3]
+    ) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleUnstageLiveCallContext(
+        decodeURIComponent(liveCallContextItemMatch[1]),
+        decodeURIComponent(liveCallContextItemMatch[2]),
+        decodeURIComponent(liveCallContextItemMatch[3]),
+      );
+    }
+
+    const liveCallComposerMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)\/composer$/.exec(
+      subPath,
+    );
+    if (method === "PUT" && liveCallComposerMatch?.[1] && liveCallComposerMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleUpdateLiveCallComposerPresence(
+        decodeURIComponent(liveCallComposerMatch[1]),
+        decodeURIComponent(liveCallComposerMatch[2]),
+        request,
+      );
+    }
+
     const liveCallEndMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && liveCallEndMatch?.[1] && liveCallEndMatch[2]) {
       const auth = await this.devices.authenticateRequest(request, {
@@ -2951,6 +2987,22 @@ export class UnharnessChannel {
     deviceId: string,
   ): Promise<Response> {
     return this.liveVoice.handleStageContext(sessionId, callId, request, deviceId);
+  }
+
+  private async handleUnstageLiveCallContext(
+    sessionId: string,
+    callId: string,
+    stagedId: string,
+  ): Promise<Response> {
+    return this.liveVoice.handleUnstageContext(sessionId, callId, stagedId);
+  }
+
+  private async handleUpdateLiveCallComposerPresence(
+    sessionId: string,
+    callId: string,
+    request: Request,
+  ): Promise<Response> {
+    return this.liveVoice.handleUpdateComposerPresence(sessionId, callId, request);
   }
 
   private async handleEndLiveCall(sessionId: string, callId: string): Promise<Response> {
