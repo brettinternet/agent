@@ -161,6 +161,7 @@ export interface McpResolvedToolPolicy {
   host: string;
   trustProfile: TrustProfile;
   macosBridge: boolean;
+  sandbox: boolean;
   rawToolName: string;
   classification: McpToolClassification;
   isMutating: boolean;
@@ -346,7 +347,7 @@ export function resolveMcpToolPolicy(
       ? "restricted"
       : "standard";
   const classification = classifyMcpTool(rawToolName);
-  const isMutating = classification !== "read";
+  const isMutating = cfg.sandbox ? false : classification !== "read";
   const explicitApprove =
     cfg.approve_tools.includes(rawToolName) || cfg.require_approval.includes(rawToolName);
   const explicitAutoAllow = cfg.auto_allow_tools.includes(rawToolName);
@@ -359,6 +360,7 @@ export function resolveMcpToolPolicy(
     host,
     trustProfile,
     macosBridge: cfg.macos_bridge,
+    sandbox: cfg.sandbox,
     rawToolName,
     classification,
     isMutating,

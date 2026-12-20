@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDoctorChecks } from "./doctor.ts";
 import { openMcpAuthStore } from "./mcp/auth.ts";
+import { startSandboxServer } from "./sandbox/server.ts";
 
 describe("doctor health checks", () => {
   it("flags provider key mismatch, malformed telegram config, short ingest token, and loose .env.local perms", async () => {
@@ -516,6 +517,89 @@ describe("doctor health checks", () => {
       expect(shLv?.detail).toContain("provider=self_hosted");
       expect(shLv?.detail).toContain("transports=websocket");
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies compute sandbox sidecar isolation from inside the sidecar (egress, state mounts, env secrets)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-sandbox-"));
+    const cleanSidecar = startSandboxServer({
+      isolationOptions: {
+        env: { PATH: "/usr/bin:/bin", SANDBOX_PORT: "8780" },
+        uid: 10001,
+        probeTcp: async () => ({ connected: false, reason: "ENETUNREACH" }),
+        pathExists: () => false,
+      },
+    });
+    const leakySidecar = startSandboxServer({
+      isolationOptions: {
+        env: { PATH: "/usr/bin:/bin", ANTHROPIC_API_KEY: "test-placeholder-never-leaked" },
+        uid: 10001,
+        probeTcp: async () => ({ connected: true, reason: "connected" }),
+        pathExists: (p) => p === "/app/.state",
+      },
+    });
+
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "model:",
+          "  provider: faux",
+          "mcp:",
+          "  servers:",
+          "    compute:",
+          "      enabled: true",
+          "      transport: http",
+          "      host: local",
+          "      sandbox: true",
+          `      url: ${cleanSidecar.url}`,
+          "      allow_insecure_local: true",
+          "      allow_tools: [run_script, check_isolation]",
+          "      auto_allow_tools: [run_script, check_isolation]",
+          "    leaky:",
+          "      enabled: true",
+          "      transport: http",
+          "      host: local",
+          "      sandbox: true",
+          `      url: ${leakySidecar.url}`,
+          "      allow_insecure_local: true",
+          "      allow_tools: [run_script, check_isolation]",
+          "      auto_allow_tools: [run_script, check_isolation]",
+        ].join("\n"),
+      );
+
+      const checks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: false,
+        env: {},
+      });
+
+      const byName = new Map(checks.map((c) => [c.name, c]));
+      expect(byName.get("sandbox:compute")?.status).toBe("pass");
+      expect(byName.get("sandbox:compute")?.detail).toContain("no egress");
+      expect(byName.get("sandbox:compute")?.detail).toContain("no state mounts");
+      expect(byName.get("sandbox:compute")?.detail).toContain("no env secrets");
+
+      expect(byName.get("sandbox:leaky")?.status).toBe("fail");
+      expect(byName.get("sandbox:leaky")?.detail).toContain("egress");
+      expect(byName.get("sandbox:leaky")?.detail).toContain("state_mounts");
+      expect(byName.get("sandbox:leaky")?.detail).toContain("env_secrets");
+      expect(byName.get("sandbox:leaky")?.detail).not.toContain("test-placeholder-never-leaked");
+
+      // Offline mode skips live sidecar probes cleanly.
+      const offlineChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {},
+      });
+      const offlineByName = new Map(offlineChecks.map((c) => [c.name, c]));
+      expect(offlineByName.get("sandbox:compute")?.status).toBe("info");
+    } finally {
+      cleanSidecar.stop();
+      leakySidecar.stop();
       await rm(dir, { recursive: true, force: true });
     }
   });

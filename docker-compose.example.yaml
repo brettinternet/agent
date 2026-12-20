@@ -88,6 +88,7 @@ services:
     networks:
       - edge
       - notify
+      - sandbox
     labels:
       traefik.enable: "true"
 
@@ -161,6 +162,7 @@ services:
     networks:
       - edge
       - notify
+      - sandbox
     labels:
       traefik.enable: "true"
 
@@ -178,6 +180,41 @@ services:
 
       traefik.http.services.agent-member-b.loadbalancer.server.port: "4174"
       traefik.http.services.agent-member-b.loadbalancer.responseforwarding.flushinterval: "100ms"
+
+  # Hardened compute sidecar (docs/harness-2027.md §10.2):
+  # Runs Python/shell scripts against artifact handles over Streamable HTTP MCP.
+  # Zero outbound network (`sandbox` bridge is `internal: true`), no state or config mounts,
+  # no secrets, read-only rootfs, dedicated unprivileged UID 10001, and capped resources.
+  # The agent container holds no container runtime socket and cannot start containers.
+  compute-sandbox:
+    image: "${AGENT_SANDBOX_IMAGE:-personal-agent-sandbox:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    # Uncomment on hosts with gVisor installed for syscall-level kernel isolation:
+    # runtime: runsc
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 768m
+    cpus: "1.0"
+    tmpfs:
+      - /sandbox/work:size=128m,nosuid,nodev,uid=10001,gid=10001,mode=0700
+    environment:
+      SANDBOX_BIND: "0.0.0.0"
+      SANDBOX_PORT: "8780"
+      SANDBOX_SCRATCH_DIR: "/sandbox/work"
+      SANDBOX_CPU_SECONDS: "15"
+      SANDBOX_MEMORY_MB: "512"
+      SANDBOX_MAX_PROCESSES: "32"
+      SANDBOX_TIMEOUT_MS: "30000"
+      SANDBOX_SCRATCH_MB: "64"
+    networks:
+      - sandbox
 
   # Optional zero-LLM dead-man switch (enable with `docker compose --profile deadman up -d`).
   # Probes agent-member-a's unauthenticated /healthz every 60s and pings an external
@@ -221,6 +258,11 @@ networks:
   # Proxmox/backup runners, Home Assistant) -> http://agent-member-a:8766/{gotify,ntfy,pushover}.
   # Zero public ingress or internet egress on this bridge.
   notify:
+    driver: bridge
+    internal: true
+  # Internal-only bridge network for the compute sidecar (`http://compute-sandbox:8780/mcp`).
+  # Zero outbound internet route; only the agent containers and compute-sandbox attach here.
+  sandbox:
     driver: bridge
     internal: true
 

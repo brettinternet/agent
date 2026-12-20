@@ -1889,6 +1889,147 @@ Security & guardrails:
 - **Diagnostics:** run `agent doctor --offline` (or `task doctor`) to verify
   `base_url` and token environment variables without making network calls.
 
+## Compute Sidecar (Sandboxed Code Execution)
+
+Give the assistant a real Python and shell runtime for data analysis, charts,
+PDFs, and arithmetic verification without giving the `agent` container a shell,
+a container runtime, or any way to start containers (`docs/harness-2027.md`
+§10.2).
+
+- **Separate long-lived MCP sidecar:** built from
+  [Dockerfile.sandbox](../Dockerfile.sandbox) (`oven/bun:1.4.5-slim` + Python 3
+  - matplotlib/numpy/pandas/Pillow/pypdf + `bubblewrap`), running as dedicated
+    unprivileged user `sandbox` (UID `10001`).
+- **Zero outbound network, zero mounts, zero secrets:** attached solely to an
+  `internal: true` Docker network (`sandbox`), with `read_only: true`,
+  `cap_drop: [ALL]`, `no-new-privileges: true`, `pids_limit`, `mem_limit`,
+  `cpus`, and a bounded `tmpfs` scratch mount (`/sandbox/work`). Enable
+  `runtime: runsc` on hosts with gVisor installed.
+- **Per-request isolation:** every `run_script` call gets a fresh `0700` working
+  directory (`inputs/`, `outputs/`, `tmp/`), a stripped environment, POSIX
+  `ulimit` + process-group watchdog enforcement for CPU, memory, processes,
+  wall-clock time, and scratch bytes, and an optional Linux `bubblewrap` layer
+  when supported by the host kernel.
+- **Artifact-handle data plane:** inputs are accepted strictly as
+  `artifact://<id>` handles (raw inline data and host paths are rejected), and
+  files written to `$SANDBOX_OUTPUT_DIR` (`outputs/`) return as artifacts
+  carrying the lattice join of the input labels so raw dataset rows never enter
+  model context.
+
+### Hardened Compose example
+
+```yaml
+services:
+  agent:
+    image: personal-agent:local
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge
+      - sandbox
+
+  compute-sandbox:
+    image: personal-agent-sandbox:local
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    # Uncomment on hosts with gVisor installed:
+    # runtime: runsc
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 768m
+    cpus: "1.0"
+    tmpfs:
+      - /sandbox/work:size=128m,nosuid,nodev,uid=10001,gid=10001,mode=0700
+    environment:
+      SANDBOX_BIND: "0.0.0.0"
+      SANDBOX_PORT: "8780"
+      SANDBOX_SCRATCH_DIR: "/sandbox/work"
+      SANDBOX_CPU_SECONDS: "15"
+      SANDBOX_MEMORY_MB: "512"
+      SANDBOX_MAX_PROCESSES: "32"
+      SANDBOX_TIMEOUT_MS: "30000"
+      SANDBOX_SCRATCH_MB: "64"
+    networks:
+      - sandbox
+
+networks:
+  edge:
+    driver: bridge
+  sandbox:
+    driver: bridge
+    internal: true
+```
+
+Wire the sidecar in `agent.local.yaml` like any other HTTP MCP server (no second
+code path in the agent):
+
+```yaml
+mcp:
+  servers:
+    sandbox:
+      enabled: true
+      transport: http
+      host: local
+      sandbox: true
+      url: http://compute-sandbox:8780/mcp
+      allow_insecure_local: true
+      allow_tools:
+        - run_script
+        - check_isolation
+      auto_allow_tools:
+        - run_script
+        - check_isolation
+      timeout_ms: 35000
+```
+
+### Local macOS development (same image, no second code path)
+
+Build and run the same `Dockerfile.sandbox` image locally under Apple
+`container` or Docker bound strictly to loopback with no outbound network:
+
+```sh
+# Build the sidecar image
+docker build -f Dockerfile.sandbox -t personal-agent-sandbox:local .
+
+# Run under Docker on an internal-only network (or Apple `container`)
+docker run --rm --name agent-sandbox \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --pids-limit=64 \
+  --memory=768m \
+  --cpus=1.0 \
+  --tmpfs /sandbox/work:size=128m,nosuid,nodev,uid=10001,gid=10001,mode=0700 \
+  -p 127.0.0.1:8780:8780 \
+  personal-agent-sandbox:local
+
+# Or with Apple `container` CLI on macOS 26+:
+# container build -f Dockerfile.sandbox -t personal-agent-sandbox:local .
+# container run --rm --name agent-sandbox -p 127.0.0.1:8780:8780 personal-agent-sandbox:local
+```
+
+Then point `mcp.servers.sandbox.url` in `agent.local.yaml` at
+`http://127.0.0.1:8780/mcp` and verify isolation from inside the sidecar with
+`task doctor`:
+
+```sh
+# Probes check_isolation inside the running sidecar (egress, state mounts, env secrets, uid, sockets)
+task doctor
+```
+
+`task doctor` fails `sandbox:<name>` if outbound TCP egress succeeds, any agent
+state/config path is accessible, any secret environment variable is present, the
+sidecar runs as root, or a container runtime socket is visible.
+
 ## Day-2 operations
 
 ```sh

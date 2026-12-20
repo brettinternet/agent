@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+# Hardened compute sidecar image exposing an isolated Streamable HTTP MCP server.
+#
+# Deployment invariants (docs/harness-2027.md §10.2):
+#   - Internal-only Docker network (`internal: true`) with zero outbound egress.
+#   - Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges: true`.
+#   - No `.state/` mount, no `agent.local.yaml`, no secrets, no container socket.
+#   - Dedicated unprivileged user (`sandbox`, UID 10001) with per-request scratch dir.
+#
+# Build:
+#   docker build -f Dockerfile.sandbox -t personal-agent-sandbox:local .
+
+FROM oven/bun:1.4.5-slim
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      bubblewrap \
+      poppler-utils \
+      procps \
+      python3 \
+      python3-matplotlib \
+      python3-numpy \
+      python3-pandas \
+      python3-pil \
+      python3-pypdf \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 sandbox \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /bin/sh sandbox \
+    && mkdir -p /app/src/sandbox /sandbox/work \
+    && chown -R root:root /app \
+    && chown sandbox:sandbox /sandbox/work \
+    && chmod 0700 /sandbox/work
+
+COPY --chown=root:root src/sandbox ./src/sandbox
+
+ENV NODE_ENV=production \
+    SANDBOX_BIND=0.0.0.0 \
+    SANDBOX_PORT=8780 \
+    SANDBOX_SCRATCH_DIR=/sandbox/work \
+    SANDBOX_CPU_SECONDS=15 \
+    SANDBOX_MEMORY_MB=512 \
+    SANDBOX_MAX_PROCESSES=32 \
+    SANDBOX_TIMEOUT_MS=30000 \
+    SANDBOX_SCRATCH_MB=64 \
+    PYTHONNOUSERSITE=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MPLBACKEND=Agg
+
+USER sandbox
+EXPOSE 8780
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["bun", "-e", "const r = await fetch('http://127.0.0.1:8780/healthz'); if (!r.ok) process.exit(1);"]
+
+CMD ["bun", "run", "/app/src/sandbox/server.ts"]

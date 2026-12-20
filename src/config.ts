@@ -287,6 +287,7 @@ export const McpServerConfigSchema = z
     trust_profile: TrustProfileSchema.optional(),
     delegation: McpDelegationRungSchema.optional(),
     macos_bridge: z.boolean().default(false),
+    sandbox: z.boolean().default(false),
     lazy: z.boolean().default(false),
     transport: z.enum(["stdio", "http"]).optional(),
     command: z.array(z.string().min(1)).min(1).optional(),
@@ -356,6 +357,13 @@ export const McpServerConfigSchema = z
       }
     }
     const transport = val.transport ?? (val.url && !val.command ? "http" : "stdio");
+    if (val.sandbox && transport !== "http") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["transport"],
+        message: "sandbox MCP server must use http transport (separately deployed sidecar)",
+      });
+    }
     if (transport === "stdio") {
       if (!val.command || val.command.length === 0) {
         ctx.addIssue({
