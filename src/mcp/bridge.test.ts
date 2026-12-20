@@ -3,8 +3,18 @@ import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
+import { z } from "zod";
 import { openMcpAuthStore } from "./auth.ts";
-import { classifyMcpTool, collectMcpToolPolicies, openMcpBridge } from "./bridge.ts";
+import {
+  classifyMcpTool,
+  collectMcpToolPolicies,
+  HttpMcpClient,
+  openMcpBridge,
+  StdioMcpClient,
+} from "./bridge.ts";
+import { McpServerConfigSchema } from "./config.ts";
 
 const FAKE_MCP_SERVER = `
 const decoder = new TextDecoder();
@@ -643,6 +653,309 @@ describe("MCP host bridge tool classification and policy", () => {
         await bridge.close();
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MCP 2026-07-28 negotiation, caching hints, Tasks extension, and timeouts", () => {
+  it("negotiates 2026-07-28 over stateless HTTP with server/discover, Mcp-Method, and Mcp-Name", async () => {
+    const seenRequests: Array<{
+      protocolVersion: string | null;
+      method: string | null;
+      name: string | null;
+      sessionId: string | null;
+    }> = [];
+
+    const handler = createMcpHandler(
+      () => {
+        const server = new McpServer({ name: "modern-http", version: "1.0.0" });
+        server.registerTool(
+          "echo_status",
+          {
+            description: "Echo a status message",
+            inputSchema: { msg: z.string() },
+          },
+          ({ msg }) => ({
+            content: [{ type: "text", text: `modern:${msg}` }],
+          }),
+        );
+        return server;
+      },
+      { legacy: "reject", responseMode: "json", logger: {} },
+    );
+
+    const fakeFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        protocolVersion: headers.get("mcp-protocol-version"),
+        method: headers.get("mcp-method"),
+        name: headers.get("mcp-name"),
+        sessionId: headers.get("mcp-session-id"),
+      });
+      return handler.fetch(new Request(input, init));
+    };
+
+    const cfg = McpServerConfigSchema.parse({
+      enabled: true,
+      transport: "http",
+      url: "https://modern.example.com/mcp",
+      allow_tools: ["echo_status"],
+      timeout_ms: 5000,
+    });
+    const client = new HttpMcpClient("modern_http", cfg, { fetchImpl: fakeFetch });
+
+    try {
+      const tools = await client.start();
+      expect(client.protocolEra).toBe("modern");
+      expect(client.protocolVersion).toBe("2026-07-28");
+      expect(tools.map((t) => t.name)).toEqual(["echo_status"]);
+
+      const out = await client.callTool("echo_status", { msg: "ok" });
+      expect(out).toBe("modern:ok");
+
+      // Every request was stateless (no Mcp-Session-Id) and carried 2026-07-28 routing headers.
+      expect(seenRequests.length).toBeGreaterThanOrEqual(3);
+      for (const req of seenRequests) {
+        expect(req.protocolVersion).toBe("2026-07-28");
+        expect(req.sessionId).toBeNull();
+      }
+      expect(seenRequests.map((r) => r.method)).toEqual([
+        "server/discover",
+        "tools/list",
+        "tools/call",
+      ]);
+      expect(seenRequests[2]?.name).toBe("echo_status");
+    } finally {
+      await client.close();
+      await handler.close();
+    }
+  });
+
+  it("negotiates 2026-07-28 over stdio with server/discover and falls back to legacy stdio servers", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-modern-stdio-"));
+    const modernScript = join(dir, "modern-stdio.ts");
+    await writeFile(
+      modernScript,
+      `
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { z } from "zod";
+
+serveStdio(() => {
+  const server = new McpServer({ name: "modern-stdio", version: "1.0.0" });
+  server.registerTool(
+    "ping_modern",
+    { description: "Ping modern server", inputSchema: { tag: z.string().optional() } },
+    ({ tag }) => ({ content: [{ type: "text", text: "pong:" + (tag ?? "none") }] }),
+  );
+  return server;
+});
+`,
+    );
+
+    const legacyScript = join(dir, "legacy-stdio.ts");
+    await writeFile(legacyScript, FAKE_MCP_SERVER);
+
+    const modernCfg = McpServerConfigSchema.parse({
+      enabled: true,
+      command: [process.execPath, modernScript],
+      cwd: process.cwd(),
+      allow_tools: ["ping_modern"],
+      timeout_ms: 5000,
+    });
+    const legacyCfg = McpServerConfigSchema.parse({
+      enabled: true,
+      command: [process.execPath, legacyScript],
+      allow_tools: ["read_logs"],
+      timeout_ms: 5000,
+    });
+
+    const modernClient = new StdioMcpClient("modern_stdio", modernCfg, dir);
+    const legacyClient = new StdioMcpClient("legacy_stdio", legacyCfg, dir);
+    try {
+      const modernTools = await modernClient.start();
+      expect(modernClient.protocolEra).toBe("modern");
+      expect(modernClient.protocolVersion).toBe("2026-07-28");
+      expect(modernTools.map((t) => t.name)).toEqual(["ping_modern"]);
+      expect(await modernClient.callTool("ping_modern", { tag: "v2" })).toBe("pong:v2");
+
+      const legacyTools = await legacyClient.start();
+      expect(legacyClient.protocolEra).toBe("legacy");
+      expect(legacyClient.protocolVersion).toBe("2024-11-05");
+      expect(legacyTools.some((t) => t.name === "read_logs")).toBe(true);
+      expect(await legacyClient.callTool("read_logs", { service: "web" })).toBe("logs:web");
+    } finally {
+      await modernClient.close();
+      await legacyClient.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("honors ttlMs and cacheScope hints on tools/list so stable tool lists avoid redundant round-trips", async () => {
+    let listCalls = 0;
+
+    const fakeFetch = async (_input: string, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+      };
+      if (body.method === "server/discover") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            supportedVersions: ["2026-07-28"],
+            capabilities: { tools: {} },
+            _meta: {
+              "io.modelcontextprotocol/server-info": { name: "cached-srv", version: "1.0.0" },
+            },
+          },
+        });
+      }
+      if (body.method === "tools/list") {
+        listCalls += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            resultType: "complete",
+            tools: [
+              {
+                name: "stable_read",
+                description: "Stable tool",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+            ttlMs: 60_000,
+            cacheScope: "public",
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cfg = McpServerConfigSchema.parse({
+      enabled: true,
+      transport: "http",
+      url: "https://cached.example.com/mcp",
+      allow_tools: ["stable_read"],
+      timeout_ms: 5000,
+    });
+    const client = new HttpMcpClient("cached_srv", cfg, { fetchImpl: fakeFetch });
+
+    try {
+      const first = await client.listTools();
+      expect(first.map((t) => t.name)).toEqual(["stable_read"]);
+      expect(listCalls).toBe(1);
+
+      // Second call within ttlMs is served from the response cache without hitting the server.
+      const second = await client.listTools();
+      expect(second.map((t) => t.name)).toEqual(["stable_read"]);
+      expect(listCalls).toBe(1);
+
+      // Explicit refresh bypasses the cache and refetches from the server.
+      const refreshed = await client.listTools({ cacheMode: "refresh" });
+      expect(refreshed.map((t) => t.name)).toEqual(["stable_read"]);
+      expect(listCalls).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("supports the MCP Tasks extension for long-running tools", async () => {
+    const taskStore = new InMemoryTaskStore();
+    const tasksExt = new TasksExtension(taskStore);
+
+    const handler = createMcpHandler(
+      () => {
+        const server = new McpServer(
+          { name: "tasks-srv", version: "1.0.0" },
+          { extensions: [tasksExt] },
+        );
+        server.registerTool(
+          "slow_job",
+          {
+            description: "Run an async task",
+            inputSchema: { label: z.string() },
+          },
+          async ({ label }, ctx) => {
+            const created = await tasksExt.create(ctx, {
+              pollIntervalMs: 10,
+              context: { label },
+            });
+            const handle = taskStore.handle(created.taskId);
+            setTimeout(() => {
+              void handle.complete({
+                content: [{ type: "text", text: `task-done:${label}` }],
+              });
+            }, 25);
+            return created;
+          },
+        );
+        return server;
+      },
+      { legacy: "reject", responseMode: "json", logger: {} },
+    );
+
+    const cfg = McpServerConfigSchema.parse({
+      enabled: true,
+      transport: "http",
+      url: "https://tasks.example.com/mcp",
+      allow_tools: ["slow_job"],
+      timeout_ms: 5000,
+    });
+    const client = new HttpMcpClient("tasks_srv", cfg, {
+      fetchImpl: (input, init) => handler.fetch(new Request(input, init)),
+    });
+
+    try {
+      const tools = await client.start();
+      expect(tools.map((t) => t.name)).toEqual(["slow_job"]);
+      const result = await client.callTool("slow_job", { label: "build-42" });
+      expect(result).toBe("task-done:build-42");
+    } finally {
+      await client.close();
+      await handler.close();
+      taskStore.close();
+    }
+  });
+
+  it("enforces bounded timeouts on hanging stdio tool calls without deadlocking", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-timeout-"));
+    const hangingScript = join(dir, "hanging-mcp.ts");
+    await writeFile(
+      hangingScript,
+      `
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+
+serveStdio(() => {
+  const server = new McpServer({ name: "hanging", version: "1.0.0" });
+  server.registerTool("hang_forever", { description: "Never resolves", inputSchema: {} }, async () => {
+    await new Promise(() => {});
+    return { content: [{ type: "text", text: "unreachable" }] };
+  });
+  return server;
+});
+`,
+    );
+
+    const cfg = McpServerConfigSchema.parse({
+      enabled: true,
+      command: [process.execPath, hangingScript],
+      cwd: process.cwd(),
+      allow_tools: ["hang_forever"],
+      timeout_ms: 1000,
+    });
+    const client = new StdioMcpClient("hanging", cfg, dir);
+    try {
+      await client.start();
+      const started = Date.now();
+      await expect(client.callTool("hang_forever", {})).rejects.toThrow(/timed out|timeout/i);
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      await client.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

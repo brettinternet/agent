@@ -364,13 +364,18 @@ To supervise remote LAN hosts (for example `home-server` or `work-a`) without
 opening inbound ports, distributing hub tokens, or introducing peer-to-peer host
 knowledge, `agent` initiates all remote sessions outward from the hub over SSH:
 
-- **Resilient SSH stdio MCP (`src/mcp/bridge.ts`):**
+- **Resilient SSH stdio & Streamable HTTP MCP (`src/mcp/bridge.ts`):**
+  - Backed by `@modelcontextprotocol/client` v2, negotiating MCP `2026-07-28`
+    first (`server/discover`, stateless requests, `Mcp-Method`/`Mcp-Name`,
+    `ttlMs`/`cacheScope` tool-list caching, and the Tasks extension) with
+    automatic fallback to `2025-03-26` / `2024-11-05` for legacy servers.
   - Configure `lazy: true` on SSH-backed stdio servers so `agent` registers
     allowlisted tools immediately without spawning idle SSH sessions at startup.
   - When a child process exits (for example after laptop sleep or a transient
     LAN drop), `StdioMcpClient` fails any in-flight RPCs immediately without
     deadlocking, tears down the child cleanly, and respawns transparently on the
-    next `callTool` invocation with bounded timeouts.
+    next `callTool` invocation with bounded timeouts (reusing the cached
+    protocol-era verdict so reconnects skip re-probing).
   - Setting `host: home-server` prefixes tool descriptions and returned outputs
     with `[host=home-server server=home_server]` provenance metadata so the
     model and operator always see which machine produced a result.

@@ -19,6 +19,8 @@ const FORBIDDEN_MCP_HEADERS = new Set([
   "connection",
   "mcp-session-id",
   "mcp-protocol-version",
+  "mcp-method",
+  "mcp-name",
 ]);
 
 function validateHttpUrl(

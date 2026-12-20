@@ -83,14 +83,30 @@ How the plan's features reduce to them:
 - **Sandboxed compute and browsing** (§10) are tools on MCP sidecars that take
   and return artifacts.
 
-**MCP is the capability transport.** The hand-written client is pinned to
-`2025-03-26` and `2024-11-05`, and the `2026-07-28` revision is breaking
-(stateless core, no handshake or sessions, `server/discover`, Tasks and Skills
-as extensions). Upstream is ready: the revision has been final since July 2026
-and the split TypeScript SDK v2 packages (`@modelcontextprotocol/client` /
-`@modelcontextprotocol/server`) are the stable line. `BL-79` stays in `draft`
-anyway, until `BL-68` lands and a consumed server or a feature here needs
-`2026-07-28`; nothing in Waves 1–4 does.
+**MCP is the capability transport (`BL-79`).** Both the MCP client bridge
+(`src/mcp/bridge.ts`) and the Inbox MCP server (`src/inbox/server.ts`) run on
+the split TypeScript SDK v2 packages (`@modelcontextprotocol/client` and
+`@modelcontextprotocol/server` v2.6.0), negotiating MCP `2026-07-28` first
+(stateless requests, `server/discover`, `Mcp-Method`/`Mcp-Name` routing headers,
+SEP-2549 `ttlMs`/`cacheScope` tool-list caching, and the
+`io.modelcontextprotocol/tasks` extension) with automatic fallback to
+`2025-06-18` / `2025-03-26` / `2024-11-05` for legacy servers and clients.
+
+- **Decision (official SDK v2 vs. custom client):** Adopted
+  `@modelcontextprotocol/client` v2.6.0 in `src/mcp/bridge.ts` and
+  `@modelcontextprotocol/server` v2.6.0 in `src/inbox/server.ts`. The
+  pre-migration custom transport layer in `src/mcp/bridge.ts` was 669 lines
+  (legacy `2024-11-05` / `2025-03-26` only, without `2026-07-28`,
+  `server/discover`, `ttlMs`/`cacheScope`, or Tasks). Rewriting the bridge on
+  `@modelcontextprotocol/client` keeps the client layer at 726 lines (+57 net
+  lines across `StdioMcpClient`, `HttpMcpClient`, OAuth 401 refresh, 404 session
+  recovery, 16 MiB response bounds, and Tasks polling) while avoiding ~400–600
+  lines of bespoke `2026-07-28` protocol, caching, and extension plumbing and
+  unlocking future Skills extension adoption. All existing bridge resilience
+  tests (lazy spawn, respawn after child exit, bounded timeouts, in-flight
+  failure without deadlock), `../watch` stdio interoperability tests (both
+  `2026-07-28` and legacy `2024-11-05`), and Inbox MCP server tests (bearer
+  auth, `Origin`/`Host` validation, rate limits) pass unchanged.
 
 ## 4. Telemetry, Trace Spans & Spend Circuit Breakers (`BL-59`)
 
