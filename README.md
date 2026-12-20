@@ -450,12 +450,18 @@ context:
 
 The optional Agent Inbox (`inbox.enabled: true`, `POST /mcp` +
 `POST /v1/events`, authenticated via `AGENT_INBOX_TOKENS`) routes external
-coding-agent and monitor events through deterministic host rules before touching
-the main session:
+coding-agent, monitor, and `../watch` relay events through deterministic host
+rules before touching the main session. `POST /v1/events` accepts optional
+`node_id` and `tags` (as well as `../watch` collector `kind: "signal"` and
+`kind: "presence"` push payloads): identity and trust still come exclusively
+from the authenticated client token (any `node_id` that disagrees with the
+authenticated client is refused with HTTP 403), while stored `tags` can select
+per-source `inbox.sources.<client>.rules` actions (including
+`run: <skill>/<script>`):
 
 ```text
 POST /mcp | /v1/events | /gotify/message | /ntfy/:topic | /pushover/1/messages.json
-  └─▶ Layer 0 (host, $0): source mode · min_urgency · cooldown · flap debounce · quiet_hours · SQLite wake budget
+  └─▶ Layer 0 (host, $0): source & tag rules (immediate | batch | digest | drop | run) · min_urgency · cooldown · flap debounce · quiet_hours · SQLite wake budget
         ├─▶ drop / self_resolved / digest queue ──▶ scheduled digest flush (0 LLM calls when empty)
         ├─▶ budget exhausted + high urgency     ──▶ fail-open redacted alert card (Unharness Web Push + Telegram)
         └─▶ Layer 1 (opt-in `model.triage`, tool-free, bounded `notifications.md` + recent history)

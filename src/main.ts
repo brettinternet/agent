@@ -279,6 +279,7 @@ async function main() {
               kind: event.kind,
               urgency: event.urgency,
               project: event.project,
+              tags: event.tags ?? [],
               summary: event.summary,
               details: event.details,
               herdr: event.herdr ?? null,

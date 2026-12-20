@@ -25,7 +25,15 @@ import {
   parsePushoverRawBody,
 } from "./adapters.ts";
 import { type DeskPresenceTracker, PresenceReportSchema, type PresenceState } from "./presence.ts";
-import { InboxEventInputSchema, type InboxEventRecord, type InboxStore } from "./store.ts";
+import {
+  type InboxEventInput,
+  InboxEventInputSchema,
+  type InboxEventRecord,
+  type InboxStore,
+  normalizeRelaySignalEvent,
+  RelayPresenceEventInputSchema,
+  RelaySignalEventInputSchema,
+} from "./store.ts";
 
 const MAX_BODY_BYTES = 16_384; // 16 KiB
 const CLIENT_NAME_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -351,8 +359,8 @@ type IngestOutcome =
     }
   | {
       ok: false;
-      status: 400 | 429;
-      code: "invalid_event" | "rate_limited";
+      status: 400 | 403 | 429;
+      code: "invalid_event" | "node_id_mismatch" | "rate_limited";
       message: string;
     };
 
@@ -415,21 +423,60 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
   const allowQueryToken = options.allowQueryToken === true;
 
   const ingestEvent = (client: string, payload: unknown): IngestOutcome => {
-    const parsed = InboxEventInputSchema.safeParse(payload);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
-      return {
-        ok: false,
-        status: 400,
-        code: "invalid_event",
-        message: `${field}${issue?.message ?? "Invalid event payload"}`,
-      };
+    const isSignal =
+      typeof payload === "object" &&
+      payload !== null &&
+      !Array.isArray(payload) &&
+      (payload as Record<string, unknown>).kind === "signal";
+
+    let eventInput: InboxEventInput;
+    if (isSignal) {
+      const parsed = RelaySignalEventInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_event",
+          message: `${field}${issue?.message ?? "Invalid event payload"}`,
+        };
+      }
+      if (parsed.data.node_id !== client) {
+        return {
+          ok: false,
+          status: 403,
+          code: "node_id_mismatch",
+          message: "Payload node_id does not match authenticated client.",
+        };
+      }
+      eventInput = normalizeRelaySignalEvent(parsed.data);
+    } else {
+      const parsed = InboxEventInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_event",
+          message: `${field}${issue?.message ?? "Invalid event payload"}`,
+        };
+      }
+      if (parsed.data.node_id !== undefined && parsed.data.node_id !== client) {
+        return {
+          ok: false,
+          status: 403,
+          code: "node_id_mismatch",
+          message: "Payload node_id does not match authenticated client.",
+        };
+      }
+      eventInput = parsed.data;
     }
 
     // Deduplicated retries do not consume rate-limit budget or trigger a duplicate turn.
-    if (parsed.data.idempotency_key) {
-      const existing = options.store.findByIdempotencyKey(client, parsed.data.idempotency_key);
+    if (eventInput.idempotency_key) {
+      const existing = options.store.findByIdempotencyKey(client, eventInput.idempotency_key);
       if (existing) {
         return {
           ok: true,
@@ -451,7 +498,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
       };
     }
 
-    const { event, deduplicated } = options.store.record(client, parsed.data);
+    const { event, deduplicated } = options.store.record(client, eventInput);
     if (!deduplicated && options.onEvent) {
       Promise.resolve(options.onEvent(event)).catch(() => {});
     }
@@ -825,6 +872,61 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         let payload = body.value;
         if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
           const record = payload as Record<string, unknown>;
+          if (record.kind === "presence") {
+            const parsed = RelayPresenceEventInputSchema.safeParse(record);
+            if (!parsed.success) {
+              const issue = parsed.error.issues[0];
+              const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+              return jsonResponse(
+                {
+                  error: "invalid_event",
+                  message: `${field}${issue?.message ?? "Invalid presence payload"}`,
+                },
+                400,
+              );
+            }
+            if (parsed.data.node_id !== client) {
+              return jsonResponse(
+                {
+                  error: "node_id_mismatch",
+                  message: "Payload node_id does not match authenticated client.",
+                },
+                403,
+              );
+            }
+            if (!limiter.allow(client)) {
+              return jsonResponse(
+                {
+                  error: "rate_limited",
+                  message: "Rate limit exceeded for this client; retry later.",
+                },
+                429,
+              );
+            }
+            const result = options.presence
+              ? options.presence.report(client, {
+                  state: parsed.data.state,
+                  idle_seconds: parsed.data.idle_seconds,
+                  ttl_seconds: parsed.data.ttl_seconds,
+                })
+              : {
+                  previousState: "away" as PresenceState,
+                  state: parsed.data.state,
+                  expiresAt: (options.now ?? Date.now)() + parsed.data.ttl_seconds * 1000,
+                };
+            return jsonResponse(
+              {
+                accepted: true,
+                deduplicated: false,
+                client,
+                reported_state: parsed.data.state,
+                state: result.state,
+                expires_at: result.expiresAt,
+              },
+              202,
+            );
+          }
+
           const mergedHerdr = mergeHerdrContext(record.herdr, request.headers);
           if (!mergedHerdr.ok) {
             return jsonResponse({ error: "invalid_event", message: mergedHerdr.error }, 400);

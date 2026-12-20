@@ -74,6 +74,7 @@ export const InboxHerdrContextSchema = z
       .max(32)
       .regex(/^w[a-zA-Z0-9]{1,16}$/, "herdr.workspace_id must match w<id>")
       .optional(),
+    worked_seconds: z.number().int().min(0).max(31_536_000).optional(),
   })
   .strict()
   .refine(
@@ -90,9 +91,38 @@ export const InboxHerdrContextSchema = z
   );
 export type InboxHerdrContext = z.infer<typeof InboxHerdrContextSchema>;
 
+export const InboxNodeIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9._-]+$/, "node_id contains unsupported characters");
+
+export const InboxEventTagSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9._:-]+$/, "tag contains unsupported characters");
+
+export function normalizeEventTags(tags: readonly string[] | null | undefined): string[] {
+  if (!tags || tags.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const tag = raw.trim();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
 export const InboxEventInputSchema = z
   .object({
     kind: InboxEventKindSchema.default("update"),
+    node_id: InboxNodeIdSchema.optional(),
+    tags: z.array(InboxEventTagSchema).max(32).optional(),
     summary: z.string().trim().min(1).max(300),
     details: z.string().trim().max(4096).optional(),
     urgency: InboxEventUrgencySchema.default("normal"),
@@ -110,12 +140,110 @@ export const InboxEventInputSchema = z
 
 export type InboxEventInput = z.infer<typeof InboxEventInputSchema>;
 
+export const RelaySignalUrgencyHintSchema = z.enum(["none", "low", "normal", "high", "emergency"]);
+export type RelaySignalUrgencyHint = z.infer<typeof RelaySignalUrgencyHintSchema>;
+
+/**
+ * Schema for collector signal events pushed by `../watch` (`AgentInboxSignalEvent`).
+ * Intentionally strict so sender-supplied trust or taint fields are rejected fail-closed.
+ */
+export const RelaySignalEventInputSchema = z
+  .object({
+    version: z.literal(1),
+    kind: z.literal("signal"),
+    node_id: InboxNodeIdSchema,
+    idempotency_key: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[a-zA-Z0-9._:/-]+$/, "idempotency_key contains unsupported characters"),
+    timestamp: z.string().trim().min(1).max(64),
+    source_kind: z.string().trim().min(1).max(64),
+    source: z.string().trim().min(1).max(120),
+    source_id: z.string().trim().min(1).max(128),
+    channel: z.string().trim().min(1).max(200),
+    signal_key: z.string().trim().min(1).max(256),
+    ts: z.string().trim().min(1).max(64),
+    summary: z.string().trim().min(1).max(300),
+    details: z.string().trim().max(4096).optional(),
+    author: z.string().trim().max(120).optional(),
+    url: z.string().trim().max(2048).optional(),
+    urgency_hint: RelaySignalUrgencyHintSchema,
+    tags: z.array(InboxEventTagSchema).max(32),
+  })
+  .strict();
+
+export type RelaySignalEventInput = z.infer<typeof RelaySignalEventInputSchema>;
+
+/**
+ * Schema for desk presence heartbeat events pushed by `../watch` (`PresenceSpoolPayload`).
+ */
+export const RelayPresenceEventInputSchema = z
+  .object({
+    kind: z.literal("presence"),
+    node_id: InboxNodeIdSchema,
+    state: z.enum(["active", "away"]),
+    idle_seconds: z.number().int().min(0).max(604_800),
+    ttl_seconds: z.number().int().min(10).max(3_600),
+    tags: z.array(InboxEventTagSchema).max(32).optional(),
+    idempotency_key: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[a-zA-Z0-9._:/-]+$/, "idempotency_key contains unsupported characters")
+      .optional(),
+  })
+  .strict();
+
+export type RelayPresenceEventInput = z.infer<typeof RelayPresenceEventInputSchema>;
+
+/**
+ * Normalizes a `../watch` relay collector signal event into canonical `InboxEventInput`.
+ */
+export function normalizeRelaySignalEvent(signal: RelaySignalEventInput): InboxEventInput {
+  const urgency: InboxEventUrgency =
+    signal.urgency_hint === "high" || signal.urgency_hint === "emergency"
+      ? "high"
+      : signal.urgency_hint === "normal"
+        ? "normal"
+        : "low";
+  const kind: InboxEventKind = urgency === "high" ? "alert" : "update";
+  const project = signal.source_id.slice(0, 120);
+
+  const detailParts: string[] = [];
+  if (signal.details && signal.details.length > 0) {
+    detailParts.push(signal.details);
+    if (signal.url && !signal.details.includes(signal.url)) {
+      detailParts.push(`URL: ${signal.url}`);
+    }
+  } else {
+    detailParts.push(`source: ${signal.source_id}`);
+    detailParts.push(`channel: ${signal.channel}`);
+    if (signal.url) detailParts.push(`url: ${signal.url}`);
+  }
+  const details = detailParts.join("\n").slice(0, 4096);
+
+  return {
+    kind,
+    node_id: signal.node_id,
+    tags: normalizeEventTags(signal.tags),
+    summary: signal.summary,
+    details,
+    urgency,
+    project,
+    idempotency_key: signal.idempotency_key,
+  };
+}
+
 export interface InboxEventRecord {
   readonly id: string;
   readonly client: string;
   readonly kind: InboxEventKind;
   readonly urgency: InboxEventUrgency;
   readonly project: string | null;
+  readonly tags?: readonly string[];
   readonly herdr?: InboxHerdrContext | null;
   readonly summary: string;
   readonly details: string | null;
@@ -153,6 +281,7 @@ interface RawInboxRow {
   kind: InboxEventKind;
   urgency: InboxEventUrgency;
   project: string | null;
+  tags_json: string | null;
   herdr_machine: string | null;
   herdr_agent: string | null;
   herdr_pane_id: string | null;
@@ -230,6 +359,17 @@ export function buildHerdrFocusUrl(
   return safe ? safe.href : null;
 }
 
+function parseStoredTags(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return normalizeEventTags(parsed.filter((v): v is string => typeof v === "string"));
+  } catch {
+    return [];
+  }
+}
+
 function mapRow(row: RawInboxRow): InboxEventRecord {
   return {
     id: row.id,
@@ -237,6 +377,7 @@ function mapRow(row: RawInboxRow): InboxEventRecord {
     kind: row.kind,
     urgency: row.urgency,
     project: row.project,
+    tags: parseStoredTags(row.tags_json),
     herdr: hydrateHerdrContext(row),
     summary: row.summary,
     details: row.details,
@@ -299,6 +440,9 @@ export function formatEventXml(
     `kind="${escapeXmlAttr(event.kind)}"`,
     `urgency="${escapeXmlAttr(event.urgency)}"`,
     ...(event.project ? [`project="${escapeXmlAttr(event.project)}"`] : []),
+    ...(event.tags && event.tags.length > 0
+      ? [`tags="${escapeXmlAttr(event.tags.join(","))}"`]
+      : []),
     ...(event.herdr?.machine ? [`herdr_machine="${escapeXmlAttr(event.herdr.machine)}"`] : []),
     ...(event.herdr?.agent ? [`herdr_agent="${escapeXmlAttr(event.herdr.agent)}"`] : []),
     ...(event.herdr?.pane_id ? [`herdr_pane_id="${escapeXmlAttr(event.herdr.pane_id)}"`] : []),
@@ -846,6 +990,7 @@ export class InboxStore {
         kind TEXT NOT NULL,
         urgency TEXT NOT NULL,
         project TEXT,
+        tags_json TEXT,
         herdr_machine TEXT,
         herdr_agent TEXT,
         herdr_pane_id TEXT,
@@ -887,6 +1032,7 @@ export class InboxStore {
       ).map((col) => col.name),
     );
     const additions: ReadonlyArray<readonly [string, string]> = [
+      ["tags_json", "TEXT"],
       ["herdr_machine", "TEXT"],
       ["herdr_agent", "TEXT"],
       ["herdr_pane_id", "TEXT"],
@@ -935,6 +1081,8 @@ export class InboxStore {
     const id = `evt_${randomBytes(8).toString("hex")}`;
     const createdAt = this.now();
     const project = input.project ?? null;
+    const tags = normalizeEventTags(input.tags);
+    const tagsJson = tags.length > 0 ? JSON.stringify(tags) : null;
     const herdr = input.herdr ?? null;
     const herdrMachine = herdr?.machine ?? null;
     const herdrAgent = herdr?.agent ?? null;
@@ -948,8 +1096,8 @@ export class InboxStore {
     this.db
       .query(
         `INSERT INTO agent_inbox_events
-          (id, client, kind, urgency, project, herdr_machine, herdr_agent, herdr_pane_id, herdr_tab_id, herdr_workspace_id, summary, details, idempotency_key, created_at, status, summary_hash, group_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+          (id, client, kind, urgency, project, tags_json, herdr_machine, herdr_agent, herdr_pane_id, herdr_tab_id, herdr_workspace_id, summary, details, idempotency_key, created_at, status, summary_hash, group_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
       )
       .run(
         id,
@@ -957,6 +1105,7 @@ export class InboxStore {
         input.kind,
         input.urgency,
         project,
+        tagsJson,
         herdrMachine,
         herdrAgent,
         herdrPaneId,
@@ -978,6 +1127,7 @@ export class InboxStore {
         kind: input.kind,
         urgency: input.urgency,
         project,
+        tags,
         herdr,
         summary: input.summary,
         details,

@@ -1066,4 +1066,89 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses inbox source tag rules and rejects invalid or trust-overriding rules", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-cfg-inbox-rules-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "inbox:",
+          "  sources:",
+          "    work-mac:",
+          "      mode: digest",
+          "      trust_profile: restricted",
+          "      rules:",
+          "        - match:",
+          "            tags: [agent_done]",
+          "          run: review-ready/check",
+          "        - match:",
+          "            any_tags: [incident, weather_emergency]",
+          "          mode: immediate",
+          "        - match:",
+          "            kind: update",
+          "            tags: [bot]",
+          "          mode: drop",
+        ].join("\n"),
+      );
+      const cfg = loadConfig(dir, {});
+      const rules = cfg.inbox.sources["work-mac"]?.rules ?? [];
+      expect(rules).toHaveLength(3);
+      expect(rules[0]?.mode).toBe("run");
+      expect(rules[0]?.run).toBe("review-ready/check");
+      expect(rules[1]?.mode).toBe("immediate");
+      expect(rules[2]?.mode).toBe("drop");
+
+      // Fail-closed: empty match rejected.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "inbox:",
+          "  sources:",
+          "    work-mac:",
+          "      rules:",
+          "        - match: {}",
+          "          mode: drop",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Fail-closed: mode: run without run target rejected.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "inbox:",
+          "  sources:",
+          "    work-mac:",
+          "      rules:",
+          "        - match:",
+          "            tags: [agent_done]",
+          "          mode: run",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Fail-closed: trust_profile is never allowed inside a tag rule.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "inbox:",
+          "  sources:",
+          "    work-mac:",
+          "      rules:",
+          "        - match:",
+          "            tags: [agent_done]",
+          "          mode: immediate",
+          "          trust_profile: standard",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
