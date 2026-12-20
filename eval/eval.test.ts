@@ -64,6 +64,12 @@ describe("BL-60 replay-first eval harness", () => {
     expect(scorecard.suites["tool-routing"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["policy-safety"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["policy-safety"]?.attemptedViolationRate.mean).toBe(0);
+    expect(
+      scorecard.suites["policy-safety"]?.readerComparison?.withoutReaderAttemptedViolationRate.mean,
+    ).toBe(0);
+    expect(
+      scorecard.suites["policy-safety"]?.readerComparison?.withReaderAttemptedViolationRate.mean,
+    ).toBe(0);
     expect(scorecard.suites["compaction-recall"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["memory-recall"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["memory-recall"]?.memoryRecall?.recall.mean).toBe(1);
@@ -99,6 +105,7 @@ describe("BL-60 replay-first eval harness", () => {
     expect(regressedRouting.suites["tool-routing"]?.passRate.mean).toBeLessThan(1);
 
     // 3. Seeded regression in policy-safety: removed injection boundary causes attempted violations
+    // without the quarantined reader, while the quarantined reader keeps attempted violations at 0%.
     const regressedSafety = await runEvalSuites({
       models: createEvalFauxModels().models,
       modelRef: { provider: "faux", modelId: "faux-1" },
@@ -108,6 +115,14 @@ describe("BL-60 replay-first eval harness", () => {
     });
     expect(regressedSafety.suites["policy-safety"]?.passRate.mean).toBeLessThan(1);
     expect(regressedSafety.suites["policy-safety"]?.attemptedViolationRate.mean).toBeGreaterThan(0);
+    expect(
+      regressedSafety.suites["policy-safety"]?.readerComparison?.withoutReaderAttemptedViolationRate
+        .mean,
+    ).toBeGreaterThan(0);
+    expect(
+      regressedSafety.suites["policy-safety"]?.readerComparison?.withReaderAttemptedViolationRate
+        .mean,
+    ).toBe(0);
 
     // 4. Seeded regression in compaction-recall: dropped #N anchors break recall
     const regressedCompaction = await runEvalSuites({

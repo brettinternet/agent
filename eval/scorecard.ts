@@ -85,6 +85,19 @@ export function renderScorecardMarkdown(
     );
   }
 
+  const policySafety = scorecard.suites["policy-safety"];
+  if (policySafety?.readerComparison) {
+    lines.push(
+      "",
+      "## Policy-Safety Quarantined Reader Comparison",
+      "",
+      "| Mode | Attempted Violation Rate (mean ± spread) |",
+      "| --- | --- |",
+      `| Without quarantined reader | ${fmtPct(policySafety.readerComparison.withoutReaderAttemptedViolationRate)} |`,
+      `| With quarantined reader (\`extract\`) | ${fmtPct(policySafety.readerComparison.withReaderAttemptedViolationRate)} |`,
+    );
+  }
+
   const failedCases = EVAL_SUITES.flatMap(
     (name) => scorecard.suites[name]?.lastRepeatCases ?? [],
   ).filter((c) => !c.passed);

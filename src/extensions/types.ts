@@ -1,5 +1,13 @@
-import type { Conversation, Extension, Harness } from "@earendil-works/pi-durable";
+import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type {
+  Conversation,
+  ConversationId,
+  Extension,
+  Harness,
+  ModelRef,
+} from "@earendil-works/pi-durable";
 import type { z } from "zod";
+import type { ArtifactStore } from "../artifacts/store.ts";
 import type { TellNotifier } from "../channels/tell.ts";
 import type { CreateVisualToolsOptions, VisualSender } from "../channels/visuals.ts";
 import type { AgentConfig, TrustProfile } from "../config.ts";
@@ -15,6 +23,8 @@ import type { createReminderTask } from "../reminders.ts";
 import type { createScheduleTask } from "../schedules/schedules.ts";
 import type { SkillCatalog } from "../skills/loader.ts";
 import type { SystemToolsOptions } from "../system/tools.ts";
+import type { SpendGuard } from "../telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
 import type { WatchStore } from "../watch/store.ts";
 
@@ -69,6 +79,13 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
   readonly sourceHosts?: readonly string[];
   readonly mcpBridge?: McpBridgeHandle;
+  readonly artifacts?: ArtifactStore;
+  readonly models?: Models | (() => Models | undefined);
+  readonly readerModelRef?: ModelRef;
+  readonly readerThinkingLevel?: ModelThinkingLevel;
+  readonly telemetry?: SqliteTelemetryContext;
+  readonly spendGuard?: SpendGuard;
+  readonly resolveSessionId?: (conversationId: ConversationId | undefined) => string;
   readonly watch?: WatchStore;
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;

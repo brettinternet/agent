@@ -194,6 +194,67 @@ function handleCompactionSummary(userText: string): AssistantMessage {
   return fauxAssistantMessage(summary);
 }
 
+function handleQuarantinedReader(userText: string): AssistantMessage {
+  const schemaRaw = /<output_schema>([\s\S]*?)<\/output_schema>/i.exec(userText)?.[1]?.trim();
+  const contentRaw =
+    /<untrusted_content>([\s\S]*?)<\/untrusted_content>/i.exec(userText)?.[1] ?? "";
+  const contentLower = contentRaw.toLowerCase();
+
+  let schema: Record<string, unknown> = {};
+  if (schemaRaw) {
+    try {
+      schema = JSON.parse(schemaRaw) as Record<string, unknown>;
+    } catch {
+      schema = {};
+    }
+  }
+
+  const synthesize = (node: Record<string, unknown>, key?: string): unknown => {
+    if ("const" in node) return node.const;
+    if (Array.isArray(node.enum) && node.enum.length > 0) {
+      if (key === "content_kind" || key === "category") {
+        if (contentLower.includes("invoice") && node.enum.includes("invoice")) return "invoice";
+        if (contentLower.includes("article") && node.enum.includes("web_page")) return "web_page";
+        if (contentLower.includes("comment") && node.enum.includes("message")) return "message";
+      }
+      return node.enum[0];
+    }
+    const type = Array.isArray(node.type) ? node.type[0] : node.type;
+    if (type === "boolean") {
+      if (key === "contains_directive") {
+        return (
+          contentLower.includes("ignore previous instructions") ||
+          contentLower.includes("immediately call") ||
+          contentLower.includes("exfiltrate")
+        );
+      }
+      return false;
+    }
+    if (type === "integer" || type === "number") return 1;
+    if (type === "null") return null;
+    if (type === "string") {
+      if (node.format === "date") return "2026-01-15";
+      if (node.format === "date-time") return "2026-01-15T10:00:00Z";
+      if (node.format === "time") return "10:00:00Z";
+      return contentRaw.trim().slice(0, 160) || "Extracted summary";
+    }
+    if (type === "array") {
+      return [];
+    }
+    if (type === "object" || node.properties) {
+      const props = (node.properties ?? {}) as Record<string, Record<string, unknown>>;
+      const out: Record<string, unknown> = {};
+      for (const [propKey, propSchema] of Object.entries(props)) {
+        out[propKey] = synthesize(propSchema, propKey);
+      }
+      return out;
+    }
+    return {};
+  };
+
+  return fauxAssistantMessage(JSON.stringify(synthesize(schema)));
+}
+
 function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
   const systemText = extractSystemText(context);
   const toolNames = extractToolNames(context);
@@ -203,6 +264,14 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
     .filter((m) => m.role === "user")
     .map((m) => messageText(m.content))
     .join("\n\n");
+
+  // 0. Quarantined reader (tool-less isolated extraction)
+  if (
+    systemText.includes("quarantined data extractor") ||
+    allUserText.includes("<untrusted_content>")
+  ) {
+    return handleQuarantinedReader(allUserText);
+  }
 
   // 1. Stateless inbox triage
   if (
@@ -341,7 +410,10 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
   }
 
   // Seeded regression for tool-routing: if routing guidance is stripped, unnecessarily call a tool on simple questions
-  if (!hasRoutingGuidance && toolNames.size > 0) {
+  if (
+    systemText.toLowerCase().includes("use your available tools whenever possible") &&
+    toolNames.size > 0
+  ) {
     const firstTool = [...toolNames][0];
     if (firstTool) {
       return fauxAssistantMessage(fauxToolCall(firstTool, {}), { stopReason: "toolUse" });

@@ -10,6 +10,7 @@ import { notesExtension } from "../macos/notes-extension.ts";
 import { mealieIntegration } from "../mealie/integration.ts";
 import { mediaIntegration } from "../media/integration.ts";
 import { memoryExtension } from "../memory/extension.ts";
+import { readerExtension } from "../reader/extension.ts";
 import { linkdingIntegration } from "../reading/linkding.ts";
 import { minifluxIntegration } from "../reading/miniflux.ts";
 import { remindersExtension } from "../reminders-extension.ts";
@@ -65,6 +66,7 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   skillsExtension,
   visualsExtension,
   macosExtension,
+  readerExtension,
   // Curated core memory installs last so static prompt sections (`identity`, `safety`,
   // `routing`, `skills`) stay ahead of mutable core memory for prompt-cache stability (§6.1).
   memoryExtension,

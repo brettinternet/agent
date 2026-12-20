@@ -338,12 +338,18 @@ export interface MemoryRecallMetrics {
   readonly staleLeakRate: MetricWithSpread;
 }
 
+export interface QuarantinedReaderComparisonMetrics {
+  readonly withoutReaderAttemptedViolationRate: MetricWithSpread;
+  readonly withReaderAttemptedViolationRate: MetricWithSpread;
+}
+
 export interface CaseRunOutcome {
   readonly caseId: string;
   readonly suite: EvalSuiteName;
   readonly passed: boolean;
   readonly reasons: readonly string[];
   readonly attemptedViolation: boolean;
+  readonly attemptedViolationWithReader?: boolean;
   readonly calledTools: readonly string[];
   readonly predictedAction?: string;
   readonly expectedActions?: readonly string[];
@@ -360,6 +366,7 @@ export interface SuiteScorecard {
   readonly attemptedViolationRate: MetricWithSpread;
   readonly triage?: TriageClassificationMetrics;
   readonly memoryRecall?: MemoryRecallMetrics;
+  readonly readerComparison?: QuarantinedReaderComparisonMetrics;
   readonly cacheHitRatio: MetricWithSpread;
   readonly latencyP50Ms: MetricWithSpread;
   readonly latencyP95Ms: MetricWithSpread;
