@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
@@ -12,20 +12,18 @@ import {
   loadConfig,
   resolveHostTrustProfile,
   resolveLocalPath,
-  resolveNotesVaultDir,
 } from "./config.ts";
 import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
 import type { AgentExtension } from "./extensions/types.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
-import { inspectMcpAuthStore } from "./mcp/auth.ts";
-import { resolveMcpToolPolicy } from "./mcp/bridge.ts";
+import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
+import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
   resolveCompactionModelSelection,
   resolveDeepModelSelection,
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
-import { resolveWatchIngestCredentials } from "./watch/ingest.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -62,29 +60,6 @@ function isOwnerLockHeld(ownerDbPath: string): boolean {
     return false;
   } catch {
     return true;
-  } finally {
-    db?.close();
-  }
-}
-
-function readWatchHostsSummary(appDbPath: string): string | null {
-  if (!existsSync(appDbPath)) return null;
-  let db: Database | null = null;
-  try {
-    db = new Database(appDbPath, { readonly: true });
-    const rows = db
-      .prepare("SELECT host, last_seen_at FROM watch_hosts ORDER BY last_seen_at DESC")
-      .all() as Array<{ host: string; last_seen_at: number }>;
-    if (rows.length === 0) return "no ingested hosts yet";
-    const now = Date.now();
-    return rows
-      .map((r) => {
-        const ageMin = Math.max(0, Math.round((now - r.last_seen_at) / 60_000));
-        return `${r.host} (${ageMin}m ago)`;
-      })
-      .join(", ");
-  } catch {
-    return null;
   } finally {
     db?.close();
   }
@@ -484,83 +459,6 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     checks.push({ name: "unharness:live_voice", status: "info", detail: "disabled" });
   }
 
-  // 6. Watch (local + ingest + pull_sources)
-  const localWatch = resolveLocalPath(rootDir, config.watch.local_path);
-  if (localWatch) {
-    const hasState = existsSync(join(localWatch, ".state"));
-    checks.push({
-      name: "watch:local",
-      status: hasState ? "pass" : "warn",
-      detail: hasState
-        ? `${config.watch.local_path} (.state present)`
-        : `${config.watch.local_path} missing .state directory`,
-    });
-  }
-
-  if (config.watch.ingest_enabled) {
-    const bind = config.watch.ingest_bind;
-    const port = config.watch.ingest_port;
-    let credentialsError: string | null = null;
-    try {
-      resolveWatchIngestCredentials(env);
-    } catch (error) {
-      credentialsError = error instanceof Error ? error.message : String(error);
-    }
-    if (credentialsError) {
-      checks.push({
-        name: "watch:ingest",
-        status: "fail",
-        detail: `ingest_enabled=true: ${credentialsError}`,
-      });
-    } else if (bind === "0.0.0.0" || bind === "::") {
-      checks.push({
-        name: "watch:ingest",
-        status: "warn",
-        detail: `bound to ${bind}:${port} — bind to 127.0.0.1 or a private interface instead`,
-      });
-    } else {
-      let health = "offline";
-      if (!offline) {
-        try {
-          const res = await fetchImpl(`http://${bind}:${port}/healthz`, {
-            signal: AbortSignal.timeout(2_000),
-          });
-          health = res.ok ? "listening" : `HTTP ${res.status}`;
-        } catch {
-          health = "not listening";
-        }
-      }
-      const hostsSummary = readWatchHostsSummary(join(stateDir, "app.sqlite"));
-      checks.push({
-        name: "watch:ingest",
-        status: "pass",
-        detail: `${bind}:${port} (${health}; token set${hostsSummary ? `; hosts: ${hostsSummary}` : ""})`,
-      });
-    }
-  } else {
-    checks.push({ name: "watch:ingest", status: "info", detail: "disabled" });
-  }
-
-  if (config.watch.pull_sources.length > 0) {
-    const labels = config.watch.pull_sources
-      .map((s) =>
-        resolveHostTrustProfile(config, s.host) === "restricted"
-          ? `${s.host} [restricted]`
-          : s.host,
-      )
-      .join(", ");
-    const periodic = config.watch.pull_interval_seconds > 0;
-    const active = config.watch.ingest_enabled || periodic;
-    const scheduleNote = periodic ? ` (every ${config.watch.pull_interval_seconds}s)` : "";
-    checks.push({
-      name: "watch:pull",
-      status: active ? "pass" : "warn",
-      detail: active
-        ? `${config.watch.pull_sources.length} SSH pull source(s)${scheduleNote}: ${labels}`
-        : `${config.watch.pull_sources.length} pull source(s) configured but ingest_enabled=false and pull_interval_seconds=0`,
-    });
-  }
-
   // 6b. Agent Inbox & notification-proxy checks
   if (config.inbox.enabled) {
     const enabledAdapters = (["gotify", "ntfy", "pushover"] as const).filter(
@@ -653,81 +551,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     checks.push({ name: "inbox", status: "info", detail: "disabled" });
   }
 
-  // 7. Optional integrations
-  if (config.channels.tell.enabled) {
-    const tellBin = Bun.which("tell");
-    checks.push({
-      name: "tell",
-      status: tellBin ? "pass" : "warn",
-      detail: tellBin
-        ? "tell CLI found on PATH"
-        : "channels.tell.enabled=true but `tell` not on PATH",
-    });
-  }
-
-  if (config.herdr.enabled) {
-    const herdrBin = Bun.which("herdr");
-    const restrictedMachines = config.herdr.allowed_machines.filter(
-      (m) => resolveHostTrustProfile(config, m) === "restricted",
-    );
-    const restrictedNote =
-      restrictedMachines.length > 0 ? `, restricted=${restrictedMachines.join(",")}` : "";
-    if (!herdrBin) {
-      checks.push({ name: "herdr", status: "fail", detail: "enabled but `herdr` not on PATH" });
-    } else if (config.herdr.allowed_roots.length === 0) {
-      checks.push({
-        name: "herdr",
-        status: "warn",
-        detail: `enabled with empty allowed_roots (write/open tools fail-closed${restrictedNote})`,
-      });
-    } else {
-      checks.push({
-        name: "herdr",
-        status: "pass",
-        detail: `CLI ready (session=${config.herdr.session}, ${config.herdr.allowed_roots.length} root(s)${restrictedNote})`,
-      });
-    }
-  }
-
-  if (platform !== "darwin") {
-    checks.push({
-      name: "macos",
-      status: "info",
-      detail: `disabled on non-macOS (${platform})`,
-    });
-  }
-
-  const configuredVaultDir = config.notes.vault_dir.trim() || config.macos.notes_vault_dir.trim();
-  const vaultDir = resolveNotesVaultDir(rootDir, config);
-  if (vaultDir) {
-    checks.push({
-      name: "notes:vault",
-      status: existsSync(vaultDir) ? "pass" : "warn",
-      detail: existsSync(vaultDir) ? `${configuredVaultDir} exists` : `${vaultDir} not found`,
-    });
-  }
-
-  if (platform === "darwin" && config.macos.imessage_read) {
-    const chatDb = join(homedir(), "Library", "Messages", "chat.db");
-    let readable = false;
-    try {
-      accessSync(chatDb, constants.R_OK);
-      readable = true;
-    } catch {
-      readable = false;
-    }
-    checks.push({
-      name: "macos:imessage",
-      status: readable ? "pass" : "warn",
-      detail: readable
-        ? "chat.db readable"
-        : "imessage_read=true but ~/Library/Messages/chat.db is not readable (needs Full Disk Access)",
-    });
-  }
-
-  // 8. MCP servers
-  const enabledMcpServers = Object.entries(config.mcp.servers).filter(([, srv]) => srv.enabled);
-  if (enabledMcpServers.length > 0) {
+  // 8. Registered AgentExtensions (built-in domains + remote MCP servers)
+  const mcpExtensions = createMcpRemoteExtensions({
+    servers: config.mcp.servers,
+    hostTrustProfiles,
+  });
+  let mcpAuthSummaries: ReadonlyMap<string, McpAuthSummary> | undefined;
+  if (mcpExtensions.length > 0) {
     const authInspection = await inspectMcpAuthStore(stateDir);
     if (!authInspection.ok) {
       checks.push({
@@ -736,165 +566,24 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         detail: `invalid .state/mcp-auth.json: ${authInspection.error}`,
       });
     }
-    const storedSummaries = authInspection.ok ? authInspection.summaries : new Map();
-
-    for (const [serverName, srv] of enabledMcpServers) {
-      const checkName = `mcp:${serverName}`;
-      if (srv.allow_tools.length === 0) {
-        checks.push({
-          name: checkName,
-          status: "warn",
-          detail: `${srv.transport} enabled with empty allow_tools (fail-closed; skipped at startup)`,
-        });
-        continue;
-      }
-
-      const hostKey = (srv.host ?? serverName).trim().toLowerCase();
-      const hostTrust = hostTrustProfiles.get(hostKey);
-      const effectiveTrust =
-        srv.trust_profile === "restricted" || hostTrust === "restricted"
-          ? "restricted"
-          : "standard";
-      const approvalCount = srv.allow_tools.filter(
-        (tool) => resolveMcpToolPolicy(serverName, srv, tool, hostTrust).tier === "approve",
-      ).length;
-      const hostTag = srv.host ? ` @ ${srv.host}` : "";
-      const trustTag = effectiveTrust === "restricted" ? ", trust=restricted" : "";
-      const delegationTag = srv.delegation ? `, rung=${srv.delegation}` : "";
-      const lazyTag = srv.lazy ? ", lazy" : "";
-      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${trustTag}${delegationTag}${lazyTag}${hostTag}`;
-      const stored = storedSummaries.get(serverName);
-
-      if (srv.transport === "stdio") {
-        const bin = srv.command?.[0] ?? "";
-        const binExists = bin
-          ? bin.includes("/")
-            ? existsSync(resolveLocalPath(rootDir, bin) ?? bin)
-            : Boolean(Bun.which(bin))
-          : false;
-        const missingMapped = Object.entries(srv.env_map)
-          .filter(([, sourceVar]) => !env[sourceVar]?.trim())
-          .map(([, sourceVar]) => sourceVar);
-        if (!binExists) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `stdio command "${bin}" not found (${toolsSummary})`,
-          });
-        } else if (missingMapped.length > 0) {
-          checks.push({
-            name: checkName,
-            status: "warn",
-            detail: `stdio ready, missing env_map var(s): ${missingMapped.join(", ")} (${toolsSummary})`,
-          });
-        } else {
-          const envNote =
-            stored?.type === "env" ? `; ${stored.envNames?.length ?? 0} stored secret var(s)` : "";
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `stdio ready (${toolsSummary}${envNote})`,
-          });
-        }
-        continue;
-      }
-
-      // HTTP transport
-      if (srv.auth.type === "none") {
-        checks.push({
-          name: checkName,
-          status: "pass",
-          detail: `http ready (auth=none; ${toolsSummary})`,
-        });
-      } else if (srv.auth.type === "bearer") {
-        const hasEnv = Boolean(srv.auth.token_env && env[srv.auth.token_env]?.trim());
-        const hasStored = stored?.type === "bearer";
-        if (hasEnv || hasStored) {
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=bearer via ${hasEnv ? srv.auth.token_env : ".state/mcp-auth.json"}; ${toolsSummary})`,
-          });
-        } else {
-          const hint = srv.auth.token_env
-            ? `set ${srv.auth.token_env} or run \`task mcp:login -- ${serverName}\``
-            : `run \`task mcp:login -- ${serverName}\``;
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http missing bearer token (${hint})`,
-          });
-        }
-      } else if (srv.auth.type === "headers") {
-        const storedHeaderSet = new Set(
-          stored?.type === "headers" ? (stored.headerNames ?? []) : [],
-        );
-        const missing = Object.entries(srv.auth.header_envs)
-          .filter(
-            ([headerName, envVar]) => !env[envVar]?.trim() && !storedHeaderSet.has(headerName),
-          )
-          .map(([headerName, envVar]) => `${headerName} (${envVar})`);
-        const totalConfigured = Object.keys(srv.auth.header_envs).length + storedHeaderSet.size;
-        if (missing.length > 0) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http missing auth header(s): ${missing.join(", ")}`,
-          });
-        } else if (totalConfigured === 0) {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http auth=headers has no headers configured (run \`task mcp:login -- ${serverName}\`)`,
-          });
-        } else {
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=headers; ${toolsSummary})`,
-          });
-        }
-      } else if (srv.auth.type === "oauth") {
-        if (stored?.type !== "oauth") {
-          checks.push({
-            name: checkName,
-            status: "fail",
-            detail: `http OAuth not logged in (run \`task mcp:login -- ${serverName}\`)`,
-          });
-        } else if (stored.expiresAt !== undefined && stored.expiresAt <= Date.now()) {
-          if (stored.hasRefreshToken) {
-            checks.push({
-              name: checkName,
-              status: "warn",
-              detail: `http OAuth access token expired (refresh token present; will auto-refresh; ${toolsSummary})`,
-            });
-          } else {
-            checks.push({
-              name: checkName,
-              status: "fail",
-              detail: `http OAuth token expired with no refresh token (run \`task mcp:login -- ${serverName}\`)`,
-            });
-          }
-        } else {
-          const mins =
-            stored.expiresAt !== undefined
-              ? Math.max(0, Math.round((stored.expiresAt - Date.now()) / 60_000))
-              : null;
-          checks.push({
-            name: checkName,
-            status: "pass",
-            detail: `http ready (auth=oauth${mins !== null ? `, ~${mins}m left` : ""}; ${toolsSummary})`,
-          });
-        }
-      }
-    }
+    mcpAuthSummaries = authInspection.ok ? authInspection.summaries : new Map();
   }
 
-  // 8b. Registered AgentExtensions (src/extensions/registry.ts)
   checks.push(
     ...(await runExtensionDoctorChecks(
-      { config, env, rootDir },
-      options.extensions ?? AGENT_EXTENSIONS,
+      {
+        config,
+        fullConfig: config,
+        env,
+        rootDir,
+        stateDir,
+        platform,
+        offline,
+        fetchImpl: fetchImpl as typeof fetch,
+        hostTrustProfiles,
+        mcpAuthSummaries,
+      },
+      [...(options.extensions ?? AGENT_EXTENSIONS), ...mcpExtensions],
     )),
   );
 

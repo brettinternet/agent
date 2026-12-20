@@ -39,7 +39,6 @@ import {
   ContextLabelStore,
   EMPTY_CONTEXT_LABELS,
   evaluateLabelRules,
-  hasMutationSink,
   type InboundEventSource,
   type LabelEscalationOutcome,
   labelForInboundEvent,
@@ -318,150 +317,9 @@ function summarizeCall(
   if (mcpMeta) {
     return summarizeMcpCall(mcpMeta, args);
   }
-  switch (toolName) {
-    case "imessage_send":
-      return `Send iMessage to ${String(args.to ?? "?")} : "${String(args.text ?? "").slice(0, 160)}"`;
-    case "calendar_create": {
-      const topCal = typeof args.calendar === "string" ? args.calendar.trim() : "";
-      if (Array.isArray(args.events) && args.events.length > 0) {
-        const items = args.events.filter(
-          (item): item is Record<string, unknown> =>
-            typeof item === "object" && item !== null && !Array.isArray(item),
-        );
-        const calendars = new Set(
-          items
-            .map((item) =>
-              typeof item.calendar === "string" && item.calendar.trim()
-                ? item.calendar.trim()
-                : topCal,
-            )
-            .filter(Boolean),
-        );
-        const calLabel =
-          calendars.size === 1
-            ? ` in "${[...calendars][0]}"`
-            : calendars.size > 1
-              ? ` across ${calendars.size} calendars`
-              : "";
-        const preview = items
-          .slice(0, 4)
-          .map(
-            (item) =>
-              `"${String(item.title ?? "?").slice(0, 48)}" (${String(item.start_iso ?? "?")})`,
-          )
-          .join(", ");
-        const extra = items.length > 4 ? ` (+${items.length - 4} more)` : "";
-        return `Create ${items.length} calendar event${items.length === 1 ? "" : "s"}${calLabel}: ${preview}${extra}`;
-      }
-      const calSuffix = topCal ? ` in "${topCal}"` : "";
-      return `Create calendar event "${String(args.title ?? "?")}"${calSuffix} (${String(args.start_iso ?? "?")} → ${String(args.end_iso ?? "?")})`;
-    }
-    case "calendar_update": {
-      const label =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${args.title.trim().slice(0, 60)}"`
-          : `event ${String(args.id ?? "?").slice(0, 36)}`;
-      const cal =
-        typeof args.calendar === "string" && args.calendar.trim() ? args.calendar.trim() : "";
-      const targetCal =
-        typeof args.target_calendar === "string" && args.target_calendar.trim()
-          ? args.target_calendar.trim()
-          : "";
-      const calInfo =
-        cal && targetCal && cal.toLowerCase() !== targetCal.toLowerCase()
-          ? ` (${cal} → ${targetCal})`
-          : targetCal
-            ? ` (→ ${targetCal})`
-            : cal
-              ? ` in "${cal}"`
-              : "";
-      const timeInfo =
-        args.start_iso || args.end_iso
-          ? ` [${String(args.start_iso ?? "…")} → ${String(args.end_iso ?? "…")}]`
-          : "";
-      const spanInfo = args.span === "future" ? " (this & future)" : "";
-      return `Update calendar ${label}${calInfo}${timeInfo}${spanInfo}`;
-    }
-    case "calendar_delete": {
-      const label =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${args.title.trim().slice(0, 60)}"`
-          : `event ${String(args.id ?? "?").slice(0, 36)}`;
-      const cal =
-        typeof args.calendar === "string" && args.calendar.trim()
-          ? ` from "${args.calendar.trim()}"`
-          : "";
-      const spanInfo = args.span === "future" ? " (this & future)" : "";
-      return `Delete calendar ${label}${cal}${spanInfo}`;
-    }
-    case "reminders_add":
-      return `Add reminder in "${String(args.list ?? "default")}": ${String(args.title ?? "?")}`;
-    case "reminders_complete":
-      return `Complete reminder ${String(args.id ?? "?")} in "${String(args.list ?? "default")}"`;
-    case "notes_append":
-      return `Append to Apple Note "${String(args.title ?? "?")}" in folder "${String(args.folder ?? "Notes")}"`;
-    case "herdr_agent_start": {
-      const wt =
-        args.use_primary_checkout === true
-          ? "primary checkout"
-          : `worktree ${String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`)}`;
-      const promptPreview = args.prompt ? ` — "${String(args.prompt).slice(0, 140)}"` : "";
-      return `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${promptPreview}`;
-    }
-    case "herdr_agent_prompt":
-      return `Prompt Herdr agent "${String(args.target ?? "?")}": "${String(args.prompt ?? "").slice(0, 160)}"`;
-    case "herdr_pane_close":
-      return `Close Herdr pane/agent "${String(args.target ?? "?")}"`;
-    case "system_action": {
-      const action = String(args.action ?? "?");
-      switch (action) {
-        case "keep_awake":
-          return `Keep host awake for ${String(args.duration_minutes ?? 60)} min (caffeinate)`;
-        case "cancel_keep_awake":
-          return "Cancel active agent keep-awake (caffeinate)";
-        case "sleep_display":
-          return "Put host display to sleep now";
-        case "service_restart":
-          return `Restart launchd service "${String(args.label ?? "?")}"`;
-        case "audio_set": {
-          const parts: string[] = [];
-          if (typeof args.volume === "number") parts.push(`volume=${args.volume}%`);
-          if (typeof args.muted === "boolean") parts.push(args.muted ? "muted" : "unmuted");
-          return `Set host audio (${parts.join(", ") || "no change"})`;
-        }
-        default:
-          return `Run system_action(${action})`;
-      }
-    }
-    case "schedule_create": {
-      const label = String(args.label ?? "?");
-      const cadence =
-        typeof args.cron === "string" && args.cron.trim()
-          ? `cron "${args.cron.trim()}"${typeof args.timezone === "string" && args.timezone.trim() ? ` (${args.timezone.trim()})` : ""}`
-          : typeof args.every_minutes === "number"
-            ? `every ${args.every_minutes}m`
-            : "?";
-      const modelSuffix = args.model === "deep" ? " [deep]" : "";
-      const goalPreview = args.goal ? ` — "${String(args.goal).slice(0, 140)}"` : "";
-      return `Create recurring schedule "${label}" (${cadence})${modelSuffix}${goalPreview}`;
-    }
-    case "schedule_update": {
-      const id = String(args.id ?? "?");
-      const fields: string[] = [];
-      if (args.label !== undefined) fields.push(`label="${String(args.label)}"`);
-      if (typeof args.cron === "string") fields.push(`cron="${args.cron}"`);
-      if (typeof args.timezone === "string") fields.push(`tz=${args.timezone}`);
-      if (typeof args.every_minutes === "number") fields.push(`every ${args.every_minutes}m`);
-      if (args.model !== undefined) fields.push(`model=${String(args.model)}`);
-      if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
-      return `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`;
-    }
-    default: {
-      const formatted = formatExtensionApproval(toolName, args, extensions);
-      if (formatted) return formatted.summary;
-      return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
-    }
-  }
+  const formatted = formatExtensionApproval(toolName, args, extensions);
+  if (formatted) return formatted.summary;
+  return `Run ${toolName}(${JSON.stringify(args).slice(0, 160)})`;
 }
 
 function sanitizePreviewValue(value: unknown, maxStrChars: number, depth = 0): unknown {
@@ -664,7 +522,7 @@ function buildApprovalPresentation(
     };
   }
 
-  const extApproval = formatExtensionApproval(toolName, args, extensions);
+  const extApproval = formatExtensionApproval(toolName, args, extensions, { restrictedHosts });
   if (extApproval) {
     if (extApproval.warnings) {
       warnings.push(...extApproval.warnings);
@@ -677,243 +535,12 @@ function buildApprovalPresentation(
     };
   }
 
-  switch (toolName) {
-    case "imessage_send":
-      return {
-        title: `Send iMessage to ${trimBounded(String(args.to ?? "?"), 64)}`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({ to: args.to, text: args.text }),
-      };
-    case "calendar_create": {
-      const topCal = typeof args.calendar === "string" ? args.calendar.trim() : "";
-      if (Array.isArray(args.events) && args.events.length > 0) {
-        const items = args.events.filter(
-          (item): item is Record<string, unknown> =>
-            typeof item === "object" && item !== null && !Array.isArray(item),
-        );
-        const calendars = new Set(
-          items
-            .map((item) =>
-              typeof item.calendar === "string" && item.calendar.trim()
-                ? item.calendar.trim()
-                : topCal,
-            )
-            .filter(Boolean),
-        );
-        const calLabel =
-          calendars.size === 1
-            ? ` in "${[...calendars][0]}"`
-            : calendars.size > 1
-              ? ` across ${calendars.size} calendars`
-              : "";
-        return {
-          title: `Create ${items.length} calendar event${items.length === 1 ? "" : "s"}${calLabel}`,
-          hostBadge: "local",
-          warnings: dedupeWarnings(warnings),
-          previewJson: buildBoundedPreview({
-            calendar: topCal || undefined,
-            count: items.length,
-            events: items.map((item) => ({
-              title: item.title,
-              calendar: item.calendar,
-              start_iso: item.start_iso,
-              end_iso: item.end_iso,
-            })),
-          }),
-        };
-      }
-      return {
-        title: `Create calendar event "${trimBounded(String(args.title ?? "?"), 64)}"`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          title: args.title,
-          calendar: topCal || undefined,
-          start_iso: args.start_iso,
-          end_iso: args.end_iso,
-          location: args.location,
-          notes: args.notes,
-        }),
-      };
-    }
-    case "calendar_update": {
-      const label =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${trimBounded(args.title, 60)}"`
-          : `event ${trimBounded(String(args.id ?? "?"), 36)}`;
-      return {
-        title: `Update calendar ${label}`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          id: args.id,
-          title: args.title,
-          calendar: args.calendar,
-          target_calendar: args.target_calendar,
-          start_iso: args.start_iso,
-          end_iso: args.end_iso,
-          span: args.span,
-        }),
-      };
-    }
-    case "calendar_delete": {
-      const label =
-        typeof args.title === "string" && args.title.trim()
-          ? `"${trimBounded(args.title, 60)}"`
-          : `event ${trimBounded(String(args.id ?? "?"), 36)}`;
-      return {
-        title: `Delete calendar ${label}`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          id: args.id,
-          title: args.title,
-          calendar: args.calendar,
-          span: args.span,
-        }),
-      };
-    }
-    case "reminders_add":
-      return {
-        title: `Add reminder "${trimBounded(String(args.title ?? "?"), 64)}"`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          list: args.list ?? "default",
-          title: args.title,
-          due_iso: args.due_iso,
-          notes: args.notes,
-        }),
-      };
-    case "reminders_complete":
-      return {
-        title: `Complete reminder ${trimBounded(String(args.id ?? "?"), 48)}`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          id: args.id,
-          list: args.list ?? "default",
-        }),
-      };
-    case "notes_append":
-      return {
-        title: `Append to Apple Note "${trimBounded(String(args.title ?? "?"), 64)}"`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          folder: args.folder ?? "Notes",
-          title: args.title,
-          text: args.text ?? args.body,
-        }),
-      };
-    case "system_action":
-      return {
-        title: summarizeCall(toolName, args, undefined, extensions),
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          action: args.action,
-          duration_minutes: args.duration_minutes,
-          label: args.label,
-          volume: args.volume,
-          muted: args.muted,
-        }),
-      };
-    case "herdr_agent_start": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      const worktree =
-        args.use_primary_checkout === true
-          ? "primary checkout"
-          : String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`);
-      return {
-        title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimBounded(String(args.name ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          name: args.name,
-          kind: args.kind ?? "pi",
-          machine: machine === "local" ? undefined : machine,
-          cwd: args.cwd,
-          worktree,
-          prompt: args.prompt,
-        }),
-      };
-    }
-    case "herdr_agent_prompt": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      return {
-        title: `Prompt Herdr agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          target: args.target,
-          machine: machine === "local" ? undefined : machine,
-          prompt: args.prompt,
-        }),
-      };
-    }
-    case "herdr_pane_close": {
-      const machine =
-        typeof args.machine === "string" && args.machine.trim() ? args.machine.trim() : "local";
-      if (machine !== "local" && restrictedHosts.has(machine.toLowerCase())) {
-        warnings.push("RESTRICTED");
-      }
-      return {
-        title: `Close Herdr pane/agent "${trimBounded(String(args.target ?? "?"), 48)}"`,
-        hostBadge: machine,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          target: args.target,
-          machine: machine === "local" ? undefined : machine,
-        }),
-      };
-    }
-    case "schedule_create":
-      return {
-        title: `Create schedule "${trimBounded(String(args.label ?? "?"), 64)}"`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          label: args.label,
-          cron: args.cron,
-          timezone: args.timezone,
-          every_minutes: args.every_minutes,
-          model: args.model,
-          goal: args.goal,
-        }),
-      };
-    case "schedule_update":
-      return {
-        title: `Update schedule ${trimBounded(String(args.id ?? "?"), 48)}`,
-        hostBadge: "local",
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview({
-          id: args.id,
-          label: args.label,
-          cron: args.cron,
-          timezone: args.timezone,
-          every_minutes: args.every_minutes,
-          model: args.model,
-          goal: args.goal,
-        }),
-      };
-    default:
-      return {
-        title: `Run ${toolName}`,
-        hostBadge: null,
-        warnings: dedupeWarnings(warnings),
-        previewJson: buildBoundedPreview(args),
-      };
-  }
+  return {
+    title: `Run ${toolName}`,
+    hostBadge: null,
+    warnings: dedupeWarnings(warnings),
+    previewJson: buildBoundedPreview(args),
+  };
 }
 
 interface ApprovalRow {
@@ -974,7 +601,6 @@ export class PolicyGate {
   private readonly approveSet: ReadonlySet<string>;
   private readonly mcpToolPolicies: ReadonlyMap<string, McpResolvedToolPolicy>;
   private readonly restrictedHosts: ReadonlySet<string>;
-  private readonly herdrRestrictedReadRoots: ReadonlyMap<string, readonly string[]>;
   private readonly integrationConfigs: Readonly<Record<string, unknown>>;
   private readonly extensions: readonly AgentExtension[];
   private readonly extensionLabels: Readonly<Record<string, ToolLabel>>;
@@ -1017,10 +643,21 @@ export class PolicyGate {
     this.artifacts = options.artifacts;
     this.telemetry = options.telemetry;
     this.getParentSpan = options.getParentSpan;
+    const existingHerdr = isPlainRecord(options.integrations?.herdr)
+      ? options.integrations.herdr
+      : undefined;
     this.integrationConfigs = {
       ...options.integrations,
       ...(options.homeAssistant !== undefined ? { home_assistant: options.homeAssistant } : {}),
       ...(options.github !== undefined ? { github: options.github } : {}),
+      ...(options.herdrRestrictedReadRoots !== undefined
+        ? {
+            herdr: {
+              ...existingHerdr,
+              restricted_read_roots: options.herdrRestrictedReadRoots,
+            },
+          }
+        : {}),
     };
     this.extensions = options.extensions ?? AGENT_EXTENSIONS;
     this.extensionLabels = collectExtensionLabels(this.extensions);
@@ -1040,11 +677,6 @@ export class PolicyGate {
       }
     }
     this.restrictedHosts = restricted;
-    const readRoots = new Map<string, readonly string[]>();
-    for (const [machine, roots] of Object.entries(options.herdrRestrictedReadRoots ?? {})) {
-      readRoots.set(machine.trim().toLowerCase(), roots);
-    }
-    this.herdrRestrictedReadRoots = readRoots;
     const mcpApprovals: string[] = [];
     for (const mcpPolicy of this.mcpToolPolicies.values()) {
       if (mcpPolicy.tier === "approve") {
@@ -1389,21 +1021,6 @@ export class PolicyGate {
       };
     }
 
-    // Restricted Herdr machine guard: hard-deny herdr_read when no non-sensitive
-    // restricted_read_roots allowlist is configured for the target machine.
-    if (toolName === "herdr_read") {
-      const machine = typeof rawArgs.machine === "string" ? rawArgs.machine.trim() : "";
-      if (machine && this.restrictedHosts.has(machine.toLowerCase())) {
-        const roots = this.herdrRestrictedReadRoots.get(machine.toLowerCase()) ?? [];
-        if (roots.length === 0) {
-          return {
-            tier: "deny",
-            reason: `herdr_read is hard-denied on restricted machine "${machine}" (no herdr.restricted_read_roots allowlist configured).`,
-          };
-        }
-      }
-    }
-
     // Registered AgentExtension validation and mandatory Tier-2 mutating tool policy
     // (remote MCP servers continue through the MCP delegation/cross-host/allowlist path below).
     const sourceHosts: string[] = [];
@@ -1450,14 +1067,7 @@ export class PolicyGate {
     }
 
     const ownerExt = getExtensionForTool(toolName, this.extensions);
-    const ownerLabel = ownerExt?.labels[toolName];
-    if (
-      ownerExt &&
-      ownerExt.kind !== "mcp_remote" &&
-      ownerExt.validateMutation &&
-      ownerLabel &&
-      hasMutationSink(ownerLabel)
-    ) {
+    if (ownerExt && ownerExt.kind !== "mcp_remote" && ownerExt.validateMutation) {
       const cfgKey = getExtensionConfigKey(ownerExt);
       const modConfig = this.integrationConfigs[cfgKey];
       const validation = ownerExt.validateMutation(toolName, rawArgs, {

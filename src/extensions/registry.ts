@@ -1,20 +1,34 @@
 import type { Extension } from "@earendil-works/pi-durable";
+import { visualsExtension } from "../channels/visuals-extension.ts";
 import { githubIntegration } from "../github/integration.ts";
+import { herdrExtension } from "../herdr/extension.ts";
 import { homeAssistantIntegration } from "../home-assistant/integration.ts";
 import { homelabIntegration } from "../homelab/integration.ts";
+import { commsExtension } from "../macos/comms-extension.ts";
+import { macosExtension } from "../macos/extension.ts";
+import { notesExtension } from "../macos/notes-extension.ts";
 import { mealieIntegration } from "../mealie/integration.ts";
 import { mediaIntegration } from "../media/integration.ts";
 import { memoryExtension } from "../memory/extension.ts";
 import { linkdingIntegration } from "../reading/linkding.ts";
 import { minifluxIntegration } from "../reading/miniflux.ts";
+import { remindersExtension } from "../reminders-extension.ts";
+import { reposExtension } from "../repos/extension.ts";
+import { schedulesExtension } from "../schedules/extension.ts";
+import { skillsExtension } from "../skills/extension.ts";
 import { sparkyFitnessIntegration } from "../sparkyfitness/integration.ts";
+import { systemExtension } from "../system/extension.ts";
+import { calendarExtension } from "../watch/calendar-extension.ts";
+import { watchExtension } from "../watch/extension.ts";
 import { webExtension } from "../web/extension.ts";
 import type {
   AgentExtension,
   ApprovalFormatting,
   BuiltinSkill,
   DoctorCheck,
+  ExtensionDoctorContext,
   ExtensionRuntimeContext,
+  FormatApprovalOptions,
   ToolGroupSpec,
   ToolLabel,
 } from "./types.ts";
@@ -38,8 +52,22 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   minifluxIntegration,
   linkdingIntegration,
   mediaIntegration,
-  memoryExtension,
   webExtension,
+  remindersExtension,
+  schedulesExtension,
+  calendarExtension,
+  notesExtension,
+  commsExtension,
+  watchExtension,
+  herdrExtension,
+  reposExtension,
+  systemExtension,
+  skillsExtension,
+  visualsExtension,
+  macosExtension,
+  // Curated core memory installs last so static prompt sections (`identity`, `safety`,
+  // `routing`, `skills`) stay ahead of mutable core memory for prompt-cache stability (§6.1).
+  memoryExtension,
 ];
 
 export type ExtensionConfigBag = Record<string, unknown>;
@@ -65,7 +93,14 @@ export function instantiateAgentExtensions(
   const result: Extension[] = [];
   for (const ext of extensions) {
     const key = getExtensionConfigKey(ext);
-    const cfg = ext.kind === "mcp_remote" ? (configBag[key] ?? {}) : configBag[key];
+    const cfg =
+      ext.kind === "mcp_remote"
+        ? (configBag[key] ?? {})
+        : configBag[key] !== undefined
+          ? configBag[key]
+          : ext.optionalConfig
+            ? ext.configSchema.parse({})
+            : undefined;
     if (cfg === undefined) continue;
     result.push(ext.extension({ ...shared, config: cfg }));
   }
@@ -149,37 +184,43 @@ export function formatExtensionApproval(
   toolName: string,
   args: Record<string, unknown>,
   extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+  options?: FormatApprovalOptions,
 ): ApprovalFormatting | null {
   const owner = getExtensionForMutatingTool(toolName, extensions);
   if (owner?.formatApproval) {
-    return owner.formatApproval(toolName, args);
+    return owner.formatApproval(toolName, args, options);
   }
   for (const ext of extensions) {
     if (!ext.formatApproval) continue;
-    const formatted = ext.formatApproval(toolName, args);
+    const formatted = ext.formatApproval(toolName, args, options);
     if (formatted) return formatted;
   }
   return null;
 }
 
 export async function runExtensionDoctorChecks(
-  ctx: {
+  ctx: Omit<ExtensionDoctorContext<unknown>, "config"> & {
     readonly config: ExtensionConfigBag;
-    readonly env: Record<string, string | undefined>;
-    readonly rootDir: string;
   },
   extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
 ): Promise<DoctorCheck[]> {
+  const { config: configBag, ...shared } = ctx;
   const checks: DoctorCheck[] = [];
   for (const ext of extensions) {
     if (!ext.doctorChecks) continue;
     const key = getExtensionConfigKey(ext);
-    const cfg = ctx.config[key];
+    const cfg =
+      ext.kind === "mcp_remote"
+        ? (configBag[key] ?? {})
+        : configBag[key] !== undefined
+          ? configBag[key]
+          : ext.optionalConfig
+            ? ext.configSchema.parse({})
+            : undefined;
     if (cfg === undefined) continue;
     const extChecks = await ext.doctorChecks({
+      ...shared,
       config: cfg,
-      env: ctx.env,
-      rootDir: ctx.rootDir,
     });
     checks.push(...extChecks);
   }

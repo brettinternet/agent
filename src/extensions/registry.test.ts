@@ -26,6 +26,7 @@ import {
   AGENT_EXTENSIONS,
   collectExtensionLabels,
   collectExtensionSkills,
+  formatExtensionApproval,
   instantiateAgentExtensions,
   runExtensionDoctorChecks,
 } from "./registry.ts";
@@ -42,7 +43,7 @@ afterEach(async () => {
 });
 
 describe("AgentExtension contract and Pi Durable registry integration", () => {
-  test("all eight integrations plus memory and web register via AgentExtension with complete tool labels and no wiring left in src/service.ts", () => {
+  test("all built-in domains and integrations register via AgentExtension with complete tool labels and no wiring left in src/service.ts, src/policy/gate.ts, or src/tool-groups.ts", () => {
     const expectedIds = [
       "home_assistant",
       "mealie",
@@ -52,8 +53,20 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       "miniflux",
       "linkding",
       "media",
-      "memory",
       "web",
+      "reminders",
+      "schedules",
+      "calendar",
+      "notes",
+      "comms",
+      "watch",
+      "herdr",
+      "repos",
+      "system",
+      "skills",
+      "visuals",
+      "macos",
+      "memory",
     ];
     expect(AGENT_EXTENSIONS.map((e) => e.id)).toEqual(expectedIds);
 
@@ -111,13 +124,71 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       db.close();
     }
 
-    // No direct wiring for migrated domains remains in src/service.ts.
+    // Every migrated domain's mutating tool formats an approval card via AgentExtension.formatApproval.
+    for (const toolName of [
+      "imessage_send",
+      "calendar_create",
+      "calendar_update",
+      "calendar_delete",
+      "reminders_add",
+      "reminders_complete",
+      "notes_append",
+      "herdr_agent_start",
+      "herdr_agent_prompt",
+      "herdr_pane_close",
+      "system_action",
+      "schedule_create",
+      "schedule_update",
+    ]) {
+      const formatted = formatExtensionApproval(toolName, {});
+      expect(formatted).not.toBeNull();
+      expect(formatted?.summary.length).toBeGreaterThan(0);
+      expect(formatted?.hostBadge.length).toBeGreaterThan(0);
+    }
+
+    // No direct domain wiring remains in src/service.ts.
     const serviceSource = readFileSync(resolve(REPO_ROOT, "src/service.ts"), "utf8");
-    expect(serviceSource).not.toContain("createMemoryTools");
-    expect(serviceSource).not.toContain("createWebTools");
-    expect(serviceSource).not.toContain("createIntegrationTools");
-    expect(serviceSource).not.toContain("mcpBridge.tools");
-    expect(serviceSource).not.toContain('section("memory"');
+    for (const forbidden of [
+      "createMemoryTools",
+      "createWebTools",
+      "createIntegrationTools",
+      "createReminderTools",
+      "createScheduleTools",
+      "createWatchTools",
+      "createStandupTool",
+      "createCalendarAgendaTool",
+      "createMacosTools",
+      "createSystemTools",
+      "createGitInspectTools",
+      "createTellTools",
+      "createVisualTools",
+      "createLogTools",
+      "createSkillTools",
+      "createHerdrTools",
+      "mcpBridge.tools",
+      'section("memory"',
+      'section("skills"',
+    ]) {
+      expect(serviceSource).not.toContain(forbidden);
+    }
+
+    // No static domain groups remain in src/tool-groups.ts.
+    const toolGroupsSource = readFileSync(resolve(REPO_ROOT, "src/tool-groups.ts"), "utf8");
+    expect(toolGroupsSource).not.toContain("STATIC_GROUPS");
+
+    // No domain-specific approval switch tables remain in src/policy/gate.ts.
+    const gateSource = readFileSync(resolve(REPO_ROOT, "src/policy/gate.ts"), "utf8");
+    for (const forbiddenCase of [
+      'case "imessage_send"',
+      'case "calendar_create"',
+      'case "reminders_add"',
+      'case "notes_append"',
+      'case "herdr_agent_start"',
+      'case "system_action"',
+      'case "schedule_create"',
+    ]) {
+      expect(gateSource).not.toContain(forbiddenCase);
+    }
   });
 
   test("a tool without a label fails closed in PolicyGate as untrusted, egress-capable, and mutating", () => {
@@ -491,6 +562,14 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
         soulPrompt: "Test soul.",
       });
       try {
+        // Every registered tool across all built-in domains, kernel primitives, and remote MCP
+        // servers must carry an explicit label (none relying on fail-closed UNKNOWN_TOOL_LABEL).
+        expect(service.registeredToolNames.length).toBeGreaterThan(10);
+        for (const toolName of service.registeredToolNames) {
+          const resolved = service.policy.getToolLabel(toolName);
+          expect(resolved.label).not.toBe(UNKNOWN_TOOL_LABEL);
+        }
+
         expect(service.policy.getToolLabel("mcp_pilot_ping_status").label).toEqual({
           integrity: "untrusted",
           confidentiality: "private",

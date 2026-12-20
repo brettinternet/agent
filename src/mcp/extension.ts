@@ -1,8 +1,10 @@
+import { existsSync } from "node:fs";
 import { defineExtension, type ToolRegistration } from "@earendil-works/pi-durable";
 import {
   type McpServerConfig,
   type McpServerConfigInput,
   McpServerConfigSchema,
+  resolveLocalPath,
   type TrustProfile,
 } from "../config.ts";
 import type {
@@ -146,28 +148,139 @@ export function createMcpRemoteExtension(
       if (!meta) return null;
       return formatMcpExtensionApproval(meta, args);
     },
-    doctorChecks({ config, env }): DoctorCheck[] {
-      if (!config.enabled) return [];
+    doctorChecks({ config, env, rootDir, hostTrustProfiles, mcpAuthSummaries }): DoctorCheck[] {
+      const parsedCfg = McpServerConfigSchema.safeParse(config);
+      const srv =
+        parsedCfg.success && config && Object.keys(config).length > 0 ? parsedCfg.data : cfg;
+      if (!srv.enabled) return [];
       const checkName = `mcp:${options.serverName}`;
-      if (config.allow_tools.length === 0) {
+      if (srv.allow_tools.length === 0) {
         return [
           {
             name: checkName,
             status: "warn",
-            detail: "enabled but allow_tools is empty (no tools will be exposed)",
+            detail: `${srv.transport} enabled with empty allow_tools (fail-closed; skipped at startup)`,
           },
         ];
       }
-      if (config.transport === "http") {
-        if (!config.url) {
-          return [{ name: checkName, status: "fail", detail: "http transport requires url" }];
-        }
-        if (config.auth.type === "bearer" && config.auth.token_env && !env[config.auth.token_env]) {
+
+      const resolvedHostTrust =
+        hostTrustProfiles?.get(hostKey) ?? options.hostTrustProfiles?.get(hostKey);
+      const effectiveTrust =
+        srv.trust_profile === "restricted" || resolvedHostTrust === "restricted"
+          ? "restricted"
+          : "standard";
+      const approvalCount = srv.allow_tools.filter(
+        (tool) =>
+          resolveMcpToolPolicy(options.serverName, srv, tool, resolvedHostTrust).tier === "approve",
+      ).length;
+      const hostTag = srv.host ? ` @ ${srv.host}` : "";
+      const trustTag = effectiveTrust === "restricted" ? ", trust=restricted" : "";
+      const delegationTag = srv.delegation ? `, rung=${srv.delegation}` : "";
+      const lazyTag = srv.lazy ? ", lazy" : "";
+      const toolsSummary = `${srv.allow_tools.length} allowed tool(s)${approvalCount > 0 ? `, ${approvalCount} approval-gated` : ""}${trustTag}${delegationTag}${lazyTag}${hostTag}`;
+      const stored = mcpAuthSummaries?.get(options.serverName);
+
+      if (srv.transport === "stdio") {
+        const bin = srv.command?.[0] ?? "";
+        const binExists = bin
+          ? bin.includes("/")
+            ? existsSync(resolveLocalPath(rootDir, bin) ?? bin)
+            : Boolean(Bun.which(bin))
+          : false;
+        const missingMapped = Object.entries(srv.env_map)
+          .filter(([, sourceVar]) => !env[sourceVar]?.trim())
+          .map(([, sourceVar]) => sourceVar);
+        if (!binExists) {
           return [
             {
               name: checkName,
               status: "fail",
-              detail: `http bearer token env ${config.auth.token_env} is not set`,
+              detail: `stdio command "${bin}" not found (${toolsSummary})`,
+            },
+          ];
+        }
+        if (missingMapped.length > 0) {
+          return [
+            {
+              name: checkName,
+              status: "warn",
+              detail: `stdio ready, missing env_map var(s): ${missingMapped.join(", ")} (${toolsSummary})`,
+            },
+          ];
+        }
+        const envNote =
+          stored?.type === "env" ? `; ${stored.envNames?.length ?? 0} stored secret var(s)` : "";
+        return [
+          {
+            name: checkName,
+            status: "pass",
+            detail: `stdio ready (${toolsSummary}${envNote})`,
+          },
+        ];
+      }
+
+      // HTTP transport
+      if (!srv.url) {
+        return [{ name: checkName, status: "fail", detail: "http transport requires url" }];
+      }
+      if (srv.auth.type === "none") {
+        return [
+          {
+            name: checkName,
+            status: "pass",
+            detail: `http ready (auth=none; ${toolsSummary})`,
+          },
+        ];
+      }
+      if (srv.auth.type === "bearer") {
+        const hasEnv = Boolean(srv.auth.token_env && env[srv.auth.token_env]?.trim());
+        const hasStored = stored?.type === "bearer";
+        if (hasEnv || hasStored) {
+          return [
+            {
+              name: checkName,
+              status: "pass",
+              detail: `http ready (auth=bearer via ${hasEnv ? srv.auth.token_env : ".state/mcp-auth.json"}; ${toolsSummary})`,
+            },
+          ];
+        }
+        const hint = srv.auth.token_env
+          ? `set ${srv.auth.token_env} or run \`task mcp:login -- ${options.serverName}\``
+          : `run \`task mcp:login -- ${options.serverName}\``;
+        return [
+          {
+            name: checkName,
+            status: "fail",
+            detail: `http missing bearer token (${hint})`,
+          },
+        ];
+      }
+      if (srv.auth.type === "headers") {
+        const storedHeaderSet = new Set(
+          stored?.type === "headers" ? (stored.headerNames ?? []) : [],
+        );
+        const missing = Object.entries(srv.auth.header_envs)
+          .filter(
+            ([headerName, envVar]) => !env[envVar]?.trim() && !storedHeaderSet.has(headerName),
+          )
+          .map(([headerName, envVar]) => `${headerName} (${envVar})`);
+        const totalConfigured = Object.keys(srv.auth.header_envs).length + storedHeaderSet.size;
+        if (missing.length > 0) {
+          return [
+            {
+              name: checkName,
+              status: "fail",
+              detail: `http missing auth header(s): ${missing.join(", ")}`,
+            },
+          ];
+        }
+        if (totalConfigured === 0) {
+          return [
+            {
+              name: checkName,
+              status: "fail",
+              detail: `http auth=headers has no headers configured (run \`task mcp:login -- ${options.serverName}\`)`,
             },
           ];
         }
@@ -175,15 +288,47 @@ export function createMcpRemoteExtension(
           {
             name: checkName,
             status: "pass",
-            detail: `http ready (auth=${config.auth.type}; allow_tools=${config.allow_tools.length})`,
+            detail: `http ready (auth=headers; ${toolsSummary})`,
           },
         ];
       }
+      // OAuth
+      if (stored?.type !== "oauth") {
+        return [
+          {
+            name: checkName,
+            status: "fail",
+            detail: `http OAuth not logged in (run \`task mcp:login -- ${options.serverName}\`)`,
+          },
+        ];
+      }
+      if (stored.expiresAt !== undefined && stored.expiresAt <= Date.now()) {
+        if (stored.hasRefreshToken) {
+          return [
+            {
+              name: checkName,
+              status: "warn",
+              detail: `http OAuth access token expired (refresh token present; will auto-refresh; ${toolsSummary})`,
+            },
+          ];
+        }
+        return [
+          {
+            name: checkName,
+            status: "fail",
+            detail: `http OAuth token expired with no refresh token (run \`task mcp:login -- ${options.serverName}\`)`,
+          },
+        ];
+      }
+      const mins =
+        stored.expiresAt !== undefined
+          ? Math.max(0, Math.round((stored.expiresAt - Date.now()) / 60_000))
+          : null;
       return [
         {
           name: checkName,
           status: "pass",
-          detail: `stdio ready (allow_tools=${config.allow_tools.length})`,
+          detail: `http ready (auth=oauth${mins !== null ? `, ~${mins}m left` : ""}; ${toolsSummary})`,
         },
       ];
     },
@@ -196,14 +341,14 @@ export function createMcpRemoteExtension(
  */
 export function createMcpRemoteExtensions(options: {
   readonly servers: Record<string, McpServerConfig | McpServerConfigInput>;
-  readonly bridge: McpBridgeHandle;
+  readonly bridge?: McpBridgeHandle;
   readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
 }): AgentExtension<McpServerConfig>[] {
   const extensions: AgentExtension<McpServerConfig>[] = [];
   for (const [serverName, rawCfg] of Object.entries(options.servers)) {
     const parsed = McpServerConfigSchema.safeParse(rawCfg);
     if (!parsed.success || !parsed.data.enabled) continue;
-    const serverTools = options.bridge.toolsByServer.get(serverName) ?? [];
+    const serverTools = options.bridge?.toolsByServer.get(serverName) ?? [];
     extensions.push(
       createMcpRemoteExtension({
         serverName,

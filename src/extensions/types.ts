@@ -1,9 +1,22 @@
-import type { Extension } from "@earendil-works/pi-durable";
+import type { Conversation, Extension, Harness } from "@earendil-works/pi-durable";
 import type { z } from "zod";
+import type { TellNotifier } from "../channels/tell.ts";
+import type { CreateVisualToolsOptions, VisualSender } from "../channels/visuals.ts";
+import type { AgentConfig, TrustProfile } from "../config.ts";
+import type { HerdrClient } from "../herdr/client.ts";
+import type { HerdrWatcher } from "../herdr/watcher.ts";
+import type { CommandRunner } from "../macos/runner.ts";
+import type { McpAuthSummary } from "../mcp/auth.ts";
 import type { McpBridgeHandle } from "../mcp/bridge.ts";
 import type { MemoryStore } from "../memory/store.ts";
 import type { TranscriptIndex } from "../memory/transcript-index.ts";
 import type { ToolLabel } from "../policy/labels.ts";
+import type { createReminderTask } from "../reminders.ts";
+import type { createScheduleTask } from "../schedules/schedules.ts";
+import type { SkillCatalog } from "../skills/loader.ts";
+import type { SystemToolsOptions } from "../system/tools.ts";
+import type { ToolCatalog } from "../tool-groups.ts";
+import type { WatchStore } from "../watch/store.ts";
 
 export type { ToolLabel };
 
@@ -15,7 +28,7 @@ export interface ToolGroupSpec {
 
 export interface DoctorCheck {
   name: string;
-  status: "pass" | "warn" | "fail";
+  status: "pass" | "warn" | "fail" | "info";
   detail: string;
 }
 
@@ -34,25 +47,70 @@ export interface ApprovalFormatting {
   readonly previewArgs?: Record<string, unknown>;
 }
 
+export interface FormatApprovalOptions {
+  readonly restrictedHosts?: ReadonlySet<string>;
+}
+
 export type MutationValidation =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
 
 export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly config: TConfig;
+  readonly fullConfig?: AgentConfig;
   readonly rootDir?: string;
   readonly env?: Record<string, string | undefined>;
+  readonly platform?: NodeJS.Platform;
+  readonly runner?: CommandRunner;
+  readonly now?: () => number;
   readonly memory?: MemoryStore;
   readonly transcriptIndex?: TranscriptIndex;
   readonly restrictedHosts?: ReadonlySet<string>;
+  readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
   readonly sourceHosts?: readonly string[];
   readonly mcpBridge?: McpBridgeHandle;
+  readonly watch?: WatchStore;
+  readonly localWatchPath?: string | null;
+  readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;
+  readonly skills?: SkillCatalog;
+  readonly tell?: TellNotifier;
+  readonly notesVaultDir?: string | null;
+  readonly chatDbPath?: string;
+  readonly visuals?: {
+    readonly enabled: boolean;
+    readonly sender?: VisualSender;
+    readonly saveArtifact?: CreateVisualToolsOptions["saveArtifact"];
+  };
+  readonly reminders?: {
+    readonly task: ReturnType<typeof createReminderTask>;
+    readonly abortTask?: Harness["abortTask"];
+  };
+  readonly schedules?: {
+    readonly task: ReturnType<typeof createScheduleTask>;
+    readonly getRoot: () => Conversation;
+    readonly getCatalog: () => ToolCatalog;
+    readonly minIntervalMinutes?: number;
+    readonly abortTask?: Harness["abortTask"];
+  };
+  readonly system?: {
+    readonly getServiceMeta?: SystemToolsOptions["getServiceMeta"];
+    readonly getServiceConfig?: SystemToolsOptions["getServiceConfig"];
+    readonly getInboxRecent?: SystemToolsOptions["getInboxRecent"];
+  };
+  readonly onDispose?: (dispose: () => void) => void;
 }
 
 export interface ExtensionDoctorContext<TConfig = unknown> {
   readonly config: TConfig;
+  readonly fullConfig?: AgentConfig;
   readonly env: Record<string, string | undefined>;
   readonly rootDir: string;
+  readonly stateDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly offline?: boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+  readonly mcpAuthSummaries?: ReadonlyMap<string, McpAuthSummary>;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous registry array holds extensions with distinct config types
@@ -61,6 +119,8 @@ export interface AgentExtension<TConfig = any> {
   readonly kind: "builtin" | "mcp_remote";
   /** Top-level config key in AgentConfig (defaults to `id`). */
   readonly configKey?: string;
+  /** When true, instantiate with `configSchema.parse({})` if no top-level config block is present. */
+  readonly optionalConfig?: boolean;
   /** Key used inside `ServiceConfigSummary.integrations` (defaults to `configKey ?? id`). */
   readonly statusKey?: string;
   /** Zod schema validating and supplying defaults for this extension's config block. */
@@ -79,6 +139,7 @@ export interface AgentExtension<TConfig = any> {
   readonly formatApproval?: (
     toolName: string,
     args: Record<string, unknown>,
+    options?: FormatApprovalOptions,
   ) => ApprovalFormatting | null;
   /** Optional host-side scope/allowlist validation executed before Tier-2 approval or execution. */
   readonly validateMutation?: (
