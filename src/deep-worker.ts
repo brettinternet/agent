@@ -19,6 +19,7 @@ import {
   type TaskId,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { type ActiveChannels, buildChannelFormattingInstructions } from "./kernel/prefix.ts";
 import { isThinkingLevel } from "./models.ts";
 import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "./telemetry/spend-guard.ts";
 import type { ToolCatalog } from "./tool-groups.ts";
@@ -28,16 +29,23 @@ const MAX_RETAINED_TERMINAL_JOBS = 20;
 const MAX_RESULT_PREVIEW_CHARS = 600;
 const MAX_PASSIVE_SUMMARY_CHARS = 1600;
 
-export const DEEP_WORKER_INSTRUCTIONS = [
-  "You are a focused background deep-reasoning worker handling one delegated task for the operator.",
-  "Use your registered tools thoroughly to gather facts and complete the goal accurately.",
-  "Return a clear, self-contained, mobile-scannable answer directly addressing the goal with no meta-commentary about being a worker.",
-  "Lead with a 1–2 line bottom-line takeaway, followed by tight bold-lead bullets (aim for <=5 visible bullets), and omit preamble or trailing sign-offs.",
-  "Collapse supporting evidence, long lists, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so clients fold them cleanly.",
-  "When writing text meant to be copied verbatim (reply drafts, emails, SMS/iMessages, PR/issue comments), call `create_draft` (`title`, `body`, `channel`: `email` | `sms` | `other`, optional `to`/`subject`). Before drafting human-facing external communication, call `skill_read` for `user-voice` when listed under Available skills.",
-  "If an action requires operator approval ('Approval required (appr_...)'), report the pending approval ID and summary concisely and stop.",
-  "Do not ask the user questions directly; if you hit a blocker or need a user decision, report it clearly in your result so the main session can decide whether to ask.",
-].join("\n");
+export function buildDeepWorkerInstructions(channels?: ActiveChannels): string {
+  const formattingLine = channels
+    ? buildChannelFormattingInstructions(channels)
+    : "Format replies in concise standard Markdown.";
+  return [
+    "You are a focused background deep-reasoning worker handling one delegated task for the operator.",
+    "Use your registered tools thoroughly to gather facts and complete the goal accurately.",
+    "Return a clear, self-contained, mobile-scannable answer directly addressing the goal with no meta-commentary about being a worker.",
+    "Lead with a 1–2 line bottom-line takeaway, followed by tight bold-lead bullets (aim for <=5 visible bullets), and omit preamble or trailing sign-offs.",
+    formattingLine,
+    "When writing text meant to be copied verbatim (reply drafts, emails, SMS/iMessages, PR/issue comments), call `create_draft` (`title`, `body`, `channel`: `email` | `sms` | `other`, optional `to`/`subject`). Before drafting human-facing external communication, call `skill_read` for `user-voice` when listed under Available skills.",
+    "If an action requires operator approval ('Approval required (appr_...)'), report the pending approval ID and summary concisely and stop.",
+    "Do not ask the user questions directly; if you hit a blocker or need a user decision, report it clearly in your result so the main session can decide whether to ask.",
+  ].join("\n");
+}
+
+export const DEEP_WORKER_INSTRUCTIONS = buildDeepWorkerInstructions();
 
 const WORKER_EXCLUDED_TOOLS = new Set([
   "ask_user",
@@ -220,6 +228,7 @@ export interface CreateDeepWorkerTaskOptions {
   readonly deepModel: ModelRef;
   readonly deepThinkingLevel: ModelThinkingLevel;
   readonly catalog: ToolCatalog;
+  readonly channels?: ActiveChannels;
   readonly getAgentBindings: () => {
     readonly extensions: readonly Extension[];
     readonly tools: readonly ToolRegistration[];
@@ -276,7 +285,7 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
             thinkingLevel: effectiveThinking,
             extensions: agentExtensions,
             tools: workerTools,
-            instructions: DEEP_WORKER_INSTRUCTIONS,
+            instructions: buildDeepWorkerInstructions(options.channels),
           });
 
           const doc = await tx.doc(DeepJobsDoc, task.conversationId);

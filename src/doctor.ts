@@ -334,11 +334,21 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     });
   }
 
-  // 5. Telegram
+  // 5. Telegram (optional fallback)
   const tgEnabled = config.channels.telegram.enabled;
   const tgToken = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
   const tgUsers = parseAllowedUsers(env.TELEGRAM_ALLOWED_USERS);
-  if (tgEnabled || tgToken) {
+  if (!tgEnabled) {
+    const tokenFormatOk = /^\d+:.+/.test(tgToken);
+    checks.push({
+      name: "telegram",
+      status: "info",
+      detail:
+        tgToken && tokenFormatOk && tgUsers.length > 0
+          ? `disabled (credentials ready; ${tgUsers.length} allowed user(s))`
+          : "disabled",
+    });
+  } else {
     const tokenFormatOk = /^\d+:.+/.test(tgToken);
     if (!tgToken) {
       checks.push({
@@ -355,15 +365,9 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     } else if (tgUsers.length === 0) {
       checks.push({
         name: "telegram",
-        status: tgEnabled ? "fail" : "warn",
+        status: "fail",
         detail:
           "TELEGRAM_BOT_TOKEN is set but TELEGRAM_ALLOWED_USERS has no numeric user IDs (fail-closed)",
-      });
-    } else if (!tgEnabled) {
-      checks.push({
-        name: "telegram",
-        status: "info",
-        detail: `credentials ready (${tgUsers.length} allowed user(s)) but channels.telegram.enabled=false`,
       });
     } else if (!offline) {
       try {
@@ -398,11 +402,9 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         detail: `configured (${tgUsers.length} allowed user(s); offline check)`,
       });
     }
-  } else {
-    checks.push({ name: "telegram", status: "info", detail: "disabled" });
   }
 
-  // 5b. Unharness (USP v0)
+  // 5b. Unharness (usp/1)
   if (config.channels.unharness.enabled) {
     const uh = config.channels.unharness;
     const staticDir = uh.static_dir ? resolveLocalPath(rootDir, uh.static_dir) : null;

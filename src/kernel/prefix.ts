@@ -120,8 +120,27 @@ export function extractUserEntryText(
   return parts.join("\n");
 }
 
+export interface ActiveChannels {
+  readonly unharness: boolean;
+  readonly telegram: boolean;
+}
+
+export function buildChannelFormattingInstructions(channels: ActiveChannels): string {
+  if (channels.unharness && !channels.telegram) {
+    return "Format replies in standard Markdown (headings, tables, lists, fenced code blocks render natively in Unharness). Use `create_draft` for verbatim copyable draft cards and `send_visual` for rendered PNG charts or diagrams.";
+  }
+  if (channels.telegram && !channels.unharness) {
+    return "Keep replies scannable for Telegram: collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so Telegram renders expandable cards. Use `create_draft` for standalone copyable draft messages and `send_visual` for rendered PNG charts or diagrams.";
+  }
+  if (channels.unharness && channels.telegram) {
+    return "Format replies in concise Markdown with `create_draft` for copyable draft cards (native in Unharness, standalone copyable messages on Telegram) and `send_visual` for rendered PNG charts or diagrams. Collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so both Telegram expandable cards and Unharness fold them cleanly.";
+  }
+  return "Format replies in concise standard Markdown. Use `create_draft` for verbatim copyable drafts and `send_visual` when a chart or diagram is clearer than prose.";
+}
+
 export function buildRoutingInstructions(options?: {
   catalog?: Pick<ToolCatalog, "renderCatalogPrompt">;
+  channels?: ActiveChannels;
 }): string {
   const lines = [
     "Prioritize fast, direct answers when a request is simple or self-contained; do not call tools unnecessarily (for example, use the message timestamp instead of calling host_time).",
@@ -131,6 +150,9 @@ export function buildRoutingInstructions(options?: {
     "When a task requires multiple coordinated approval-gated writes with fixed arguments, batch them into a single `propose_plan` call so the operator can review and approve them once.",
     "Use `create_handoff` when asked to hand off a thread to another coding backend.",
   ];
+  if (options?.channels) {
+    lines.push(buildChannelFormattingInstructions(options.channels));
+  }
   const catalogPrompt = options?.catalog?.renderCatalogPrompt();
   if (catalogPrompt) lines.push("", catalogPrompt);
   return lines.join("\n");

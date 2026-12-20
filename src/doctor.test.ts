@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_V2_MAPPING_DOC } from "./config.ts";
@@ -831,6 +831,138 @@ describe("doctor health checks", () => {
     } finally {
       isolatedBrowser.stop();
       leakyBrowser.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes cleanly with zero warnings when Unharness is enabled and Telegram is disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-unharness-only-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openrouter",
+          "    id: anthropic/claude-sonnet-4.6",
+          "channels:",
+          "  unharness:",
+          "    enabled: true",
+          "  telegram:",
+          "    enabled: false",
+          "  tell:",
+          "    enabled: false",
+        ].join("\n"),
+      );
+      await writeFile(join(dir, "agent.local.yaml"), "schema_version: 2\n");
+      const envPath = join(dir, ".env.local");
+      await writeFile(envPath, "");
+      await chmod(envPath, 0o600);
+
+      // Clean Unharness-only environment: zero failures and zero warnings.
+      const cleanChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: { OPENROUTER_API_KEY: "test-placeholder" },
+      });
+      const cleanByName = new Map(cleanChecks.map((c) => [c.name, c]));
+      expect(cleanChecks.filter((c) => c.status === "fail")).toHaveLength(0);
+      expect(cleanChecks.filter((c) => c.status === "warn")).toHaveLength(0);
+      expect(cleanByName.get("unharness")?.status).toBe("pass");
+      expect(cleanByName.get("telegram")?.status).toBe("info");
+      expect(cleanByName.get("telegram")?.detail).toBe("disabled");
+
+      // Even with leftover/partial Telegram env vars, disabled Telegram stays info (no warn/fail).
+      const partialEnvChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {
+          OPENROUTER_API_KEY: "test-placeholder",
+          TELEGRAM_BOT_TOKEN: "123456:leftover-token-without-users",
+        },
+      });
+      expect(partialEnvChecks.filter((c) => c.status === "fail")).toHaveLength(0);
+      expect(partialEnvChecks.filter((c) => c.status === "warn")).toHaveLength(0);
+      expect(partialEnvChecks.find((c) => c.name === "telegram")?.status).toBe("info");
+
+      // Boot src/main.ts with Unharness enabled and Telegram disabled, verify /healthz + live doctor + SIGTERM drain.
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+      const port = probe.port;
+      await probe.stop(true);
+
+      const stateDir = join(await realpath(dir), ".state");
+      const mainPath = join(import.meta.dir, "main.ts");
+      const bootEnv = {
+        ...process.env,
+        AGENT_STATE_DIR: stateDir,
+        AGENT_PROVIDER: "faux",
+        AGENT_MODEL: "faux-1",
+        AGENT_THINKING: "off",
+        UNHARNESS_ENABLED: "true",
+        UNHARNESS_BIND: "127.0.0.1",
+        UNHARNESS_PORT: String(port),
+        TELEGRAM_BOT_TOKEN: "",
+        TELEGRAM_ALLOWED_USERS: "",
+      };
+      const proc = Bun.spawn([process.execPath, mainPath], {
+        cwd: dir,
+        env: bootEnv,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let readyLine: Record<string, unknown> | null = null;
+        const deadline = Date.now() + 10_000;
+        while (!readyLine && Date.now() < deadline) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const nl = buf.indexOf("\n");
+          if (nl !== -1) {
+            readyLine = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          }
+        }
+        reader.releaseLock();
+
+        expect(readyLine?.status).toBe("ready");
+        expect(readyLine?.telegram).toBe(false);
+        expect(readyLine?.unharness).toBe(`http://127.0.0.1:${port}`);
+
+        const healthRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+        expect(healthRes.status).toBe(200);
+
+        const liveChecks = await runDoctorChecks({
+          rootDir: dir,
+          platform: "linux",
+          offline: false,
+          env: {
+            AGENT_STATE_DIR: stateDir,
+            OPENROUTER_API_KEY: "test-placeholder",
+            UNHARNESS_ENABLED: "true",
+            UNHARNESS_BIND: "127.0.0.1",
+            UNHARNESS_PORT: String(port),
+          },
+        });
+        expect(liveChecks.filter((c) => c.status === "fail")).toHaveLength(0);
+        expect(liveChecks.filter((c) => c.status === "warn")).toHaveLength(0);
+        const liveUh = liveChecks.find((c) => c.name === "unharness");
+        expect(liveUh?.status).toBe("pass");
+        expect(liveUh?.detail).toContain("listening");
+
+        proc.kill("SIGTERM");
+        expect(await proc.exited).toBe(0);
+      } finally {
+        proc.kill("SIGTERM");
+        await proc.exited.catch(() => {});
+      }
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

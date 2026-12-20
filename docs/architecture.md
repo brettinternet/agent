@@ -81,27 +81,41 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   pending approvals (`status: "withdrawn"`), clears unread/attention counts, and
   blocks new messages until restored (`POST /usp/v1/sessions/:id/restore`).
 - Unharness (`src/channels/unharness.ts`, `src/channels/web-push.ts`) implements
-  `usp/1` under `/usp/v1` and acts as a complete primary delivery and Web Push
-  channel even when `channels.telegram.enabled` is `false` (displaying full
-  deep-worker results with `create_draft` artifacts, proactive Watch triage
-  replies, native inbox alert cards, and proactive Herdr watcher alerts with Web
-  Push doorbells). It persists hashed device tokens (`usp_devices`), single-use
-  pairing code hashes (`usp_pairing_codes`), and push subscriptions
-  (`usp_push_subscriptions`) in `.state/app.sqlite`; auto-generates owner-only
-  (`0600`) P-256 VAPID keys in `.state/usp-vapid.json` (or loads
-  `UNHARNESS_VAPID_*` env overrides) for pure-WebCrypto RFC 8291/8292
-  declarative push doorbells + AES-256-GCM sealed previews; suppresses Web Push
-  for actively viewing devices via `POST /usp/v1/presence` (in-memory
-  `DevicePresenceRegistry`); supports message deletion via
-  `DELETE /usp/v1/sessions/:id/messages/:messageId` + `message.deleted` SSE
-  events (`delete_message` capability); parses advisory per-turn
-  `client_context` (`device`, `input`, `timezone`) into an ephemeral
+  `usp/1` under `/usp/v1` as the recommended primary delivery and Web Push
+  channel, with `channels.telegram.enabled: false` supported as a first-class
+  mode with zero `task doctor` warnings (displaying full deep-worker results
+  with `create_draft` artifacts, proactive Watch triage replies, native inbox
+  alert cards, and proactive Herdr watcher alerts with Web Push doorbells). It
+  persists hashed device tokens (`usp_devices`), single-use pairing code hashes
+  (`usp_pairing_codes`), and push subscriptions (`usp_push_subscriptions`) in
+  `.state/app.sqlite`; auto-generates owner-only (`0600`) P-256 VAPID keys in
+  `.state/usp-vapid.json` (or loads `UNHARNESS_VAPID_*` env overrides) for
+  pure-WebCrypto RFC 8291/8292 declarative push doorbells + AES-256-GCM sealed
+  previews; suppresses Web Push for actively viewing devices via
+  `POST /usp/v1/presence` (in-memory `DevicePresenceRegistry`); supports message
+  deletion via `DELETE /usp/v1/sessions/:id/messages/:messageId` +
+  `message.deleted` SSE events (`delete_message` capability); parses advisory
+  per-turn `client_context` (`device`, `input`, `timezone`) into an ephemeral
   `beforeRequest` harness hint (never persisted as memory or shown as a user
   bubble, and never silently re-zoning stored schedules); exposes
   `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG, local or OpenRouter-first cloud
   STT); and enforces exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict`
   cookies behind HTTPS / `X-Forwarded-Proto: https`, and per-IP + global
   sliding-window rate limiting on `POST /usp/v1/pair`.
+  - **Pairing workflow (`scripts/pair.ts`, `task pair`, `agent pair`):**
+    Out-of-band CLI pairing mints a single-use expiring 256-bit code stored
+    hashed in `usp_pairing_codes` via `DeviceRegistry` +
+    `SqlitePairingCodeStore`, outputting `<origin>#pair=<code>` (default 90s
+    TTL, `--scopes read,send,approve`, `--send-only`, `--read-only`, `--url`,
+    `--ttl`). Exchanging the code at `POST /usp/v1/pair` consumes it atomically
+    in constant time and persists the paired device in `usp_devices`.
+  - **Containerized deployment (`docker-compose.example.yaml`,
+    `docs/containers.md`):** Runs as a hardened non-root Linux container using
+    the `scripts/agent` CLI (`agent serve`, `agent pair`, `agent doctor`,
+    `agent healthcheck`) with `extensions.macos.*` auto-disabled on Linux,
+    serving the Unharness PWA same-origin with strict CSP behind Traefik +
+    Cloudflare Tunnel or Tailscale Serve and optionally connecting to host-local
+    tools over the Host MCP Bridge.
 - **Live Voice (`src/channels/live-voice.ts`, `@unharness/live-voice`):** Opt-in
   full-duplex realtime voice channel (`channels.unharness.live_voice`, off by
   default) mounted on `UnharnessChannel` (`POST /sessions/:id/live/calls`,
@@ -204,6 +218,14 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     `mailto:`/`sms:` link formatting_: replaced by typed `create_draft` tool
     enforced in code (`src/artifacts/draft-tool.ts`, `src/artifacts/store.ts`,
     `src/channels/telegram.ts`).
+  - _Telegram `<details><summary>...</summary>...</details>` folding rule_:
+    moved out of channel-neutral `SOUL.md` into
+    `buildChannelFormattingInstructions` (`src/kernel/prefix.ts`), wired into
+    the static `routing` section, `buildDeepWorkerInstructions`, and
+    `buildScheduleWorkerInstructions` so Unharness-only runs use native Markdown
+    plus `create_draft`/`send_visual` artifacts while Telegram-enabled runs keep
+    expandable-card `<details>` guidance without breaking prompt-cache prefix
+    stability.
   - _`<client_context>` advisory hint rules_: emitted directly inside the
     volatile `<client_context advisory="true">` envelope by `src/context.ts` and
     enforced in `src/service.ts`.

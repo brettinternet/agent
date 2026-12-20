@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import { buildDeepWorkerInstructions } from "../deep-worker.ts";
+import { buildScheduleWorkerInstructions } from "../schedules/schedules.ts";
 import {
+  buildChannelFormattingInstructions,
   buildRoutingInstructions,
   createKernelPromptSections,
   createTurnEnvelopeStore,
@@ -41,6 +46,47 @@ describe("src/kernel/prefix", () => {
     });
     expect(sections.map((s) => s.key)).toEqual(["identity", "safety", "routing"]);
     expect(RUNTIME_SAFETY_INSTRUCTIONS).toContain("NO generic shell");
+  });
+
+  test("adapts formatting instructions to active channels without leaking Telegram rules into Unharness-only mode or SOUL.md", () => {
+    const soul = readFileSync(resolve("SOUL.md"), "utf8");
+    expect(soul).not.toContain("<details>");
+    expect(soul).not.toContain("<copy");
+
+    const unharnessOnly = buildChannelFormattingInstructions({ unharness: true, telegram: false });
+    expect(unharnessOnly).toContain("Unharness");
+    expect(unharnessOnly).toContain("create_draft");
+    expect(unharnessOnly).toContain("send_visual");
+    expect(unharnessOnly).not.toContain("<details>");
+
+    const telegramOnly = buildChannelFormattingInstructions({ unharness: false, telegram: true });
+    expect(telegramOnly).toContain("Telegram");
+    expect(telegramOnly).toContain("<details><summary>Title</summary>...</details>");
+    expect(telegramOnly).toContain("create_draft");
+
+    const both = buildChannelFormattingInstructions({ unharness: true, telegram: true });
+    expect(both).toContain("Unharness");
+    expect(both).toContain("Telegram");
+    expect(both).toContain("<details><summary>Title</summary>...</details>");
+    expect(both).toContain("create_draft");
+
+    const unharnessRouting = buildRoutingInstructions({
+      channels: { unharness: true, telegram: false },
+    });
+    expect(unharnessRouting).not.toContain("<details>");
+    expect(unharnessRouting).toContain("Unharness");
+
+    const telegramDeep = buildDeepWorkerInstructions({ unharness: false, telegram: true });
+    expect(telegramDeep).toContain("<details><summary>Title</summary>...</details>");
+
+    const unharnessDeep = buildDeepWorkerInstructions({ unharness: true, telegram: false });
+    expect(unharnessDeep).not.toContain("<details>");
+    expect(unharnessDeep).toContain("create_draft");
+
+    const unharnessSchedule = buildScheduleWorkerInstructions({ unharness: true, telegram: false });
+    expect(unharnessSchedule).not.toContain("<details>");
+    const telegramSchedule = buildScheduleWorkerInstructions({ unharness: false, telegram: true });
+    expect(telegramSchedule).toContain("<details><summary>Title</summary>...</details>");
   });
 
   test("resolves turn run mode and operator input text without constructing full service", async () => {

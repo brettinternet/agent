@@ -83,9 +83,11 @@ extensions:
 
 ## Channels & commands
 
-- **Unharness (`usp/1` at `/usp/v1`):** Complete primary channel (works with
-  Telegram disabled). Serves the PWA same-origin with resumable SSE,
-  multi-session threads (`POST /usp/v1/sessions`, `PATCH /usp/v1/sessions/:id`,
+- **Unharness (`usp/1` at `/usp/v1` — recommended primary client):** Complete
+  primary channel for desktop and iOS PWA (works standalone with
+  `channels.telegram.enabled: false` and zero warnings in `task doctor`). Serves
+  the PWA same-origin with resumable SSE, multi-session threads
+  (`POST /usp/v1/sessions`, `PATCH /usp/v1/sessions/:id`,
   `POST /usp/v1/sessions/:id/archive` & `/restore` with `main` pinned as the
   default Chief-of-Staff thread, auto-generated concise titles, per-session
   steering/stop/read-cursors/approvals/questions, shared curated memory, and
@@ -127,11 +129,46 @@ extensions:
   from third-party providers, call-end transcript artifacts, and daily budget
   metering in `/usage`). Pair devices with `task pair` (or `agent pair` in
   containers).
-- **Telegram:** Text, media/PDF/Office attachments, voice STT (local
-  `mlx_whisper`/`whisper_cpp` or opt-in OpenRouter/OpenAI fallback), inline
-  `[Approve] [Deny]` / `[Approve All]` buttons, `ask_user` inline quick-reply
-  question prompts, schedule controls, and a single status message when a turn
-  waits through a provider rate limit or quota reset.
+- **Telegram (optional fallback):** Disabled by default
+  (`channels.telegram.enabled: false` is a first-class mode; prompt formatting
+  adapts automatically to active channels). When enabled, supports text,
+  media/PDF/Office attachments, voice STT (local `mlx_whisper`/`whisper_cpp` or
+  opt-in OpenRouter/OpenAI fallback), inline `[Approve] [Deny]` /
+  `[Approve All]` buttons, `ask_user` inline quick-reply question prompts,
+  schedule controls, standalone copyable `create_draft` messages, and a single
+  status message when a turn waits through a provider rate limit or quota reset.
+
+### Unharness Setup, Pairing & Containerization
+
+1. **Configure Unharness:** Set `channels.unharness.enabled: true` (and keep
+   `channels.telegram.enabled: false` unless you want Telegram as a fallback) in
+   `agent.local.yaml`. For remote desktop/iOS access, set `public_origin` (or
+   `UNHARNESS_PUBLIC_URL` in `.env.local`) to your HTTPS origin and optionally
+   point `static_dir` (`UNHARNESS_WEB_DIST_DIR`, e.g.
+   `../unharness/apps/web/dist`) at a built Unharness PWA bundle for zero-CORS
+   same-origin serving behind Tailscale Serve or a reverse proxy. Verify with
+   `task doctor`.
+2. **Pair devices (`task pair` / `agent pair`):** Mint a single-use 90-second
+   256-bit `#pair=<code>` link:
+
+   ```sh
+   task pair                                      # default scopes: read,send,approve
+   task pair -- --send-only                       # send-only token (e.g. iOS Shortcuts)
+   task pair -- --url https://agent.example.ts.net --ttl 120
+   ```
+
+   Open the link in Unharness on desktop or iOS to exchange the code via
+   rate-limited `POST /usp/v1/pair` and persist the hashed device token in
+   `.state/app.sqlite`.
+
+3. **Run in hardened Linux containers:** Deploy with
+   [docker-compose.example.yaml](docker-compose.example.yaml) behind Traefik +
+   Cloudflare Tunnel (or Tailscale Serve) using the `agent` container CLI
+   (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`). Pair with
+   the optional Host MCP Bridge (`task service:bridge:install`) when the
+   container needs host-local macOS or Linux tools. See
+   [docs/containers.md](docs/containers.md) for household isolation, backup
+   drills, and cutover steps.
 
 Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 `/deny` are Telegram text equivalents to Unharness approval cards):
@@ -229,19 +266,19 @@ host code. Enabled tools are registered up front in a fixed pinned order
 (benchmarked in `docs/harness-2027.md` §6.3) so prompt prefixes stay
 cache-stable across turns, while tool groups scope `run_deep_task` workers:
 
-| Group            | Tier 1 — Auto                                                                                                                                                                                                                 | Tier 2 — Approve                                                        |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `ask_user`, `telegram_send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`, `propose_plan`                     |
-| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`, `memory_hygiene_propose`                                                                                                                            | `memory_hygiene_apply`                                                  |
-| `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                            | `reminders_complete`†                                                   |
-| `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                   | `schedule_update`                                                       |
-| `calendar`       | `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`                                                                                                                                                  | `calendar_create`†, `calendar_update`†, `calendar_delete`               |
-| `notes`          | `notes_search`, `notes_read_vault`                                                                                                                                                                                            | `notes_append`†                                                         |
-| `comms`          | `contacts_search`, `mail_list`, `mail_read`, `imessage_recent`                                                                                                                                                                | `imessage_send`                                                         |
-| `watch`          | `watch_sources`, `watch_inbox`, `watch_followups`                                                                                                                                                                             | —                                                                       |
-| `herdr`          | `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                                                   | `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`           |
-| `repos`/`system` | `git_inspect`, `host_time`, `system_info`, `tell_notify`, `tell_cancel_alert`, `agent_logs`                                                                                                                                   | `system_action`                                                         |
-| `mcp_<server>`   | Allowlisted read-only tools                                                                                                                                                                                                   | Mutating / unclassified tools (per `delegation` rung & `approve_tools`) |
+| Group            | Tier 1 — Auto                                                                                                                                                                                                                        | Tier 2 — Approve                                                        |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| **Core**         | `memory_search`, `history_recall`, `history_read`, `calendar_agenda`, `reminders_list`, `reminder_schedule`, `web_search`, `web_fetch`, `skill_read`, `ask_user`, `create_draft`, `send_visual`, `run_deep_task`, `deep_task_status` | `reminders_add`†, `schedule_create`, `propose_plan`                     |
+| `memory_admin`   | `memory_save`, `memory_forget`, `memory_read_core`, `memory_update_core`, `memory_hygiene_propose`                                                                                                                                   | `memory_hygiene_apply`                                                  |
+| `reminders`      | `reminder_list`, `reminder_cancel`                                                                                                                                                                                                   | `reminders_complete`†                                                   |
+| `schedules`      | `schedule_list`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_run_now`                                                                                                                                          | `schedule_update`                                                       |
+| `calendar`       | `calendar_list`, `calendar_events`, `calendar_search`, `calendar_free_slots`                                                                                                                                                         | `calendar_create`†, `calendar_update`†, `calendar_delete`               |
+| `notes`          | `notes_search`, `notes_read_vault`                                                                                                                                                                                                   | `notes_append`†                                                         |
+| `comms`          | `contacts_search`, `mail_list`, `mail_read`, `imessage_recent`                                                                                                                                                                       | `imessage_send`                                                         |
+| `watch`          | `watch_sources`, `watch_inbox`, `watch_followups`                                                                                                                                                                                    | —                                                                       |
+| `herdr`          | `herdr_snapshot`, `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                                                          | `herdr_agent_start`, `herdr_agent_prompt`, `herdr_pane_close`           |
+| `repos`/`system` | `git_inspect`, `host_time`, `system_info`, `tell_notify`, `tell_cancel_alert`, `agent_logs`                                                                                                                                          | `system_action`                                                         |
+| `mcp_<server>`   | Allowlisted read-only tools                                                                                                                                                                                                          | Mutating / unclassified tools (per `delegation` rung & `approve_tools`) |
 
 - `†` Auto-allowed when targeting configured `policy.allow_reminder_lists`,
   `policy.allow_note_folders`, or `policy.allow_calendars` (applies to native
