@@ -34,9 +34,6 @@ const BASE_POLICY = {
     "reminders_complete",
     "propose_plan",
   ],
-  allow_reminder_lists: ["Agent", "Watch"],
-  allow_note_folders: ["Agent"],
-  allow_calendars: ["Personal"],
 };
 
 const tempDirs: string[] = [];
@@ -567,7 +564,7 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
     tempDirs.push(dir);
     await Bun.write(
       join(dir, "agent.yaml"),
-      "schema_version: 2\npolicy:\n  allow_reminder_lists: [Agent]\n",
+      "schema_version: 2\nextensions:\n  reminders:\n    allow_lists: [Agent]\n",
     );
     const defaultCfg = loadConfig(dir);
     expect(defaultCfg.policy.labels.mode).toBe("shadow");
@@ -806,8 +803,10 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       model,
       config: AgentConfigSchema.parse({
         policy: {
-          allow_reminder_lists: ["Agent"],
           labels: { mode: "enforce" },
+        },
+        extensions: {
+          reminders: { allow_lists: ["Agent"] },
         },
       }),
       onApprovalRequested: (approval) => {
@@ -882,9 +881,11 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       model,
       config: AgentConfigSchema.parse({
         policy: {
-          allow_reminder_lists: ["Agent"],
           hosts: { "work-a": { trust_profile: "restricted" } },
           labels: { mode: "enforce" },
+        },
+        extensions: {
+          reminders: { allow_lists: ["Agent"] },
         },
       }),
       onApprovalRequested: (approval) => {

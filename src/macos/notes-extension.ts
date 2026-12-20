@@ -9,23 +9,21 @@ import { createMacosTools } from "./tools.ts";
 
 export const NotesConfigSchema = z.object({
   vault_dir: z.string().default(""),
+  allow_folders: z.array(z.string().min(1)).default([]),
 });
 
 export type NotesConfig = z.infer<typeof NotesConfigSchema>;
 
 /**
- * Resolves the configured read-only Markdown notes vault directory.
- * Prefers platform-neutral `extensions.notes.vault_dir` and falls back to legacy
- * `extensions.macos.notes_vault_dir`.
+ * Resolves the configured read-only Markdown notes vault directory from
+ * `extensions.notes.vault_dir`.
  */
 export function resolveNotesVaultDir(
   rootDir: string,
   extensions: Record<string, unknown>,
 ): string | null {
   const notesCfg = (extensions.notes as NotesConfig | undefined) ?? NotesConfigSchema.parse({});
-  const macosCfg = (extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
-  const configured = notesCfg.vault_dir.trim() || macosCfg.notes_vault_dir.trim();
-  return resolveLocalPath(rootDir, configured);
+  return resolveLocalPath(rootDir, notesCfg.vault_dir);
 }
 
 function formatNotesApproval(
@@ -57,14 +55,16 @@ export const notesExtension: AgentExtension<NotesConfig> = {
     }
     const macosConfig =
       (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+    const notesVaultDir =
+      ctx.notesVaultDir !== undefined
+        ? ctx.notesVaultDir
+        : resolveLocalPath(ctx.rootDir ?? process.cwd(), ctx.config.vault_dir);
     return defineExtension({
       name: "notes",
       tools: createMacosTools({
         config: macosConfig,
         platform: ctx.platform,
-        allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
-        allowCalendars: ctx.fullConfig.policy.allow_calendars,
-        notesVaultDir: ctx.notesVaultDir,
+        notesVaultDir,
         chatDbPath: ctx.chatDbPath,
         runner: ctx.runner,
         domains: ["notes"],
@@ -84,11 +84,22 @@ export const notesExtension: AgentExtension<NotesConfig> = {
     },
   ],
   formatApproval: formatNotesApproval,
+  allowMutationWithoutApproval(toolName, args, config) {
+    if (toolName !== "notes_append") return false;
+    const folder = typeof args.folder === "string" ? args.folder.trim().toLowerCase() : "";
+    if (!folder) return false;
+    return config.allow_folders.some((entry) => entry.trim().toLowerCase() === folder);
+  },
+  statusSummary(config, ctx) {
+    const vaultDir = resolveLocalPath(ctx?.rootDir ?? process.cwd(), config.vault_dir);
+    return {
+      vaultConfigured: Boolean(vaultDir),
+      allowFolders: config.allow_folders,
+    };
+  },
   doctorChecks({ config, fullConfig, rootDir }): DoctorCheck[] {
     if (!fullConfig) return [];
-    const macosConfig =
-      (fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
-    const configuredVaultDir = config.vault_dir.trim() || macosConfig.notes_vault_dir.trim();
+    const configuredVaultDir = config.vault_dir.trim();
     const vaultDir = resolveNotesVaultDir(rootDir, fullConfig.extensions);
     if (!vaultDir) return [];
     return [

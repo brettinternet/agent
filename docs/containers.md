@@ -116,9 +116,8 @@ Notes:
   `macos.notes`, `macos.mail`, `macos.imessage_read`, and `macos.imessage_send`
   are automatically forced to `false` at config load and tool registration time
   (`osascript`, Swift, and EventKit are never invoked).
-- Top-level `notes.vault_dir` (and legacy `macos.notes_vault_dir`) remain active
-  on Linux so a read-only Markdown notes vault can be bind-mounted directly into
-  the container.
+- `extensions.notes.vault_dir` remains active on Linux so a read-only Markdown
+  notes vault can be bind-mounted directly into the container.
 - Docker named volumes (`agent_member_a_state:/app/.state`) inherit `bun:bun`
   and `0700` from the image. If you bind-mount a host directory instead, ensure
   it is owned by UID `1000` and `chmod 0700` — `openStore` fails closed
@@ -137,13 +136,13 @@ volumes:
   - "${MEMBER_A_NOTES_DIR:-./deploy/member-a/notes}:/app/notes:ro"
 ```
 
-2. Point `extensions.macos.notes_vault_dir` at the mount in
+2. Point `extensions.notes.vault_dir` at the mount in
    `deploy/member-a/agent.local.yaml`:
 
 ```yaml
 extensions:
-  macos:
-    notes_vault_dir: /app/notes
+  notes:
+    vault_dir: /app/notes
 ```
 
 Both `notes_search` and `notes_read_vault` enforce `O_NOFOLLOW` confinement,
@@ -396,13 +395,13 @@ fail-closed policy gates:
   disabled (on Linux), `calendar_agenda` and `calendar_free_slots` merge Apple
   Calendar events queried via the bridge's read-allowed `calendar_events` tool
   alongside remote Watch Outlook calendars under source `"apple"`.
-- **Personal write allowlists:** `PolicyGate` evaluates `policy.allow_calendars`
-  (`calendar_create`, `calendar_update`), `policy.allow_reminder_lists`
-  (`reminders_add`, `reminders_complete`), and `policy.allow_note_folders`
-  (`notes_append`) for that bridge's write tools. `calendar_delete`, non-bridge
-  MCP servers, non-allowlisted targets, cross-host mutation warnings,
-  `restricted` hosts, delegation rungs (`observe`/`prepare`), and `policy.deny`
-  remain strictly enforced.
+- **Personal write allowlists:** `PolicyGate` evaluates
+  `extensions.calendar.allow_calendars` (`calendar_create`, `calendar_update`),
+  `extensions.reminders.allow_lists` (`reminders_add`, `reminders_complete`),
+  and `extensions.notes.allow_folders` (`notes_append`) for that bridge's write
+  tools. `calendar_delete`, non-bridge MCP servers, non-allowlisted targets,
+  cross-host mutation warnings, `restricted` hosts, delegation rungs
+  (`observe`/`prepare`), and `policy.deny` remain strictly enforced.
 
 For one-shot local testing without the LaunchAgent daemon, direct stdio mode
 remains available:
@@ -1305,7 +1304,7 @@ extensions:
 ```
 
 3. Optional grocery-list bridging with Reminders: add your grocery Reminders
-   list name to `policy.allow_reminder_lists` (e.g. `Groceries`) so the
+   list name to `extensions.reminders.allow_lists` (e.g. `Groceries`) so the
    assistant can read recipe ingredients via `mealie_recipe_get` or unchecked
    Mealie shopping items via `mealie_shopping_lists` and add them to Reminders
    without leaving Mealie mutating access enabled.

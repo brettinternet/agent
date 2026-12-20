@@ -83,6 +83,7 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly mcpBridge?: McpBridgeHandle;
   readonly artifacts?: ArtifactStore;
   readonly models?: Models | (() => Models | undefined);
+  readonly defaultModel?: ModelRef;
   readonly readerModelRef?: ModelRef;
   readonly readerThinkingLevel?: ModelThinkingLevel;
   readonly telemetry?: SqliteTelemetryContext;
@@ -128,6 +129,26 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly onDispose?: (dispose: () => void) => void;
 }
 
+export interface ExtensionStatusContext {
+  readonly rootDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly fullConfig?: AgentConfig;
+}
+
+export interface CoreConfigValidationTarget {
+  readonly inbox: {
+    readonly digest: {
+      readonly enabled: boolean;
+      readonly schedule: string;
+      readonly timezone?: string;
+    };
+    readonly sources: Record<
+      string,
+      { run?: string; readonly rules?: ReadonlyArray<{ run?: string }> }
+    >;
+  };
+}
+
 export interface ExtensionDoctorContext<TConfig = unknown> {
   readonly config: TConfig;
   readonly fullConfig?: AgentConfig;
@@ -159,6 +180,16 @@ export interface AgentExtension<TConfig = any> {
   readonly applyPlatformOverrides?: (config: TConfig, platform: NodeJS.Platform) => void;
   /** Optional per-host trust profile declarations contributed by this extension (strictest-wins). */
   readonly hostTrustEntries?: (config: TConfig) => readonly HostTrustEntry[];
+  /** Optional cross-section core config validation owned by this extension (e.g. inbox schedule/script syntax). */
+  readonly validateCoreConfig?: (
+    config: TConfig,
+    fullConfig: CoreConfigValidationTarget,
+    addIssue: (path: (string | number)[], message: string) => void,
+  ) => void;
+  /** Optional operator-supplied destination tags contributed by this extension (e.g. github:<owner/repo>). */
+  readonly operatorDestinations?: (config: TConfig) => readonly string[];
+  /** Optional restricted local read roots contributed by this extension for restricted-tool detection. */
+  readonly restrictedReadRoots?: (config: TConfig) => readonly string[];
   /** Tools, prompt sections, hooks, and tasks, installed directly in the Pi Durable registry. */
   readonly extension: (ctx: ExtensionRuntimeContext<TConfig>) => Extension;
   /** One label per tool. A tool without one fails closed as untrusted, egress-capable, and mutating. */
@@ -175,6 +206,12 @@ export interface AgentExtension<TConfig = any> {
     args: Record<string, unknown>,
     options?: FormatApprovalOptions,
   ) => ApprovalFormatting | null;
+  /** Optional conditional Tier-1 auto-allow check for an otherwise approval-gated personal tool call. */
+  readonly allowMutationWithoutApproval?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    config: TConfig,
+  ) => boolean;
   /** Optional host-side scope/allowlist validation executed before Tier-2 approval or execution. */
   readonly validateMutation?: (
     toolName: string,
@@ -192,5 +229,8 @@ export interface AgentExtension<TConfig = any> {
   /** Optional built-in skills contributed by this extension. */
   readonly skills?: readonly BuiltinSkill[];
   /** Optional runtime status summary exposed in `/status` and `system_info`. */
-  readonly statusSummary?: (config: TConfig) => Record<string, unknown> | undefined;
+  readonly statusSummary?: (
+    config: TConfig,
+    ctx?: ExtensionStatusContext,
+  ) => Record<string, unknown> | undefined;
 }

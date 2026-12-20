@@ -384,7 +384,6 @@ policy:
   labels: { mode: shadow } # shadow | enforce (§9)
   hosts:
     work-mac: { trust_profile: restricted }
-  allow_reminder_lists: [Agent, Watch]
 
 inbox:
   enabled: true
@@ -396,6 +395,7 @@ channels:
 
 extensions:
   memory: { enabled: true }
+  reminders: { allow_lists: [Agent, Watch] }
   schedules: { enabled: true }
   mcp_work_relay:
     type: mcp_remote
@@ -671,23 +671,21 @@ output read during execution cannot change what was approved.
 
 None of these blocks the `usp/1` freeze: each is additive and capability-gated.
 
-## 16. Delivery Order Across Repositories
+## 16. Delivery State Across Repositories
 
-A wave is the earliest an item should start: its blockers sit in earlier waves,
-and hardware gates come first. Items in one wave can run in parallel across
-repositories.
+All five planned `agent` implementation waves (`BL-59` through `BL-80`, plus
+`BL-94` kernel/config separation cleanup) have shipped on `main`. Remaining work
+is tracked as live operational gates, follow-up benchmarks, or optional drafts:
 
-| Wave | `agent`                                                                                                                            | `../watch`                                            | `../unharness`                                                                   |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| 1    | `BL-59` traces and spend guard · `BL-71` plan approvals · `BL-73` snapshot drill                                                   | `BL-41` spool and push                                | `UNH-76` Live Voice gate · `UNH-97` call guide spike · `UNH-98` client fixtures  |
-| 2    | `BL-60` evals · `BL-67` labels (shadow + enforce toggle)                                                                           | `BL-38` modules · `BL-47` triage cutover gate         | `UNH-90` usage and traces · `UNH-95` plans · `UNH-96` handoff (run sequentially) |
-| 3    | `BL-61` prefix · `BL-64` extension contract · `BL-68` handles · `BL-85` label enforce gate · `BL-65` traces · `BL-80` handoff      | `BL-39` collectors · `BL-42` host tools · `BL-45` MCP | `UNH-91` inspector · `UNH-92` bridge · `UNH-83` gate                             |
-| 4    | `BL-62` benchmark · `BL-75` domains · `BL-72` memory · `BL-77` reader · `BL-78` compute · `BL-69` browser                          | `BL-40` config                                        | `UNH-93` kit · `UNH-94` call guide (when a native client is chosen)              |
-| 5    | `BL-70` skill scripts · `BL-63` config · `BL-76` decomposition · `BL-44` · `BL-66` · drafts (`BL-79` MCP when a consumer needs it) | drafts (`BL-43/44/46`)                                | `UNH-99` client readiness gate → `UNH-84` freeze → `UNH-70` publish              |
+| Track / State               | `agent`                                                                                                                                                                                                                                                                                                                                                                                                                   | `../watch`                                                        | `../unharness`                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| **Shipped (Waves 1–5)**     | `BL-59` traces/spend · `BL-60` evals · `BL-61` prefix · `BL-62` benchmark · `BL-63` Config v2 · `BL-64`/`BL-75` `AgentExtension` · `BL-65` traces · `BL-67` labels · `BL-68` handles · `BL-69` browser · `BL-70` skill scripts · `BL-71` plans · `BL-72` memory · `BL-73` snapshot drill · `BL-76` kernel/Unharness decomposition · `BL-77` reader · `BL-78` compute · `BL-80` handoff · `BL-94` kernel/config separation | `BL-38`–`BL-42`, `BL-45`, `BL-47` (tracked in `../watch` backlog) | `UNH-76`, `UNH-90`–`UNH-98` (tracked in `../unharness` backlog)                     |
+| **Open gates & benchmarks** | `BL-85` enable label `enforce` gate · `BL-82` shadow-run candidate models · `BL-92` redo dispatch/compaction benchmark on real models                                                                                                                                                                                                                                                                                     | —                                                                 | `UNH-83` gate · `UNH-99` client readiness gate → `UNH-84` freeze → `UNH-70` publish |
+| **Optional drafts**         | `BL-44` decouple `../unharness` checkout · `BL-66` retire host-bridge once `../watch` soaks · `BL-74` ML-DSA-65 inbox envelopes · `BL-79` MCP · `BL-81`/`BL-83`/`BL-84`                                                                                                                                                                                                                                                   | `BL-43`/`BL-44`/`BL-46`                                           | `UNH-94` call guide (when a native client is chosen)                                |
 
-The public release waits for clients worth publicizing, not for a date: the two
-hardware gates (`UNH-76`, `UNH-83`), the shared client fixtures (`UNH-98`), any
+The public release waits for clients worth publicizing, not for a date: the
+hardware gates (`UNH-76`, `UNH-83`), shared client fixtures (`UNH-98`), any
 native client chosen for the release, and the client-readiness gate (`UNH-99`)
 come before the freeze and publish. Nothing in this repository blocks it. The
-critical path to safe autonomy is `BL-59` → `BL-67` → `BL-68` → `BL-77`, and to
-measured simplification `BL-59` → `BL-60` → `BL-61` → `BL-62`.
+critical path to safe autonomy (`BL-59` → `BL-67` → `BL-68` → `BL-77`) is
+implemented and awaits the `BL-85` enforce-mode soak gate.

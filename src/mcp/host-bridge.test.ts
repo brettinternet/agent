@@ -164,6 +164,9 @@ describe("Host MCP Bridge", () => {
 
     const config = AgentConfigSchema.parse({
       extensions: {
+        notes: {
+          vault_dir: vaultDir,
+        },
         macos: {
           calendar: false,
           reminders: false,
@@ -172,7 +175,6 @@ describe("Host MCP Bridge", () => {
           mail: false,
           imessage_read: false,
           imessage_send: false,
-          notes_vault_dir: vaultDir,
         },
       },
     });
@@ -405,6 +407,8 @@ describe("Host MCP Bridge", () => {
         "  tell:",
         "    enabled: false",
         "extensions:",
+        "  notes:",
+        `    vault_dir: "${vaultDir}"`,
         "  macos:",
         "    calendar: false",
         "    reminders: false",
@@ -413,7 +417,6 @@ describe("Host MCP Bridge", () => {
         "    mail: false",
         "    imessage_read: false",
         "    imessage_send: false",
-        `    notes_vault_dir: "${vaultDir}"`,
       ].join("\n"),
     );
 

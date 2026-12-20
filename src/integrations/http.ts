@@ -1,9 +1,10 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { redactLogText } from "../logs.ts";
+import { type RedactSecretTextOptions, redactSecretText } from "../logs.ts";
 import { type DnsResolver, type FetchFn, isPrivateIp } from "../web/tools.ts";
 
-export type { DnsResolver, FetchFn };
+export type { DnsResolver, FetchFn, RedactSecretTextOptions };
+export { redactSecretText };
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "metadata.google.internal",
@@ -11,19 +12,6 @@ const BLOCKED_METADATA_HOSTS = new Set([
   "instance-data",
   "instance-data.ec2.internal",
 ]);
-
-const AUTH_HEADER_RE =
-  /\b(X-Auth-Token\s*:\s*|X-Plex-Token\s*:\s*|X-Api-Key\s*:\s*|Authorization\s*:\s*(?:(?:Token|Bearer|Basic)\s+)?)([^\s,"';]+)/gi;
-const BASIC_AUTH_RE = /\bBasic\s+[A-Za-z0-9+/=]{6,}\b/gi;
-const TOKEN_SCHEME_RE = /\bToken\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g;
-const URL_CREDENTIALS_RE = /\b(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
-const SENSITIVE_QUERY_PARAM_RE =
-  /([?&](?:X-Plex-Token|access_token|token|api_key|apikey|auth|password|secret)=)([^&\s"']+)/gi;
-const SENSITIVE_ENV_ASSIGN_RE =
-  /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH)[A-Z0-9_]*)=([^\s,"';]+)/gi;
-const SENSITIVE_HOST_PATH_RE =
-  /(?:\/(?:Users|home|root|etc|var\/lib|proc|sys|private\/etc|Library\/Application Support)\/[^\s"',)}\]]+|[A-Za-z]:\\(?:Users|Windows)\\[^\s"',)}\]]+)/g;
 
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -156,41 +144,6 @@ export async function assertSafeHomelabUrl(
     }
   }
   return url;
-}
-
-export interface RedactSecretTextOptions {
-  redactHostPaths?: boolean;
-}
-
-/**
- * Redacts explicit secrets, auth headers (Bearer/Basic/Token/X-Auth-Token/X-Plex-Token/X-Api-Key),
- * JWTs, URL credentials, sensitive query parameters, secret-like env assignments,
- * common provider tokens (via `redactLogText`), and optionally sensitive host paths.
- */
-export function redactSecretText(
-  text: string,
-  secrets: readonly (string | undefined)[] = [],
-  options: RedactSecretTextOptions = {},
-): string {
-  let out = text;
-  for (const secret of secrets) {
-    const trimmed = secret?.trim();
-    if (trimmed && trimmed.length >= 4) {
-      out = out.split(trimmed).join("[REDACTED]");
-    }
-  }
-  out = out.replace(AUTH_HEADER_RE, "$1[REDACTED]");
-  out = out.replace(BASIC_AUTH_RE, "Basic [REDACTED]");
-  out = out.replace(TOKEN_SCHEME_RE, "Token [REDACTED]");
-  out = out.replace(JWT_RE, "[REDACTED]");
-  out = out.replace(URL_CREDENTIALS_RE, "$1[REDACTED]:[REDACTED]@");
-  out = out.replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED]");
-  out = out.replace(SENSITIVE_ENV_ASSIGN_RE, "$1=[REDACTED]");
-  if (options.redactHostPaths) {
-    out = out.replace(SENSITIVE_HOST_PATH_RE, "[REDACTED_PATH]");
-  }
-  out = redactLogText(out);
-  return out;
 }
 
 /**

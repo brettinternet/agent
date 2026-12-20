@@ -150,6 +150,9 @@ export const githubIntegration: AgentExtension<GithubConfig> = {
   kind: "builtin",
   configKey: "github",
   configSchema: GithubConfigSchema,
+  operatorDestinations(config) {
+    return config.allowed_repos.map((repo) => `github:${repo.toLowerCase()}`);
+  },
   extension({ config }) {
     return defineExtension({
       name: "github",

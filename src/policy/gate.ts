@@ -14,6 +14,7 @@ import {
   getExtensionForMutatingTool,
   getExtensionForTool,
   getExtensionMutatingToolNames,
+  isExtensionMutationAutoAllowed,
 } from "../extensions/registry.ts";
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
@@ -147,8 +148,9 @@ export interface ResolveApprovalOptions {
   now?: number;
 }
 
-export const PROPOSE_PLAN_TOOL_NAME = "propose_plan";
-export const MAX_PLAN_STEPS = 25;
+import { MAX_PLAN_STEPS, PROPOSE_PLAN_TOOL_NAME } from "./plan.ts";
+
+export { MAX_PLAN_STEPS, PROPOSE_PLAN_TOOL_NAME };
 
 export interface PolicyToolValidator {
   readonly name: string;
@@ -665,9 +667,6 @@ export class PolicyGate {
   private readonly integrationConfigs: Readonly<Record<string, unknown>>;
   private readonly extensions: readonly AgentExtension[];
   private readonly extensionLabels: Readonly<Record<string, ToolLabel>>;
-  private readonly allowReminderLists: ReadonlySet<string>;
-  private readonly allowNoteFolders: ReadonlySet<string>;
-  private readonly allowCalendars: ReadonlySet<string>;
   private readonly labelMode: PolicyLabelMode;
   private readonly contextLabels: ContextLabelStore;
   private readonly artifacts?: ArtifactStore;
@@ -756,13 +755,6 @@ export class PolicyGate {
     if (options.tools) {
       this.setTools(options.tools);
     }
-    this.allowReminderLists = new Set(
-      policy.allow_reminder_lists.map((s) => s.trim().toLowerCase()),
-    );
-    this.allowNoteFolders = new Set(policy.allow_note_folders.map((s) => s.trim().toLowerCase()));
-    this.allowCalendars = new Set(
-      (policy.allow_calendars ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
-    );
     this.ttlMs = options.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
     this.onRequest = options.onApprovalRequested;
     this.initSchema();
@@ -1185,54 +1177,16 @@ export class PolicyGate {
       : mcpMeta.macosBridge && mcpMeta.trustProfile !== "restricted"
         ? mcpMeta.rawToolName
         : null;
-    if (personalTool === "reminders_add" || personalTool === "reminders_complete") {
-      const list = typeof rawArgs.list === "string" ? rawArgs.list.trim().toLowerCase() : "";
-      if (list && this.allowReminderLists.has(list)) {
-        return { tier: "allow" };
-      }
-    }
-    if (personalTool === "notes_append") {
-      const folder = typeof rawArgs.folder === "string" ? rawArgs.folder.trim().toLowerCase() : "";
-      if (folder && this.allowNoteFolders.has(folder)) {
-        return { tier: "allow" };
-      }
-    }
-    if (personalTool === "calendar_create" && this.allowCalendars.size > 0) {
-      const topCal =
-        typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
-      if (Array.isArray(rawArgs.events)) {
-        if (
-          rawArgs.events.length > 0 &&
-          rawArgs.events.every((item) => {
-            if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
-            const itemCal = (item as Record<string, unknown>).calendar;
-            const resolved =
-              typeof itemCal === "string" && itemCal.trim().length > 0
-                ? itemCal.trim().toLowerCase()
-                : topCal;
-            return Boolean(resolved) && this.allowCalendars.has(resolved);
-          })
-        ) {
-          return { tier: "allow" };
-        }
-      } else if (topCal && this.allowCalendars.has(topCal)) {
-        return { tier: "allow" };
-      }
-    }
-    if (personalTool === "calendar_update" && this.allowCalendars.size > 0) {
-      const curCal =
-        typeof rawArgs.calendar === "string" ? rawArgs.calendar.trim().toLowerCase() : "";
-      const targetCal =
-        typeof rawArgs.target_calendar === "string"
-          ? rawArgs.target_calendar.trim().toLowerCase()
-          : "";
-      if (
-        curCal &&
-        this.allowCalendars.has(curCal) &&
-        (!targetCal || this.allowCalendars.has(targetCal))
-      ) {
-        return { tier: "allow" };
-      }
+    if (
+      personalTool &&
+      isExtensionMutationAutoAllowed(
+        personalTool,
+        rawArgs,
+        this.integrationConfigs,
+        this.extensions,
+      )
+    ) {
+      return { tier: "allow" };
     }
     return {
       tier: "approve",

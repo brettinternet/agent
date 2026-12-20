@@ -50,6 +50,10 @@ export interface TranscriptSearchOptions {
   page?: number;
 }
 
+import { entryToolName, isSelfHistoryEntry } from "../compaction.ts";
+
+export { entryToolName, isSelfHistoryEntry };
+
 export interface TranscriptSearchResult {
   matches: TranscriptMatch[];
   next: number | null;
@@ -80,19 +84,6 @@ export function entryRole(entry: EntryRecord): HistoryRole {
     default:
       return "other";
   }
-}
-
-export function entryToolName(entry: EntryRecord): string | undefined {
-  if (entry.kind !== "pi.tool-result") return undefined;
-  for (const message of entry.model ?? []) {
-    if (message.role === "toolResult") return message.toolName;
-  }
-  return undefined;
-}
-
-export function isSelfHistoryEntry(entry: EntryRecord): boolean {
-  const toolName = entryToolName(entry);
-  return toolName !== undefined && SELF_HISTORY_TOOLS.has(toolName);
 }
 
 export function extractEntryText(entry: EntryRecord): string {

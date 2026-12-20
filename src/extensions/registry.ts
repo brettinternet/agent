@@ -33,9 +33,11 @@ import type {
   AgentExtension,
   ApprovalFormatting,
   BuiltinSkill,
+  CoreConfigValidationTarget,
   DoctorCheck,
   ExtensionDoctorContext,
   ExtensionRuntimeContext,
+  ExtensionStatusContext,
   FormatApprovalOptions,
   ToolGroupSpec,
   ToolLabel,
@@ -340,6 +342,7 @@ export async function runExtensionDoctorChecks(
 export function getExtensionStatusSummary(
   config: ExtensionConfigBag,
   extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+  ctx?: ExtensionStatusContext,
 ): Record<string, Record<string, unknown>> {
   const summary: Record<string, Record<string, unknown>> = {};
   for (const ext of extensions) {
@@ -347,12 +350,74 @@ export function getExtensionStatusSummary(
     const key = getExtensionConfigKey(ext);
     const cfg = config[key];
     if (cfg === undefined) continue;
-    const result = ext.statusSummary(cfg);
+    const result = ext.statusSummary(cfg, ctx);
     if (result !== undefined) {
       summary[ext.statusKey ?? key] = result;
     }
   }
   return summary;
+}
+
+export function isExtensionMutationAutoAllowed(
+  toolName: string,
+  args: Record<string, unknown>,
+  extensionsConfig: ExtensionConfigBag,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): boolean {
+  for (const ext of extensions) {
+    if (!ext.allowMutationWithoutApproval) continue;
+    if (!(toolName in ext.labels) && !ext.defaultApproveTools?.includes(toolName)) continue;
+    const cfg = getExtensionConfig(extensionsConfig, ext);
+    if (ext.allowMutationWithoutApproval(toolName, args, cfg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateExtensionsCoreConfig(
+  fullConfig: CoreConfigValidationTarget,
+  extensionsConfig: ExtensionConfigBag,
+  addIssue: (path: (string | number)[], message: string) => void,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): void {
+  for (const ext of extensions) {
+    if (!ext.validateCoreConfig) continue;
+    const key = getExtensionConfigKey(ext);
+    const cfg = extensionsConfig[key];
+    if (cfg === undefined) continue;
+    ext.validateCoreConfig(cfg, fullConfig, addIssue);
+  }
+}
+
+export function collectExtensionOperatorDestinations(
+  config: ExtensionConfigBag,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): string[] {
+  const destinations: string[] = [];
+  for (const ext of extensions) {
+    if (!ext.operatorDestinations) continue;
+    const key = getExtensionConfigKey(ext);
+    const cfg = config[key];
+    if (cfg === undefined) continue;
+    destinations.push(...ext.operatorDestinations(cfg));
+  }
+  return destinations;
+}
+
+export function collectExtensionRestrictedReadRoots(
+  config: ExtensionConfigBag,
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): string[] {
+  const roots: string[] = [];
+  for (const ext of extensions) {
+    if (!ext.restrictedReadRoots) continue;
+    const key = getExtensionConfigKey(ext);
+    const cfg = config[key];
+    if (cfg === undefined) continue;
+    roots.push(...ext.restrictedReadRoots(cfg));
+  }
+  return roots;
 }
 
 export function applyExtensionEnvOverrides(

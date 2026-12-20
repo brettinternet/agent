@@ -1,3 +1,7 @@
+import { defaultHostTimezone, isValidTimezone } from "../config-primitives.ts";
+
+export { defaultHostTimezone, isValidTimezone };
+
 export type ScheduleSpec =
   | {
       kind: "cron";
@@ -84,27 +88,6 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
     formatterCache.set(timeZone, fmt);
   }
   return fmt;
-}
-
-export function defaultHostTimezone(): string {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz && isValidTimezone(tz)) return tz;
-  } catch {
-    // Fall back to UTC if host timezone lookup fails.
-  }
-  return "UTC";
-}
-
-export function isValidTimezone(timeZone: string): boolean {
-  const trimmed = timeZone.trim();
-  if (!trimmed || trimmed.length > 64) return false;
-  try {
-    getFormatter(trimmed);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 interface ZonedParts {
@@ -554,6 +537,20 @@ export function parseScheduleInput(input: {
     expr: (input.cron as string).trim(),
     timezone: input.timezone?.trim() || defaultHostTimezone(),
   };
+}
+
+export function parseInboxDigestSchedule(schedule: string, timezone?: string): ScheduleSpec {
+  const trimmed = schedule.trim();
+  const everyMatch = /^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(
+    trimmed,
+  );
+  if (everyMatch) {
+    const amount = Number(everyMatch[1]);
+    const unit = everyMatch[2]?.toLowerCase() ?? "m";
+    const everyMinutes = unit.startsWith("h") ? amount * 60 : amount;
+    return parseScheduleInput({ every_minutes: everyMinutes });
+  }
+  return parseScheduleInput({ cron: trimmed, timezone });
 }
 
 export function formatScheduleSpec(spec: ScheduleSpec): string {

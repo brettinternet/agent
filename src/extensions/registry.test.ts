@@ -2,10 +2,11 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import ts from "typescript";
 import { z } from "zod";
 import { AgentConfigSchema } from "../config.ts";
 import { runDoctorChecks } from "../doctor.ts";
@@ -149,9 +150,11 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       expect(formatted?.hostBadge.length).toBeGreaterThan(0);
     }
 
-    // No direct domain wiring remains in src/service.ts.
-    const serviceSource = readFileSync(resolve(REPO_ROOT, "src/service.ts"), "utf8");
+    // No direct domain wiring or extension config selection remains in src/service.ts.
+    const servicePath = resolve(REPO_ROOT, "src/service.ts");
+    const serviceSource = readFileSync(servicePath, "utf8");
     for (const forbidden of [
+      "getExtensionConfig",
       "createMemoryTools",
       "createWebTools",
       "createIntegrationTools",
@@ -174,6 +177,105 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
     ]) {
       expect(serviceSource).not.toContain(forbidden);
     }
+
+    // Structural import guard: src/service.ts may only import from documented deliberate
+    // composition-root extension entrypoints (backing AgentService's public facade), never
+    // domain internals or other extensions.
+    const DOMAIN_PREFIXES = [
+      "github/",
+      "herdr/",
+      "home-assistant/",
+      "homelab/",
+      "integrations/",
+      "macos/",
+      "mcp/",
+      "mealie/",
+      "media/",
+      "memory/",
+      "reader/",
+      "reading/",
+      "repos/",
+      "schedules/",
+      "skills/",
+      "sparkyfitness/",
+      "system/",
+      "watch/",
+      "web/",
+    ];
+    const ALLOWED_SERVICE_DOMAIN_IMPORTS = new Set([
+      "herdr/extension.ts",
+      "macos/runner.ts",
+      "mcp/auth.ts",
+      "mcp/bridge.ts",
+      "mcp/config.ts",
+      "mcp/extension.ts",
+      "memory/extension.ts",
+      "reader/extension.ts",
+      "reminders-extension.ts",
+      "schedules/extension.ts",
+      "skills/extension.ts",
+      "system/tools.ts",
+      "watch/extension.ts",
+    ]);
+    const serviceSf = ts.createSourceFile(
+      servicePath,
+      serviceSource,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+    const serviceDomainViolations: string[] = [];
+    const srcRoot = resolve(REPO_ROOT, "src");
+    for (const stmt of serviceSf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        if (!spec.startsWith(".")) continue;
+        const rel = relative(srcRoot, resolve(dirname(servicePath), spec)).replaceAll("\\", "/");
+        const isDomain =
+          rel === "reminders.ts" ||
+          rel === "reminders-extension.ts" ||
+          DOMAIN_PREFIXES.some((prefix) => rel.startsWith(prefix));
+        if (isDomain && !ALLOWED_SERVICE_DOMAIN_IMPORTS.has(rel)) {
+          serviceDomainViolations.push(rel);
+        }
+      }
+    }
+    expect(serviceDomainViolations).toEqual([]);
+
+    // Core config loader knows no extension keys, allowlists, or parsers.
+    const configPath = resolve(REPO_ROOT, "src/config.ts");
+    const configSource = readFileSync(configPath, "utf8");
+    for (const forbiddenKey of [
+      "allow_reminder_lists",
+      "allow_note_folders",
+      "allow_calendars",
+      "notes_vault_dir",
+    ]) {
+      expect(configSource).not.toContain(forbiddenKey);
+    }
+    const configSf = ts.createSourceFile(
+      configPath,
+      configSource,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+    const configDomainViolations: string[] = [];
+    for (const stmt of configSf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        if (!spec.startsWith(".")) continue;
+        const rel = relative(srcRoot, resolve(dirname(configPath), spec)).replaceAll("\\", "/");
+        if (
+          rel === "reminders.ts" ||
+          rel === "reminders-extension.ts" ||
+          DOMAIN_PREFIXES.some((prefix) => rel.startsWith(prefix))
+        ) {
+          configDomainViolations.push(rel);
+        }
+      }
+    }
+    expect(configDomainViolations).toEqual([]);
 
     // No static domain groups remain in src/tool-groups.ts.
     const toolGroupsSource = readFileSync(resolve(REPO_ROOT, "src/tool-groups.ts"), "utf8");
@@ -224,9 +326,6 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
         {
           deny: [],
           approve: [],
-          allow_reminder_lists: [],
-          allow_note_folders: [],
-          allow_calendars: [],
           labels: { mode: "enforce" },
         },
         {
@@ -387,9 +486,6 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
         {
           deny: [],
           approve: [],
-          allow_reminder_lists: [],
-          allow_note_folders: [],
-          allow_calendars: [],
           labels: { mode: "enforce" },
         },
         {

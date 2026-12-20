@@ -1,4 +1,4 @@
-import { redactSecretText } from "../integrations/http.ts";
+import { redactSecretText } from "../logs.ts";
 import { AGENT_ATTRS } from "./conventions.ts";
 import type { StoredTraceSpan } from "./sqlite-adapter.ts";
 

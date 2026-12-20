@@ -4,9 +4,18 @@ import type { AgentExtension, ApprovalFormatting } from "./extensions/types.ts";
 import { trimApprovalText } from "./integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "./macos/extension.ts";
 import { createMacosTools } from "./macos/tools.ts";
-import { createReminderTools } from "./reminders.ts";
+import {
+  createReminderTask,
+  createReminderTools,
+  type ReminderNotifyFn,
+  scheduleReminder,
+} from "./reminders.ts";
 
-export const RemindersConfigSchema = z.object({});
+export { createReminderTask, type ReminderNotifyFn, scheduleReminder };
+
+export const RemindersConfigSchema = z.object({
+  allow_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
+});
 export type RemindersConfig = z.infer<typeof RemindersConfigSchema>;
 
 function formatRemindersApproval(
@@ -65,8 +74,7 @@ export const remindersExtension: AgentExtension<RemindersConfig> = {
         ...createMacosTools({
           config: macosConfig,
           platform: ctx.platform,
-          allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
-          allowCalendars: ctx.fullConfig.policy.allow_calendars,
+          allowReminderLists: ctx.config.allow_lists,
           notesVaultDir: ctx.notesVaultDir,
           chatDbPath: ctx.chatDbPath,
           runner: ctx.runner,
@@ -96,4 +104,15 @@ export const remindersExtension: AgentExtension<RemindersConfig> = {
     },
   ],
   formatApproval: formatRemindersApproval,
+  allowMutationWithoutApproval(toolName, args, config) {
+    if (toolName !== "reminders_add" && toolName !== "reminders_complete") return false;
+    const list = typeof args.list === "string" ? args.list.trim().toLowerCase() : "";
+    if (!list) return false;
+    return config.allow_lists.some((entry) => entry.trim().toLowerCase() === list);
+  },
+  statusSummary(config) {
+    return {
+      allowLists: config.allow_lists,
+    };
+  },
 };

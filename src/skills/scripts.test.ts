@@ -1024,16 +1024,18 @@ describe("BL-70: Skill scripts as codemode programs", () => {
     const db = new Database(":memory:");
     try {
       const telemetry = new SqliteTelemetryContext(db);
-      const gate = new PolicyGate(
-        db,
-        AgentConfigSchema.parse({
-          policy: {
-            allow_reminder_lists: ["Agent"],
-            labels: { mode: "shadow" },
-          },
-        }).policy,
-        { telemetry },
-      );
+      const parsedCfg = AgentConfigSchema.parse({
+        policy: {
+          labels: { mode: "shadow" },
+        },
+        extensions: {
+          reminders: { allow_lists: ["Agent"] },
+        },
+      });
+      const gate = new PolicyGate(db, parsedCfg.policy, {
+        telemetry,
+        integrations: parsedCfg.extensions,
+      });
 
       const remindersTool = defineTool({
         name: "reminders_add",

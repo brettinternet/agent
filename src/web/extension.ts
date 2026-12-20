@@ -26,4 +26,10 @@ export const webExtension: AgentExtension<WebConfig> = {
     web_search: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
     web_fetch: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
   },
+  statusSummary(config) {
+    return {
+      searchEnabled: config.search_enabled,
+      fetchEnabled: config.fetch_enabled,
+    };
+  },
 };

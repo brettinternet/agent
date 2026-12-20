@@ -1,9 +1,14 @@
-import { Type } from "@earendil-works/pi-ai";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { type Models, Type } from "@earendil-works/pi-ai";
+import { defineExtension, defineTool, type ModelRef } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { formatArtifactHandleStub, toArtifactHandleDetails } from "../artifacts/handles.ts";
+import type { ArtifactStore } from "../artifacts/store.ts";
 import type { AgentExtension } from "../extensions/types.ts";
+import type { SpendGuard } from "../telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
 import {
+  type BoundExtractHelper,
+  createExtractHelper,
   DEFAULT_READER_MAX_INPUT_CHARS,
   DEFAULT_READER_MAX_TOKENS,
   DEFAULT_READER_TIMEOUT_MS,
@@ -11,6 +16,8 @@ import {
   extract,
 } from "./extract.ts";
 import type { JsonSchema } from "./schema.ts";
+
+export type { BoundExtractHelper };
 
 export const ReaderConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -23,6 +30,44 @@ export const ReaderConfigSchema = z.object({
 });
 
 export type ReaderConfig = z.infer<typeof ReaderConfigSchema>;
+
+export function resolveReaderModelRef(config: ReaderConfig, fallbackModel: ModelRef): ModelRef {
+  const raw = config.model?.trim();
+  if (raw) {
+    const slash = raw.indexOf("/");
+    if (slash > 0 && slash < raw.length - 1) {
+      return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
+    }
+  }
+  return fallbackModel;
+}
+
+export function createReaderExtractHelper(
+  extensionsConfig: Record<string, unknown>,
+  options: {
+    readonly models: Models;
+    readonly fallbackModel: ModelRef;
+    readonly artifacts: ArtifactStore;
+    readonly telemetry: SqliteTelemetryContext;
+    readonly spendGuard: SpendGuard;
+    readonly now: () => number;
+  },
+): BoundExtractHelper {
+  const config =
+    (extensionsConfig.reader as ReaderConfig | undefined) ?? ReaderConfigSchema.parse({});
+  return createExtractHelper({
+    models: options.models,
+    modelRef: resolveReaderModelRef(config, options.fallbackModel),
+    thinkingLevel: config.thinking,
+    artifacts: options.artifacts,
+    maxInputChars: config.max_input_chars,
+    maxTokens: config.max_tokens,
+    timeoutMs: config.timeout_ms,
+    telemetry: options.telemetry,
+    spendGuard: options.spendGuard,
+    now: options.now,
+  });
+}
 
 export const readerExtension: AgentExtension<ReaderConfig> = {
   id: "reader",
@@ -60,7 +105,10 @@ export const readerExtension: AgentExtension<ReaderConfig> = {
       replay: "safe",
       async execute(args, api) {
         const resolvedModels = typeof ctx.models === "function" ? ctx.models() : ctx.models;
-        if (!resolvedModels || !ctx.readerModelRef) {
+        const resolvedModelRef =
+          ctx.readerModelRef ??
+          (ctx.defaultModel ? resolveReaderModelRef(ctx.config, ctx.defaultModel) : undefined);
+        if (!resolvedModels || !resolvedModelRef) {
           return {
             isError: true,
             content: [
@@ -88,7 +136,7 @@ export const readerExtension: AgentExtension<ReaderConfig> = {
             },
             {
               models: resolvedModels,
-              modelRef: ctx.readerModelRef,
+              modelRef: resolvedModelRef,
               thinkingLevel: ctx.readerThinkingLevel ?? ctx.config.thinking,
               artifacts: ctx.artifacts,
               sessionId,

@@ -8,7 +8,9 @@ import { getMcpRemoteServers } from "../mcp/config.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./calendar.ts";
 import { type WatchConfig, WatchConfigSchema } from "./extension.ts";
 
-export const CalendarConfigSchema = z.object({});
+export const CalendarConfigSchema = z.object({
+  allow_calendars: z.array(z.string().min(1)).default([]),
+});
 export type CalendarConfig = z.infer<typeof CalendarConfigSchema>;
 
 function formatCalendarApproval(
@@ -188,8 +190,7 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
         ...createMacosTools({
           config: macosConfig,
           platform: ctx.platform,
-          allowReminderLists: ctx.fullConfig.policy.allow_reminder_lists,
-          allowCalendars: ctx.fullConfig.policy.allow_calendars,
+          allowCalendars: ctx.config.allow_calendars,
           notesVaultDir: ctx.notesVaultDir,
           chatDbPath: ctx.chatDbPath,
           runner: ctx.runner,
@@ -229,4 +230,40 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
     },
   ],
   formatApproval: formatCalendarApproval,
+  allowMutationWithoutApproval(toolName, args, config) {
+    const allowed = new Set(
+      config.allow_calendars.map((s) => s.trim().toLowerCase()).filter(Boolean),
+    );
+    if (allowed.size === 0) return false;
+    if (toolName === "calendar_create") {
+      const topCal = typeof args.calendar === "string" ? args.calendar.trim().toLowerCase() : "";
+      if (Array.isArray(args.events)) {
+        return (
+          args.events.length > 0 &&
+          args.events.every((item) => {
+            if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+            const itemCal = (item as Record<string, unknown>).calendar;
+            const resolved =
+              typeof itemCal === "string" && itemCal.trim().length > 0
+                ? itemCal.trim().toLowerCase()
+                : topCal;
+            return Boolean(resolved) && allowed.has(resolved);
+          })
+        );
+      }
+      return Boolean(topCal) && allowed.has(topCal);
+    }
+    if (toolName === "calendar_update") {
+      const curCal = typeof args.calendar === "string" ? args.calendar.trim().toLowerCase() : "";
+      const targetCal =
+        typeof args.target_calendar === "string" ? args.target_calendar.trim().toLowerCase() : "";
+      return Boolean(curCal) && allowed.has(curCal) && (!targetCal || allowed.has(targetCal));
+    }
+    return false;
+  },
+  statusSummary(config) {
+    return {
+      allowCalendars: config.allow_calendars,
+    };
+  },
 };

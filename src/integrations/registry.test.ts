@@ -74,9 +74,6 @@ describe("declarative integrations registry parity", () => {
         {
           deny: [],
           approve: [],
-          allow_reminder_lists: [],
-          allow_note_folders: [],
-          allow_calendars: [],
         },
         {
           integrations: {

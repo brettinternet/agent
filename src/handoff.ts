@@ -16,8 +16,8 @@ import {
   parseHandoffArtifact,
 } from "@unharness/protocol";
 import { extractTranscriptAnchors, serializeEntriesForCompaction } from "./compaction.ts";
-import { redactSecretText } from "./integrations/http.ts";
-import { isSensitiveRelativePath } from "./repos/sensitive-paths.ts";
+import { redactSecretText } from "./logs.ts";
+import { isSensitiveRelativePath } from "./sensitive-paths.ts";
 import {
   buildRestrictedMatchers,
   type CompiledRestrictedMatchers,

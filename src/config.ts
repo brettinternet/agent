@@ -7,6 +7,7 @@ import {
   HostConfigSchema,
   type HostTrustEntry,
   isLoopbackHost,
+  isValidTimezone,
   resolveLocalPath,
   TRUST_PROFILES,
   type TrustProfile,
@@ -18,17 +19,11 @@ import {
   collectExtensionHostTrustEntries,
   getExtensionDefaultApproveToolNames,
   parseExtensionsConfig,
+  validateExtensionsCoreConfig,
   validateExtensionsWithHostTrust,
 } from "./extensions/registry.ts";
 import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
-import {
-  isValidTimezone,
-  parseScheduleInput,
-  type ScheduleSpec,
-  validateScheduleSpec,
-} from "./schedules/cron.ts";
-import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "./skills/loader.ts";
 
 export {
   HOST_LABEL_RE,
@@ -249,13 +244,7 @@ export const InboxSourceRuleSchema = z
   .object({
     match: InboxSourceRuleMatchSchema,
     mode: InboxSourceModeSchema.optional(),
-    run: z
-      .string()
-      .trim()
-      .regex(SKILL_SCRIPT_REF_RE, 'run must be "<skill>/<script>"')
-      .refine((ref) => parseSkillScriptRef(ref) !== null, "invalid skill script reference")
-      .transform((ref) => parseSkillScriptRef(ref)?.ref ?? ref)
-      .optional(),
+    run: z.string().trim().min(1).optional(),
     min_urgency: InboxSourceUrgencySchema.optional(),
     cooldown_seconds: z.number().int().min(0).max(86_400).optional(),
     flap_debounce_seconds: z.number().int().min(0).max(3_600).optional(),
@@ -307,13 +296,7 @@ export type InboxSourceRule = z.infer<typeof InboxSourceRuleSchema>;
 export const InboxSourceConfigSchema = z
   .object({
     mode: InboxSourceModeSchema.optional(),
-    run: z
-      .string()
-      .trim()
-      .regex(SKILL_SCRIPT_REF_RE, 'run must be "<skill>/<script>"')
-      .refine((ref) => parseSkillScriptRef(ref) !== null, "invalid skill script reference")
-      .transform((ref) => parseSkillScriptRef(ref)?.ref ?? ref)
-      .optional(),
+    run: z.string().trim().min(1).optional(),
     min_urgency: InboxSourceUrgencySchema.default("low"),
     cooldown_seconds: z.number().int().min(0).max(86_400).default(0),
     flap_debounce_seconds: z.number().int().min(0).max(3_600).default(0),
@@ -358,20 +341,6 @@ export const InboxBudgetConfigSchema = z
 
 export type InboxBudgetConfig = z.infer<typeof InboxBudgetConfigSchema>;
 
-export function parseInboxDigestSchedule(schedule: string, timezone?: string): ScheduleSpec {
-  const trimmed = schedule.trim();
-  const everyMatch = /^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i.exec(
-    trimmed,
-  );
-  if (everyMatch) {
-    const amount = Number(everyMatch[1]);
-    const unit = everyMatch[2]?.toLowerCase() ?? "m";
-    const everyMinutes = unit.startsWith("h") ? amount * 60 : amount;
-    return parseScheduleInput({ every_minutes: everyMinutes });
-  }
-  return parseScheduleInput({ cron: trimmed, timezone });
-}
-
 export const InboxDigestConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -385,20 +354,7 @@ export const InboxDigestConfigSchema = z
     max_events_per_digest: z.number().int().min(1).max(200).default(50),
     include_self_resolved: z.boolean().default(true),
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (!val.enabled) return;
-    try {
-      const spec = parseInboxDigestSchedule(val.schedule, val.timezone);
-      validateScheduleSpec(spec);
-    } catch (err) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["schedule"],
-        message: err instanceof Error ? err.message : "invalid digest schedule",
-      });
-    }
-  });
+  .strict();
 
 export type InboxDigestConfig = z.infer<typeof InboxDigestConfigSchema>;
 
@@ -670,9 +626,6 @@ export const AgentConfigSchema = z
       .object({
         deny: z.array(z.string().min(1)).default([]),
         approve: z.array(z.string().min(1)).default(defaultPolicyApproveTools),
-        allow_reminder_lists: z.array(z.string().min(1)).default(["Agent", "Watch"]),
-        allow_note_folders: z.array(z.string().min(1)).default([]),
-        allow_calendars: z.array(z.string().min(1)).default([]),
         labels: z
           .object({
             mode: z.enum(["shadow", "enforce"]).default("shadow"),
@@ -682,12 +635,10 @@ export const AgentConfigSchema = z
           .record(z.string().regex(HOST_LABEL_RE, "invalid host label"), HostConfigSchema)
           .default({}),
       })
+      .strict()
       .default(() => ({
         deny: [],
         approve: defaultPolicyApproveTools(),
-        allow_reminder_lists: ["Agent", "Watch"],
-        allow_note_folders: [],
-        allow_calendars: [],
         labels: { mode: "shadow" as const },
         hosts: {},
       })),
@@ -809,6 +760,9 @@ export const AgentConfigSchema = z
     validateExtensionsWithHostTrust(val.extensions, profiles, (path, message) => {
       ctx.addIssue({ code: "custom", path, message });
     });
+    validateExtensionsCoreConfig(val, val.extensions, (path, message) => {
+      ctx.addIssue({ code: "custom", path, message });
+    });
   });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
@@ -925,11 +879,7 @@ function parseYamlFile(path: string): unknown {
   return parsed ?? {};
 }
 
-function assertConfigV2File(
-  raw: unknown,
-  fileName: string,
-  requireSchemaVersion: boolean,
-): Record<string, unknown> {
+function assertConfigV2File(raw: unknown, fileName: string): Record<string, unknown> {
   if (!isPlainObject(raw)) {
     throw new Error(
       `Invalid ${fileName}: expected a YAML mapping with schema_version: 2 (see ${CONFIG_V2_MAPPING_DOC}).`,
@@ -937,12 +887,9 @@ function assertConfigV2File(
   }
   const keys = Object.keys(raw);
   if (keys.length === 0) {
-    if (requireSchemaVersion) {
-      throw new Error(
-        `Unsupported config in ${fileName}: missing schema_version: 2. Migrate v1 files using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
-      );
-    }
-    return raw;
+    throw new Error(
+      `Unsupported config in ${fileName}: missing schema_version: 2. Migrate v1 files using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
+    );
   }
 
   const version = raw.schema_version;
@@ -960,7 +907,7 @@ function assertConfigV2File(
     );
   }
 
-  if (requireSchemaVersion && version !== 2) {
+  if (version !== 2) {
     throw new Error(
       `Missing schema_version: 2 in ${fileName}. Config v1 files are no longer supported; migrate using the v1-to-v2 key mapping in ${CONFIG_V2_MAPPING_DOC} and validate with \`task doctor\`.`,
     );
@@ -1011,10 +958,8 @@ export function loadConfig(
   const hasBase = existsSync(basePath);
   const hasLocal = existsSync(localPath);
 
-  const base = hasBase ? assertConfigV2File(parseYamlFile(basePath), "agent.yaml", true) : {};
-  const local = hasLocal
-    ? assertConfigV2File(parseYamlFile(localPath), "agent.local.yaml", !hasBase)
-    : {};
+  const base = hasBase ? assertConfigV2File(parseYamlFile(basePath), "agent.yaml") : {};
+  const local = hasLocal ? assertConfigV2File(parseYamlFile(localPath), "agent.local.yaml") : {};
   const merged = deepMerge(base, local);
   const parsed = structuredClone(AgentConfigSchema.parse(merged));
 

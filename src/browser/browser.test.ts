@@ -373,14 +373,15 @@ describe("browser Playwright MCP sidecar integration", () => {
       const gate = new PolicyGate(
         db,
         {
-          allow_reminder_lists: [],
-          allow_note_folders: ["Agent"],
-          allow_calendars: [],
           approve: [],
           deny: [],
           labels: { mode: "enforce" },
         },
-        { mcpServers: { browser: browserCfg }, artifacts },
+        {
+          mcpServers: { browser: browserCfg },
+          artifacts,
+          integrations: { notes: { allow_folders: ["Agent"] } },
+        },
       );
 
       // 1. Clean trusted context: browser_navigate is Tier-1 allowed.

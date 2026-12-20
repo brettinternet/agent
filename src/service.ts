@@ -24,27 +24,28 @@ import {
   collectRestrictedHosts,
   listHostTrustProfiles,
   loadSoulPrompt,
-  resolveLocalPath,
 } from "./config.ts";
-import {
-  type DeepJobCompleteHandler,
-  type DeepJobRecord,
-  enqueueDeepJob,
-  listDeepJobs,
-} from "./deep-worker.ts";
+import { type DeepJobCompleteHandler, type DeepJobRecord, listDeepJobs } from "./deep-worker.ts";
 import type { SessionEventRetentionOptions } from "./events/bus.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import {
   AGENT_EXTENSIONS,
+  collectExtensionOperatorDestinations,
+  collectExtensionRestrictedReadRoots,
   collectExtensionSkills,
-  getExtensionConfig,
   getExtensionStatusSummary,
   instantiateAgentExtensions,
 } from "./extensions/registry.ts";
-import { githubIntegration } from "./github/integration.ts";
-import { HerdrClient } from "./herdr/client.ts";
-import { herdrExtension } from "./herdr/extension.ts";
-import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
+// Deliberate composition-root extension wiring: AgentService exposes these runtime handles
+// directly to main.ts, channels, and inbox (memory, watch, herdr, skills, reminders, schedules,
+// reader, and remote MCP). All config selection, status summaries, and domain store/task
+// construction stay inside the owning extension modules.
+import {
+  createHerdrRuntime,
+  type HerdrClient,
+  type HerdrWatcher,
+  type WatchAlertHandler,
+} from "./herdr/extension.ts";
 import type { ResolveAllApprovalsResult, ResolveApprovalResult } from "./kernel/direct-tools.ts";
 import { createKernelServiceFacade, type KernelService } from "./kernel/facade.ts";
 import {
@@ -70,21 +71,17 @@ import type {
   SetThinkingLevelMeta,
   SubmitOptions,
 } from "./kernel/sessions.ts";
-import { macosExtension } from "./macos/extension.ts";
-import { resolveNotesVaultDir } from "./macos/notes-extension.ts";
 import type { CommandRunner } from "./macos/runner.ts";
+import { openMcpAuthStore } from "./mcp/auth.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { getMcpRemoteServers } from "./mcp/config.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
-import { memoryExtension } from "./memory/extension.ts";
 import {
-  analyzeMemoryHygiene,
-  buildMemoryHygieneWorkerGoal,
-  MEMORY_HYGIENE_WORKER_TOOLS,
+  createMemoryRuntime,
   type MemoryHygieneProposal,
-} from "./memory/hygiene.ts";
-import { MemoryStore } from "./memory/store.ts";
-import { TranscriptIndex } from "./memory/transcript-index.ts";
+  type MemoryStore,
+  type TranscriptIndex,
+} from "./memory/extension.ts";
 import {
   type ApprovalRequestHandler,
   buildApprovalProvenance,
@@ -94,12 +91,12 @@ import {
 import { type ContentLabel, joinContentLabel } from "./policy/labels.ts";
 import type { ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import type { QuestionRequestHandler } from "./questions/store.ts";
-import { readerExtension } from "./reader/extension.ts";
-import { type BoundExtractHelper, createExtractHelper } from "./reader/extract.ts";
-import { createReminderTask, type ReminderNotifyFn, scheduleReminder } from "./reminders.ts";
-import { reposExtension } from "./repos/extension.ts";
-import { resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
-import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
+import { type BoundExtractHelper, createReaderExtractHelper } from "./reader/extension.ts";
+import {
+  createReminderTask,
+  type ReminderNotifyFn,
+  scheduleReminder,
+} from "./reminders-extension.ts";
 import {
   type CreateScheduleInput,
   createSchedule,
@@ -113,28 +110,23 @@ import {
   type ScheduleRunHandler,
   type UpdateScheduleInput,
   updateSchedule,
-} from "./schedules/schedules.ts";
-import { skillsExtension } from "./skills/extension.ts";
-import { SkillCatalog } from "./skills/loader.ts";
+} from "./schedules/extension.ts";
 import {
-  createSkillScriptTask,
+  createSkillsRuntime,
   formatSkillScriptEscalationPrompt,
   listSkillScriptStatuses,
   type SkillScriptRunOutcome,
   type SkillScriptStatusEntry,
-  SkillScriptStore,
+  type SkillScriptStore,
   type StartedSkillScriptRun,
   type StartSkillScriptOptions,
   startSkillScriptRun,
-} from "./skills/scripts.ts";
-import { systemExtension } from "./system/extension.ts";
-import type { SystemToolsOptions } from "./system/tools.ts";
+} from "./skills/extension.ts";
+import type { ServiceConfigSummary, SystemToolsOptions } from "./system/tools.ts";
 import type { PerMillionTokenRates } from "./telemetry/conventions.ts";
 import type { TelemetryHookCoordinator } from "./telemetry/hooks.ts";
 import { buildToolCatalog, type ToolCatalog } from "./tool-groups.ts";
-import { watchExtension } from "./watch/extension.ts";
-import { WatchStore } from "./watch/store.ts";
-import { webExtension } from "./web/extension.ts";
+import { createWatchRuntime, type WatchStore } from "./watch/extension.ts";
 
 export {
   type ArchiveSessionResult,
@@ -227,16 +219,7 @@ export interface AgentService extends KernelService {
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
   const rootDir = options.rootDir ?? process.cwd();
   const platform = options.platform ?? process.platform;
-  const isDarwin = platform === "darwin";
   const config = options.config ?? AgentConfigSchema.parse({});
-  const skillsConfig = getExtensionConfig(config.extensions, skillsExtension);
-  const memoryConfig = getExtensionConfig(config.extensions, memoryExtension);
-  const watchConfig = getExtensionConfig(config.extensions, watchExtension);
-  const herdrConfig = getExtensionConfig(config.extensions, herdrExtension);
-  const macosConfig = getExtensionConfig(config.extensions, macosExtension);
-  const reposConfig = getExtensionConfig(config.extensions, reposExtension);
-  const webConfig = getExtensionConfig(config.extensions, webExtension);
-  const systemConfig = getExtensionConfig(config.extensions, systemExtension);
   const mcpServers = getMcpRemoteServers(config.extensions);
   const defaultThinkingLevel: ModelThinkingLevel = options.thinkingLevel ?? "off";
   const deepModel: ModelRef = options.deepModel ?? options.model;
@@ -245,7 +228,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const compactionThinkingLevel: ModelThinkingLevel = options.compactionThinkingLevel ?? "off";
   const nowFn = options.now ?? Date.now;
   const soul = options.soulPrompt ?? loadSoulPrompt(rootDir);
-  const skills = new SkillCatalog(rootDir, skillsConfig, collectExtensionSkills(AGENT_EXTENSIONS));
 
   const stores = await openKernelStores({
     directory: options.directory,
@@ -257,7 +239,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     now: nowFn,
   });
 
-  let memoryHygieneTimer: ReturnType<typeof setTimeout> | null = null;
   let runtimeRef: KernelRuntime | null = null;
   let telemetryHooksRef: TelemetryHookCoordinator | null = null;
   let modelsRef: Models | null = null;
@@ -277,21 +258,19 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   );
 
-  const memory = new MemoryStore(stores.store.appDb, stores.store.memoryDir, {
-    coreFiles: memoryConfig.core_files,
-    maxCoreChars: memoryConfig.max_core_chars,
+  const memoryRuntime = createMemoryRuntime(config.extensions, {
+    appDb: stores.store.appDb,
+    memoryDir: stores.store.memoryDir,
   });
-  const skillScripts = new SkillScriptStore(stores.store.appDb);
-  const transcriptIndex = new TranscriptIndex(stores.store.appDb);
+  const { memory, transcriptIndex } = memoryRuntime;
   const hostTrustProfiles = collectHostTrustProfiles(config);
   const restrictedHosts = collectRestrictedHosts(config);
-  const localWatchPath = resolveLocalPath(rootDir, watchConfig.local_path);
-  const watch = new WatchStore(stores.store.appDb, {
-    retentionDays: watchConfig.retention_days,
-    restrictedRetentionDays: watchConfig.restricted_retention_days,
+  const { watch, localWatchPath } = createWatchRuntime(config.extensions, {
+    appDb: stores.store.appDb,
+    rootDir,
     restrictedHosts,
-    localWatchPath,
   });
+  const mcpAuth = openMcpAuthStore(stores.store.path);
   const mcpBridge = await openMcpBridge(
     mcpServers,
     rootDir,
@@ -299,7 +278,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       process.stderr.write(`${message}\n`);
     },
     {
-      authStore: stores.store.mcpAuth,
+      authStore: mcpAuth,
       hostTrustProfiles,
       artifacts: stores.artifacts,
       resolveSessionId: stores.resolveSessionIdForConversation,
@@ -349,7 +328,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       onApprovalRequested: options.onApprovalRequested,
       mcpServers,
       hostTrustProfiles,
-      herdrRestrictedReadRoots: herdrConfig.restricted_read_roots,
       integrations: config.extensions,
       extensions: runtimeExtensions,
       artifacts: stores.artifacts,
@@ -415,18 +393,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     }
   });
 
-  const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
-  let herdr: { client: HerdrClient; watcher: HerdrWatcher } | null = null;
-  if (herdrConfig.enabled) {
-    const client = new HerdrClient(herdrConfig, options.runner, { hostTrustProfiles });
-    const watcher = new HerdrWatcher(stores.store.appDb, client, {
-      ignoreFocused: herdrConfig.ignore_focused,
-      autoWatchBlocked: herdrConfig.auto_watch_blocked,
-      autoWatchDwellMs: herdrConfig.auto_watch_dwell_seconds * 1000,
-      onAlert: options.onHerdrAlert,
-    });
-    herdr = { client, watcher };
-  }
+  const herdr = createHerdrRuntime(config.extensions, {
+    appDb: stores.store.appDb,
+    runner: options.runner,
+    hostTrustProfiles,
+    onAlert: options.onHerdrAlert,
+  });
 
   const extensionDisposables: Array<() => void> = [];
   const disposeExtensions = () => {
@@ -434,12 +406,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       dispose();
     }
   };
-
-  const repoAllowedRoots = reposConfig.enabled
-    ? reposConfig.allowed_roots.length > 0
-      ? reposConfig.allowed_roots
-      : herdrConfig.allowed_roots
-    : [];
 
   const systemServiceCallbacks: NonNullable<
     Pick<SystemToolsOptions, "getServiceMeta" | "getServiceConfig" | "getInboxRecent">
@@ -453,155 +419,118 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         ? (await listSchedules(runtimeRef.root)).filter((s) => s.status === "active").length
         : 0,
     }),
-    getServiceConfig: () => ({
-      version: { gitSha: process.env.AGENT_GIT_SHA?.trim() || null },
-      model: {
-        provider: options.model.provider,
-        modelId: options.model.modelId,
-        thinking:
-          runtimeRef?.sessionManager.getThinkingLevel(DEFAULT_SESSION_ID) ?? defaultThinkingLevel,
-      },
-      deepModel: {
-        provider: deepModel.provider,
-        modelId: deepModel.modelId,
-        thinking: deepThinkingLevel,
-      },
-      tools: {
-        coreTools: catalogRef?.coreTools ?? [],
-        groups: catalogRef?.groups.map((g) => g.id) ?? [],
-        groupTools: Object.fromEntries(
-          (catalogRef?.groups ?? []).map((g) => [g.id, g.tools] as const),
-        ),
-      },
-      context: {
-        maxTokens: config.context.max_tokens,
-        keepRecentTokens: config.context.keep_recent_tokens,
-        idleResetHours: config.context.idle_rollover_minutes / 60,
-      },
-      memory: {
-        coreFiles: memoryConfig.core_files,
-        maxCoreChars: memoryConfig.max_core_chars,
-      },
-      policy: {
-        deny: config.policy.deny,
-        approve: effectiveApproveTools,
-        allowReminderLists: config.policy.allow_reminder_lists,
-        allowNoteFolders: config.policy.allow_note_folders,
-        allowCalendars: config.policy.allow_calendars,
-      },
-      hostTrustProfiles: listHostTrustProfiles(config),
-      channels: {
-        unharness: config.channels.unharness.enabled,
-        telegram: config.channels.telegram.enabled,
-        telegramVoice: config.channels.telegram.voice.enabled,
-        telegramMedia: config.channels.telegram.media.enabled,
-        tell: config.channels.tell.enabled,
-      },
-      integrations: {
-        macos: {
-          calendar: isDarwin && macosConfig.calendar,
-          reminders: isDarwin && macosConfig.reminders,
-          contacts: isDarwin && macosConfig.contacts,
-          notes: isDarwin && macosConfig.notes,
-          mail: isDarwin && macosConfig.mail,
-          imessageRead: isDarwin && macosConfig.imessage_read,
-          imessageSend: isDarwin && macosConfig.imessage_send,
-          notesVault: Boolean(notesVaultDir),
+    getServiceConfig: () => {
+      const extensionStatus = getExtensionStatusSummary(config.extensions, runtimeExtensions, {
+        rootDir,
+        platform,
+        fullConfig: config,
+      });
+      const memoryStatus = extensionStatus.memory as
+        | { coreFiles: readonly string[]; maxCoreChars: number }
+        | undefined;
+      return {
+        version: { gitSha: process.env.AGENT_GIT_SHA?.trim() || null },
+        model: {
+          provider: options.model.provider,
+          modelId: options.model.modelId,
+          thinking:
+            runtimeRef?.sessionManager.getThinkingLevel(DEFAULT_SESSION_ID) ?? defaultThinkingLevel,
         },
-        watch: {
-          localEnabled: Boolean(localWatchPath),
-          ingestEnabled: watchConfig.ingest_enabled,
-          pullSourceCount: watchConfig.pull_sources.length,
-          retentionDays: watchConfig.retention_days,
-          restrictedRetentionDays: watchConfig.restricted_retention_days,
+        deepModel: {
+          provider: deepModel.provider,
+          modelId: deepModel.modelId,
+          thinking: deepThinkingLevel,
         },
-        herdr: {
-          enabled: herdrConfig.enabled,
-          defaultKind: herdrConfig.default_kind,
-          defaultWorktree: herdrConfig.default_worktree,
-          ignoreFocused: herdrConfig.ignore_focused,
-          allowedKinds: herdrConfig.allowed_kinds,
-          allowedMachineCount: herdrConfig.allowed_machines.length,
-          restrictedReadRootCount: Object.values(herdrConfig.restricted_read_roots).reduce(
-            (sum, roots) => sum + roots.length,
-            0,
+        tools: {
+          coreTools: catalogRef?.coreTools ?? [],
+          groups: catalogRef?.groups.map((g) => g.id) ?? [],
+          groupTools: Object.fromEntries(
+            (catalogRef?.groups ?? []).map((g) => [g.id, g.tools] as const),
           ),
         },
-        repos: {
-          enabled: reposConfig.enabled,
-          allowedRootCount: repoAllowedRoots.length,
-          selfRepoPath: resolveSelfRepoDisplayPath(rootDir, repoAllowedRoots),
+        context: {
+          maxTokens: config.context.max_tokens,
+          keepRecentTokens: config.context.keep_recent_tokens,
+          idleResetHours: config.context.idle_rollover_minutes / 60,
         },
-        web: {
-          searchEnabled: webConfig.search_enabled,
-          fetchEnabled: webConfig.fetch_enabled,
+        memory: {
+          coreFiles: memoryStatus?.coreFiles ?? [],
+          maxCoreChars: memoryStatus?.maxCoreChars ?? 0,
         },
-        inbox: {
-          enabled: config.inbox.enabled,
-          retentionDays: config.inbox.retention_days,
-          triageEnabled: config.inbox.triage.enabled,
-          digest: {
-            enabled: config.inbox.digest.enabled,
-            schedule: config.inbox.digest.schedule,
+        policy: {
+          deny: config.policy.deny,
+          approve: effectiveApproveTools,
+        },
+        hostTrustProfiles: listHostTrustProfiles(config),
+        channels: {
+          unharness: config.channels.unharness.enabled,
+          telegram: config.channels.telegram.enabled,
+          telegramVoice: config.channels.telegram.voice.enabled,
+          telegramMedia: config.channels.telegram.media.enabled,
+          tell: config.channels.tell.enabled,
+        },
+        integrations: {
+          ...(extensionStatus as unknown as ServiceConfigSummary["integrations"]),
+          inbox: {
+            enabled: config.inbox.enabled,
+            retentionDays: config.inbox.retention_days,
+            triageEnabled: config.inbox.triage.enabled,
+            digest: {
+              enabled: config.inbox.digest.enabled,
+              schedule: config.inbox.digest.schedule,
+            },
+            budget: {
+              maxPerSourcePerHour: config.inbox.budget.max_per_source_per_hour,
+              maxTotalPerDay: config.inbox.budget.max_total_per_day,
+              failOpenHighUrgency: config.inbox.budget.fail_open_high_urgency,
+            },
+            sources: Object.entries(config.inbox.sources).map(([client, src]) => ({
+              client,
+              mode: src.mode,
+              minUrgency: src.min_urgency,
+              ...(src.cooldown_seconds > 0 ? { cooldownSeconds: src.cooldown_seconds } : {}),
+              ...(src.flap_debounce_seconds > 0
+                ? { flapDebounceSeconds: src.flap_debounce_seconds }
+                : {}),
+              ...(src.desk_dwell_seconds > 0 ? { deskDwellSeconds: src.desk_dwell_seconds } : {}),
+              ...(src.quiet_hours
+                ? { quietHours: `${src.quiet_hours.start}-${src.quiet_hours.end}` }
+                : {}),
+            })),
           },
-          budget: {
-            maxPerSourcePerHour: config.inbox.budget.max_per_source_per_hour,
-            maxTotalPerDay: config.inbox.budget.max_total_per_day,
-            failOpenHighUrgency: config.inbox.budget.fail_open_high_urgency,
-          },
-          sources: Object.entries(config.inbox.sources).map(([client, src]) => ({
-            client,
-            mode: src.mode,
-            minUrgency: src.min_urgency,
-            ...(src.cooldown_seconds > 0 ? { cooldownSeconds: src.cooldown_seconds } : {}),
-            ...(src.flap_debounce_seconds > 0
-              ? { flapDebounceSeconds: src.flap_debounce_seconds }
-              : {}),
-            ...(src.desk_dwell_seconds > 0 ? { deskDwellSeconds: src.desk_dwell_seconds } : {}),
-            ...(src.quiet_hours
-              ? { quietHours: `${src.quiet_hours.start}-${src.quiet_hours.end}` }
-              : {}),
-          })),
-        },
-        system: {
-          enabled: systemConfig.enabled,
-          allowActions: systemConfig.allow_actions,
-          outdatedPackages: systemConfig.outdated_packages,
-          allowedLaunchdLabels: systemConfig.allowed_launchd_labels,
-        },
-        ...getExtensionStatusSummary(config.extensions, runtimeExtensions),
-        mcpServers: Object.entries(mcpServers)
-          .filter(([, srv]) => srv.enabled)
-          .map(([name, srv]) => {
-            const hostKey = (srv.host ?? name).trim().toLowerCase();
-            const hostTrust = hostTrustProfiles.get(hostKey);
-            const effectiveTrust =
-              srv.trust_profile === "restricted" || hostTrust === "restricted"
-                ? ("restricted" as const)
-                : ("standard" as const);
-            return {
-              name,
-              ...(srv.host ? { host: srv.host } : {}),
-              trustProfile: effectiveTrust,
-              ...(srv.delegation ? { delegation: srv.delegation } : {}),
-              ...(srv.macos_bridge ? { macosBridge: true } : {}),
-              lazy: srv.lazy,
-              transport: srv.transport,
-              authType: srv.auth.type,
-              allowTools: srv.allow_tools,
-              approveTools: [
-                ...new Set(
-                  srv.allow_tools.filter(
-                    (tool) => resolveMcpToolPolicy(name, srv, tool, hostTrust).tier === "approve",
+          mcpServers: Object.entries(mcpServers)
+            .filter(([, srv]) => srv.enabled)
+            .map(([name, srv]) => {
+              const hostKey = (srv.host ?? name).trim().toLowerCase();
+              const hostTrust = hostTrustProfiles.get(hostKey);
+              const effectiveTrust =
+                srv.trust_profile === "restricted" || hostTrust === "restricted"
+                  ? ("restricted" as const)
+                  : ("standard" as const);
+              return {
+                name,
+                ...(srv.host ? { host: srv.host } : {}),
+                trustProfile: effectiveTrust,
+                ...(srv.delegation ? { delegation: srv.delegation } : {}),
+                ...(srv.macos_bridge ? { macosBridge: true } : {}),
+                lazy: srv.lazy,
+                transport: srv.transport,
+                authType: srv.auth.type,
+                allowTools: srv.allow_tools,
+                approveTools: [
+                  ...new Set(
+                    srv.allow_tools.filter(
+                      (tool) => resolveMcpToolPolicy(name, srv, tool, hostTrust).tier === "approve",
+                    ),
                   ),
-                ),
-              ],
-              autoAllowTools: srv.auto_allow_tools,
-              requireApproval: srv.require_approval,
-            };
-          }),
-      },
-    }),
+                ],
+                autoAllowTools: srv.auto_allow_tools,
+                requireApproval: srv.require_approval,
+              };
+            }),
+        },
+      };
+    },
     getInboxRecent: (limit) => {
       const db = stores.store.appDb;
       const hasTable = (name: string) =>
@@ -681,58 +610,65 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
-  const githubConfig = getExtensionConfig(config.extensions, githubIntegration);
-  const scriptOperatorDestinations = githubConfig.allowed_repos.map(
-    (repo) => `github:${repo.toLowerCase()}`,
+  const scriptOperatorDestinations = collectExtensionOperatorDestinations(
+    config.extensions,
+    runtimeExtensions,
   );
 
   let boundExtractRef: BoundExtractHelper | null = null;
-  const skillScriptTask = createSkillScriptTask({
+  const {
     catalog: skills,
     store: skillScripts,
-    policy,
-    restrictedHosts,
-    operatorSuppliedDestinations: scriptOperatorDestinations,
-    getTools: () => runtimeRef?.allTools ?? [],
-    telemetry: stores.telemetry,
-    extract: (artifactOrText, question, schema, callOptions) => {
-      if (!boundExtractRef) {
-        throw new Error("Quarantined reader is not initialized");
-      }
-      return boundExtractRef(artifactOrText, question, schema, callOptions);
-    },
-    onEscalate: async ({
-      runId,
-      scriptRef,
-      trigger,
-      sessionId,
-      sourceHost,
-      errorName,
-      errorMessage,
-      outputText,
-    }) => {
-      if (!runtimeRef) {
-        throw new Error("Agent runtime not initialized");
-      }
-      const prompt = formatSkillScriptEscalationPrompt({
+    task: skillScriptTask,
+  } = createSkillsRuntime(config.extensions, {
+    rootDir,
+    appDb: stores.store.appDb,
+    builtinSkills: collectExtensionSkills(AGENT_EXTENSIONS),
+    taskOptions: {
+      policy,
+      restrictedHosts,
+      operatorSuppliedDestinations: scriptOperatorDestinations,
+      getTools: () => runtimeRef?.allTools ?? [],
+      telemetry: stores.telemetry,
+      extract: (artifactOrText, question, schema, callOptions) => {
+        if (!boundExtractRef) {
+          throw new Error("Quarantined reader is not initialized");
+        }
+        return boundExtractRef(artifactOrText, question, schema, callOptions);
+      },
+      onEscalate: async ({
         runId,
         scriptRef,
         trigger,
+        sessionId,
+        sourceHost,
         errorName,
         errorMessage,
         outputText,
-      });
-      return runtimeRef.sessionManager.ask(`skill-script-err:${runId}`, prompt, "followUp", {
-        sessionId,
-        ...(sourceHost ? { sourceHost } : {}),
-      });
+      }) => {
+        if (!runtimeRef) {
+          throw new Error("Agent runtime not initialized");
+        }
+        const prompt = formatSkillScriptEscalationPrompt({
+          runId,
+          scriptRef,
+          trigger,
+          errorName,
+          errorMessage,
+          outputText,
+        });
+        return runtimeRef.sessionManager.ask(`skill-script-err:${runId}`, prompt, "followUp", {
+          sessionId,
+          ...(sourceHost ? { sourceHost } : {}),
+        });
+      },
+      onDeliver: async (outcome) => {
+        if (options.onSkillScriptDeliver) {
+          await options.onSkillScriptDeliver(outcome);
+        }
+      },
+      now: nowFn,
     },
-    onDeliver: async (outcome) => {
-      if (options.onSkillScriptDeliver) {
-        await options.onSkillScriptDeliver(outcome);
-      }
-    },
-    now: nowFn,
   });
 
   const scheduleTask = createScheduleTask({
@@ -941,18 +877,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
-  const readerCfg = getExtensionConfig(config.extensions, readerExtension);
-  const readerModelRef: ModelRef = (() => {
-    const raw = readerCfg.model?.trim();
-    if (raw) {
-      const slash = raw.indexOf("/");
-      if (slash > 0 && slash < raw.length - 1) {
-        return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
-      }
-    }
-    return options.model;
-  })();
-
   const installedAgentExtensions = instantiateAgentExtensions(
     {
       config: config.extensions,
@@ -969,8 +893,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       mcpBridge,
       artifacts: stores.artifacts,
       models: () => modelsRef ?? undefined,
-      readerModelRef,
-      readerThinkingLevel: readerCfg.thinking,
+      defaultModel: options.model,
       telemetry: stores.telemetry,
       spendGuard: stores.spendGuard,
       resolveSessionId: stores.resolveSessionIdForConversation,
@@ -985,7 +908,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         task: skillScriptTask,
       },
       tell,
-      notesVaultDir,
       chatDbPath: options.chatDbPath,
       reminders: {
         task: reminderTask,
@@ -1079,7 +1001,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       restrictedMcpServers.add(serverName.toLowerCase());
     }
   }
-  const restrictedReadRoots = Object.values(herdrConfig.restricted_read_roots).flat();
+  const restrictedReadRoots = collectExtensionRestrictedReadRoots(
+    config.extensions,
+    runtimeExtensions,
+  );
   const resolveMcpServer = (toolName: string): string | undefined => {
     for (const server of mcpServerNames) {
       if (toolName.startsWith(`mcp_${server}_`)) return server;
@@ -1187,72 +1112,23 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       telemetryHooksRef = hooks;
     },
     onCloseExtra: async () => {
-      if (memoryHygieneTimer) {
-        clearTimeout(memoryHygieneTimer);
-        memoryHygieneTimer = null;
-      }
       disposeExtensions();
       herdr?.watcher.stop();
-      await mcpBridge.close();
+      await Promise.allSettled([mcpBridge.close(), mcpAuth.close()]);
     },
     now: nowFn,
   });
   runtimeRef = runtime;
 
-  async function runMemoryHygienePass(
-    sessionId = DEFAULT_SESSION_ID,
-  ): Promise<{ proposal: MemoryHygieneProposal; job: DeepJobRecord | null }> {
-    const proposal = analyzeMemoryHygiene(memory, { now: nowFn() });
-    if (proposal.findings.length === 0) {
-      return { proposal, job: null };
-    }
-    const job = await enqueueDeepJob(
-      runtime.sessionManager.getSessionConversation(sessionId),
-      runtime.deepWorkerTask,
-      {
-        label: "Weekly memory hygiene",
-        goal: buildMemoryHygieneWorkerGoal(proposal),
-        allowedTools: [...MEMORY_HYGIENE_WORKER_TOOLS],
-      },
-      {
-        model: deepModel,
-        thinkingLevel: deepThinkingLevel,
-        now: nowFn,
-      },
-    );
-    return { proposal, job };
-  }
-
-  if (memoryConfig.hygiene.enabled) {
-    const hygieneSpec = parseScheduleInput({
-      cron: memoryConfig.hygiene.schedule,
-      timezone: memoryConfig.hygiene.timezone,
-    });
-    const scheduleNextHygiene = (afterMs: number) => {
-      if (runtime.isClosing()) return;
-      const nextAt = computeNextRun(hygieneSpec, afterMs);
-      if (nextAt === null) return;
-      const delayMs = Math.max(1_000, Math.min(nextAt - nowFn(), 2_147_483_647));
-      memoryHygieneTimer = setTimeout(() => {
-        memoryHygieneTimer = null;
-        if (runtime.isClosing()) return;
-        const firedAt = nowFn();
-        if (firedAt + 1_000 < nextAt) {
-          scheduleNextHygiene(firedAt);
-          return;
-        }
-        void runMemoryHygienePass(DEFAULT_SESSION_ID)
-          .catch(() => {
-            // Background hygiene failure must not crash daemon.
-          })
-          .finally(() => {
-            scheduleNextHygiene(nowFn());
-          });
-      }, delayMs);
-      memoryHygieneTimer.unref?.();
-    };
-    scheduleNextHygiene(nowFn());
-  }
+  const memoryHygiene = memoryRuntime.startHygieneScheduler({
+    isClosing: () => runtime.isClosing(),
+    getSessionConversation: (sessionId) => runtime.sessionManager.getSessionConversation(sessionId),
+    deepWorkerTask: runtime.deepWorkerTask,
+    deepModel,
+    deepThinkingLevel,
+    now: nowFn,
+  });
+  extensionDisposables.push(memoryHygiene.dispose);
 
   const kernelFacade = createKernelServiceFacade({
     stores,
@@ -1267,14 +1143,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     compactionThinkingLevel,
   });
 
-  const boundExtract = createExtractHelper({
+  const boundExtract = createReaderExtractHelper(config.extensions, {
     models: runtime.models,
-    modelRef: readerModelRef,
-    thinkingLevel: readerCfg.thinking,
+    fallbackModel: options.model,
     artifacts: stores.artifacts,
-    maxInputChars: readerCfg.max_input_chars,
-    maxTokens: readerCfg.max_tokens,
-    timeoutMs: readerCfg.timeout_ms,
     telemetry: stores.telemetry,
     spendGuard: stores.spendGuard,
     now: nowFn,
@@ -1311,7 +1183,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         ...(opts.wait !== undefined ? { wait: opts.wait } : {}),
       });
     },
-    runMemoryHygienePass,
+    runMemoryHygienePass: memoryHygiene.runPass,
     remind: (due, text, id) => scheduleReminder(runtime.root, reminderTask, due, text, id),
     scheduleEscalation: (input, sessionId = DEFAULT_SESSION_ID) =>
       scheduleEscalation(

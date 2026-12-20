@@ -1,15 +1,19 @@
 import { randomBytes } from "node:crypto";
-import {
-  type InboxConfig,
-  type InboxQuietHoursConfig,
-  type InboxSourceConfig,
-  type InboxSourceRule,
-  type InboxSourceUrgency,
-  parseInboxDigestSchedule,
-  type TrustProfile,
+import type {
+  InboxConfig,
+  InboxQuietHoursConfig,
+  InboxSourceConfig,
+  InboxSourceRule,
+  InboxSourceUrgency,
+  TrustProfile,
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
-import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
+import {
+  computeNextRun,
+  defaultHostTimezone,
+  parseInboxDigestSchedule,
+  type ScheduleSpec,
+} from "../schedules/cron.ts";
 import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {

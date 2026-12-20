@@ -102,8 +102,8 @@ export interface ServiceConfigSummary {
   policy: {
     deny: readonly string[];
     approve: readonly string[];
-    allowReminderLists: readonly string[];
-    allowNoteFolders: readonly string[];
+    allowReminderLists?: readonly string[];
+    allowNoteFolders?: readonly string[];
     allowCalendars?: readonly string[];
   };
   hostTrustProfiles?: ReadonlyArray<{
@@ -129,6 +129,9 @@ export interface ServiceConfigSummary {
       imessageSend: boolean;
       notesVault: boolean;
     };
+    reminders?: { allowLists: readonly string[] };
+    notes?: { vaultConfigured: boolean; allowFolders: readonly string[] };
+    calendar?: { allowCalendars: readonly string[] };
     watch: {
       localEnabled: boolean;
       ingestEnabled: boolean;
@@ -929,6 +932,13 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
         ]
       : [];
 
+  const allowReminderLists =
+    summary.policy.allowReminderLists ?? summary.integrations.reminders?.allowLists ?? [];
+  const allowNoteFolders =
+    summary.policy.allowNoteFolders ?? summary.integrations.notes?.allowFolders ?? [];
+  const allowCalendars =
+    summary.policy.allowCalendars ?? summary.integrations.calendar?.allowCalendars ?? [];
+
   const lines = [
     ...(summary.version?.gitSha ? [`Version: git=${summary.version.gitSha}`] : []),
     `Model: ${summary.model.provider}/${summary.model.modelId} (thinking=${summary.model.thinking})`,
@@ -939,9 +949,9 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Memory: core_files=${fmtList(summary.memory.coreFiles)} (max_core_chars=${summary.memory.maxCoreChars})`,
     `Policy deny: ${fmtList(summary.policy.deny)}`,
     `Policy approve: ${fmtList(summary.policy.approve)}`,
-    `Auto-allowed reminder lists: ${fmtList(summary.policy.allowReminderLists)}`,
-    `Auto-allowed note folders: ${fmtList(summary.policy.allowNoteFolders)}`,
-    `Auto-allowed calendars: ${fmtList(summary.policy.allowCalendars ?? [])}`,
+    `Auto-allowed reminder lists: ${fmtList(allowReminderLists)}`,
+    `Auto-allowed note folders: ${fmtList(allowNoteFolders)}`,
+    `Auto-allowed calendars: ${fmtList(allowCalendars)}`,
     `Host trust profiles: ${
       summary.hostTrustProfiles && summary.hostTrustProfiles.length > 0
         ? summary.hostTrustProfiles

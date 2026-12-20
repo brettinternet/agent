@@ -9,7 +9,10 @@ import type { AgentExtension, DoctorCheck } from "../extensions/types.ts";
 import { getMcpRemoteServers } from "../mcp/config.ts";
 import { resolveWatchIngestCredentials } from "./ingest.ts";
 import { createStandupTool, resolveStandupSources } from "./standup.ts";
+import { WatchStore } from "./store.ts";
 import { createWatchTools } from "./tools.ts";
+
+export type { WatchStore };
 
 export const WatchPullSourceSchema = z.object({
   host: z
@@ -220,4 +223,38 @@ export const watchExtension: AgentExtension<WatchConfig> = {
 
     return checks;
   },
+  statusSummary(config, ctx) {
+    const localWatchPath = resolveLocalPath(ctx?.rootDir ?? process.cwd(), config.local_path);
+    return {
+      localEnabled: Boolean(localWatchPath),
+      ingestEnabled: config.ingest_enabled,
+      pullSourceCount: config.pull_sources.length,
+      retentionDays: config.retention_days,
+      restrictedRetentionDays: config.restricted_retention_days,
+    };
+  },
 };
+
+export interface WatchRuntime {
+  readonly watch: WatchStore;
+  readonly localWatchPath: string | null;
+}
+
+export function createWatchRuntime(
+  extensionsConfig: Record<string, unknown>,
+  options: {
+    readonly appDb: Database;
+    readonly rootDir: string;
+    readonly restrictedHosts: ReadonlySet<string>;
+  },
+): WatchRuntime {
+  const config = (extensionsConfig.watch as WatchConfig | undefined) ?? WatchConfigSchema.parse({});
+  const localWatchPath = resolveLocalPath(options.rootDir, config.local_path);
+  const watch = new WatchStore(options.appDb, {
+    retentionDays: config.retention_days,
+    restrictedRetentionDays: config.restricted_retention_days,
+    restrictedHosts: options.restrictedHosts,
+    localWatchPath,
+  });
+  return { watch, localWatchPath };
+}

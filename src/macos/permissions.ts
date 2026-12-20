@@ -172,10 +172,7 @@ export function buildMacosPermissionTargets(
     });
   }
 
-  const vaultDir = resolveLocalPath(
-    rootDir,
-    options.notesVaultDir?.trim() || config.notes_vault_dir,
-  );
+  const vaultDir = resolveLocalPath(rootDir, options.notesVaultDir?.trim() ?? "");
   if (vaultDir) {
     targets.push({
       id: "notes_vault",
