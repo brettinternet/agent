@@ -23,11 +23,14 @@ describe("Watch multi-host ingest and consolidation", () => {
   it("authenticates snapshots, consolidates multiple LAN hosts, and queries across them", async () => {
     const db = new Database(":memory:");
     const store = new WatchStore(db, { retentionDays: 14 });
-    const token = "synthetic-watch-token-0123456789abcdef";
+    const tokenWork = "synthetic-watch-work-0123456789abcdef";
+    const tokenHome = "synthetic-watch-home-fedcba9876543210";
+    const wildcardToken = "synthetic-watch-token-0123456789abcdef";
     const server = startWatchIngestServer({
       bind: "127.0.0.1",
       port: 0,
-      token,
+      credentials: parseWatchIngestTokens(`work-laptop:${tokenWork},home-mini:${tokenHome}`),
+      token: wildcardToken,
       store,
     });
     try {
@@ -38,11 +41,22 @@ describe("Watch multi-host ingest and consolidation", () => {
       });
       expect(unauth.status).toBe(401);
 
+      // Shared/wildcard token cannot assert a host on snapshot ingest.
+      const wildcardPost = await fetch(`${server.url}/v1/watch/snapshot`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${wildcardToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ host: "work-laptop", sources: [], items: [], followups: [] }),
+      });
+      expect(wildcardPost.status).toBe(403);
+
       // Push snapshot from host A (work machine: Slack + Linear).
       const hostA = await fetch(`${server.url}/v1/watch/snapshot`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${tokenWork}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -86,7 +100,7 @@ describe("Watch multi-host ingest and consolidation", () => {
       const hostB = await fetch(`${server.url}/v1/watch/snapshot`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${tokenHome}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -279,7 +293,7 @@ describe("Watch multi-host ingest and consolidation", () => {
     }
   });
 
-  it("enforces per-host WATCH_INGEST_TOKENS spoofing rejection while keeping WATCH_INGEST_TOKEN compatible", async () => {
+  it("enforces per-host WATCH_INGEST_TOKENS binding and rejects wildcard WATCH_INGEST_TOKEN on snapshot ingest", async () => {
     expect(() => parseWatchIngestTokens("")).toThrow();
     expect(() => parseWatchIngestTokens("badentry")).toThrow();
     expect(() => parseWatchIngestTokens("work-a:short")).toThrow();
@@ -363,7 +377,7 @@ describe("Watch multi-host ingest and consolidation", () => {
       expect(repeatA.status).toBe(200);
       expect(deltas.length).toBe(1);
 
-      // Legacy single WATCH_INGEST_TOKEN still ingests any host cleanly.
+      // Legacy wildcard WATCH_INGEST_TOKEN cannot assert a host on snapshot ingest.
       const legacyRes = await fetch(`${server.url}/v1/watch/snapshot`, {
         method: "POST",
         headers: {
@@ -372,9 +386,8 @@ describe("Watch multi-host ingest and consolidation", () => {
         },
         body: payload("home-b", "item-b-1"),
       });
-      expect(legacyRes.status).toBe(200);
-      expect(deltas.length).toBe(2);
-      expect(deltas[1]?.host).toBe("home-b");
+      expect(legacyRes.status).toBe(403);
+      expect(deltas.length).toBe(1);
     } finally {
       await server.stop();
       db.close();
@@ -785,8 +798,20 @@ describe("Watch relay compatibility and Inbox routing", () => {
   it("ingests native RelaySnapshotPayload over HTTP and preserves research (stripped when restricted)", async () => {
     const db = new Database(":memory:");
     const store = new WatchStore(db, { restrictedHosts: ["work-phi"] });
-    const token = "synthetic-watch-token-0123456789abcdef";
-    const server = startWatchIngestServer({ bind: "127.0.0.1", port: 0, token, store });
+    const hostTokens: Record<string, string> = {
+      "work-a": "synthetic-watch-work-a-0123456789abcdef",
+      "work-phi": "synthetic-watch-work-phi-fedcba9876543210",
+    };
+    const server = startWatchIngestServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseWatchIngestTokens(
+        Object.entries(hostTokens)
+          .map(([h, t]) => `${h}:${t}`)
+          .join(","),
+      ),
+      store,
+    });
     const payload = (host: string) => ({
       version: 1,
       host,
@@ -817,7 +842,10 @@ describe("Watch relay compatibility and Inbox routing", () => {
       for (const host of ["work-a", "work-phi"]) {
         const res = await fetch(`${server.url}/v1/watch/snapshot`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          headers: {
+            Authorization: `Bearer ${hostTokens[host]}`,
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify(payload(host)),
         });
         expect(res.status).toBe(200);

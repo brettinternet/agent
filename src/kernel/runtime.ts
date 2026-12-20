@@ -549,7 +549,13 @@ export async function assembleKernelRuntime(
       if (options.restrictedHosts.size === 0) return false;
       try {
         const hosts = await resolveTurnSourceHosts(runtime, context);
-        return hosts.some((host) => options.restrictedHosts.has(host.trim().toLowerCase()));
+        return hosts.some((host) => {
+          const normalized = host.trim().toLowerCase();
+          const bareHost = normalized.startsWith("watch:")
+            ? normalized.slice("watch:".length)
+            : normalized;
+          return options.restrictedHosts.has(normalized) || options.restrictedHosts.has(bareHost);
+        });
       } catch {
         return false;
       }

@@ -246,27 +246,31 @@ structural boundaries enforce safety:
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256
-   constant-time matching) as well as legacy `WATCH_INGEST_TOKEN`, enforces a 1
-   MiB body cap, binds to `127.0.0.1` by default, and wraps opt-in proactive
-   deltas inside escaped `<watch_delta_event>` untrusted-data tags. The optional
-   Agent Inbox (`POST /mcp` Streamable HTTP MCP + `POST /v1/events`)
-   authenticates per-client bearer tokens (`AGENT_INBOX_TOKENS`) via SHA-256
-   constant-time matching, enforces a 16 KiB cap, idempotency deduplication, and
-   per-client rate limits, applies deterministic Layer-0 host routing
-   (`src/inbox/router.ts`: per-source modes, `min_urgency`, cooldown dedup,
-   down/up flap debounce/self-resolution, `quiet_hours` downgrade, restart-safe
-   SQLite proactive LLM wake budgets, secret-redacted high-urgency fail-open
-   direct delivery onto `SessionEventBus` as native Unharness alert cards and
-   Telegram, ntfy emoji shortcode tag mapping in `src/inbox/adapters.ts`, and
-   zero-LLM-on-empty scheduled digest flushes), optionally classifies immediate
-   events via a stateless, tool-free Layer-1 triage model
-   (`src/inbox/triage.ts`, `model.triage` / `inbox.triage`) with bounded
-   `notifications.md` preferences and per-client history injected as demarcated
-   untrusted data (waking the main Pi Durable session only on
+   constant-time matching); shared/wildcard `WATCH_INGEST_TOKEN` cannot assert a
+   host on `POST /v1/watch/snapshot` (rejected with HTTP 403). Watch ingest
+   enforces a 1 MiB body cap, binds to `127.0.0.1` by default, and wraps opt-in
+   proactive deltas inside escaped `<watch_delta_event>` untrusted-data tags.
+   The optional Agent Inbox (`POST /mcp` Streamable HTTP MCP +
+   `POST /v1/events`) authenticates per-client bearer tokens
+   (`AGENT_INBOX_TOKENS`) via SHA-256 constant-time matching, enforces a 16 KiB
+   cap, idempotency deduplication, and per-client rate limits, applies
+   deterministic Layer-0 host routing (`src/inbox/router.ts`: per-source modes,
+   `min_urgency`, cooldown dedup, down/up flap debounce/self-resolution,
+   `quiet_hours` downgrade, restart-safe SQLite proactive LLM wake budgets,
+   secret-redacted high-urgency fail-open direct delivery onto `SessionEventBus`
+   as native Unharness alert cards and Telegram, ntfy emoji shortcode tag
+   mapping in `src/inbox/adapters.ts`, and zero-LLM-on-empty scheduled digest
+   flushes delivered in their own dedicated `Inbox Digests`
+   (`sched_inbox_digest`) conversation so untrusted digests never label `main`),
+   optionally classifies immediate events via a stateless, tool-free Layer-1
+   triage model (`src/inbox/triage.ts`, `model.triage` / `inbox.triage`) with
+   bounded `notifications.md` preferences and per-client history injected as
+   demarcated untrusted data (waking the main Pi Durable session only on
    `escalate_to_main`), accepts optional structured Herdr coordinates (`herdr`:
    `machine`, `agent`, `pane_id`, `workspace_id` in JSON body or `X-Herdr-*`
-   headers) with restricted-host trust propagation, and injects triaged events
-   inside escaped `<external_agent_event>` untrusted-data tags.
+   headers) where payload-named machines can only tighten restricted-host
+   attribution (never loosen it), and injects triaged events inside escaped
+   `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.
@@ -349,7 +353,7 @@ Do **not** bind `WATCH_INGEST_BIND=0.0.0.0` on an untrusted network. Use either:
   after each successful ingest without exposing hub URLs, tokens, or peer hosts.
 - **Tailscale / WireGuard IP:** Bind `WATCH_INGEST_BIND` to the host's private
   Tailscale IP and protect the endpoint with per-host `WATCH_INGEST_TOKENS`
-  (`host:token,...`) or a high-entropy `WATCH_INGEST_TOKEN`.
+  (`host:token,...`).
 - **Restricted SSH local forward:** Keep `WATCH_INGEST_BIND=127.0.0.1` and
   forward `127.0.0.1:8765` from each remote Watch host over SSH (using
   post-quantum `mlkem768x25519-sha256` KEX where supported).

@@ -502,7 +502,16 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     label: string,
   ): Promise<AgentSessionRecord> {
     const existing = deps.sessions.getByScheduleId(scheduleId);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.archived) {
+        const restored = deps.sessions.restore(existing.id, deps.now());
+        if (restored) {
+          emitSessionChange({ type: "updated", session: restored });
+          return restored;
+        }
+      }
+      return existing;
+    }
     const sessionId = scheduleId.startsWith("sched_") ? scheduleId : `sched_${scheduleId}`;
     return createSession({
       id: sessionId,
@@ -872,7 +881,11 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     }
     deps.validateUserInput?.(content);
 
-    const sessionId = submitOptions?.sessionId ?? DEFAULT_SESSION_ID;
+    const sessionId =
+      submitOptions?.sessionId ??
+      (requestId.startsWith("inbox:digest:")
+        ? (await ensureScheduleSession("inbox_digest", "Inbox Digests")).id
+        : DEFAULT_SESSION_ID);
     const sessionRec = deps.sessions.get(sessionId);
     if (!sessionRec) {
       throw new Error(`Session "${sessionId}" not found`);
@@ -983,19 +996,31 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       deps.policy.recordInboundEvent(conv.id, submitOptions.inboundSource);
     } else if (requestId.startsWith("watch:") || requestId.startsWith("inbox:")) {
       const kind = requestId.startsWith("watch:") ? "watch" : "inbox";
-      const authSources = sourceHost
-        ? [sourceHost]
-        : extractSourceHostsFromTurn(
-            requestId,
-            extractPlainTextFromUserInput(content),
-            deps.envelopeStore.requestSourceHosts,
-          );
-      if (authSources.length > 0) {
-        for (const authSource of authSources) {
-          deps.policy.recordInboundEvent(conv.id, { kind, authenticatedSource: authSource });
+      deps.policy.recordInboundEvent(conv.id, {
+        kind,
+        authenticatedSource: sourceHost || "unknown",
+      });
+      // Payload-named hosts/machines may only tighten attribution to restricted, never loosen
+      // or assert a standard host as authenticated provenance.
+      if (deps.restrictedHosts.size > 0) {
+        const mentionedHosts = extractSourceHostsFromTurn(
+          requestId,
+          extractPlainTextFromUserInput(content),
+          deps.envelopeStore.requestSourceHosts,
+        );
+        for (const host of mentionedHosts) {
+          const normalized = host.trim().toLowerCase();
+          const bareHost = normalized.startsWith("watch:")
+            ? normalized.slice("watch:".length)
+            : normalized;
+          if (deps.restrictedHosts.has(normalized) || deps.restrictedHosts.has(bareHost)) {
+            const restrictedSource = deps.restrictedHosts.has(normalized) ? normalized : bareHost;
+            deps.policy.recordInboundEvent(conv.id, {
+              kind,
+              authenticatedSource: restrictedSource,
+            });
+          }
         }
-      } else {
-        deps.policy.recordInboundEvent(conv.id, { kind, authenticatedSource: "unknown" });
       }
     } else {
       deps.policy.recordContextLabel(conv.id, { integrity: "trusted", confidentiality: "private" });

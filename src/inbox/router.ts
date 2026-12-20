@@ -965,12 +965,13 @@ export class InboxRouter {
       const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback, flushedAtMs);
 
       // If all queued events come from a single source, propagate sourceHost for trust policy;
-      // for multi-source digests (or events referencing a restricted Herdr machine), pick any
-      // restricted source if present so PolicyGate stays strict.
+      // for multi-source digests (or events referencing a restricted host / Herdr machine),
+      // pick any restricted source resolved via resolveEventSourceHost so PolicyGate stays strict
+      // and payload fields can never loosen attribution.
       const allEvents = [...queued, ...selfResolved];
       const clients = new Set(allEvents.map((e) => e.client));
       const restrictedHost = allEvents
-        .flatMap((e) => (e.herdr?.machine ? [e.client, e.herdr.machine] : [e.client]))
+        .map((e) => this.resolveEventSourceHost(e))
         .find((host) => this.isRestrictedHost(host));
       const sourceHost = restrictedHost ?? (clients.size === 1 ? [...clients][0] : undefined);
 
