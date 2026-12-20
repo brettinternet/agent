@@ -20,6 +20,7 @@ import {
   parseExtensionsConfig,
   validateExtensionsWithHostTrust,
 } from "./extensions/registry.ts";
+import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 import {
   isValidTimezone,
@@ -223,6 +224,86 @@ export const InboxSourceKindSchema = z.enum([
 ]);
 export type InboxSourceKind = z.infer<typeof InboxSourceKindSchema>;
 
+export const InboxSourceRuleMatchSchema = z
+  .object({
+    /** Every listed tag must be present on the event (AND). */
+    tags: z.array(InboxEventTagSchema).min(1).max(16).optional(),
+    /** At least one listed tag must be present on the event (OR). */
+    any_tags: z.array(InboxEventTagSchema).min(1).max(16).optional(),
+    /** Optional event kind filter. */
+    kind: InboxSourceKindSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (val) => val.tags !== undefined || val.any_tags !== undefined || val.kind !== undefined,
+    "rule match must specify at least one of tags, any_tags, or kind",
+  );
+
+export type InboxSourceRuleMatch = z.infer<typeof InboxSourceRuleMatchSchema>;
+
+/**
+ * Per-source event routing rule matched in order against event tags and/or kind.
+ * Intentionally excludes `trust_profile`: trust is assigned solely from the authenticated client.
+ */
+export const InboxSourceRuleSchema = z
+  .object({
+    match: InboxSourceRuleMatchSchema,
+    mode: InboxSourceModeSchema.optional(),
+    run: z
+      .string()
+      .trim()
+      .regex(SKILL_SCRIPT_REF_RE, 'run must be "<skill>/<script>"')
+      .refine((ref) => parseSkillScriptRef(ref) !== null, "invalid skill script reference")
+      .transform((ref) => parseSkillScriptRef(ref)?.ref ?? ref)
+      .optional(),
+    min_urgency: InboxSourceUrgencySchema.optional(),
+    cooldown_seconds: z.number().int().min(0).max(86_400).optional(),
+    flap_debounce_seconds: z.number().int().min(0).max(3_600).optional(),
+    desk_dwell_seconds: z.number().int().min(0).max(14_400).optional(),
+    desk_suppress_kinds: z.array(InboxSourceKindSchema).max(6).optional(),
+    batch_window_seconds: z.number().int().min(1).max(3_600).optional(),
+    quiet_hours: InboxQuietHoursSchema.optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.mode === "run" && !val.run) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["run"],
+        message: 'mode "run" requires a "<skill>/<script>" target in `run`',
+      });
+    }
+    if (val.run && val.mode !== undefined && val.mode !== "run") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["run"],
+        message: '`run` can only be set when `mode` is "run" or omitted',
+      });
+    }
+    const hasActionOrOverride =
+      val.mode !== undefined ||
+      val.run !== undefined ||
+      val.min_urgency !== undefined ||
+      val.cooldown_seconds !== undefined ||
+      val.flap_debounce_seconds !== undefined ||
+      val.desk_dwell_seconds !== undefined ||
+      val.desk_suppress_kinds !== undefined ||
+      val.batch_window_seconds !== undefined ||
+      val.quiet_hours !== undefined;
+    if (!hasActionOrOverride) {
+      ctx.addIssue({
+        code: "custom",
+        message: "rule must specify at least one action or override (such as mode or run)",
+      });
+    }
+  })
+  .transform((val) => ({
+    ...val,
+    ...(val.mode === undefined && val.run ? { mode: "run" as const } : {}),
+  }));
+
+export type InboxSourceRule = z.infer<typeof InboxSourceRuleSchema>;
+
 export const InboxSourceConfigSchema = z
   .object({
     mode: InboxSourceModeSchema.optional(),
@@ -241,6 +322,7 @@ export const InboxSourceConfigSchema = z
     batch_window_seconds: z.number().int().min(1).max(3_600).default(60),
     quiet_hours: InboxQuietHoursSchema.optional(),
     trust_profile: TrustProfileSchema.optional(),
+    rules: z.array(InboxSourceRuleSchema).max(64).default([]),
   })
   .strict()
   .superRefine((val, ctx) => {

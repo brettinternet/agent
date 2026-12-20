@@ -73,7 +73,7 @@ inbox:
   # allow_query_token: false
   # sources:
   #   uptime-kuma:
-  #     mode: immediate # immediate | batch | digest | drop
+  #     mode: immediate # immediate | batch | digest | drop | run
   #     min_urgency: normal # low | normal | high
   #     cooldown_seconds: 300
   #     flap_debounce_seconds: 90
@@ -81,6 +81,19 @@ inbox:
   #       start: "22:00"
   #       end: "07:00"
   #       timezone: America/New_York
+  #   work-mac:
+  #     mode: digest
+  #     trust_profile: restricted
+  #     rules:
+  #       - match:
+  #           tags: [agent_done]
+  #         run: review-ready/check
+  #       - match:
+  #           any_tags: [weather_emergency, incident]
+  #         mode: immediate
+  #       - match:
+  #           tags: [bot]
+  #         mode: drop
   #   healthchecks:
   #     mode: immediate
   #     min_urgency: normal
@@ -315,7 +328,7 @@ extensions:
   #   host: home-server
   #   delegation: approve # Rung 0: observe | Rung 1: prepare | Rung 2: approve | Rung 3: bounded_auto
   #   lazy: true
-  #   command: [ssh, -o, BatchMode=yes, -o, ConnectTimeout=8, -T, --, home-server, mise, exec, bun, --, bun, run, --cwd, ~/dev/watch, relay:mcp]
+  #   command: [ssh, -o, BatchMode=yes, -o, ConnectTimeout=8, -T, --, home-server, mise, exec, bun, --, bun, ~/dev/watch/src/relay-server.ts, ~/dev/watch]
   #   allow_tools: [watch_inbox_recent, watch_status, bl_list, bl_show, bl_create, bl_update, hum_list, hum_status, hum_restart]
   #   approve_tools: [bl_create, bl_update, hum_restart]
   #   timeout_ms: 30000

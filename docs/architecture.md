@@ -470,10 +470,8 @@ mcp:
         - bun
         - --
         - bun
-        - run
-        - --cwd
+        - ~/dev/watch/src/relay-server.ts
         - ~/dev/watch
-        - relay:mcp
       allow_tools:
         - watch_inbox_recent
         - watch_status

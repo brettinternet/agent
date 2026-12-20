@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
@@ -2545,4 +2546,486 @@ describe("DeskPresenceTracker + InboxRouter Herdr desk dwell", () => {
       db.close();
     }
   });
+});
+
+function findSiblingWatchDir(): string | null {
+  const candidates = [
+    resolve(import.meta.dir, "../../../watch"),
+    resolve(import.meta.dir, "../../../../../watch"),
+  ];
+  for (const candidate of candidates) {
+    if (
+      existsSync(join(candidate, "src/core/relay.ts")) &&
+      existsSync(join(candidate, "src/core/spool.ts"))
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+const SIBLING_WATCH_DIR = findSiblingWatchDir();
+
+describe("Relay node_id, tags, ../watch push contract, and tag-based router rules", () => {
+  it("accepts node_id and tags on /v1/events, ingests recorded ../watch push bodies, and refuses mismatched node_id or trust claims", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db);
+    const presence = new DeskPresenceTracker({ autoScheduleTimers: false });
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`work-mac:${TOKEN_A},home-server:${TOKEN_B}`),
+      store,
+      presence,
+      rateLimitPerMinute: 30,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    try {
+      // 1. Recorded AgentInboxSignalEvent push body from ../watch buildSignalEventWithEgress()
+      const recordedSignalPush = {
+        version: 1,
+        kind: "signal",
+        node_id: "work-mac",
+        idempotency_key: "sig:work-mac:0123456789abcdef0123456789abcdef",
+        timestamp: "2026-12-20T18:00:00.000Z",
+        source_kind: "github",
+        source: "acme",
+        source_id: "github/acme",
+        channel: "acme/web#88",
+        signal_key: "github:acme/web#88:ready",
+        ts: "1797789600.000",
+        summary: "sam in acme/web#88: Ready to merge: Fix auth",
+        details: "Ready to merge: Fix auth",
+        author: "sam",
+        url: "https://github.com/acme/web/pull/88",
+        urgency_hint: "normal",
+        tags: ["github", "pr_ci_passed", "pr_ready"],
+      };
+
+      const signalRes = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": recordedSignalPush.idempotency_key,
+        },
+        body: JSON.stringify(recordedSignalPush),
+      });
+      expect(signalRes.status).toBe(202);
+      const signalJson = (await signalRes.json()) as {
+        accepted: boolean;
+        deduplicated: boolean;
+        event_id: string;
+        client: string;
+      };
+      expect(signalJson.accepted).toBe(true);
+      expect(signalJson.deduplicated).toBe(false);
+      expect(signalJson.client).toBe("work-mac");
+
+      const storedSignal = store.get(signalJson.event_id);
+      expect(storedSignal).not.toBeNull();
+      if (!storedSignal) throw new Error("expected stored signal event");
+      expect(storedSignal.client).toBe("work-mac");
+      expect(storedSignal.kind).toBe("update");
+      expect(storedSignal.urgency).toBe("normal");
+      expect(storedSignal.project).toBe("github/acme");
+      expect(storedSignal.tags).toEqual(["github", "pr_ci_passed", "pr_ready"]);
+      expect(storedSignal.details).toContain("https://github.com/acme/web/pull/88");
+      expect(formatEventXml(storedSignal)).toContain('tags="github,pr_ci_passed,pr_ready"');
+
+      // Duplicate replay deduplicates cleanly.
+      const signalRetry = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": recordedSignalPush.idempotency_key,
+        },
+        body: JSON.stringify(recordedSignalPush),
+      });
+      expect(signalRetry.status).toBe(202);
+      expect(((await signalRetry.json()) as { deduplicated: boolean }).deduplicated).toBe(true);
+
+      // 2. Recorded Herdr forwarder push body from ../watch buildHerdrForwardPayload()
+      const recordedHerdrPush = {
+        kind: "completed",
+        node_id: "work-mac",
+        tags: ["agent_done", "herdr"],
+        urgency: "normal",
+        summary: '[work-mac] Herdr agent "worker-1" completed after 420s',
+        details: "machine: work-mac\nstatus: completed\nworked_seconds: 420\npane_id: w1:p3",
+        project: "herdr:work-mac",
+        herdr: {
+          machine: "work-mac",
+          agent: "worker-1",
+          pane_id: "w1:p3",
+          tab_id: "w1:t2",
+          workspace_id: "w1",
+          worked_seconds: 420,
+        },
+        idempotency_key: "herdr:work-mac:w1:p3:completed:1",
+      };
+      const herdrRes = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(recordedHerdrPush),
+      });
+      expect(herdrRes.status).toBe(202);
+      const herdrJson = (await herdrRes.json()) as { event_id: string };
+      const storedHerdr = store.get(herdrJson.event_id);
+      expect(storedHerdr?.tags).toEqual(["agent_done", "herdr"]);
+      expect(storedHerdr?.herdr?.pane_id).toBe("w1:p3");
+
+      // 3. Recorded PresenceSpoolPayload push body from ../watch buildPresencePayload()
+      const recordedPresencePush = {
+        kind: "presence",
+        node_id: "work-mac",
+        state: "active",
+        idle_seconds: 12,
+        ttl_seconds: 180,
+        tags: ["presence", "presence_active"],
+        idempotency_key: "presence:work-mac:29963160",
+      };
+      const presenceRes = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(recordedPresencePush),
+      });
+      expect(presenceRes.status).toBe(202);
+      expect(presence.getState()).toBe("active");
+
+      // 4. Identity boundary: node_id disagreeing with authenticated client is refused with 403.
+      const countBefore = received.length;
+      const spoofedStandard = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          kind: "update",
+          node_id: "home-server",
+          tags: ["agent_done"],
+          summary: "Spoofed node_id on standard event",
+        }),
+      });
+      expect(spoofedStandard.status).toBe(403);
+      expect(((await spoofedStandard.json()) as { error: string }).error).toBe("node_id_mismatch");
+
+      const spoofedSignal = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...recordedSignalPush,
+          node_id: "home-server",
+          idempotency_key: "sig:home-server:spoof",
+        }),
+      });
+      expect(spoofedSignal.status).toBe(403);
+      expect(((await spoofedSignal.json()) as { error: string }).error).toBe("node_id_mismatch");
+
+      const spoofedPresence = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...recordedPresencePush,
+          node_id: "home-server",
+          state: "away",
+        }),
+      });
+      expect(spoofedPresence.status).toBe(403);
+      expect(presence.getState()).toBe("active");
+      expect(received).toHaveLength(countBefore);
+
+      // 5. Trust boundary: sender-supplied trust/taint claims are rejected fail-closed with 400.
+      const trustClaim = await fetch(`${server.url}/v1/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN_A}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...recordedSignalPush,
+          idempotency_key: "sig:work-mac:trust-claim",
+          trust_profile: "trusted",
+        }),
+      });
+      expect(trustClaim.status).toBe(400);
+      expect(received).toHaveLength(countBefore);
+    } finally {
+      await server.stop();
+      db.close();
+    }
+  });
+
+  it("migrates legacy agent_inbox_events tables without tags_json and routes events by tags including the run action", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE agent_inbox_events (
+        id TEXT PRIMARY KEY,
+        client TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        project TEXT,
+        summary TEXT NOT NULL,
+        details TEXT,
+        idempotency_key TEXT,
+        created_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        triaged_at INTEGER,
+        decision_note TEXT
+      );
+      INSERT INTO agent_inbox_events
+        (id, client, kind, urgency, project, summary, details, idempotency_key, created_at, status)
+      VALUES
+        ('evt_legacy_tags', 'work-mac', 'update', 'normal', NULL, 'Legacy event', NULL, NULL, 1000, 'queued');
+    `);
+
+    const store = new InboxStore(db);
+    expect(store.get("evt_legacy_tags")?.tags).toEqual([]);
+
+    const scriptCalls: Array<{ scriptRef: string; tags: readonly string[]; sourceHost: string }> =
+      [];
+    const router = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      resolveTrustProfile: (client) => (client === "work-mac" ? "restricted" : "standard"),
+      config: {
+        sources: {
+          "work-mac": {
+            mode: "digest",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+            trust_profile: "restricted",
+            rules: [
+              {
+                match: { tags: ["agent_done", "herdr"] },
+                mode: "run",
+                run: "review-ready/check",
+              },
+              {
+                match: { any_tags: ["pr_ci_passed", "pr_ci_failed"] },
+                mode: "run",
+                run: "pr-watch/inspect",
+              },
+              {
+                match: { tags: ["bot"] },
+                mode: "drop",
+              },
+            ],
+          },
+          "script-default": {
+            mode: "run",
+            run: "base/default",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+            rules: [
+              {
+                match: { tags: ["bot"] },
+                mode: "drop",
+              },
+            ],
+          },
+        },
+        budget: {
+          max_per_source_per_hour: 10,
+          max_total_per_day: 50,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 8,20 * * *",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+      },
+      runSkillScript: async ({ scriptRef, event, sourceHost }) => {
+        scriptCalls.push({ scriptRef, tags: event.tags ?? [], sourceHost });
+        return {
+          runId: "run_test",
+          scriptRef,
+          trigger: "inbox",
+          status: "completed",
+          notify: false,
+          notificationText: null,
+          notificationUrgency: "normal",
+          outputText: "ok",
+          toolCalls: 0,
+          durationMs: 5,
+        };
+      },
+      submitAndWait: async () => ({ text: "NO_REPLY" }),
+    });
+
+    try {
+      // 1. All required tags match -> runs review-ready/check with restricted sourceHost preserved.
+      const doneEvt = store.record("work-mac", {
+        kind: "completed",
+        urgency: "normal",
+        node_id: "work-mac",
+        tags: ["agent_done", "herdr"],
+        summary: "Worker completed",
+      });
+      const doneOutcome = await router.handleEvent(doneEvt.event);
+      expect(doneOutcome.action).toBe("script_run");
+      if (doneOutcome.action === "script_run") {
+        expect(doneOutcome.script).toBe("review-ready/check");
+      }
+      expect(scriptCalls.at(-1)).toEqual({
+        scriptRef: "review-ready/check",
+        tags: ["agent_done", "herdr"],
+        sourceHost: "work-mac",
+      });
+
+      // 2. any_tags match -> runs pr-watch/inspect.
+      const prEvt = store.record("work-mac", {
+        kind: "update",
+        urgency: "normal",
+        node_id: "work-mac",
+        tags: ["github", "pr_ci_passed", "pr_ready"],
+        summary: "PR ready to merge",
+      });
+      const prOutcome = await router.handleEvent(prEvt.event);
+      expect(prOutcome.action).toBe("script_run");
+      if (prOutcome.action === "script_run") {
+        expect(prOutcome.script).toBe("pr-watch/inspect");
+      }
+
+      // 3. Tag rule with mode: drop suppresses at $0.
+      const botEvt = store.record("work-mac", {
+        kind: "update",
+        urgency: "low",
+        tags: ["slack", "bot"],
+        summary: "Bot reminder",
+      });
+      expect(await router.handleEvent(botEvt.event)).toEqual({
+        action: "suppressed",
+        reason: "mode_drop",
+      });
+
+      // 4. Unmatched tags fall back to source default (digest).
+      const plainEvt = store.record("work-mac", {
+        kind: "update",
+        urgency: "normal",
+        tags: ["linear", "issue_update"],
+        summary: "Ticket updated",
+      });
+      expect(await router.handleEvent(plainEvt.event)).toEqual({
+        action: "queued",
+        reason: "mode_digest",
+      });
+
+      // 5. Rule overriding a source whose default is mode: run to mode: drop does not execute base script.
+      const baseCallsBefore = scriptCalls.length;
+      const overrideEvt = store.record("script-default", {
+        kind: "update",
+        urgency: "low",
+        tags: ["bot"],
+        summary: "Noisy bot",
+      });
+      expect(await router.handleEvent(overrideEvt.event)).toEqual({
+        action: "suppressed",
+        reason: "mode_drop",
+      });
+      expect(scriptCalls).toHaveLength(baseCallsBefore);
+    } finally {
+      await router.stop();
+      db.close();
+    }
+  });
+
+  it.skipIf(!SIBLING_WATCH_DIR)(
+    "ingests a live ../watch EventSpool.drain() signal push end-to-end",
+    async () => {
+      const watchDir = SIBLING_WATCH_DIR ?? "";
+      const relayMod = (await import(join(watchDir, "src/core/relay.ts"))) as {
+        buildSignalEventWithEgress: (
+          s: Record<string, unknown>,
+          opts: { nodeId: string },
+        ) => { event?: { idempotency_key: string } & Record<string, unknown> };
+      };
+      const spoolMod = (await import(join(watchDir, "src/core/spool.ts"))) as {
+        openSpool: (path: string) => {
+          enqueue: (event: { idempotency_key: string } & Record<string, unknown>) => unknown;
+          drain: (opts: {
+            endpoint: string;
+            token: string;
+          }) => Promise<{ delivered: number; pending: number; failed: boolean; error?: string }>;
+          close: () => void;
+        };
+      };
+
+      const tmpDir = await mkdtemp(join(tmpdir(), "agent-watch-spool-"));
+      const db = new Database(":memory:");
+      const store = new InboxStore(db);
+      const received: InboxEventRecord[] = [];
+      const server = startInboxServer({
+        bind: "127.0.0.1",
+        port: 0,
+        credentials: parseInboxTokens(`work-mac:${TOKEN_A}`),
+        store,
+        onEvent: (event) => {
+          received.push(event);
+        },
+      });
+      const spool = spoolMod.openSpool(join(tmpDir, "spool.sqlite"));
+
+      try {
+        const built = relayMod.buildSignalEventWithEgress(
+          {
+            kind: "github",
+            source: "acme",
+            key: "github:acme/web#88:ready",
+            channel: "acme/web#88",
+            author: "sam",
+            text: "Ready to merge: Fix auth",
+            time: "2026-12-20T18:00:00.000Z",
+            ts: "1797789600.000",
+            url: "https://github.com/acme/web/pull/88",
+            stream: "acme/web:ready",
+          },
+          { nodeId: "work-mac" },
+        );
+        expect(built.event).toBeDefined();
+        if (!built.event) throw new Error("expected built signal event");
+        spool.enqueue(built.event);
+
+        const drainRes = await spool.drain({
+          endpoint: `${server.url}/v1/events`,
+          token: TOKEN_A,
+        });
+        expect(drainRes.failed).toBe(false);
+        expect(drainRes.delivered).toBe(1);
+        expect(drainRes.pending).toBe(0);
+        expect(received).toHaveLength(1);
+        expect(received[0]?.client).toBe("work-mac");
+        expect(received[0]?.tags).toEqual(["github", "pr_ci_passed", "pr_ready"]);
+      } finally {
+        spool.close();
+        await server.stop();
+        db.close();
+        await rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -3,6 +3,7 @@ import {
   type InboxConfig,
   type InboxQuietHoursConfig,
   type InboxSourceConfig,
+  type InboxSourceRule,
   type InboxSourceUrgency,
   parseInboxDigestSchedule,
   type TrustProfile,
@@ -50,7 +51,32 @@ const DEFAULT_SOURCE_CONFIG: InboxSourceConfig = {
   desk_dwell_seconds: 0,
   desk_suppress_kinds: [],
   batch_window_seconds: 60,
+  rules: [],
 };
+
+function matchesSourceRule(event: InboxEventRecord, rule: InboxSourceRule): boolean {
+  const { match } = rule;
+  if (match.kind !== undefined && event.kind !== match.kind) {
+    return false;
+  }
+  const eventTags = event.tags ?? [];
+  if (match.tags !== undefined) {
+    for (const required of match.tags) {
+      if (!eventTags.includes(required)) return false;
+    }
+  }
+  if (match.any_tags !== undefined) {
+    let found = false;
+    for (const candidate of match.any_tags) {
+      if (eventTags.includes(candidate)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
 
 const quietHoursFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
@@ -166,9 +192,9 @@ export interface BatchFlushResult {
 
 export type InboxRouterSourceInput = Omit<
   InboxSourceConfig,
-  "desk_dwell_seconds" | "desk_suppress_kinds"
+  "desk_dwell_seconds" | "desk_suppress_kinds" | "rules"
 > &
-  Partial<Pick<InboxSourceConfig, "desk_dwell_seconds" | "desk_suppress_kinds">>;
+  Partial<Pick<InboxSourceConfig, "desk_dwell_seconds" | "desk_suppress_kinds" | "rules">>;
 
 export interface InboxRouterOptions {
   readonly store: InboxStore;
@@ -270,7 +296,44 @@ export class InboxRouter {
       ...raw,
       desk_dwell_seconds: raw.desk_dwell_seconds ?? 0,
       desk_suppress_kinds: raw.desk_suppress_kinds ?? [],
+      rules: raw.rules ?? [],
     };
+  }
+
+  /**
+   * Resolves the effective routing configuration for an event by applying the first matching
+   * per-source rule (if any) over the source defaults. `trust_profile` always remains bound
+   * solely to the authenticated client source.
+   */
+  resolveSourceConfigForEvent(event: InboxEventRecord): InboxSourceConfig {
+    const base = this.getSourceConfig(event.client);
+    if (base.rules.length === 0) return base;
+    for (const rule of base.rules) {
+      if (!matchesSourceRule(event, rule)) continue;
+      const mode = rule.mode ?? base.mode;
+      const run = mode === "run" ? (rule.run ?? base.run) : undefined;
+      return {
+        ...base,
+        mode,
+        ...(run !== undefined ? { run } : { run: undefined }),
+        ...(rule.min_urgency !== undefined ? { min_urgency: rule.min_urgency } : {}),
+        ...(rule.cooldown_seconds !== undefined ? { cooldown_seconds: rule.cooldown_seconds } : {}),
+        ...(rule.flap_debounce_seconds !== undefined
+          ? { flap_debounce_seconds: rule.flap_debounce_seconds }
+          : {}),
+        ...(rule.desk_dwell_seconds !== undefined
+          ? { desk_dwell_seconds: rule.desk_dwell_seconds }
+          : {}),
+        ...(rule.desk_suppress_kinds !== undefined
+          ? { desk_suppress_kinds: rule.desk_suppress_kinds }
+          : {}),
+        ...(rule.batch_window_seconds !== undefined
+          ? { batch_window_seconds: rule.batch_window_seconds }
+          : {}),
+        ...(rule.quiet_hours !== undefined ? { quiet_hours: rule.quiet_hours } : {}),
+      };
+    }
+    return base;
   }
 
   private getDeskPresence(): PresenceState {
@@ -317,7 +380,7 @@ export class InboxRouter {
    * Routes a newly recorded inbox event deterministically in host code before any LLM call.
    */
   async handleEvent(event: InboxEventRecord): Promise<RouteOutcome> {
-    const src = this.getSourceConfig(event.client);
+    const src = this.resolveSourceConfigForEvent(event);
 
     // 1. Explicit drop mode -> suppress immediately ($0).
     if (src.mode === "drop") {
@@ -758,7 +821,7 @@ export class InboxRouter {
     let promoted = 0;
 
     for (const event of debounced) {
-      const src = this.getSourceConfig(event.client);
+      const src = this.resolveSourceConfigForEvent(event);
       const dueAt = this.getDebouncedDueAt(event, src);
       if (dueAt > nowMs) continue;
 
@@ -817,7 +880,7 @@ export class InboxRouter {
         this.debounceTimers.delete(event.id);
       }
 
-      const src = this.getSourceConfig(latest.client);
+      const src = this.resolveSourceConfigForEvent(latest);
       this.promotingDebounced.add(event.id);
       try {
         promoted += 1;
@@ -1047,7 +1110,7 @@ export class InboxRouter {
     const debounced = this.store.listDebounced();
     let hasExpired = false;
     for (const evt of debounced) {
-      const src = this.getSourceConfig(evt.client);
+      const src = this.resolveSourceConfigForEvent(evt);
       const dueAt = this.getDebouncedDueAt(evt, src);
       if (dueAt <= nowMs) {
         hasExpired = true;
