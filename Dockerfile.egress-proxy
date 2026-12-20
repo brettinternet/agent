@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1.7
+# Hardened deny-private forward HTTP/HTTPS egress proxy for the Playwright MCP sidecar.
+#
+# Deployment invariants (docs/harness-2027.md §10.3):
+#   - Dual-homed on `browser_internal` (`internal: true`) and `browser_egress` (outbound internet).
+#   - Resolves DNS itself and refuses loopback, RFC 1918, link-local/metadata, 100.64/10,
+#     IPv4-mapped IPv6, tailnet (.ts.net), and .local/.internal destinations on every hop
+#     including redirects.
+#   - Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges: true`, unprivileged UID 10002.
+#
+# Build:
+#   docker build -f Dockerfile.egress-proxy -t personal-agent-browser-proxy:local .
+
+FROM oven/bun:1.4.5-slim
+WORKDIR /app
+
+RUN groupadd --gid 10002 proxy \
+    && useradd --uid 10002 --gid 10002 --no-create-home --shell /bin/sh proxy \
+    && mkdir -p /app/src/browser \
+    && chown -R root:root /app
+
+COPY --chown=root:root src/browser/egress-proxy.ts ./src/browser/egress-proxy.ts
+
+ENV NODE_ENV=production \
+    EGRESS_PROXY_BIND=0.0.0.0 \
+    EGRESS_PROXY_PORT=3128
+
+USER proxy
+EXPOSE 3128
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["bun", "-e", "const r = await fetch('http://127.0.0.1:3128/healthz'); if (!r.ok) process.exit(1);"]
+
+CMD ["bun", "run", "/app/src/browser/egress-proxy.ts"]

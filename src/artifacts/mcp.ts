@@ -191,6 +191,11 @@ export interface IngestMcpToolResultOptions {
   readonly readResource?: (uri: string) => Promise<McpReadResourceResult | null>;
   readonly onArtifactCreated?: (record: ArtifactRecord, sessionId: string) => void;
   readonly maxTextChars?: number;
+  /**
+   * When true (used for untrusted browser sidecar responses), non-empty text blocks are
+   * persisted as `text/plain; charset=utf-8` artifact handles instead of returned inline.
+   */
+  readonly persistTextAsArtifact?: boolean;
 }
 
 export interface IngestMcpToolResultOutput {
@@ -272,6 +277,7 @@ export async function ingestMcpToolResult(
   };
 
   if (Array.isArray(result?.content)) {
+    let textIdx = 0;
     let imageIdx = 0;
     let resourceIdx = 0;
 
@@ -280,7 +286,18 @@ export async function ingestMcpToolResult(
 
       if (block.type === "text" && typeof block.text === "string") {
         if (block.text.length > 0) {
-          textParts.push(block.text);
+          if (options.persistTextAsArtifact) {
+            textIdx += 1;
+            const bytes = new Uint8Array(Buffer.from(block.text, "utf8"));
+            await persist({
+              title: `MCP extract ${textIdx} (${toolName})`,
+              mimeType: "text/plain; charset=utf-8",
+              data: bytes,
+              inlinePreview: truncateUtf8Bytes(block.text, MAX_HANDLE_STUB_PREVIEW_BYTES),
+            });
+          } else {
+            textParts.push(block.text);
+          }
         }
         continue;
       }

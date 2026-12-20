@@ -221,6 +221,15 @@ export function computeMcpToolLabel(mcpMeta: McpResolvedToolPolicy): ToolLabel {
       confidentiality: "public",
     };
   }
+  if (mcpMeta.browser) {
+    // Isolated Playwright MCP browser sidecar (§10.3): every result is untrusted and
+    // public, and every browser call is an egress sink under BL-67.
+    return {
+      integrity: "untrusted",
+      confidentiality: "public",
+      sink: "egress",
+    };
+  }
   const isRestricted = mcpMeta.trustProfile === "restricted";
   const isRemoteHost = mcpMeta.host.trim().toLowerCase() !== "local";
   const isBrowserTool = mcpMeta.rawToolName.toLowerCase().startsWith("browser_");

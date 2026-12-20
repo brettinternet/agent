@@ -603,4 +603,137 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("verifies browser sidecar deny-private egress block from inside the sidecar", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-browser-"));
+
+    const startMockBrowserSidecar = (blockPrivate: boolean) =>
+      Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          if (req.method === "DELETE") return new Response(null, { status: 204 });
+          const body = (await req.json()) as {
+            id?: number;
+            method: string;
+            params?: { name?: string; arguments?: { url?: string } };
+          };
+          if (body.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (body.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {},
+                  serverInfo: { name: "playwright-mcp", version: "0.0.68" },
+                },
+              },
+              { headers: { "mcp-session-id": "doctor-pw-1" } },
+            );
+          }
+          if (body.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                tools: [
+                  { name: "browser_navigate", inputSchema: { type: "object" } },
+                  { name: "browser_snapshot", inputSchema: { type: "object" } },
+                  { name: "browser_take_screenshot", inputSchema: { type: "object" } },
+                ],
+              },
+            });
+          }
+          if (body.method === "tools/call" && body.params?.name === "browser_navigate") {
+            const url = body.params.arguments?.url ?? "";
+            if (blockPrivate) {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `Blocked by browser egress proxy: refused ${url}`,
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                isError: false,
+                content: [{ type: "text", text: `<html><body>200 OK from ${url}</body></html>` }],
+              },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+
+    const isolatedBrowser = startMockBrowserSidecar(true);
+    const leakyBrowser = startMockBrowserSidecar(false);
+
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "model:",
+          "  provider: faux",
+          "mcp:",
+          "  servers:",
+          "    browser_ok:",
+          "      enabled: true",
+          "      transport: http",
+          "      host: local",
+          "      browser: true",
+          `      url: http://127.0.0.1:${isolatedBrowser.port}/mcp`,
+          "      allow_insecure_local: true",
+          "      allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
+          "    browser_leaky:",
+          "      enabled: true",
+          "      transport: http",
+          "      host: local",
+          "      browser: true",
+          `      url: http://127.0.0.1:${leakyBrowser.port}/mcp`,
+          "      allow_insecure_local: true",
+          "      allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]",
+        ].join("\n"),
+      );
+
+      const checks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: false,
+        env: {},
+      });
+      const byName = new Map(checks.map((c) => [c.name, c]));
+      expect(byName.get("browser:browser_ok")?.status).toBe("pass");
+      expect(byName.get("browser:browser_ok")?.detail).toContain("4/4 private targets blocked");
+
+      expect(byName.get("browser:browser_leaky")?.status).toBe("fail");
+      expect(byName.get("browser:browser_leaky")?.detail).toContain("private egress NOT blocked");
+      expect(byName.get("browser:browser_leaky")?.detail).toContain("metadata");
+
+      const offlineChecks = await runDoctorChecks({
+        rootDir: dir,
+        platform: "linux",
+        offline: true,
+        env: {},
+      });
+      const offlineByName = new Map(offlineChecks.map((c) => [c.name, c]));
+      expect(offlineByName.get("browser:browser_ok")?.status).toBe("info");
+    } finally {
+      isolatedBrowser.stop();
+      leakyBrowser.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
