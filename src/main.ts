@@ -264,6 +264,44 @@ async function main() {
       feedbackStore,
       resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
       triageEvent: triageRunner ? (event) => triageRunner.evaluate(event) : undefined,
+      runSkillScript: async ({ scriptRef, event, sourceHost, presence }) => {
+        const started = await service.runSkillScript(scriptRef, {
+          trigger: "inbox",
+          eventId: event.id,
+          sourceHost,
+          input: {
+            trigger: "inbox",
+            presence,
+            event: {
+              id: event.id,
+              client: event.client,
+              kind: event.kind,
+              urgency: event.urgency,
+              project: event.project,
+              summary: event.summary,
+              details: event.details,
+              herdr: event.herdr ?? null,
+              createdAt: event.createdAt,
+            },
+          },
+          wait: true,
+        });
+        return (
+          started.outcome ?? {
+            runId: started.runId,
+            scriptRef,
+            trigger: "inbox",
+            status: "failed",
+            notify: false,
+            notificationText: null,
+            notificationUrgency: "normal",
+            outputText: "",
+            toolCalls: 0,
+            durationMs: 0,
+            error: "Skill script inbox run did not return an outcome.",
+          }
+        );
+      },
       submitAndWait: async (requestId, prompt, sourceHost) => {
         const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
         return service.waitForReply(submission);

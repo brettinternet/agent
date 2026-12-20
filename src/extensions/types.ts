@@ -23,6 +23,7 @@ import type { ToolLabel } from "../policy/labels.ts";
 import type { createReminderTask } from "../reminders.ts";
 import type { createScheduleTask } from "../schedules/schedules.ts";
 import type { SkillCatalog } from "../skills/loader.ts";
+import type { createSkillScriptTask, SkillScriptStore } from "../skills/scripts.ts";
 import type { SystemToolsOptions } from "../system/tools.ts";
 import type { SpendGuard } from "../telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
@@ -91,6 +92,10 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;
   readonly skills?: SkillCatalog;
+  readonly skillScripts?: {
+    readonly store: SkillScriptStore;
+    readonly task: ReturnType<typeof createSkillScriptTask>;
+  };
   readonly tell?: TellNotifier;
   readonly notesVaultDir?: string | null;
   readonly chatDbPath?: string;

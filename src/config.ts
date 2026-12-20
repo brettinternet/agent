@@ -27,6 +27,7 @@ import {
   type ScheduleSpec,
   validateScheduleSpec,
 } from "./schedules/cron.ts";
+import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "./skills/loader.ts";
 
 export {
   HOST_LABEL_RE,
@@ -206,7 +207,7 @@ export const InboxQuietHoursSchema = z
 
 export type InboxQuietHoursConfig = z.infer<typeof InboxQuietHoursSchema>;
 
-export const InboxSourceModeSchema = z.enum(["immediate", "batch", "digest", "drop"]);
+export const InboxSourceModeSchema = z.enum(["immediate", "batch", "digest", "drop", "run"]);
 export type InboxSourceMode = z.infer<typeof InboxSourceModeSchema>;
 
 export const InboxSourceUrgencySchema = z.enum(["low", "normal", "high"]);
@@ -224,7 +225,14 @@ export type InboxSourceKind = z.infer<typeof InboxSourceKindSchema>;
 
 export const InboxSourceConfigSchema = z
   .object({
-    mode: InboxSourceModeSchema.default("immediate"),
+    mode: InboxSourceModeSchema.optional(),
+    run: z
+      .string()
+      .trim()
+      .regex(SKILL_SCRIPT_REF_RE, 'run must be "<skill>/<script>"')
+      .refine((ref) => parseSkillScriptRef(ref) !== null, "invalid skill script reference")
+      .transform((ref) => parseSkillScriptRef(ref)?.ref ?? ref)
+      .optional(),
     min_urgency: InboxSourceUrgencySchema.default("low"),
     cooldown_seconds: z.number().int().min(0).max(86_400).default(0),
     flap_debounce_seconds: z.number().int().min(0).max(3_600).default(0),
@@ -234,7 +242,27 @@ export const InboxSourceConfigSchema = z
     quiet_hours: InboxQuietHoursSchema.optional(),
     trust_profile: TrustProfileSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.mode === "run" && !val.run) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["run"],
+        message: 'mode "run" requires a "<skill>/<script>" target in `run`',
+      });
+    }
+    if (val.run && val.mode !== undefined && val.mode !== "run") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["run"],
+        message: '`run` can only be set when `mode` is "run" or omitted',
+      });
+    }
+  })
+  .transform((val) => ({
+    ...val,
+    mode: (val.mode ?? (val.run ? "run" : "immediate")) as InboxSourceMode,
+  }));
 
 export type InboxSourceConfig = z.infer<typeof InboxSourceConfigSchema>;
 

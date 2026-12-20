@@ -41,6 +41,7 @@ import {
   getExtensionStatusSummary,
   instantiateAgentExtensions,
 } from "./extensions/registry.ts";
+import { githubIntegration } from "./github/integration.ts";
 import { HerdrClient } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./herdr/watcher.ts";
@@ -110,6 +111,17 @@ import {
 } from "./schedules/schedules.ts";
 import { skillsExtension } from "./skills/extension.ts";
 import { SkillCatalog } from "./skills/loader.ts";
+import {
+  createSkillScriptTask,
+  formatSkillScriptEscalationPrompt,
+  listSkillScriptStatuses,
+  type SkillScriptRunOutcome,
+  type SkillScriptStatusEntry,
+  SkillScriptStore,
+  type StartedSkillScriptRun,
+  type StartSkillScriptOptions,
+  startSkillScriptRun,
+} from "./skills/scripts.ts";
 import { systemExtension } from "./system/extension.ts";
 import type { SystemToolsOptions } from "./system/tools.ts";
 import type { PerMillionTokenRates } from "./telemetry/conventions.ts";
@@ -156,6 +168,7 @@ export interface OpenServiceOptions {
   onQuestionRequested?: QuestionRequestHandler;
   onReminderFired?: ReminderNotifyFn;
   onScheduleRun?: ScheduleRunHandler;
+  onSkillScriptDeliver?: (outcome: SkillScriptRunOutcome) => Promise<void> | void;
   onDeepJobComplete?: DeepJobCompleteHandler;
   onHerdrAlert?: WatchAlertHandler;
   onSendVisual?: VisualSender;
@@ -177,8 +190,14 @@ export interface AgentService extends KernelService {
   readonly watch: WatchStore;
   readonly liveVoiceUsage: LiveVoiceUsageStore;
   readonly extract: BoundExtractHelper;
+  readonly skillScripts: SkillScriptStore;
   readonly tell: TellNotifier;
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
+  listSkillScripts(): SkillScriptStatusEntry[];
+  runSkillScript(
+    scriptRef: string,
+    options?: Partial<StartSkillScriptOptions>,
+  ): Promise<StartedSkillScriptRun>;
   /** Runs the memory hygiene analyzer and, when findings exist, launches an approval-gated deep-worker pass. */
   runMemoryHygienePass(
     sessionId?: string,
@@ -257,6 +276,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     coreFiles: memoryConfig.core_files,
     maxCoreChars: memoryConfig.max_core_chars,
   });
+  const skillScripts = new SkillScriptStore(stores.store.appDb);
   const transcriptIndex = new TranscriptIndex(stores.store.appDb);
   const hostTrustProfiles = collectHostTrustProfiles(config);
   const restrictedHosts = collectRestrictedHosts(config);
@@ -650,6 +670,60 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
+  const githubConfig = getExtensionConfig(config.extensions, githubIntegration);
+  const scriptOperatorDestinations = githubConfig.allowed_repos.map(
+    (repo) => `github:${repo.toLowerCase()}`,
+  );
+
+  let boundExtractRef: BoundExtractHelper | null = null;
+  const skillScriptTask = createSkillScriptTask({
+    catalog: skills,
+    store: skillScripts,
+    policy,
+    restrictedHosts,
+    operatorSuppliedDestinations: scriptOperatorDestinations,
+    getTools: () => runtimeRef?.allTools ?? [],
+    telemetry: stores.telemetry,
+    extract: (artifactOrText, question, schema, callOptions) => {
+      if (!boundExtractRef) {
+        throw new Error("Quarantined reader is not initialized");
+      }
+      return boundExtractRef(artifactOrText, question, schema, callOptions);
+    },
+    onEscalate: async ({
+      runId,
+      scriptRef,
+      trigger,
+      sessionId,
+      sourceHost,
+      errorName,
+      errorMessage,
+      outputText,
+    }) => {
+      if (!runtimeRef) {
+        throw new Error("Agent runtime not initialized");
+      }
+      const prompt = formatSkillScriptEscalationPrompt({
+        runId,
+        scriptRef,
+        trigger,
+        errorName,
+        errorMessage,
+        outputText,
+      });
+      return runtimeRef.sessionManager.ask(`skill-script-err:${runId}`, prompt, "followUp", {
+        sessionId,
+        ...(sourceHost ? { sourceHost } : {}),
+      });
+    },
+    onDeliver: async (outcome) => {
+      if (options.onSkillScriptDeliver) {
+        await options.onSkillScriptDeliver(outcome);
+      }
+    },
+    now: nowFn,
+  });
+
   const scheduleTask = createScheduleTask({
     getPrimaryModel: () => ({
       model: options.model,
@@ -665,6 +739,57 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     getAgentBindings: () => {
       if (!runtimeRef) throw new Error("Agent extensions not initialized");
       return { extensions: runtimeRef.allExtensions, tools: runtimeRef.allTools };
+    },
+    runSkillScript: async ({
+      scriptRef,
+      scheduleId,
+      scheduleLabel,
+      runSeq,
+      scheduledFor,
+      startedAt,
+      manual,
+    }) => {
+      if (!runtimeRef) {
+        throw new Error("Agent runtime not initialized");
+      }
+      const started = await startSkillScriptRun(
+        runtimeRef.harness,
+        runtimeRef.root,
+        skillScriptTask,
+        scriptRef,
+        {
+          trigger: "schedule",
+          sessionId: DEFAULT_SESSION_ID,
+          scheduleId,
+          scheduleLabel,
+          runSeq,
+          input: {
+            trigger: "schedule",
+            scheduleId,
+            scheduleLabel,
+            runSeq,
+            scheduledFor,
+            startedAt,
+            manual,
+          },
+          wait: true,
+        },
+      );
+      return (
+        started.outcome ?? {
+          runId: started.runId,
+          scriptRef,
+          trigger: "schedule",
+          status: "failed",
+          notify: false,
+          notificationText: null,
+          notificationUrgency: "normal",
+          outputText: "",
+          toolCalls: 0,
+          durationMs: 0,
+          error: "Skill script schedule run did not return an outcome.",
+        }
+      );
     },
     onRunStart: async ({ scheduleId, label, runSeq, childConversationId, surfaceSession }) => {
       if (!surfaceSession || !runtimeRef) return;
@@ -838,6 +963,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       localWatchPath,
       herdr,
       skills,
+      skillScripts: {
+        store: skillScripts,
+        task: skillScriptTask,
+      },
       tell,
       notesVaultDir,
       chatDbPath: options.chatDbPath,
@@ -1121,6 +1250,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     compactionThinkingLevel,
   });
 
+  const boundExtract = createExtractHelper({
+    models: runtime.models,
+    modelRef: readerModelRef,
+    thinkingLevel: readerCfg.thinking,
+    artifacts: stores.artifacts,
+    maxInputChars: readerCfg.max_input_chars,
+    maxTokens: readerCfg.max_tokens,
+    timeoutMs: readerCfg.timeout_ms,
+    telemetry: stores.telemetry,
+    spendGuard: stores.spendGuard,
+    now: nowFn,
+  });
+  boundExtractRef = boundExtract;
+
   return {
     ...kernelFacade,
     get thinkingLevel() {
@@ -1130,20 +1273,27 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     transcriptIndex,
     watch,
     liveVoiceUsage,
-    extract: createExtractHelper({
-      models: runtime.models,
-      modelRef: readerModelRef,
-      thinkingLevel: readerCfg.thinking,
-      artifacts: stores.artifacts,
-      maxInputChars: readerCfg.max_input_chars,
-      maxTokens: readerCfg.max_tokens,
-      timeoutMs: readerCfg.timeout_ms,
-      telemetry: stores.telemetry,
-      spendGuard: stores.spendGuard,
-      now: nowFn,
-    }),
+    extract: boundExtract,
+    skillScripts,
     tell,
     herdr,
+    listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
+    runSkillScript: (scriptRef, opts = {}) => {
+      const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;
+      const targetConv = runtime.sessionManager.getSessionConversation(targetSessionId);
+      return startSkillScriptRun(runtime.harness, targetConv, skillScriptTask, scriptRef, {
+        trigger: opts.trigger ?? "command",
+        sessionId: targetSessionId,
+        ...(opts.input ? { input: opts.input } : {}),
+        ...(opts.sourceHost ? { sourceHost: opts.sourceHost } : {}),
+        ...(opts.eventId ? { eventId: opts.eventId } : {}),
+        ...(opts.scheduleId ? { scheduleId: opts.scheduleId } : {}),
+        ...(opts.scheduleLabel ? { scheduleLabel: opts.scheduleLabel } : {}),
+        ...(opts.runSeq !== undefined ? { runSeq: opts.runSeq } : {}),
+        ...(opts.runId ? { runId: opts.runId } : {}),
+        ...(opts.wait !== undefined ? { wait: opts.wait } : {}),
+      });
+    },
     runMemoryHygienePass,
     remind: (due, text, id) => scheduleReminder(runtime.root, reminderTask, due, text, id),
     scheduleEscalation: (input, sessionId = DEFAULT_SESSION_ID) =>

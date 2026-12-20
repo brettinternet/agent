@@ -25,6 +25,11 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     args_hint: "<request>",
   },
   {
+    name: "run",
+    description: "Run an approved skill script in codemode (or list available scripts)",
+    args_hint: "[<skill>/<script> [json-input]]",
+  },
+  {
     name: "think",
     description: "Show or change root thinking effort",
     args_hint: "[off|minimal|low|medium|high|xhigh|max]",
@@ -99,6 +104,7 @@ export interface UnharnessCommandsDeps {
   readonly listEscalations: (
     includeInactive: boolean,
   ) => Promise<ReadonlyArray<{ id: string; title: string; priority: string; status: string }>>;
+  readonly listSkillScripts?: () => ReadonlyArray<{ ref: string; state: string }>;
 }
 
 export async function buildUnharnessCommands(deps: UnharnessCommandsDeps): Promise<CommandInfo[]> {
@@ -130,7 +136,19 @@ export async function buildUnharnessCommands(deps: UnharnessCommandsDeps): Promi
     })),
   ];
 
+  const skillScripts = deps.listSkillScripts?.() ?? [];
+  const runArgs: CommandArgOption[] = skillScripts.map((s) => ({
+    value: s.ref,
+    description: s.state === "approved" ? "Approved script" : `Script (${s.state})`,
+  }));
+
   return UNHARNESS_COMMANDS.map((cmd): CommandInfo => {
+    if (cmd.name === "run" && runArgs.length > 0) {
+      return {
+        ...cmd,
+        args: runArgs,
+      };
+    }
     if (cmd.name === "think" && supportedLevels.length > 0) {
       return {
         ...cmd,

@@ -260,6 +260,7 @@ export interface RunCodemodeScriptOptions {
   readonly workerPool?: WorkerAdmissionPool;
   readonly signal?: AbortSignal;
   readonly store?: Record<string, unknown>;
+  readonly globals?: readonly CodemodeTool[];
 }
 
 export interface CodemodeScriptRunResult {
@@ -375,6 +376,7 @@ export async function runCodemodeScript(
   const workerPool = options.workerPool ?? DEFAULT_CODEMODE_WORKER_POOL;
   const sandbox = new CodemodeSandbox({
     tools: [...tools],
+    ...(options.globals && options.globals.length > 0 ? { globals: [...options.globals] } : {}),
     timeoutMs: effectiveTimeoutMs,
     memoryLimitBytes,
     acquireWorker: () => workerPool.acquire(),

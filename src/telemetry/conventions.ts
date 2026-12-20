@@ -17,6 +17,7 @@ export type TelemetryCaller =
   | "compaction"
   | "live_voice"
   | "schedule"
+  | "skill_script"
   | "auto_title"
   | "eval";
 
@@ -71,6 +72,9 @@ export const AGENT_ATTRS = {
   THINKING_LEVEL: "agent.thinking_level",
   BUDGET_REMAINING_USD: "agent.budget.remaining_usd",
   RESTRICTED_HOST_TOUCHED: "agent.restricted_host_touched",
+  SKILL_SCRIPT_REF: "agent.skill_script.ref",
+  SKILL_SCRIPT_TRIGGER: "agent.skill_script.trigger",
+  SKILL_SCRIPT_SHA256: "agent.skill_script.sha256",
 } as const;
 
 const MAX_ATTRIBUTE_KEYS = 32;
