@@ -3,6 +3,8 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
 import { type ToolCall, validateToolArguments } from "@earendil-works/pi-ai";
 import { hook, type ToolRegistration, ToolTask } from "@earendil-works/pi-durable";
+import { extractArtifactHandleUris, parseArtifactHandleUri } from "../artifacts/handles.ts";
+import type { ArtifactStore } from "../artifacts/store.ts";
 import type {
   AgentConfig,
   GithubConfig,
@@ -31,9 +33,11 @@ import {
 } from "../telemetry/conventions.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "../telemetry/sqlite-adapter.ts";
 import {
+  accumulateContextLabel,
   type ContentLabel,
   type ContextLabelState,
   ContextLabelStore,
+  EMPTY_CONTEXT_LABELS,
   evaluateLabelRules,
   hasMutationSink,
   type InboundEventSource,
@@ -979,6 +983,7 @@ export class PolicyGate {
   private readonly allowCalendars: ReadonlySet<string>;
   private readonly labelMode: PolicyLabelMode;
   private readonly contextLabels: ContextLabelStore;
+  private readonly artifacts?: ArtifactStore;
   private readonly telemetry?: SqliteTelemetryContext;
   private readonly getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
   private readonly ttlMs: number;
@@ -1000,6 +1005,7 @@ export class PolicyGate {
       homeAssistant?: HomeAssistantConfig;
       github?: GithubConfig;
       tools?: ReadonlyMap<string, PolicyToolValidator> | readonly PolicyToolValidator[];
+      artifacts?: ArtifactStore;
       telemetry?: SqliteTelemetryContext;
       getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
     } = {},
@@ -1008,6 +1014,7 @@ export class PolicyGate {
     this.denySet = new Set(policy.deny);
     this.labelMode = policy.labels?.mode ?? "shadow";
     this.contextLabels = new ContextLabelStore(db);
+    this.artifacts = options.artifacts;
     this.telemetry = options.telemetry;
     this.getParentSpan = options.getParentSpan;
     this.integrationConfigs = {
@@ -1565,11 +1572,25 @@ export class PolicyGate {
 
     const mcpMeta = this.mcpToolPolicies.get(toolName);
     const { label: toolLabel } = this.getToolLabel(toolName, rawArgs);
+    let effectiveContextLabels = evalContext?.contextLabels;
+    if (this.artifacts) {
+      for (const uri of extractArtifactHandleUris(rawArgs)) {
+        const id = parseArtifactHandleUri(uri);
+        if (!id) continue;
+        const record = this.artifacts.get(id);
+        if (!record) continue;
+        effectiveContextLabels = accumulateContextLabel(
+          effectiveContextLabels ?? EMPTY_CONTEXT_LABELS,
+          { integrity: record.integrity, confidentiality: record.confidentiality },
+          `artifact:${record.id}`,
+        );
+      }
+    }
     const labelOutcome = evaluateLabelRules({
       toolName,
       args: rawArgs,
       toolLabel,
-      contextLabels: evalContext?.contextLabels,
+      contextLabels: effectiveContextLabels,
       runMode: evalContext?.runMode ?? "interactive",
       operatorInputText: evalContext?.operatorInputText,
       operatorSuppliedDestinations: evalContext?.operatorSuppliedDestinations,

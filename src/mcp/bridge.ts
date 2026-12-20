@@ -1,5 +1,13 @@
 import { Type } from "@earendil-works/pi-ai";
-import { defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineTool } from "@earendil-works/pi-durable";
+import { createScopedArtifactResolver, toArtifactHandleDetails } from "../artifacts/handles.ts";
+import {
+  expandArtifactHandlesForMcpArgs,
+  ingestMcpToolResult,
+  type McpRawToolResult,
+  type McpReadResourceResult,
+} from "../artifacts/mcp.ts";
+import type { ArtifactRecord, ArtifactStore } from "../artifacts/store.ts";
 import {
   type McpServerConfig,
   type McpServerConfigInput,
@@ -7,6 +15,8 @@ import {
   resolveLocalPath,
   type TrustProfile,
 } from "../config.ts";
+import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { resolveToolLabel } from "../policy/labels.ts";
 import {
   type FetchFn,
   isOAuthCredentialExpiring,
@@ -15,7 +25,7 @@ import {
 } from "./auth.ts";
 
 const MAX_MCP_OUTPUT_CHARS = 16_000;
-const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MCP_HTTP_PROTOCOL_VERSION = "2025-03-26";
 const SAFE_BASE_ENV_KEYS = [
   "PATH",
@@ -54,6 +64,8 @@ export interface McpClient {
   readonly serverName: string;
   start(): Promise<McpToolDescriptor[]>;
   callTool(name: string, args: Record<string, unknown>): Promise<string>;
+  callToolRaw(name: string, args: Record<string, unknown>): Promise<McpRawToolResult | undefined>;
+  readResource?(uri: string): Promise<McpReadResourceResult | null>;
   close(): Promise<void>;
 }
 
@@ -63,6 +75,12 @@ export interface OpenMcpBridgeOptions {
   fetchImpl?: FetchFn;
   now?: () => number;
   hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+  /** Optional ArtifactStore enabling the artifact-as-handle data plane for MCP content. */
+  artifacts?: ArtifactStore;
+  /** Optional resolver mapping Pi Durable conversation IDs to session IDs for artifact scoping. */
+  resolveSessionId?: (conversationId?: ConversationId) => string;
+  /** Optional callback invoked when an MCP tool result persists a new artifact. */
+  onArtifactCreated?: (record: ArtifactRecord, sessionId: string) => void;
 }
 
 interface PendingRpc {
@@ -494,6 +512,7 @@ export class StdioMcpClient implements McpClient {
   private connectPromise: Promise<void> | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
+  private supportsResources = false;
   private closed = false;
 
   constructor(
@@ -511,19 +530,29 @@ export class StdioMcpClient implements McpClient {
     return Array.isArray(listed?.tools) ? listed.tools : [];
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  async callToolRaw(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<McpRawToolResult | undefined> {
     await this.ensureConnected();
-    const result = (await this.request("tools/call", {
+    return (await this.request("tools/call", {
       name,
       arguments: args,
-    })) as
-      | {
-          content?: Array<{ type?: string; text?: string }>;
-          isError?: boolean;
-          structuredContent?: unknown;
-        }
+    })) as McpRawToolResult | undefined;
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const result = await this.callToolRaw(name, args);
+    return formatMcpToolResult(name, result as Parameters<typeof formatMcpToolResult>[1]);
+  }
+
+  async readResource(uri: string): Promise<McpReadResourceResult | null> {
+    if (!this.supportsResources) return null;
+    await this.ensureConnected();
+    const result = (await this.request("resources/read", { uri })) as
+      | McpReadResourceResult
       | undefined;
-    return formatMcpToolResult(name, result);
+    return result ?? null;
   }
 
   async close(): Promise<void> {
@@ -604,11 +633,12 @@ export class StdioMcpClient implements McpClient {
     });
 
     try {
-      await this.requestOn(proc, "initialize", {
+      const initResult = (await this.requestOn(proc, "initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
         clientInfo: { name: "agent", version: "0.1.0" },
-      });
+      })) as { capabilities?: { resources?: unknown } } | undefined;
+      this.supportsResources = Boolean(initResult?.capabilities?.resources);
       if (this.closed || this.proc !== proc) {
         throw new Error(`MCP server "${this.serverName}" closed during initialization`);
       }
@@ -845,6 +875,7 @@ export class HttpMcpClient implements McpClient {
   private sessionId: string | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private supportsResources = false;
   private closed = false;
   private readonly fetchImpl: FetchFn;
   private readonly env: Record<string, string | undefined>;
@@ -871,19 +902,29 @@ export class HttpMcpClient implements McpClient {
     return Array.isArray(listed?.tools) ? listed.tools : [];
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  async callToolRaw(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<McpRawToolResult | undefined> {
     await this.ensureInitialized();
-    const result = (await this.request("tools/call", {
+    return (await this.request("tools/call", {
       name,
       arguments: args,
-    })) as
-      | {
-          content?: Array<{ type?: string; text?: string }>;
-          isError?: boolean;
-          structuredContent?: unknown;
-        }
+    })) as McpRawToolResult | undefined;
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const result = await this.callToolRaw(name, args);
+    return formatMcpToolResult(name, result as Parameters<typeof formatMcpToolResult>[1]);
+  }
+
+  async readResource(uri: string): Promise<McpReadResourceResult | null> {
+    if (!this.supportsResources) return null;
+    await this.ensureInitialized();
+    const result = (await this.request("resources/read", { uri })) as
+      | McpReadResourceResult
       | undefined;
-    return formatMcpToolResult(name, result);
+    return result ?? null;
   }
 
   private async ensureInitialized(): Promise<void> {
@@ -932,11 +973,12 @@ export class HttpMcpClient implements McpClient {
 
   private async initializeSession(): Promise<void> {
     this.sessionId = null;
-    await this.sendRpc("initialize", {
+    const initResult = (await this.sendRpc("initialize", {
       protocolVersion: MCP_HTTP_PROTOCOL_VERSION,
       capabilities: {},
       clientInfo: { name: "agent", version: "0.1.0" },
-    });
+    })) as { capabilities?: { resources?: unknown } } | undefined;
+    this.supportsResources = Boolean(initResult?.capabilities?.resources);
     await this.sendNotification("notifications/initialized", {});
   }
 
@@ -1138,6 +1180,7 @@ export interface McpBridgeHandle {
     serverName: string,
     rawToolName: string,
     args?: Record<string, unknown>,
+    callOptions?: { readonly sessionId?: string },
   ): Promise<string>;
   close(): Promise<void>;
 }
@@ -1153,12 +1196,59 @@ export async function openMcpBridge(
   options: OpenMcpBridgeOptions = {},
 ): Promise<McpBridgeHandle> {
   const clients: McpClient[] = [];
-  const serverClients = new Map<string, { client: McpClient; allowedTools: Set<string> }>();
+  const serverClients = new Map<
+    string,
+    {
+      client: McpClient;
+      cfg: McpServerConfig;
+      hostTrust?: TrustProfile;
+      allowedTools: Set<string>;
+    }
+  >();
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const tools: Array<ReturnType<typeof defineTool<any, any>>> = [];
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const toolsByServer = new Map<string, Array<ReturnType<typeof defineTool<any, any>>>>();
   const approvalTools: string[] = [];
+
+  const invokeWithDataPlane = async (
+    client: McpClient,
+    resolved: McpResolvedToolPolicy,
+    rawToolName: string,
+    args: Record<string, unknown>,
+    sessionId: string,
+  ) => {
+    const artifacts = options.artifacts;
+    if (!artifacts) {
+      return {
+        text: await client.callTool(rawToolName, args),
+        handles: [],
+      };
+    }
+    const { label: toolLabel } = resolveToolLabel(resolved.normalizedName, args, {
+      mcpMeta: resolved,
+    });
+    const baseLabel = {
+      integrity: toolLabel.integrity,
+      confidentiality: toolLabel.confidentiality,
+    };
+    const resolver = createScopedArtifactResolver(artifacts, args, {
+      sessionId,
+      baseLabel,
+    });
+    const expandedArgs = await expandArtifactHandlesForMcpArgs(args, resolver);
+    const rawResult = await client.callToolRaw(rawToolName, expandedArgs);
+    const readResource = client.readResource?.bind(client);
+    return ingestMcpToolResult(rawToolName, rawResult, {
+      artifacts,
+      sessionId,
+      baseLabel,
+      inputLabel: resolver.getJoinedLabel(),
+      readResource,
+      onArtifactCreated: options.onArtifactCreated,
+      maxTextChars: MAX_MCP_OUTPUT_CHARS,
+    });
+  };
 
   for (const [serverName, rawCfg] of Object.entries(servers)) {
     let cfg: McpServerConfig;
@@ -1204,10 +1294,16 @@ export async function openMcpBridge(
         description: `${labelPrefix} ${desc.description ?? desc.name}`,
         parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
         replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
-        async execute(args) {
-          const output = await client.callTool(desc.name, args ?? {});
+        async execute(args, api) {
+          const sessionId = options.resolveSessionId?.(api?.conversationId) ?? DEFAULT_SESSION_ID;
+          const res = await invokeWithDataPlane(client, resolved, desc.name, args ?? {}, sessionId);
           return {
-            content: [{ type: "text", text: formatProvenanceOutput(serverName, cfg.host, output) }],
+            content: [
+              { type: "text", text: formatProvenanceOutput(serverName, cfg.host, res.text) },
+            ],
+            ...(res.handles.length > 0
+              ? { details: { artifactHandles: res.handles.map(toArtifactHandleDetails) } }
+              : {}),
           };
         },
       });
@@ -1218,7 +1314,7 @@ export async function openMcpBridge(
     if (cfg.lazy) {
       clients.push(client);
       const allowedTools = new Set(cfg.allow_tools);
-      serverClients.set(serverName, { client, allowedTools });
+      serverClients.set(serverName, { client, cfg, hostTrust, allowedTools });
       for (const allowedName of allowedTools) {
         registerTool({ name: allowedName });
       }
@@ -1237,7 +1333,7 @@ export async function openMcpBridge(
         registeredTools.add(desc.name);
         registerTool(desc);
       }
-      serverClients.set(serverName, { client, allowedTools: registeredTools });
+      serverClients.set(serverName, { client, cfg, hostTrust, allowedTools: registeredTools });
       toolsByServer.set(serverName, serverTools);
     } catch (error) {
       await client.close();
@@ -1258,12 +1354,21 @@ export async function openMcpBridge(
       serverName: string,
       rawToolName: string,
       args: Record<string, unknown> = {},
+      callOptions: { readonly sessionId?: string } = {},
     ): Promise<string> {
       const entry = serverClients.get(serverName);
       if (!entry?.allowedTools.has(rawToolName)) {
         throw new Error(`MCP tool "${rawToolName}" is not available on server "${serverName}"`);
       }
-      return entry.client.callTool(rawToolName, args);
+      const resolved = resolveMcpToolPolicy(serverName, entry.cfg, rawToolName, entry.hostTrust);
+      const res = await invokeWithDataPlane(
+        entry.client,
+        resolved,
+        rawToolName,
+        args,
+        callOptions.sessionId ?? DEFAULT_SESSION_ID,
+      );
+      return res.text;
     },
     async close() {
       await Promise.all(clients.map((c) => c.close()));

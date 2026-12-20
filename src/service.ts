@@ -709,7 +709,29 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     (message) => {
       process.stderr.write(`${message}\n`);
     },
-    { authStore: store.mcpAuth, hostTrustProfiles },
+    {
+      authStore: store.mcpAuth,
+      hostTrustProfiles,
+      artifacts,
+      resolveSessionId: resolveSessionIdForConversation,
+      onArtifactCreated: (record, targetSessionId) => {
+        const runId = sessionBridges.get(targetSessionId)?.getCurrentRunId();
+        events.emitDurable(
+          {
+            type: "artifact.created",
+            artifactId: record.id,
+            ...(runId ? { runId } : {}),
+            kind: record.kind,
+            title: record.title,
+            mimeType: record.mimeType,
+            byteSize: record.sizeBytes,
+            etag: record.etag,
+            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+          },
+          targetSessionId,
+        );
+      },
+    },
   );
   const runtimeExtensions = [
     ...AGENT_EXTENSIONS,
@@ -741,6 +763,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       herdrRestrictedReadRoots: config.herdr.restricted_read_roots,
       integrations: config,
       extensions: runtimeExtensions,
+      artifacts,
       telemetry,
       getParentSpan: (conversationId) => {
         const numeric = Number(conversationId);

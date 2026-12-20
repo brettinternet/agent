@@ -314,6 +314,25 @@ Under `policy.labels.mode: enforce`:
 The default `policy.labels.mode: shadow` logs secret-free would-be escalations
 as `policy.label.shadow` spans in `trace_spans` without blocking.
 
+### Artifact-as-handle data plane (`artifact://<id>`)
+
+Tools can exchange large or binary payloads by reference instead of through
+prompt tokens (`src/artifacts/handles.ts`, `src/artifacts/mcp.ts`):
+
+- **Typed handles & bounded stubs:** `ArtifactStore` rows are addressed as
+  `artifact://<id>` carrying `mime_type`, byte size, and information-flow
+  labels. Models receive a short typed stub (kind, MIME type, size, labels, and
+  a bounded preview) rather than the payload.
+- **Scoped resolution & monotone label join:** `createScopedArtifactResolver()`
+  limits each tool call strictly to handles passed in its arguments (rejecting
+  guessed or foreign-session handles) and automatically assigns any derived
+  artifact the join of its inputs' labels. `PolicyGate` also applies Rule-of-Two
+  checks to handles passed into egress or mutating tools.
+- **Automatic MCP mapping:** `openMcpBridge()` stores `image`, embedded
+  `resource` (`text` or `blob`), and `resource_link` content from MCP tool
+  results as labeled artifacts, and expands `artifact://<id>` handles passed to
+  MCP tools into the matching MCP content blocks.
+
 ## Context, compaction & transcript recall
 
 ```yaml
