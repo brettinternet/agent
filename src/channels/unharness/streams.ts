@@ -22,7 +22,11 @@ import {
   type RunWaitState,
   type SessionEvent,
 } from "../../events/types.ts";
-import type { ApprovalRecord } from "../../policy/gate.ts";
+import {
+  type ApprovalProvenance,
+  type ApprovalRecord,
+  resolveApprovalRisk,
+} from "../../policy/gate.ts";
 import type { QuestionRecord } from "../../questions/store.ts";
 import type { AgentSessionRecord } from "../../sessions.ts";
 
@@ -89,10 +93,22 @@ export function parseArgsObject(argsJson: string): Record<string, unknown> {
   return {};
 }
 
+function toUspProvenance(
+  provenance: ApprovalProvenance,
+): NonNullable<ApprovalRequest["provenance"]> {
+  return {
+    integrity: provenance.integrity,
+    ...(provenance.confidentiality ? { confidentiality: provenance.confidentiality } : {}),
+    ...(provenance.sources !== undefined ? { sources: [...provenance.sources] } : {}),
+  };
+}
+
 export function approvalRecordToUspRequest(
   record: ApprovalRecord,
   runId?: string,
+  fallbackProvenance?: ApprovalProvenance,
 ): ApprovalRequest {
+  const provenance = record.provenance ?? fallbackProvenance;
   const request: ApprovalRequest = {
     session_id: record.sessionId || DEFAULT_SESSION_ID,
     approval_id: record.id,
@@ -100,16 +116,20 @@ export function approvalRecordToUspRequest(
     args: parseArgsObject(record.argsJson),
     action_hash: record.actionHash,
     title: record.title || record.summary,
-    risk:
-      record.warnings.length > 0 || record.summary.startsWith("CROSS-HOST WARNING")
-        ? "high"
-        : "normal",
+    risk: resolveApprovalRisk({
+      warnings: record.warnings,
+      summary: record.summary,
+      provenance,
+    }),
     warnings: [...record.warnings],
     expires_at: new Date(record.expiresAt).toISOString(),
     options: APPROVAL_OPTIONS.map((opt) => ({ ...opt })),
   };
   if (record.hostBadge) {
     request.host_badge = record.hostBadge;
+  }
+  if (provenance) {
+    request.provenance = toUspProvenance(provenance);
   }
   if (runId) {
     request.run_id = runId;
@@ -662,7 +682,7 @@ export class UnharnessStreamBridge {
         this.knownApprovalIds.add(event.data.approvalId);
         const policyRecord = this.deps.getApproval(event.data.approvalId);
         const request: ApprovalRequest = policyRecord
-          ? approvalRecordToUspRequest(policyRecord, event.data.runId)
+          ? approvalRecordToUspRequest(policyRecord, event.data.runId, event.data.provenance)
           : {
               session_id: event.data.sessionId,
               approval_id: event.data.approvalId,
@@ -670,9 +690,12 @@ export class UnharnessStreamBridge {
               args: parseArgsObject(event.data.argsJson),
               action_hash: event.data.actionHash,
               title: event.data.title,
-              risk: event.data.risk,
+              risk: event.data.provenance?.integrity === "untrusted" ? "high" : event.data.risk,
               ...(event.data.hostBadge ? { host_badge: event.data.hostBadge } : {}),
               warnings: [...(event.data.warnings ?? [])],
+              ...(event.data.provenance
+                ? { provenance: toUspProvenance(event.data.provenance) }
+                : {}),
               expires_at: new Date(event.data.expiresAt).toISOString(),
               options: APPROVAL_OPTIONS.map((opt) => ({ ...opt })),
               ...(event.data.runId ? { run_id: event.data.runId } : {}),

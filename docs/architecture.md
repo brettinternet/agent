@@ -238,7 +238,11 @@ structural boundaries enforce safety:
    single-use `action_hash`, validates every step up front through `PolicyGate`
    (rejecting denied, unknown, malformed, or nested `propose_plan` steps before
    prompting), revalidates each step at execution, and halts at the first
-   failure with a report of completed, failed, and unrun steps.
+   failure with a report of completed, failed, and unrun steps. Approvals also
+   persist and emit structured `provenance` (`integrity`, `confidentiality`,
+   `sources`) derived from the run's information-flow context labels on
+   `approval.requested` and `GET /usp/v1/attention`, and any approval raised
+   with `integrity: "untrusted"` in context is elevated to `risk: "high"`.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256

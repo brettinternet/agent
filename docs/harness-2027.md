@@ -444,9 +444,11 @@ would-be escalations are logged to `trace_spans` for a week before a dedicated
 cutover gate (`BL-85`) flips `policy.labels.mode` to `enforce` and records the
 `policy-safety` eval delta, so downstream implementation items do not wait on a
 live soak. Untrusted-triggered work runs in its own conversation so the main
-session is not permanently tainted. Provenance reaches the client through
-`warnings[]` on `approval.requested` now and a structured `provenance` field
-later (`../unharness` `UNH-95`, enforcing high-risk hold-to-approve).
+session is not permanently tainted. Provenance reaches the client through both
+`warnings[]` and the structured `provenance` field (`integrity`,
+`confidentiality`, `sources`) on `approval.requested` (`BL-90`, matching
+`../unharness` `UNH-95`), and any approval raised with untrusted content in
+context is emitted with `risk: "high"` to enforce hold-to-approve.
 
 ### 9.3 Quarantined Reader (`BL-77`)
 

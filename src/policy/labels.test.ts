@@ -661,6 +661,11 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         expect(approvalEvent.data.warnings?.some((w) => w.includes("PROVENANCE WARNING"))).toBe(
           true,
         );
+        expect(approvalEvent.data.provenance).toEqual({
+          integrity: "untrusted",
+          confidentiality: "private",
+          sources: ["watch_inbox"],
+        });
       }
 
       // Labels persist in SQLite across compaction!

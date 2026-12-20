@@ -85,7 +85,12 @@ import {
 } from "./memory/hygiene.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { TranscriptIndex } from "./memory/transcript-index.ts";
-import { type ApprovalRequestHandler, PolicyGate } from "./policy/gate.ts";
+import {
+  type ApprovalRequestHandler,
+  buildApprovalProvenance,
+  PolicyGate,
+  resolveApprovalRisk,
+} from "./policy/gate.ts";
 import { type ContentLabel, joinContentLabel } from "./policy/labels.ts";
 import type { ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import type { QuestionRequestHandler } from "./questions/store.ts";
@@ -370,6 +375,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   policy.addApprovalListener((approval) => {
     const targetSessionId = approval.sessionId || DEFAULT_SESSION_ID;
     const bridgeRunId = stores.sessionBridges.get(targetSessionId)?.getCurrentRunId();
+    const conv = stores.sessionConversations.get(targetSessionId);
+    const provenance =
+      approval.provenance ??
+      (conv ? buildApprovalProvenance(policy.getConversationLabels(conv.id)) : undefined);
     stores.events.emitDurable(
       {
         type: "approval.requested",
@@ -379,12 +388,14 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         argsJson: approval.argsJson,
         actionHash: approval.actionHash,
         title: approval.title,
-        risk:
-          approval.warnings.length > 0 || approval.summary.startsWith("CROSS-HOST WARNING")
-            ? "high"
-            : "normal",
+        risk: resolveApprovalRisk({
+          warnings: approval.warnings,
+          summary: approval.summary,
+          provenance,
+        }),
         ...(approval.hostBadge ? { hostBadge: approval.hostBadge } : {}),
         ...(approval.warnings.length > 0 ? { warnings: approval.warnings } : {}),
+        ...(provenance ? { provenance } : {}),
         expiresAt: approval.expiresAt,
         ...(bridgeRunId ? { runId: bridgeRunId } : {}),
       },

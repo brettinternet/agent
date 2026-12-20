@@ -1,5 +1,5 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { ApprovalRecord } from "../policy/gate.ts";
+import type { ApprovalProvenance, ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
 import type { RunUsagePayload } from "../telemetry/usp-traces.ts";
 
@@ -162,6 +162,7 @@ export type DurableEventPayload =
       risk: "normal" | "high";
       hostBadge?: string | null;
       warnings?: string[];
+      provenance?: ApprovalProvenance;
       expiresAt: number;
       runId?: string;
     }
