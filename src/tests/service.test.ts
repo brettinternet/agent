@@ -887,6 +887,17 @@ describe("AgentService core durability, security, and approval gates", () => {
             JSON.stringify(ev.data.parts).includes("Focus on trip")),
       );
       expect(leakedInternalUser).toHaveLength(0);
+
+      // Sequential unlabeled context resets must not emit duplicate context_reset markers.
+      await service.resetContext();
+      await service.resetContext();
+      const unlabeledResets = service.events
+        .history()
+        .events.filter(
+          (ev) =>
+            ev.type === "marker.created" && ev.data.kind === "context_reset" && !ev.data.label,
+        );
+      expect(unlabeledResets).toHaveLength(1);
     } finally {
       await service.close();
     }

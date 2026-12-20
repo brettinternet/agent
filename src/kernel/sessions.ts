@@ -674,9 +674,21 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
   async function resetContext(handoff?: string, sessionId = DEFAULT_SESSION_ID): Promise<void> {
     const conv = getSessionConversation(sessionId);
     const note = handoff?.trim();
+    const meta = deps.events.getMeta(sessionId);
+    const latestEvent =
+      meta.lastSeq > 0 ? deps.events.replay(sessionId, meta.lastSeq - 1, 1).events[0] : undefined;
+    const alreadyReset =
+      !note &&
+      (latestEvent === undefined ||
+        (latestEvent.type === "marker.created" &&
+          latestEvent.data.kind === "context_reset" &&
+          !latestEvent.data.label));
     deps.withdrawOpenQuestions(sessionId);
-    await conv.reset(note || undefined, context);
     deps.policy.clearConversationLabels(conv.id);
+    if (alreadyReset) {
+      return;
+    }
+    await conv.reset(note || undefined, context);
     deps.events.emitDurable(
       {
         type: "marker.created",
