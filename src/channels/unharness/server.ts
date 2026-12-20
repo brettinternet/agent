@@ -1722,6 +1722,7 @@ export class UnharnessChannel {
       getSupportedThinkingLevels: () => this.service.getSupportedThinkingLevels(),
       listSchedules: (includeInactive) => this.service.listSchedules(includeInactive),
       listEscalations: (includeInactive) => this.service.listEscalations(includeInactive),
+      listSkillScripts: () => this.service.listSkillScripts(),
     });
   }
 

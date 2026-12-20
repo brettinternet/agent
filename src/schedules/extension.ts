@@ -21,9 +21,11 @@ function formatSchedulesApproval(
             ? `every ${args.every_minutes}m`
             : "?";
       const modelSuffix = args.model === "deep" ? " [deep]" : "";
+      const runSuffix =
+        typeof args.run === "string" && args.run.trim() ? ` · run \`${args.run.trim()}\`` : "";
       const goalPreview = args.goal ? ` — "${String(args.goal).slice(0, 140)}"` : "";
       return {
-        summary: `Create recurring schedule "${label}" (${cadence})${modelSuffix}${goalPreview}`,
+        summary: `Create recurring schedule "${label}" (${cadence})${modelSuffix}${runSuffix}${goalPreview}`,
         title: `Create schedule "${trimApprovalText(label, 64)}"`,
         hostBadge: "local",
         previewArgs: {
@@ -32,6 +34,7 @@ function formatSchedulesApproval(
           timezone: args.timezone,
           every_minutes: args.every_minutes,
           model: args.model,
+          run: args.run,
           goal: args.goal,
         },
       };
@@ -44,6 +47,7 @@ function formatSchedulesApproval(
       if (typeof args.timezone === "string") fields.push(`tz=${args.timezone}`);
       if (typeof args.every_minutes === "number") fields.push(`every ${args.every_minutes}m`);
       if (args.model !== undefined) fields.push(`model=${String(args.model)}`);
+      if (typeof args.run === "string") fields.push(`run=${args.run}`);
       if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
       return {
         summary: `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`,
@@ -56,6 +60,7 @@ function formatSchedulesApproval(
           timezone: args.timezone,
           every_minutes: args.every_minutes,
           model: args.model,
+          run: args.run,
           goal: args.goal,
         },
       };

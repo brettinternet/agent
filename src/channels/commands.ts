@@ -11,6 +11,7 @@ import type { ApprovalRecord } from "../policy/gate.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
 import type { ScheduleRecord } from "../schedules/schedules.ts";
 import type { AgentService } from "../service.ts";
+import type { SkillScriptStatusEntry } from "../skills/scripts.ts";
 import type { SpendLedgerBucketSummary, SpendLedgerSummary } from "../telemetry/sqlite-adapter.ts";
 import type { StoredWatchHost } from "../watch/store.ts";
 import type { LiveVoiceUsageSummary } from "./live-voice.ts";
@@ -416,6 +417,7 @@ export function formatSchedulesCommand(
     if (s.lastRunAt !== undefined && s.lastOutcome) {
       details.push(`last ${formatRelativeAge(s.lastRunAt, now)} (${s.lastOutcome})`);
     }
+    if (s.runScript) details.push(`run \`${s.runScript}\``);
     if (modelPart) details.push("`deep`");
     lines.push(`  ${details.join(" · ")}`);
     if (s.pausedReason) {
@@ -482,6 +484,24 @@ export async function executeScheduleAction(
   }
 }
 
+export function formatSkillScriptsCommand(scripts: readonly SkillScriptStatusEntry[]): string {
+  if (scripts.length === 0) {
+    return "**Skill scripts**\n\nNo scripts found in allowlisted skills.";
+  }
+  const lines: string[] = [`**Skill scripts (${scripts.length})**`, ""];
+  for (const s of scripts) {
+    const badge =
+      s.state === "approved"
+        ? "approved"
+        : s.state === "modified"
+          ? "modified — re-approval required"
+          : "unapproved";
+    lines.push(`- \`${s.ref}\` · ${badge} (\`sha256:${s.currentSha256.slice(0, 12)}\`)`);
+  }
+  lines.push("", "Run with `/run <skill>/<script> [json-input]`.");
+  return lines.join("\n");
+}
+
 export async function handleSlashCommand(
   service: AgentService,
   command: string,
@@ -512,6 +532,56 @@ export async function handleSlashCommand(
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
       });
+    }
+    case "run": {
+      const trimmed = args.trim();
+      if (!trimmed) {
+        return formatSkillScriptsCommand(service.listSkillScripts());
+      }
+      const spaceIdx = trimmed.search(/\s/);
+      const scriptRef = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+      const rawInput = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+      let parsedInput: Record<string, unknown> | undefined;
+      if (rawInput) {
+        try {
+          const decoded = JSON.parse(rawInput) as unknown;
+          if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+            return "Usage: `/run <skill>/<script> [json-object]` — optional input must be a JSON object.";
+          }
+          parsedInput = decoded as Record<string, unknown>;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return `Invalid JSON input for \`/run ${scriptRef}\`: ${msg}`;
+        }
+      }
+      const started = await service.runSkillScript(scriptRef, {
+        trigger: "command",
+        sessionId,
+        ...(parsedInput ? { input: parsedInput } : {}),
+        wait: true,
+      });
+      const outcome = started.outcome;
+      if (!outcome) {
+        return `Started skill script \`${scriptRef}\` (\`${started.runId}\`).`;
+      }
+      if (outcome.status === "refused") {
+        return outcome.error ?? `Refused skill script \`${outcome.scriptRef}\`.`;
+      }
+      if (outcome.status === "escalated") {
+        const reply = outcome.escalationReply?.trim();
+        return reply
+          ? `Skill script \`${outcome.scriptRef}\` failed and escalated:\n\n${reply}`
+          : `Skill script \`${outcome.scriptRef}\` failed: ${outcome.error ?? "unknown error"}`;
+      }
+      if (outcome.status === "failed") {
+        return `Skill script \`${outcome.scriptRef}\` failed: ${outcome.error ?? "unknown error"}`;
+      }
+      if (outcome.notify && outcome.notificationText) {
+        return outcome.notificationTitle
+          ? `**${outcome.notificationTitle}**\n\n${outcome.notificationText}`
+          : outcome.notificationText;
+      }
+      return `Skill script \`${outcome.scriptRef}\` completed (no notification warranted).`;
     }
     case "schedules": {
       const trimmed = args.trim();

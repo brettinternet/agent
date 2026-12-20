@@ -9,6 +9,7 @@ import {
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { computeNextRun, defaultHostTimezone, type ScheduleSpec } from "../schedules/cron.ts";
+import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
   buildInboxAlertCard,
@@ -136,6 +137,14 @@ export type RouteOutcome =
       readonly noReply: boolean;
       readonly triageAction?: TriageAction;
     }
+  | {
+      readonly action: "script_run";
+      readonly script: string;
+      readonly delivered: boolean;
+      readonly noReply: boolean;
+      readonly status: SkillScriptRunOutcome["status"];
+      readonly approvalId?: string;
+    }
   | { readonly action: "bypassed"; readonly reason: string };
 
 export interface DigestFlushResult {
@@ -174,6 +183,12 @@ export interface InboxRouterOptions {
   ) => Promise<InboxSubmitReply | null>;
   readonly feedbackStore?: ProactiveFeedbackStore;
   readonly triageEvent?: (event: InboxEventRecord) => Promise<TriageOutcome>;
+  readonly runSkillScript?: (input: {
+    readonly scriptRef: string;
+    readonly event: InboxEventRecord;
+    readonly sourceHost: string;
+    readonly presence: PresenceState;
+  }) => Promise<SkillScriptRunOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
   readonly emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
@@ -193,6 +208,7 @@ export class InboxRouter {
   private readonly submitAndWait: InboxRouterOptions["submitAndWait"];
   private readonly feedbackStore?: ProactiveFeedbackStore;
   private readonly triageEvent?: InboxRouterOptions["triageEvent"];
+  private readonly runSkillScript?: InboxRouterOptions["runSkillScript"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
@@ -216,6 +232,7 @@ export class InboxRouter {
     this.submitAndWait = options.submitAndWait;
     this.feedbackStore = options.feedbackStore;
     this.triageEvent = options.triageEvent;
+    this.runSkillScript = options.runSkillScript;
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
     this.resolveTrustProfile = options.resolveTrustProfile;
@@ -446,8 +463,126 @@ export class InboxRouter {
       return { action: "batched", client: event.client };
     }
 
+    // 7b. Run mode -> execute an approved skill script under the same wake budget.
+    if (src.mode === "run" && src.run) {
+      return this.dispatchSkillScript(event, src.run);
+    }
+
     // 8. Immediate mode -> enforce persistent proactive LLM wake budget.
     return this.dispatchImmediate(event);
+  }
+
+  private async dispatchSkillScript(
+    event: InboxEventRecord,
+    scriptRef: string,
+  ): Promise<RouteOutcome> {
+    const budget = this.store.tryConsumeWakeBudget(
+      event.client,
+      this.config.budget.max_per_source_per_hour,
+      this.config.budget.max_total_per_day,
+    );
+
+    if (!budget.allowed) {
+      const reason = budget.reason ?? "budget_exhausted";
+      if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+        await this.deliverFailOpen(event, reason);
+        return { action: "bypassed", reason };
+      }
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `budget_exhausted:${reason}`,
+      });
+      return { action: "queued", reason };
+    }
+
+    if (!this.runSkillScript) {
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `script_runner_unavailable:${scriptRef}`,
+      });
+      return { action: "queued", reason: "script_runner_unavailable" };
+    }
+
+    const safeClient = sanitizeSegment(event.client);
+    const sourceHost = this.resolveEventSourceHost(event);
+    const presence = this.getDeskPresence();
+
+    let outcome: SkillScriptRunOutcome;
+    try {
+      outcome = await this.runSkillScript({
+        scriptRef,
+        event,
+        sourceHost,
+        presence,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
+        await this.deliverFailOpen(event, "script_failed");
+        return { action: "bypassed", reason: "script_failed" };
+      }
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `script_failed_queued:${message.slice(0, 120)}`,
+      });
+      return { action: "queued", reason: "script_failed" };
+    }
+
+    if (outcome.status === "refused") {
+      this.store.updateDisposition(event.id, "queued", {
+        decisionNote: `script_refused:${scriptRef}:${outcome.approvalId ?? "unapproved"}`,
+      });
+      return {
+        action: "script_run",
+        script: scriptRef,
+        delivered: false,
+        noReply: true,
+        status: "refused",
+        ...(outcome.approvalId ? { approvalId: outcome.approvalId } : {}),
+      };
+    }
+
+    if (outcome.notify && outcome.notificationText) {
+      const focusBaseUrl = this.config.herdr_focus_base_url;
+      const urgency = outcome.notificationUrgency ?? event.urgency;
+      const card = buildInboxAlertCard(event, {
+        mode: "triage",
+        summaryOverride: outcome.notificationTitle ?? outcome.notificationText.slice(0, 180),
+        urgencyOverride: urgency,
+        herdrFocusBaseUrl: focusBaseUrl,
+      });
+      const tag = `inbox:${safeClient}:${event.id}`;
+      if (this.emitToEventBus) {
+        await this.emitToEventBus({
+          messageId: `msg_inbox_script_${event.id}`,
+          source: `inbox:script:${safeClient}`,
+          text: outcome.notificationText,
+          pushUrgency: urgency,
+          notificationTag: tag,
+          card: {
+            title: outcome.notificationTitle ?? card.title ?? event.summary,
+            json: JSON.stringify(card),
+          },
+        });
+      }
+      if (this.deliverToTelegram) {
+        await this.deliverToTelegram(outcome.notificationText).catch(() => false);
+      }
+      this.store.markTriaged(event.id, "triaged", `script:${scriptRef}:${outcome.status}:notified`);
+      return {
+        action: "script_run",
+        script: scriptRef,
+        delivered: true,
+        noReply: false,
+        status: outcome.status,
+      };
+    }
+
+    this.store.markTriaged(event.id, "triaged", `script:${scriptRef}:${outcome.status}:silent`);
+    return {
+      action: "script_run",
+      script: scriptRef,
+      delivered: false,
+      noReply: true,
+      status: outcome.status,
+    };
   }
 
   private async dispatchImmediate(event: InboxEventRecord): Promise<RouteOutcome> {

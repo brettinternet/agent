@@ -139,6 +139,7 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `/status`                                               | Model tiers, active provider wait, deep tasks & schedules, context tokens, approvals, Watch/Herdr        |
 | `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                  |
+| `/run [<skill>/<script> [json-input]]`                  | List or run an approved skill script in codemode (zero model tokens; SHA-256 Tier-2 approved)            |
 | `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness) |
 | `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
 | `/usage`                                                | Today & retained USD spend, tokens, prompt-cache hit ratio, caller/model breakdown, and Live Voice time  |
@@ -251,9 +252,17 @@ cache-stable across turns, while tool groups scope `run_deep_task` workers:
   a report of completed, failed, and unrun steps.
 - **Tier 3 — Deny:** Anything in `policy.deny`, unregistered tools (`bash`), and
   raw Herdr terminal injection (`pane send-text` / `pane run`).
-- **Skills (`extensions.skills.allow`):** Fail-closed read-only `SKILL.md`
-  loading via `skill_read`; only explicitly allowlisted skill directory names
-  are visible.
+- **Skills & Skill Scripts (`extensions.skills.allow`):** Fail-closed read-only
+  `SKILL.md` loading via `skill_read`, plus optional `scripts/*.js` codemode
+  programs executed in `@earendil-works/pi-codemode` (QuickJS WASM) with only
+  `PolicyGate`-checked tool bindings, per-skill SQLite `store`/`load` state, and
+  Pi Durable restart survival. Adding or modifying a script requires Tier-2
+  approval bound to its SHA-256 (`skill_script_approve`); scripts whose bytes
+  differ from the approved hash are refused. Scripts run from `/run`, schedules
+  (`run: <skill>/<script>`), and `inbox.sources.<client>` (`mode: run`,
+  `run: <skill>/<script>`), reusing router cooldown, dedupe, quiet hours, and
+  budgets, recording zero model tokens in `trace_spans` on nominal runs and
+  escalating unhandled errors to an assistant turn.
 
 ### Optional service integrations
 

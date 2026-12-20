@@ -22,6 +22,8 @@ import {
 import { extractAssistantText, formatCompactDuration } from "../context.ts";
 import { isNoReply } from "../inbox/store.ts";
 import { isThinkingLevel } from "../models.ts";
+import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "../skills/loader.ts";
+import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
 import {
   computeNextRun,
@@ -82,6 +84,7 @@ export type ScheduleRecord = {
   taskId: TaskId<string>;
   label: string;
   goal: string;
+  runScript?: string;
   schedule: ScheduleSpec;
   toolGroups: string[];
   modelTier: ScheduleModelTier;
@@ -151,7 +154,7 @@ type ScheduleTaskCheckpoint =
     }
   | {
       phase: "run";
-      childConversationId: ConversationId;
+      childConversationId?: ConversationId;
       runSeq: number;
       scheduledFor: number;
       startedAt: number;
@@ -159,7 +162,7 @@ type ScheduleTaskCheckpoint =
     }
   | {
       phase: "deliver";
-      childConversationId: ConversationId;
+      childConversationId?: ConversationId;
       runSeq: number;
       scheduledFor: number;
       startedAt: number;
@@ -287,6 +290,16 @@ export interface CreateScheduleTaskOptions {
     error?: string;
   }) => Promise<void> | void;
   readonly onRunComplete?: ScheduleRunHandler;
+  readonly runSkillScript?: (input: {
+    readonly scriptRef: string;
+    readonly scheduleId: string;
+    readonly scheduleLabel: string;
+    readonly runSeq: number;
+    readonly scheduledFor: number;
+    readonly startedAt: number;
+    readonly manual: boolean;
+    readonly signal: AbortSignal;
+  }) => Promise<SkillScriptRunOutcome>;
   readonly recordPassiveResult?: (input: {
     scheduleId: string;
     label: string;
@@ -426,6 +439,26 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
         const scheduledFor = task.state.checkpoint.scheduledFor || now;
         const startedAt = task.state.checkpoint.startedAt || now;
 
+        // Script-backed schedules run directly in codemode without spawning an LLM child conversation.
+        if (item.runScript) {
+          await runtime.commit(async (tx) => {
+            const curDoc = await tx.doc(SchedulesDoc, task.conversationId);
+            const cur = curDoc.items[task.input.scheduleId];
+            const runSeq = (cur?.runCount ?? 0) + 1;
+            return {
+              status: "running",
+              checkpoint: {
+                phase: "run",
+                runSeq,
+                scheduledFor,
+                startedAt,
+                manual,
+              },
+            };
+          }, taskContext);
+          return;
+        }
+
         const primary = options.getPrimaryModel();
         const selectedModel: ModelRef =
           item.modelTier === "deep" ? options.deepModel : primary.model;
@@ -483,10 +516,6 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
         }
         const { childConversationId, runSeq, scheduledFor, startedAt, manual } =
           task.state.checkpoint;
-        const childConv = await runtime.conversation(childConversationId, taskContext);
-        if (!childConv) {
-          throw new Error("Scheduled run child conversation unavailable");
-        }
         const doc = await runtime.snapshot(SchedulesDoc, task.conversationId, taskContext);
         const item = doc?.items[task.input.scheduleId];
         if (!item) {
@@ -495,6 +524,68 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
             taskContext,
           );
           return;
+        }
+
+        // Script-backed schedule execution (zero model tokens on nominal run).
+        if (item.runScript) {
+          let status: "completed" | "failed" = "completed";
+          let text: string | null = null;
+          let errorMsg: string | undefined;
+
+          if (!options.runSkillScript) {
+            status = "failed";
+            errorMsg = `Skill script runner unavailable for "${item.runScript}".`;
+          } else {
+            try {
+              const outcome = await options.runSkillScript({
+                scriptRef: item.runScript,
+                scheduleId: item.id,
+                scheduleLabel: item.label,
+                runSeq,
+                scheduledFor,
+                startedAt,
+                manual,
+                signal: runtime.signal,
+              });
+              if (outcome.status === "refused" || outcome.status === "failed") {
+                status = "failed";
+                errorMsg = outcome.error ?? `Skill script "${item.runScript}" ${outcome.status}.`;
+              } else if (outcome.notify && outcome.notificationText) {
+                text = outcome.notificationText;
+              } else {
+                text = "NO_REPLY";
+              }
+            } catch (err) {
+              if (runtime.signal.aborted) throw err;
+              status = "failed";
+              errorMsg = err instanceof Error ? err.message : String(err);
+            }
+          }
+
+          await runtime.commit(
+            async () => ({
+              status: "running",
+              checkpoint: {
+                phase: "deliver",
+                runSeq,
+                scheduledFor,
+                startedAt,
+                manual,
+                status,
+                text,
+                ...(errorMsg ? { error: errorMsg } : {}),
+              },
+            }),
+            taskContext,
+          );
+          return;
+        }
+
+        const childConv = childConversationId
+          ? await runtime.conversation(childConversationId, taskContext)
+          : null;
+        if (!childConv || !childConversationId) {
+          throw new Error("Scheduled run child conversation unavailable");
         }
 
         let status: "completed" | "failed" = "completed";
@@ -792,7 +883,8 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
 
 export interface CreateScheduleInput {
   label?: string;
-  goal: string;
+  goal?: string;
+  runScript?: string;
   schedule: ScheduleSpec;
   toolGroups?: readonly string[];
   modelTier?: ScheduleModelTier;
@@ -807,6 +899,7 @@ export interface CreateScheduleInput {
 export interface UpdateScheduleInput {
   label?: string;
   goal?: string;
+  runScript?: string | null;
   schedule?: ScheduleSpec;
   toolGroups?: readonly string[];
   modelTier?: ScheduleModelTier;
@@ -831,6 +924,14 @@ function validateGoal(goal: string): string {
   return trimmed;
 }
 
+function validateRunScript(raw: string): string {
+  const parsed = parseSkillScriptRef(raw);
+  if (!parsed) {
+    throw new Error(`Invalid skill script reference "${raw}". Expected "<skill>/<script>".`);
+  }
+  return parsed.ref;
+}
+
 function normalizeToolGroups(groups: readonly string[] | undefined): string[] {
   return [...new Set((groups ?? []).map((g) => g.trim()).filter(Boolean))];
 }
@@ -843,8 +944,14 @@ export async function createSchedule(
 ): Promise<ScheduleRecord> {
   const nowFn = options.now ?? Date.now;
   const now = nowFn();
-  const goal = validateGoal(input.goal);
-  const label = normalizeLabel(input.label, goal);
+  const runScript = input.runScript !== undefined ? validateRunScript(input.runScript) : undefined;
+  const goal =
+    input.goal !== undefined
+      ? validateGoal(input.goal)
+      : runScript
+        ? `Run skill script ${runScript}`
+        : validateGoal("");
+  const label = normalizeLabel(input.label, runScript ? `Run ${runScript}` : goal);
   const spec = validateScheduleSpec(input.schedule, {
     minIntervalMinutes: options.minIntervalMinutes ?? DEFAULT_MIN_INTERVAL_MINUTES,
     now,
@@ -895,6 +1002,7 @@ export async function createSchedule(
       taskId,
       label,
       goal,
+      ...(runScript ? { runScript } : {}),
       schedule: spec,
       toolGroups,
       modelTier,
@@ -933,6 +1041,10 @@ export async function updateSchedule(
         })
       : undefined;
   const validatedGoal = patch.goal !== undefined ? validateGoal(patch.goal) : undefined;
+  const validatedRunScript =
+    patch.runScript !== undefined && patch.runScript !== null
+      ? validateRunScript(patch.runScript)
+      : patch.runScript;
   if (
     patch.maxRuns !== undefined &&
     patch.maxRuns !== null &&
@@ -960,6 +1072,11 @@ export async function updateSchedule(
     }
 
     if (validatedGoal !== undefined) item.goal = validatedGoal;
+    if (validatedRunScript === null) {
+      item.runScript = undefined;
+    } else if (validatedRunScript !== undefined) {
+      item.runScript = validatedRunScript;
+    }
     if (patch.label !== undefined) item.label = normalizeLabel(patch.label, item.goal);
     if (patch.toolGroups !== undefined) item.toolGroups = normalizeToolGroups(patch.toolGroups);
     if (patch.modelTier !== undefined) item.modelTier = patch.modelTier;
@@ -1170,6 +1287,7 @@ function serializeScheduleForTool(record: ScheduleRecord) {
         : { kind: "interval", every_minutes: record.schedule.everyMinutes },
     schedule_display: formatScheduleSpec(record.schedule),
     goal: record.goal,
+    ...(record.runScript ? { run: record.runScript } : {}),
     tool_groups: record.toolGroups.length > 0 ? record.toolGroups : ["all"],
     model: record.modelTier,
     ...(record.thinkingLevel ? { thinking: record.thinkingLevel } : {}),
@@ -1219,11 +1337,21 @@ export function createScheduleTools(
           maxLength: 64,
           description: "Short 2–5 word label (e.g. 'Weekday morning brief').",
         }),
-        goal: Type.String({
-          minLength: 1,
-          maxLength: 4000,
-          description: "Clear, self-contained instructions for what the agent should do each run.",
-        }),
+        goal: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: 4000,
+            description:
+              "Clear, self-contained instructions for what the agent should do each run. Optional when `run` is specified.",
+          }),
+        ),
+        run: Type.Optional(
+          Type.String({
+            pattern: SKILL_SCRIPT_REF_RE.source,
+            description:
+              'Optional approved skill script "<skill>/<script>" to run directly in codemode with zero model tokens.',
+          }),
+        ),
         cron: Type.Optional(
           Type.String({
             minLength: 9,
@@ -1316,7 +1444,8 @@ export function createScheduleTools(
         scheduleTask,
         {
           label: args.label,
-          goal: args.goal,
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.run !== undefined ? { runScript: args.run } : {}),
           schedule: spec,
           toolGroups: requestedGroups,
           modelTier: args.model === "deep" ? "deep" : "primary",
@@ -1352,6 +1481,7 @@ export function createScheduleTools(
         id: Type.String({ minLength: 1, maxLength: 64 }),
         label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         goal: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
+        run: Type.Optional(Type.String({ pattern: SKILL_SCRIPT_REF_RE.source })),
         cron: Type.Optional(Type.String({ minLength: 9, maxLength: 128 })),
         timezone: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         every_minutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 43_200 })),
@@ -1410,6 +1540,7 @@ export function createScheduleTools(
         {
           ...(args.label !== undefined ? { label: args.label } : {}),
           ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.run !== undefined ? { runScript: args.run } : {}),
           ...(spec !== undefined ? { schedule: spec } : {}),
           ...(args.tool_groups !== undefined ? { toolGroups: args.tool_groups } : {}),
           ...(args.model !== undefined ? { modelTier: args.model } : {}),
