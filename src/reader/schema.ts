@@ -27,6 +27,7 @@ export interface JsonSchema {
   readonly properties?: Readonly<Record<string, JsonSchema>>;
   readonly required?: readonly string[];
   readonly additionalProperties?: boolean | JsonSchema;
+  readonly propertyNames?: JsonSchema;
   readonly items?: JsonSchema;
   readonly minItems?: number;
   readonly maxItems?: number;
@@ -223,6 +224,44 @@ export function isStrictIdentifierPattern(pattern: string): boolean {
   }
 }
 
+/**
+ * Checks whether a JSON Schema can only match strictly declassifiable strings
+ * (string const/enum, ISO-8601 date/date-time/time format, or a strict anchored
+ * identifier pattern). Used to ensure dynamic object property names (`propertyNames`)
+ * obey the same declassification rule as leaf values.
+ */
+export function isStrictlyDeclassifiableStringSchema(schema: JsonSchema): boolean {
+  if (schema.anyOf) {
+    return (
+      schema.anyOf.length > 0 &&
+      schema.anyOf.every((branch) => isStrictlyDeclassifiableStringSchema(branch))
+    );
+  }
+  if (schema.oneOf) {
+    return (
+      schema.oneOf.length > 0 &&
+      schema.oneOf.every((branch) => isStrictlyDeclassifiableStringSchema(branch))
+    );
+  }
+  if (schema.const !== undefined) {
+    return typeof schema.const === "string";
+  }
+  if (schema.enum !== undefined) {
+    return schema.enum.length > 0 && schema.enum.every((entry) => typeof entry === "string");
+  }
+  if (schema.type !== undefined) {
+    const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!allowed.includes("string")) return false;
+  }
+  if (schema.format === "date" || schema.format === "date-time" || schema.format === "time") {
+    return true;
+  }
+  if (schema.pattern !== undefined && isStrictIdentifierPattern(schema.pattern)) {
+    return true;
+  }
+  return false;
+}
+
 function validateSchemaNode(raw: unknown, path: string, depth: number): string | null {
   if (depth > MAX_SCHEMA_DEPTH) {
     return `schema at ${path} exceeds maximum depth (${MAX_SCHEMA_DEPTH})`;
@@ -298,7 +337,18 @@ function validateSchemaNode(raw: unknown, path: string, depth: number): string |
     }
   }
 
+  if (raw.propertyNames !== undefined) {
+    const err = validateSchemaNode(raw.propertyNames, `${path}.propertyNames`, depth + 1);
+    if (err) return err;
+    if (!isStrictlyDeclassifiableStringSchema(raw.propertyNames as JsonSchema)) {
+      return `schema at ${path}.propertyNames must constrain keys to a strictly declassifiable string schema (enum, const, ISO date/time format, or strict anchored identifier pattern)`;
+    }
+  }
+
   if (raw.additionalProperties !== undefined) {
+    if (raw.additionalProperties === true) {
+      return `schema at ${path}.additionalProperties cannot be true for quarantined extraction (use false or a schema paired with a strict propertyNames constraint)`;
+    }
     if (typeof raw.additionalProperties !== "boolean") {
       const err = validateSchemaNode(
         raw.additionalProperties,
@@ -306,6 +356,9 @@ function validateSchemaNode(raw: unknown, path: string, depth: number): string |
         depth + 1,
       );
       if (err) return err;
+      if (raw.propertyNames === undefined) {
+        return `schema at ${path}.additionalProperties requires a strict declassifiable propertyNames constraint (enum, const, ISO date/time format, or strict anchored identifier pattern)`;
+      }
     }
   }
 
@@ -549,14 +602,15 @@ function validateAndClassifyNode(
     const props = schema.properties ?? {};
     const required = schema.required ?? [];
     for (const reqKey of required) {
-      if (!(reqKey in value) || value[reqKey] === undefined) {
+      if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
         return { ok: false, error: `${formatPath([...path, reqKey])}: required property missing` };
       }
     }
 
-    // Fail closed: reject undeclared properties unless `additionalProperties` is explicitly a schema.
+    // Fail closed: reject undeclared properties unless `additionalProperties` is explicitly a schema
+    // paired with a strictly declassifiable `propertyNames` constraint.
     // Even `additionalProperties: true` is disallowed for untrusted data extraction so free text
-    // cannot be smuggled in unvalidated keys.
+    // cannot be smuggled in unvalidated keys or values.
     const extraSchema =
       typeof schema.additionalProperties === "object" && schema.additionalProperties !== null
         ? schema.additionalProperties
@@ -567,15 +621,46 @@ function validateAndClassifyNode(
 
     for (const [key, propVal] of Object.entries(value)) {
       if (key === "__proto__" || key === "constructor" || key === "prototype") {
-        return { ok: false, error: `${formatPath([...path, key])}: forbidden property name` };
+        return { ok: false, error: `${formatPath(path)}: forbidden property name` };
       }
-      const propSchema = props[key] ?? extraSchema;
+
+      if (schema.propertyNames !== undefined) {
+        const keyRes = validateAndClassifyNode(key, schema.propertyNames, path, depth + 1);
+        if (!keyRes.ok) {
+          return {
+            ok: false,
+            error: `${formatPath(path)}: property name did not satisfy propertyNames constraint`,
+          };
+        }
+        if (keyRes.freeTextLeaves.length > 0) {
+          return {
+            ok: false,
+            error: `${formatPath(path)}: property name is not strictly declassifiable`,
+          };
+        }
+      }
+
+      const isDeclared = Object.hasOwn(props, key);
+      let propSchema: JsonSchema | undefined;
+      if (isDeclared) {
+        propSchema = props[key];
+      } else if (extraSchema) {
+        if (schema.propertyNames === undefined) {
+          return {
+            ok: false,
+            error: `${formatPath(path)}: additionalProperties requires a strict propertyNames constraint`,
+          };
+        }
+        propSchema = extraSchema;
+      }
+
       if (!propSchema) {
         return {
           ok: false,
-          error: `${formatPath([...path, key])}: unexpected property not declared in schema`,
+          error: `${formatPath(path)}: unexpected property not declared in schema`,
         };
       }
+
       const childRes = validateAndClassifyNode(propVal, propSchema, [...path, key], depth + 1);
       if (!childRes.ok) return childRes;
       out[key] = childRes.value;

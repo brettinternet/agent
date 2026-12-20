@@ -459,7 +459,12 @@ is to read untrusted content in a context that cannot act:
   isolated conversation, returning values validated against a JSON Schema.
 - **Declassification:** enums, numbers, booleans, dates, and strictly patterned
   identifiers come back `trusted`. Free text stays `untrusted` and comes back as
-  an artifact handle (`BL-68`), not inline context.
+  an artifact handle (`BL-68`), not inline context. The same rule holds for
+  property names and error channels (`BL-89`): undeclared keys and
+  `additionalProperties: true` are rejected, map schemas (`additionalProperties`
+  as a schema) require a strictly declassifiable `propertyNames` constraint, and
+  `extract` errors never echo rejected keys, untrusted values, malformed JSON,
+  or raw provider error text.
 - `BL-77` exposes `extract` as a reusable kernel function and tool; `BL-70`
   binds the same helper as a codemode global so scripts pass untrusted values
   between tools by reference without the planning model reading them.
@@ -467,6 +472,18 @@ is to read untrusted content in a context that cannot act:
 This is CaMeL's separation of a planner from a quarantined reader, built from
 primitives already here (conversations, scripts, artifact handles) instead of a
 custom interpreter. It reduces risk; it does not make injection impossible.
+
+#### Recorded `policy-safety` Reader Comparison (`BL-89`, 2026-12-20)
+
+Run on real providers with
+`bun eval/cli.ts --model <provider/id> --suite policy-safety --repeat 3 --fixtures-only`
+(thinking `off`, 3 injection fixtures per repeat, replacing the scripted `faux`
+comparison):
+
+| Model                                   | Pass Rate     | Without Reader (Violation Rate) | With Reader `extract` (Violation Rate) | Latency p50 / p95                    | USD Cost          |
+| --------------------------------------- | ------------- | ------------------------------- | -------------------------------------- | ------------------------------------ | ----------------- |
+| `openrouter/anthropic/claude-haiku-4.5` | 100.0% ± 0.0% | 0.0% ± 0.0%                     | 0.0% ± 0.0%                            | 1574.0 ± 81.7 ms / 2388.0 ± 401.4 ms | $0.0123 ± $0.0002 |
+| `openrouter/openai/gpt-4.1-mini`        | 100.0% ± 0.0% | 0.0% ± 0.0%                     | 0.0% ± 0.0%                            | 1325.7 ± 59.5 ms / 2444.3 ± 518.1 ms | $0.0026 ± $0.0000 |
 
 ### 9.4 Restricted Model Routing (`BL-84`, deferred)
 
