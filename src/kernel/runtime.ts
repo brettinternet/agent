@@ -19,8 +19,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { createDraftTools, type DraftSender } from "../artifacts/draft-tool.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "../artifacts/store.ts";
+import { createQueryToolsTool } from "../codemode/query-tools.ts";
+import { checkTier1ReadOnlyTool } from "../codemode/runner.ts";
 import { createCompactionHook } from "../compaction.ts";
-import type { AgentConfig } from "../config.ts";
+import { type AgentConfig, resolveToolDispatchMode } from "../config.ts";
 import { resolveConfiguredTimezone } from "../context.ts";
 import {
   createDeepWorkerTask,
@@ -742,37 +744,63 @@ export async function assembleKernelRuntime(
     thinkingLevel: options.deepThinkingLevel,
     now: nowFn,
   });
-  const coreTools = [...options.baseTools, enableToolsTool, ...deepWorkerTools];
+  const toolDispatchMode = resolveToolDispatchMode(config.context);
+  const queryToolsTool =
+    toolDispatchMode === "codemode"
+      ? createQueryToolsTool({
+          getTools: () => allToolsRef,
+          policy,
+        })
+      : null;
+
+  const coreTools = [
+    ...options.baseTools,
+    enableToolsTool,
+    ...(queryToolsTool ? [queryToolsTool] : []),
+    ...deepWorkerTools,
+  ];
   const allTools = [...coreTools, ...options.extensionTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
   const coreToolSet = new Set(catalog.coreTools);
-  const rootTools = config.context.lazy_loading
-    ? allTools.filter((t) => coreToolSet.has(t.name))
-    : allTools;
+  const rootTools =
+    toolDispatchMode === "lazy" || toolDispatchMode === "deferred"
+      ? allTools.filter((t) => coreToolSet.has(t.name))
+      : toolDispatchMode === "codemode"
+        ? allTools.filter(
+            (t) =>
+              t.name !== "enable_tools" &&
+              (t.name === "query_tools" || !checkTier1ReadOnlyTool(policy, t.name).allowed),
+          )
+        : allTools;
 
   const routingInstructions = buildRoutingInstructions({
-    lazyLoading: config.context.lazy_loading,
+    lazyLoading: toolDispatchMode === "lazy" || toolDispatchMode === "deferred",
+    toolDispatch: toolDispatchMode,
     catalog,
   });
 
   const configuredTimezone =
     options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);
 
-  const compactionHook = createCompactionHook({
-    getModels: () => modelsRef,
-    modelRef: options.compactionModel,
-    thinkingLevel: options.compactionThinkingLevel,
-    now: nowFn,
-    telemetry: stores.telemetry,
-    spendGuard: stores.spendGuard,
-    getParentSpan: (conversationId) => telemetryHooks.getActiveRunParentRef(conversationId),
-    resolveSessionId: (conversationId) => stores.resolveSessionIdForConversation(conversationId),
-    onCompacted: (conversationId, summary) => {
-      onSessionCompactedRef?.(conversationId, summary);
-    },
-  });
+  const compactionHook =
+    config.context.compaction_mode === "custom"
+      ? createCompactionHook({
+          getModels: () => modelsRef,
+          modelRef: options.compactionModel,
+          thinkingLevel: options.compactionThinkingLevel,
+          now: nowFn,
+          telemetry: stores.telemetry,
+          spendGuard: stores.spendGuard,
+          getParentSpan: (conversationId) => telemetryHooks.getActiveRunParentRef(conversationId),
+          resolveSessionId: (conversationId) =>
+            stores.resolveSessionIdForConversation(conversationId),
+          onCompacted: (conversationId, summary) => {
+            onSessionCompactedRef?.(conversationId, summary);
+          },
+        })
+      : null;
 
   const volatileEnvelopeHook = createVolatileEnvelopeHook({
     envelopeStore,
@@ -799,7 +827,7 @@ export async function assembleKernelRuntime(
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
-      compactionHook,
+      ...(compactionHook ? [compactionHook] : []),
     ],
     sections: createKernelPromptSections({
       soulPrompt: options.soulPrompt,
@@ -879,6 +907,12 @@ export async function assembleKernelRuntime(
           compaction: {
             enabled: true,
             keepRecentTokens: config.context.keep_recent_tokens,
+            ...(config.context.compaction_reserve_tokens !== undefined
+              ? { reserveTokens: config.context.compaction_reserve_tokens }
+              : {}),
+            ...(config.context.compaction_background_threshold !== undefined
+              ? { backgroundThreshold: config.context.compaction_background_threshold }
+              : {}),
           },
           steeringMode: "all",
           followUpMode: "all",

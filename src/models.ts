@@ -250,6 +250,79 @@ function registerProvider(
   }
 }
 
+export interface DeferredToolSupportInfo {
+  readonly supported: boolean;
+  readonly mechanism:
+    | "anthropic_mid_convo_tool_changes"
+    | "openai_tool_search"
+    | "openai_additional_tools"
+    | "none";
+  readonly reason: string;
+}
+
+/**
+ * Inspects whether `@earendil-works/pi-ai` exposes provider-native cache-preserving
+ * deferred tool loading for `model`.
+ */
+export function describeDeferredToolSupport(
+  model:
+    | {
+        readonly provider: string;
+        readonly id: string;
+        readonly api: string;
+        readonly compat?: unknown;
+      }
+    | undefined,
+): DeferredToolSupportInfo {
+  if (!model) {
+    return {
+      supported: false,
+      mechanism: "none",
+      reason: "Model metadata unavailable in pi-ai catalog.",
+    };
+  }
+  const compat = (model.compat ?? {}) as Record<string, unknown>;
+  if (compat.supportsMidConvoToolChanges === true) {
+    return {
+      supported: true,
+      mechanism: "anthropic_mid_convo_tool_changes",
+      reason: `Supported via pi-ai Anthropic mid-conversation deferred tool changes (defer_loading) on ${model.provider}/${model.id}.`,
+    };
+  }
+  if (compat.supportsToolSearch === true) {
+    return {
+      supported: true,
+      mechanism: "openai_tool_search",
+      reason: `Supported via pi-ai OpenAI Responses tool_search (defer_loading) on ${model.provider}/${model.id}.`,
+    };
+  }
+  if (compat.supportsAdditionalTools === true) {
+    return {
+      supported: true,
+      mechanism: "openai_additional_tools",
+      reason: `Supported via pi-ai OpenAI Responses additional_tools on ${model.provider}/${model.id}.`,
+    };
+  }
+  return {
+    supported: false,
+    mechanism: "none",
+    reason: `Provider/model ${model.provider}/${model.id} (api: ${model.api}) does not expose pi-ai deferred tool loading (supportsMidConvoToolChanges / supportsToolSearch / supportsAdditionalTools).`,
+  };
+}
+
+export function supportsDeferredToolLoading(
+  model:
+    | {
+        readonly provider: string;
+        readonly id: string;
+        readonly api: string;
+        readonly compat?: unknown;
+      }
+    | undefined,
+): boolean {
+  return describeDeferredToolSupport(model).supported;
+}
+
 export function buildAgentModels(
   credentials: CredentialStore,
   provider: string,

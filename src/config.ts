@@ -154,20 +154,37 @@ const DEFAULT_BUDGETS_CONFIG: BudgetsConfig = {
   telemetry: DEFAULT_TELEMETRY_CONFIG,
 };
 
+export const ToolDispatchModeSchema = z.enum(["lazy", "pinned", "deferred", "codemode"]);
+export type ToolDispatchMode = z.infer<typeof ToolDispatchModeSchema>;
+
+export const CompactionModeSchema = z.enum(["custom", "builtin"]);
+export type CompactionMode = z.infer<typeof CompactionModeSchema>;
+
 export const ContextConfigSchema = z.object({
   max_tokens: z.number().int().min(0).max(500_000).default(100_000),
   keep_recent_tokens: z.number().int().min(1000).max(200_000).default(12_000),
   idle_rollover_minutes: z.number().min(0).max(10_080).default(480),
   lazy_loading: z.boolean().default(false),
+  tool_dispatch: ToolDispatchModeSchema.optional(),
+  compaction_mode: CompactionModeSchema.default("custom"),
+  compaction_reserve_tokens: z.number().int().min(1000).max(200_000).optional(),
+  compaction_background_threshold: z.number().min(0.1).max(0.99).optional(),
 });
 
 export type ContextConfig = z.infer<typeof ContextConfigSchema>;
+
+export function resolveToolDispatchMode(
+  context: Pick<ContextConfig, "lazy_loading" | "tool_dispatch">,
+): ToolDispatchMode {
+  return context.tool_dispatch ?? (context.lazy_loading ? "lazy" : "pinned");
+}
 
 const DEFAULT_CONTEXT_CONFIG: ContextConfig = {
   max_tokens: 100_000,
   keep_recent_tokens: 12_000,
   idle_rollover_minutes: 480,
   lazy_loading: false,
+  compaction_mode: "custom",
 };
 
 export const TelegramVoiceConfigSchema = z.object({
