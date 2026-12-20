@@ -3,9 +3,16 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  CLIENT_INFO_META_KEY,
+  PROTOCOL_VERSION_META_KEY,
+} from "@modelcontextprotocol/client";
 import { parseCardArtifact } from "@unharness/protocol";
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { HttpMcpClient } from "../mcp/bridge.ts";
+import { McpServerConfigSchema } from "../mcp/config.ts";
 import {
   isValidTopicSlug,
   mapGotifyPriority,
@@ -254,6 +261,149 @@ describe("Agent Inbox HTTP + Streamable HTTP MCP server", () => {
       });
       expect(afterWindow.status).toBe(202);
     } finally {
+      await server.stop();
+    }
+  });
+
+  it("serves MCP 2026-07-28 with server/discover, per-client bearer auth, Origin/Host validation, and rate limits", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db);
+    let now = 1_700_000_000_000;
+    const received: InboxEventRecord[] = [];
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`macbook:${TOKEN_A},linux-dev:${TOKEN_B}`),
+      store,
+      rateLimitPerMinute: 2,
+      now: () => now,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+
+    const clientA = new HttpMcpClient(
+      "inbox_a",
+      McpServerConfigSchema.parse({
+        enabled: true,
+        transport: "http",
+        url: server.mcpUrl,
+        allow_insecure_local: true,
+        auth: { type: "bearer", token_env: "INBOX_TOKEN_A" },
+        allow_tools: ["notify_assistant"],
+        timeout_ms: 5000,
+      }),
+      { env: { INBOX_TOKEN_A: TOKEN_A } },
+    );
+
+    const clientB = new HttpMcpClient(
+      "inbox_b",
+      McpServerConfigSchema.parse({
+        enabled: true,
+        transport: "http",
+        url: server.mcpUrl,
+        allow_insecure_local: true,
+        auth: { type: "bearer", token_env: "INBOX_TOKEN_B" },
+        allow_tools: ["notify_assistant"],
+        timeout_ms: 5000,
+      }),
+      { env: { INBOX_TOKEN_B: TOKEN_B } },
+    );
+
+    try {
+      // 1. Negotiates MCP 2026-07-28 with server/discover and stateless calls.
+      const tools = await clientA.start();
+      expect(clientA.protocolEra).toBe("modern");
+      expect(clientA.protocolVersion).toBe("2026-07-28");
+      expect(tools.map((t) => t.name)).toEqual(["notify_assistant"]);
+
+      // 2. Origin and Host validation reject cross-origin / empty Origin / spoofed Host with 403.
+      const discoverBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "server/discover",
+        params: {
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      });
+      const baseModernHeaders = {
+        Authorization: `Bearer ${TOKEN_A}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "server/discover",
+      };
+
+      const badOriginRes = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: { ...baseModernHeaders, Origin: "https://evil.example.com" },
+        body: discoverBody,
+      });
+      expect(badOriginRes.status).toBe(403);
+
+      const emptyOriginRes = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: { ...baseModernHeaders, Origin: "" },
+        body: discoverBody,
+      });
+      expect(emptyOriginRes.status).toBe(403);
+
+      const goodOriginRes = await fetch(server.mcpUrl, {
+        method: "POST",
+        headers: { ...baseModernHeaders, Origin: "http://localhost:3000" },
+        body: discoverBody,
+      });
+      expect(goodOriginRes.status).toBe(200);
+
+      // 3. Per-client bearer auth + rate limits + idempotency under 2026-07-28.
+      const first = JSON.parse(
+        await clientA.callTool("notify_assistant", {
+          summary: "Event 1 over 2026-07-28",
+          idempotency_key: "mcp-2026-k1",
+        }),
+      ) as { accepted: boolean; deduplicated: boolean; client: string };
+      expect(first.accepted).toBe(true);
+      expect(first.deduplicated).toBe(false);
+      expect(first.client).toBe("macbook");
+
+      // Duplicate retry does not spend rate limit.
+      const dup = JSON.parse(
+        await clientA.callTool("notify_assistant", {
+          summary: "Event 1 over 2026-07-28",
+          idempotency_key: "mcp-2026-k1",
+        }),
+      ) as { deduplicated: boolean };
+      expect(dup.deduplicated).toBe(true);
+
+      // Second event hits the 2/min limit for macbook.
+      await clientA.callTool("notify_assistant", { summary: "Event 2 over 2026-07-28" });
+
+      // Third event for macbook is rate-limited.
+      await expect(
+        clientA.callTool("notify_assistant", { summary: "Event 3 rate-limited" }),
+      ).rejects.toThrow(/Rate limit exceeded/);
+
+      // Separate client linux-dev still has its own budget and distinct client identity.
+      const other = JSON.parse(
+        await clientB.callTool("notify_assistant", { summary: "Event from linux-dev" }),
+      ) as { accepted: boolean; client: string };
+      expect(other.accepted).toBe(true);
+      expect(other.client).toBe("linux-dev");
+      expect(received.map((e) => e.client)).toEqual(["macbook", "macbook", "linux-dev"]);
+
+      // Advancing clock past 60s resets macbook's rate limit window.
+      now += 61_000;
+      const afterWindow = JSON.parse(
+        await clientA.callTool("notify_assistant", { summary: "Event after window" }),
+      ) as { accepted: boolean };
+      expect(afterWindow.accepted).toBe(true);
+    } finally {
+      await clientA.close();
+      await clientB.close();
       await server.stop();
     }
   });

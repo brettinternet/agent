@@ -1,5 +1,17 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
+  createMcpHandler,
+  hostHeaderValidationResponse,
+  isLegacyRequest,
+  localhostAllowedHostnames,
+  localhostAllowedOrigins,
+  McpServer,
+  originValidationResponse,
+  WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { isLoopbackHost } from "../config-primitives.ts";
+import {
   buildGotifyReceipt,
   buildNtfyReceipt,
   buildPushoverReceipt,
@@ -20,100 +32,102 @@ const CLIENT_NAME_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const MIN_TOKEN_LENGTH = 16;
 const RATE_WINDOW_MS = 60_000;
 
-const SUPPORTED_MCP_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
-const DEFAULT_MCP_VERSION = "2025-03-26";
+const INBOX_MCP_INSTRUCTIONS =
+  "Use notify_assistant to report completed work, blockers, questions, or notable changes to the user's personal assistant. The assistant decides whether to message the user, escalate, remember, or ignore.";
 
-const NOTIFY_ASSISTANT_TOOL = {
-  name: "notify_assistant",
-  description:
-    "Send a structured update, completion notice, blocker, question, or alert to the user's personal assistant. The assistant decides whether to message the user, escalate, remember, or stay silent.",
-  inputSchema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["summary"],
-    properties: {
-      kind: {
-        type: "string",
-        enum: ["update", "completed", "blocked", "question", "alert"],
-        default: "update",
-        description: "Category of the event.",
-      },
-      summary: {
-        type: "string",
-        minLength: 1,
-        maxLength: 300,
-        description: "Concise one-line summary of what happened or what is needed.",
-      },
-      details: {
-        type: "string",
-        maxLength: 4096,
-        description: "Optional additional context, diff summary, error excerpt, or next steps.",
-      },
-      urgency: {
-        type: "string",
-        enum: ["low", "normal", "high"],
-        default: "normal",
-        description: "Suggested urgency level for triage.",
-      },
-      project: {
-        type: "string",
-        minLength: 1,
-        maxLength: 120,
-        description: "Optional repository, workspace, or project name.",
-      },
-      herdr: {
-        type: "object",
-        additionalProperties: false,
-        description:
-          "Optional Herdr coordinates so the personal assistant can inspect the pane (`herdr_read`) or follow up (`herdr_agent_prompt`).",
-        properties: {
-          machine: {
-            type: "string",
-            minLength: 1,
-            maxLength: 64,
-            description: "Herdr machine label (`local` or allowlisted saved SSH machine name).",
-          },
-          agent: {
-            type: "string",
-            minLength: 1,
-            maxLength: 64,
-            description: "Live Herdr agent name.",
-          },
-          pane_id: {
-            type: "string",
-            minLength: 1,
-            maxLength: 32,
-            description: "Herdr pane ID (for example `w1:p2` or `wZP:p2P`).",
-          },
-          tab_id: {
-            type: "string",
-            minLength: 1,
-            maxLength: 32,
-            description: "Herdr tab ID (for example `w1:t2` or `wZP:t6`).",
-          },
-          workspace_id: {
-            type: "string",
-            minLength: 1,
-            maxLength: 32,
-            description: "Herdr workspace ID (for example `w1` or `wZP`).",
-          },
-        },
-      },
-      idempotency_key: {
-        type: "string",
-        minLength: 1,
-        maxLength: 128,
-        description: "Optional caller-chosen key to deduplicate retries.",
-      },
-    },
-  },
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: false,
-    idempotentHint: true,
-    openWorldHint: false,
-  },
-} as const;
+const NOTIFY_ASSISTANT_INPUT_SCHEMA = {
+  kind: z
+    .enum(["update", "completed", "blocked", "question", "alert"])
+    .default("update")
+    .optional()
+    .describe("Category of the event."),
+  summary: z
+    .string()
+    .min(1)
+    .max(300)
+    .describe("Concise one-line summary of what happened or what is needed."),
+  details: z
+    .string()
+    .max(4096)
+    .optional()
+    .describe("Optional additional context, diff summary, error excerpt, or next steps."),
+  urgency: z
+    .enum(["low", "normal", "high"])
+    .default("normal")
+    .optional()
+    .describe("Suggested urgency level for triage."),
+  project: z
+    .string()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe("Optional repository, workspace, or project name."),
+  herdr: z
+    .object({
+      machine: z
+        .string()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe("Herdr machine label (`local` or allowlisted saved SSH machine name)."),
+      agent: z.string().min(1).max(64).optional().describe("Live Herdr agent name."),
+      pane_id: z
+        .string()
+        .min(1)
+        .max(32)
+        .optional()
+        .describe("Herdr pane ID (for example `w1:p2` or `wZP:p2P`)."),
+      tab_id: z
+        .string()
+        .min(1)
+        .max(32)
+        .optional()
+        .describe("Herdr tab ID (for example `w1:t2` or `wZP:t6`)."),
+      workspace_id: z
+        .string()
+        .min(1)
+        .max(32)
+        .optional()
+        .describe("Herdr workspace ID (for example `w1` or `wZP`)."),
+    })
+    .strict()
+    .optional()
+    .describe(
+      "Optional Herdr coordinates so the personal assistant can inspect the pane (`herdr_read`) or follow up (`herdr_agent_prompt`).",
+    ),
+  idempotency_key: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe("Optional caller-chosen key to deduplicate retries."),
+};
+
+function normalizeBindHostname(bind: string): string {
+  const trimmed = bind.trim();
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) return `[${trimmed}]`;
+  return trimmed;
+}
+
+function resolveInboxAllowedOrigins(bind: string, extra?: readonly string[]): string[] {
+  const set = new Set<string>();
+  if (isLoopbackHost(bind)) {
+    for (const h of localhostAllowedOrigins()) set.add(h);
+  }
+  set.add(normalizeBindHostname(bind));
+  for (const origin of extra ?? []) set.add(origin);
+  return [...set];
+}
+
+function resolveInboxAllowedHostnames(bind: string, extra?: readonly string[]): string[] {
+  const set = new Set<string>();
+  if (isLoopbackHost(bind)) {
+    for (const h of localhostAllowedHostnames()) set.add(h);
+  }
+  set.add(normalizeBindHostname(bind));
+  for (const host of extra ?? []) set.add(host);
+  return [...set];
+}
 
 export interface InboxClientCredential {
   readonly client: string;
@@ -312,6 +326,7 @@ export interface InboxServerOptions {
   store: InboxStore;
   presence?: DeskPresenceTracker;
   rateLimitPerMinute?: number;
+  allowedOrigins?: readonly string[];
   adapters?: InboxServerAdapters;
   allowQueryToken?: boolean;
   now?: () => number;
@@ -354,19 +369,6 @@ function jsonResponse(
       ...extraHeaders,
     },
   });
-}
-
-function rpcResult(id: string | number | null, result: unknown): Response {
-  return jsonResponse({ jsonrpc: "2.0", id, result }, 200);
-}
-
-function rpcError(
-  id: string | number | null,
-  code: number,
-  message: string,
-  status = 200,
-): Response {
-  return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } }, status);
 }
 
 async function readBoundedText(
@@ -464,72 +466,34 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
     };
   };
 
-  const handleMcpPost = async (client: string, request: Request): Promise<Response> => {
-    const body = await readBoundedJson(request);
-    if (!body.ok) {
-      return rpcError(null, -32700, body.error, body.status);
-    }
-    const msg = body.value;
-    if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
-      return rpcError(null, -32600, "Invalid JSON-RPC request", 400);
-    }
+  const allowedOrigins = resolveInboxAllowedOrigins(options.bind, options.allowedOrigins);
+  const allowedHostnames = resolveInboxAllowedHostnames(options.bind, options.allowedOrigins);
 
-    const record = msg as Record<string, unknown>;
-    if (record.jsonrpc !== "2.0" || typeof record.method !== "string") {
-      return rpcError(null, -32600, "Invalid JSON-RPC request", 400);
-    }
-
-    const hasId = "id" in record && record.id !== undefined;
-    const id =
-      typeof record.id === "string" || typeof record.id === "number" || record.id === null
-        ? record.id
-        : null;
-
-    // Notifications (no id) require HTTP 202 Accepted with empty body per Streamable HTTP spec.
-    if (!hasId) {
-      return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });
-    }
-
-    const params =
-      typeof record.params === "object" && record.params !== null && !Array.isArray(record.params)
-        ? (record.params as Record<string, unknown>)
-        : {};
-
-    switch (record.method) {
-      case "initialize": {
-        const requested =
-          typeof params.protocolVersion === "string" ? params.protocolVersion : DEFAULT_MCP_VERSION;
-        const protocolVersion = SUPPORTED_MCP_VERSIONS.has(requested)
-          ? requested
-          : DEFAULT_MCP_VERSION;
-        return rpcResult(id, {
-          protocolVersion,
-          capabilities: {
-            tools: { listChanged: false },
-          },
-          serverInfo: {
-            name: "personal-agent-inbox",
-            version: "1.0.0",
-          },
-          instructions:
-            "Use notify_assistant to report completed work, blockers, questions, or notable changes to the user's personal assistant. The assistant decides whether to message the user, escalate, remember, or ignore.",
-        });
-      }
-      case "ping":
-        return rpcResult(id, {});
-      case "tools/list":
-        return rpcResult(id, { tools: [NOTIFY_ASSISTANT_TOOL] });
-      case "tools/call": {
-        const name = params.name;
-        if (name !== NOTIFY_ASSISTANT_TOOL.name) {
-          return rpcError(id, -32602, `Unknown tool: ${String(name)}`);
-        }
-        const outcome = ingestEvent(client, params.arguments ?? {});
+  const createInboxMcpServer = (client: string): McpServer => {
+    const mcpServer = new McpServer(
+      { name: "personal-agent-inbox", version: "1.0.0" },
+      { instructions: INBOX_MCP_INSTRUCTIONS },
+    );
+    mcpServer.registerTool(
+      "notify_assistant",
+      {
+        description:
+          "Send a structured update, completion notice, blocker, question, or alert to the user's personal assistant. The assistant decides whether to message the user, escalate, remember, or stay silent.",
+        inputSchema: NOTIFY_ASSISTANT_INPUT_SCHEMA,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      (args) => {
+        const outcome = ingestEvent(client, args ?? {});
         if (!outcome.ok) {
-          return rpcResult(id, {
+          return {
             content: [{ type: "text", text: outcome.message }],
             isError: true,
-          });
+          };
         }
         const structured = {
           accepted: outcome.accepted,
@@ -537,15 +501,97 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           event_id: outcome.event_id,
           client: outcome.client,
         };
-        return rpcResult(id, {
+        return {
           content: [{ type: "text", text: JSON.stringify(structured) }],
           structuredContent: structured,
           isError: false,
-        });
+        };
+      },
+    );
+    return mcpServer;
+  };
+
+  const modernMcpHandler = createMcpHandler(
+    (ctx) => {
+      const client = ctx.authInfo?.clientId;
+      if (!client) {
+        throw new Error("Inbox MCP server requires an authenticated client context");
       }
-      default:
-        return rpcError(id, -32601, `Method not found: ${record.method}`);
+      return createInboxMcpServer(client);
+    },
+    {
+      legacy: "reject",
+      responseMode: "json",
+      maxRequestBodySize: MAX_BODY_BYTES,
+      logger: {},
+    },
+  );
+
+  const handleLegacyMcpPost = async (client: string, request: Request): Promise<Response> => {
+    const body = await readBoundedJson(request);
+    if (!body.ok) {
+      return jsonResponse(
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: body.error } },
+        body.status,
+      );
     }
+    let parsedBody = body.value;
+    if (
+      typeof parsedBody === "object" &&
+      parsedBody !== null &&
+      !Array.isArray(parsedBody) &&
+      (parsedBody as Record<string, unknown>).method === "initialize"
+    ) {
+      const rec = parsedBody as Record<string, unknown>;
+      const params =
+        typeof rec.params === "object" && rec.params !== null && !Array.isArray(rec.params)
+          ? ({ ...(rec.params as Record<string, unknown>) } as Record<string, unknown>)
+          : {};
+      if (!params.clientInfo) {
+        params.clientInfo = { name: client, version: "0.0.0" };
+      }
+      parsedBody = { ...rec, params };
+    }
+
+    const headers = new Headers(request.headers);
+    const accept = (headers.get("accept") ?? "").toLowerCase();
+    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+      headers.set("accept", "application/json, text/event-stream");
+    }
+    const normalizedReq = new Request(request.url, {
+      method: request.method,
+      headers,
+    });
+
+    const mcpServer = createInboxMcpServer(client);
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+      maxRequestBodySize: MAX_BODY_BYTES,
+    });
+    await mcpServer.connect(transport);
+    try {
+      return await transport.handleRequest(normalizedReq, {
+        authInfo: { token: "", clientId: client, scopes: [] },
+        parsedBody,
+      });
+    } finally {
+      await transport.close().catch(() => {});
+      await mcpServer.close().catch(() => {});
+    }
+  };
+
+  const handleMcpRequest = async (client: string, request: Request): Promise<Response> => {
+    if (await isLegacyRequest(request)) {
+      if (request.method === "POST") return handleLegacyMcpPost(client, request);
+      if (request.method === "DELETE") {
+        return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+      }
+      return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, DELETE" });
+    }
+    return modernMcpHandler.fetch(request, {
+      authInfo: { token: "", clientId: client, scopes: [] },
+    });
   };
 
   const server = Bun.serve({
@@ -699,20 +745,27 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         return jsonResponse(buildPushoverReceipt(outcome.event_id), 200);
       }
 
+      if (url.pathname === "/mcp") {
+        const hostRejected = hostHeaderValidationResponse(request, allowedHostnames);
+        if (hostRejected) return hostRejected;
+
+        const originHeader = request.headers.get("origin");
+        if (originHeader !== null) {
+          if (originHeader.trim() === "") {
+            return jsonResponse({ error: "invalid_origin" }, 403);
+          }
+          const originRejected = originValidationResponse(request, allowedOrigins);
+          if (originRejected) return originRejected;
+        }
+      }
+
       const client = authenticateBearer(request.headers.get("authorization"), options.credentials);
       if (!client) {
         return jsonResponse({ error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
       }
 
       if (url.pathname === "/mcp") {
-        if (request.method === "POST") return handleMcpPost(client, request);
-        if (request.method === "DELETE") {
-          return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
-        }
-        if (request.method === "GET") {
-          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, DELETE" });
-        }
-        return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST, DELETE" });
+        return handleMcpRequest(client, request);
       }
 
       if (request.method === "GET" && url.pathname === "/v1/presence") {
@@ -806,6 +859,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
     mcpUrl: `${baseUrl}/mcp`,
     port,
     async stop() {
+      await modernMcpHandler.close();
       await server.stop(false);
     },
   };
