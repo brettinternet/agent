@@ -74,7 +74,8 @@ export function parseWatchIngestTokens(raw: string | undefined): WatchIngestCred
 
 /**
  * Resolves Watch ingest credentials from `WATCH_INGEST_TOKENS` (per-host) and/or
- * `WATCH_INGEST_TOKEN` (legacy single wildcard token for local `scripts/watch-pull.ts`).
+ * `WATCH_INGEST_TOKEN` (legacy single wildcard token; permitted for read-only `/v1/watch/hosts`
+ * but rejected on `POST /v1/watch/snapshot` because it cannot assert an authenticated host).
  */
 export function resolveWatchIngestCredentials(
   env: Record<string, string | undefined>,
@@ -139,8 +140,8 @@ export interface WatchIngestServer {
 
 /**
  * Authenticated HTTP ingest endpoint for consolidating snapshots from local and LAN watch clones.
- * Supports per-host `WATCH_INGEST_TOKENS` (binding authenticated host to `payload.host`) and
- * backward-compatible single `WATCH_INGEST_TOKEN`.
+ * Enforces per-host `WATCH_INGEST_TOKENS` (binding authenticated host to `payload.host`) on
+ * `POST /v1/watch/snapshot`; shared/wildcard `WATCH_INGEST_TOKEN` cannot assert a host.
  */
 export function startWatchIngestServer(options: WatchIngestServerOptions): WatchIngestServer {
   const credentials: WatchIngestCredential[] = [...(options.credentials ?? [])];
@@ -203,16 +204,23 @@ export function startWatchIngestServer(options: WatchIngestServerOptions): Watch
             { status: 400, headers },
           );
         }
-        if (credential.host !== null && parsed.data.host !== credential.host) {
+        if (credential.host === null) {
+          return new Response(JSON.stringify({ error: "host_binding_required" }), {
+            status: 403,
+            headers,
+          });
+        }
+        if (parsed.data.host !== credential.host) {
           return new Response(JSON.stringify({ error: "host_mismatch" }), {
             status: 403,
             headers,
           });
         }
-        const stored = options.store.ingest(parsed.data);
+        const authenticatedHost = credential.host;
+        const stored = options.store.ingest({ ...parsed.data, host: authenticatedHost });
         if (options.onDelta && hasWatchDelta(stored)) {
           const delta: WatchIngestDelta = {
-            host: stored.host,
+            host: authenticatedHost,
             newItems: stored.newItems,
             escalatedItems: stored.escalatedItems,
             newFollowups: stored.newFollowups,
@@ -222,7 +230,7 @@ export function startWatchIngestServer(options: WatchIngestServerOptions): Watch
         return new Response(
           JSON.stringify({
             ok: true,
-            host: parsed.data.host,
+            host: authenticatedHost,
             items_stored: stored.itemsStored,
             followups_stored: stored.followupsStored,
             new_items: stored.newItems.length,

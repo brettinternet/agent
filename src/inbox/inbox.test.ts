@@ -2285,4 +2285,114 @@ describe("DeskPresenceTracker + InboxRouter Herdr desk dwell", () => {
       db.close();
     }
   });
+
+  it("payload herdr.machine can only make restricted-host attribution stricter, never looser", async () => {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db, { retentionDays: 7 });
+    const submittedHosts: Array<{ requestId: string; sourceHost: string | undefined }> = [];
+    const router = new InboxRouter({
+      store,
+      config: {
+        sources: {
+          "herdr-relay": {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          "work-a": {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          "watch:work-a": {
+            mode: "digest",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+          "home-b": {
+            mode: "digest",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: {
+          max_per_source_per_hour: 20,
+          max_total_per_day: 100,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 8 * * *",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+      },
+      autoScheduleTimers: false,
+      resolveTrustProfile: (host) => (host === "work-a" ? "restricted" : "standard"),
+      submitAndWait: async (requestId, _prompt, sourceHost) => {
+        submittedHosts.push({ requestId, sourceHost });
+        return { text: "NO_REPLY" };
+      },
+    });
+    try {
+      // 1. Stricter direction: standard client + restricted herdr.machine -> restricted host.
+      const stricter = store.record("herdr-relay", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Relay event from restricted machine",
+        herdr: { machine: "work-a", agent: "worker-1", pane_id: "w1:p2" },
+      });
+      await router.handleEvent(stricter.event);
+      expect(submittedHosts.at(-1)?.sourceHost).toBe("work-a");
+
+      // 2. Looser direction blocked: restricted client + standard herdr.machine -> stays restricted.
+      const looserDirect = store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Restricted client naming standard machine",
+        herdr: { machine: "home-b", agent: "worker-2", pane_id: "w1:p3" },
+      });
+      await router.handleEvent(looserDirect.event);
+      expect(submittedHosts.at(-1)?.sourceHost).toBe("work-a");
+
+      // 3. Standard client naming another standard machine -> keeps authenticated client, not payload machine.
+      const standardSpoof = store.record("herdr-relay", {
+        kind: "update",
+        urgency: "normal",
+        summary: "Standard client naming another standard machine",
+        herdr: { machine: "home-b", agent: "worker-3", pane_id: "w1:p4" },
+      });
+      await router.handleEvent(standardSpoof.event);
+      expect(submittedHosts.at(-1)?.sourceHost).toBe("herdr-relay");
+
+      // 4. Digest with restricted watch:<host> + standard herdr.machine + another standard client -> stays restricted.
+      const restrictedWatchDigest = store.record("watch:work-a", {
+        kind: "update",
+        urgency: "low",
+        summary: "Watch update from restricted host",
+        herdr: { machine: "home-b", agent: "worker-4", pane_id: "w1:p5" },
+      });
+      const standardDigest = store.record("home-b", {
+        kind: "update",
+        urgency: "low",
+        summary: "Standard update",
+      });
+      expect((await router.handleEvent(restrictedWatchDigest.event)).action).toBe("queued");
+      expect((await router.handleEvent(standardDigest.event)).action).toBe("queued");
+      const digestRes = await router.flushDigest();
+      expect(digestRes.flushed).toBe(2);
+      expect(submittedHosts.at(-1)?.sourceHost).toBe("work-a");
+    } finally {
+      await router.stop();
+      db.close();
+    }
+  });
 });

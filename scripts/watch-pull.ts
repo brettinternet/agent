@@ -49,6 +49,21 @@ function printHelp(): void {
   );
 }
 
+function parseHostTokenMap(raw: string | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!raw?.trim()) return map;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const sep = entry.indexOf(":");
+    if (sep <= 0) continue;
+    const host = entry.slice(0, sep).trim();
+    const tok = entry.slice(sep + 1).trim();
+    if (host && tok.length >= 16) map.set(host, tok);
+  }
+  return map;
+}
+
 async function main() {
   const args = new Set(process.argv.slice(2));
   if (args.has("--help") || args.has("-h")) {
@@ -64,9 +79,11 @@ async function main() {
     process.exit(NOOP_EXIT_CODE);
   }
 
-  const token = process.env.WATCH_INGEST_TOKEN ?? "";
-  if (!dryRun && token.length < 16) {
-    throw new Error("WATCH_INGEST_TOKEN must be at least 16 characters");
+  const hostTokens = parseHostTokenMap(process.env.WATCH_INGEST_TOKENS);
+  if (!dryRun && hostTokens.size === 0) {
+    throw new Error(
+      "WATCH_INGEST_TOKENS (per-host host:token pairs, tokens >= 16 chars) is required for snapshot ingest",
+    );
   }
 
   const ingestUrl = `http://${watchConfig.ingest_bind}:${watchConfig.ingest_port}/v1/watch/snapshot`;
@@ -88,6 +105,11 @@ async function main() {
           })}\n`,
         );
         return;
+      }
+
+      const token = hostTokens.get(snapshot.host);
+      if (!token) {
+        throw new Error(`Missing WATCH_INGEST_TOKENS entry for host "${snapshot.host}"`);
       }
 
       const response = await fetch(ingestUrl, {

@@ -240,7 +240,9 @@ export function labelForInboundEvent(
   restrictedHosts: ReadonlySet<string>,
 ): { readonly label: ContentLabel; readonly sourceTag: string } {
   const authSource = source.authenticatedSource.trim() || "unknown";
-  const isRestricted = restrictedHosts.has(authSource.toLowerCase());
+  const normalized = authSource.toLowerCase();
+  const bareHost = normalized.startsWith("watch:") ? normalized.slice("watch:".length) : normalized;
+  const isRestricted = restrictedHosts.has(normalized) || restrictedHosts.has(bareHost);
   return {
     label: {
       integrity: "untrusted",

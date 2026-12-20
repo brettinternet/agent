@@ -484,11 +484,12 @@ notify:
 consolidate LAN machines:
 
 - **Per-host push auth:** Set
-  `WATCH_INGEST_TOKENS="work-a:<token>,home-b:<token>"` (or single
-  `WATCH_INGEST_TOKEN` for local scripts):
+  `WATCH_INGEST_TOKENS="work-a:<token>,home-b:<token>"` on the hub (snapshot
+  ingest requires a host-bound token; a shared/wildcard `WATCH_INGEST_TOKEN`
+  cannot assert a host on `POST /v1/watch/snapshot`):
 
   ```sh
-  WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=... \
+  WATCH_AGENT_URL=http://127.0.0.1:8765 WATCH_INGEST_TOKEN=<host-token> \
     bun scripts/watch-push.ts /path/to/watch --best-effort
   ```
 
