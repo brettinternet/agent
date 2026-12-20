@@ -26,7 +26,7 @@ import {
   formatAnchoredSummary,
   serializeEntriesForCompaction,
 } from "../src/compaction.ts";
-import { AgentConfigSchema, type CompactionMode, type ToolDispatchMode } from "../src/config.ts";
+import { AgentConfigSchema } from "../src/config.ts";
 import { describeDeferredToolSupport } from "../src/models.ts";
 import { PolicyGate } from "../src/policy/gate.ts";
 import {
@@ -51,6 +51,9 @@ import {
   toPiMessages,
   toPiTools,
 } from "./schema.ts";
+
+export type ToolDispatchMode = "lazy" | "pinned" | "deferred" | "codemode";
+export type CompactionMode = "custom" | "builtin";
 
 export const TOOL_DISPATCH_ARMS: readonly ToolDispatchMode[] = [
   "lazy",
@@ -833,10 +836,29 @@ async function runCompactionCaseForArm(options: {
       timestamp: Date.now(),
     });
   }
+  const seenToolCallIds = new Set<string>();
   for (const kept of keptTail) {
     for (const msg of kept.model ?? []) {
-      if (msg.role === "user" || msg.role === "assistant" || msg.role === "toolResult") {
+      if (msg.role === "user") {
         initialMessages.push(msg);
+      } else if (msg.role === "assistant") {
+        for (const block of msg.content) {
+          if (block.type === "toolCall") seenToolCallIds.add(block.id);
+        }
+        initialMessages.push(msg);
+      } else if (msg.role === "toolResult") {
+        if (seenToolCallIds.has(msg.toolCallId)) {
+          initialMessages.push(msg);
+        } else {
+          const text = msg.content
+            .flatMap((b) => (b.type === "text" && "text" in b ? [String(b.text)] : []))
+            .join("\n");
+          initialMessages.push({
+            role: "user",
+            content: `[Prior tool result (${msg.toolName})]: ${text}`,
+            timestamp: msg.timestamp,
+          });
+        }
       }
     }
   }

@@ -54,7 +54,6 @@ export interface KernelService {
   readonly deepThinkingLevel: ModelThinkingLevel;
   readonly compactionModel: ModelRef;
   readonly compactionThinkingLevel: ModelThinkingLevel;
-  readonly lazyToolsEnabled: boolean;
   readonly registeredToolNames: readonly string[];
   listSessions(options?: { includeArchived?: boolean }): AgentSessionRecord[];
   getSession(sessionId: string): AgentSessionRecord | null;
@@ -133,7 +132,6 @@ export interface KernelServiceFacadeInput {
   readonly deepThinkingLevel: ModelThinkingLevel;
   readonly compactionModel: ModelRef;
   readonly compactionThinkingLevel: ModelThinkingLevel;
-  readonly lazyToolsEnabled: boolean;
 }
 
 export function createKernelServiceFacade(input: KernelServiceFacadeInput): KernelService {
@@ -164,7 +162,6 @@ export function createKernelServiceFacade(input: KernelServiceFacadeInput): Kern
     deepThinkingLevel: input.deepThinkingLevel,
     compactionModel: input.compactionModel,
     compactionThinkingLevel: input.compactionThinkingLevel,
-    lazyToolsEnabled: input.lazyToolsEnabled,
     registeredToolNames: runtime.allTools.map((t) => t.name),
     listSessions: (opts) => stores.sessions.list(opts),
     getSession: (sessionId) => stores.sessions.get(sessionId),

@@ -19,10 +19,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { createDraftTools, type DraftSender } from "../artifacts/draft-tool.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "../artifacts/store.ts";
-import { createQueryToolsTool } from "../codemode/query-tools.ts";
-import { checkTier1ReadOnlyTool } from "../codemode/runner.ts";
 import { createCompactionHook } from "../compaction.ts";
-import { type AgentConfig, resolveToolDispatchMode } from "../config.ts";
+import type { AgentConfig } from "../config.ts";
 import { resolveConfiguredTimezone } from "../context.ts";
 import {
   createDeepWorkerTask,
@@ -64,7 +62,7 @@ import {
   type RunUsagePayload,
   type UspRunTraceResponse,
 } from "../telemetry/usp-traces.ts";
-import { createEnableToolsTool, type ToolCatalog } from "../tool-groups.ts";
+import type { ToolCatalog } from "../tool-groups.ts";
 import { createDirectToolExecutor, type DirectToolExecutor } from "./direct-tools.ts";
 import {
   buildRoutingInstructions,
@@ -738,69 +736,37 @@ export async function assembleKernelRuntime(
     },
   });
 
-  const enableToolsTool = createEnableToolsTool(catalog);
   const deepWorkerTools = createDeepWorkerTools(deepWorkerTask, catalog, {
     model: options.deepModel,
     thinkingLevel: options.deepThinkingLevel,
     now: nowFn,
   });
-  const toolDispatchMode = resolveToolDispatchMode(config.context);
-  const queryToolsTool =
-    toolDispatchMode === "codemode"
-      ? createQueryToolsTool({
-          getTools: () => allToolsRef,
-          policy,
-        })
-      : null;
 
-  const coreTools = [
-    ...options.baseTools,
-    enableToolsTool,
-    ...(queryToolsTool ? [queryToolsTool] : []),
-    ...deepWorkerTools,
-  ];
+  const coreTools = [...options.baseTools, ...deepWorkerTools];
   const allTools = [...coreTools, ...options.extensionTools];
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
-  const coreToolSet = new Set(catalog.coreTools);
-  const rootTools =
-    toolDispatchMode === "lazy" || toolDispatchMode === "deferred"
-      ? allTools.filter((t) => coreToolSet.has(t.name))
-      : toolDispatchMode === "codemode"
-        ? allTools.filter(
-            (t) =>
-              t.name !== "enable_tools" &&
-              (t.name === "query_tools" || !checkTier1ReadOnlyTool(policy, t.name).allowed),
-          )
-        : allTools;
+  const rootTools = allTools;
 
-  const routingInstructions = buildRoutingInstructions({
-    lazyLoading: toolDispatchMode === "lazy" || toolDispatchMode === "deferred",
-    toolDispatch: toolDispatchMode,
-    catalog,
-  });
+  const routingInstructions = buildRoutingInstructions({ catalog });
 
   const configuredTimezone =
     options.configuredTimezone?.trim() || resolveConfiguredTimezone(config);
 
-  const compactionHook =
-    config.context.compaction_mode === "custom"
-      ? createCompactionHook({
-          getModels: () => modelsRef,
-          modelRef: options.compactionModel,
-          thinkingLevel: options.compactionThinkingLevel,
-          now: nowFn,
-          telemetry: stores.telemetry,
-          spendGuard: stores.spendGuard,
-          getParentSpan: (conversationId) => telemetryHooks.getActiveRunParentRef(conversationId),
-          resolveSessionId: (conversationId) =>
-            stores.resolveSessionIdForConversation(conversationId),
-          onCompacted: (conversationId, summary) => {
-            onSessionCompactedRef?.(conversationId, summary);
-          },
-        })
-      : null;
+  const compactionHook = createCompactionHook({
+    getModels: () => modelsRef,
+    modelRef: options.compactionModel,
+    thinkingLevel: options.compactionThinkingLevel,
+    now: nowFn,
+    telemetry: stores.telemetry,
+    spendGuard: stores.spendGuard,
+    getParentSpan: (conversationId) => telemetryHooks.getActiveRunParentRef(conversationId),
+    resolveSessionId: (conversationId) => stores.resolveSessionIdForConversation(conversationId),
+    onCompacted: (conversationId, summary) => {
+      onSessionCompactedRef?.(conversationId, summary);
+    },
+  });
 
   const volatileEnvelopeHook = createVolatileEnvelopeHook({
     envelopeStore,
@@ -827,7 +793,7 @@ export async function assembleKernelRuntime(
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
-      ...(compactionHook ? [compactionHook] : []),
+      compactionHook,
     ],
     sections: createKernelPromptSections({
       soulPrompt: options.soulPrompt,
@@ -907,12 +873,6 @@ export async function assembleKernelRuntime(
           compaction: {
             enabled: true,
             keepRecentTokens: config.context.keep_recent_tokens,
-            ...(config.context.compaction_reserve_tokens !== undefined
-              ? { reserveTokens: config.context.compaction_reserve_tokens }
-              : {}),
-            ...(config.context.compaction_background_threshold !== undefined
-              ? { backgroundThreshold: config.context.compaction_background_threshold }
-              : {}),
           },
           steeringMode: "all",
           followUpMode: "all",
@@ -1057,7 +1017,6 @@ export async function assembleKernelRuntime(
       toolsByName: allToolsByName,
       getConversation: (sessionId) => stores.sessionConversations.get(sessionId) ?? root,
       getSessionArtifactLabels,
-      lazyLoading: config.context.lazy_loading,
       askForFallbackTool: (requestId, prompt, sessionId) =>
         sessionManager.ask(requestId, prompt, "followUp", { sessionId }),
       onApprovalResolved: options.onApprovalResolved,

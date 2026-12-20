@@ -436,7 +436,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         thinking: deepThinkingLevel,
       },
       tools: {
-        lazyLoading: config.context.lazy_loading,
         coreTools: catalogRef?.coreTools ?? [],
         groups: catalogRef?.groups.map((g) => g.id) ?? [],
         groupTools: Object.fromEntries(
@@ -918,7 +917,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     [
       ...baseTools.map((t) => t.name),
       ...extensionTools.map((t) => t.name),
-      "enable_tools",
       "run_deep_task",
       "deep_task_status",
     ],
@@ -1121,7 +1119,6 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     deepThinkingLevel,
     compactionModel,
     compactionThinkingLevel,
-    lazyToolsEnabled: config.context.lazy_loading,
   });
 
   return {

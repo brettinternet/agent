@@ -157,7 +157,6 @@ export interface KernelSessionManagerDeps {
     readonly max_tokens: number;
     readonly keep_recent_tokens: number;
     readonly idle_rollover_minutes: number;
-    readonly lazy_loading: boolean;
   };
   readonly allExtensions: readonly ReturnType<typeof defineExtension>[];
   readonly rootTools: readonly ToolRegistration[];
@@ -659,9 +658,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     deps.withdrawOpenQuestions(sessionId);
     await conv.reset(note || undefined, context);
     deps.policy.clearConversationLabels(conv.id);
-    if (deps.contextConfig.lazy_loading) {
-      await conv.configure({ tools: deps.rootTools }, context);
-    }
     deps.events.emitDurable(
       {
         type: "marker.created",
@@ -819,9 +815,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
         context,
       );
       await sub?.wait(context);
-      if (deps.contextConfig.lazy_loading) {
-        await conv.configure({ tools: deps.rootTools }, context);
-      }
       const after = await contextStats(sessionId);
       return {
         compacted: true,
@@ -943,9 +936,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
           if (live?.run === undefined) {
             await conv.reset(IDLE_ROLLOVER_HANDOFF, context);
             deps.policy.clearConversationLabels(conv.id);
-            if (deps.contextConfig.lazy_loading) {
-              await conv.configure({ tools: deps.rootTools }, context);
-            }
             deps.events.emitDurable(
               {
                 type: "marker.created",

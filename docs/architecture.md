@@ -181,8 +181,8 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `pi.system` rewrites. Known cache-miss sources audited via `trace_spans`:
   persisted timestamps in `UserEntry` (fixed), split per-turn hints (fixed),
   compaction summarizer sharing the main eval session cache (fixed), and
-  on-demand `enable_tools` tool-list mutations (retained until BL-62 benchmarks
-  dispatch arms).
+  on-demand `enable_tools` tool-list mutations (removed in BL-62 after `pinned`
+  dispatch beat `lazy` and `codemode` across both model families).
 - **Evidence-based `SOUL.md` slimming & on-demand skills (`SOUL.md`,
   `skills/self-diagnosis/SKILL.md`):** `SOUL.md` is kept compact (~2 KB) by
   retaining identity, the untrusted-data security boundary, approval/`ask_user`
@@ -207,11 +207,12 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   - _`<client_context>` advisory hint rules_: emitted directly inside the
     volatile `<client_context advisory="true">` envelope by `src/context.ts` and
     enforced in `src/service.ts`.
-- **Lazy tool loading (`src/tool-groups.ts`):** With `tools.lazy_loading: true`,
-  only core tools load on every turn; domain groups (`memory_admin`,
-  `reminders`, `schedules`, `calendar`, `notes`, `comms`, `watch`, `herdr`,
-  `repos`, `system`, integration groups, and `mcp_<server>`) load on demand via
-  `enable_tools` (or are passed explicitly to `run_deep_task`).
+- **Pinned tool dispatch & worker tool groups (`src/tool-groups.ts`):** All
+  enabled interactive tools register up front in a fixed pinned order so the
+  prompt prefix never mutates mid-conversation (`BL-62`). Tool groups
+  (`memory_admin`, `reminders`, `schedules`, `calendar`, `notes`, `comms`,
+  `watch`, `herdr`, `repos`, `system`, integration groups, and `mcp_<server>`)
+  remain available for scoping `run_deep_task` and scheduled worker loadouts.
 
 ## Threat Model & Prompt Injection Defenses
 

@@ -343,8 +343,7 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
           model: { provider: "openrouter", modelId: "example/model", thinking: "minimal" },
           deepModel: { provider: "openrouter", modelId: "example/model", thinking: "high" },
           tools: {
-            lazyLoading: true,
-            coreTools: ["memory_search", "enable_tools"],
+            coreTools: ["memory_search", "history_read"],
             groups: ["system", "repos"],
           },
           context: { maxTokens: 35000, keepRecentTokens: 12000, idleResetHours: 8 },
@@ -441,8 +440,7 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
           model: { provider: "openrouter", modelId: "example/model", thinking: "minimal" },
           deepModel: { provider: "openrouter", modelId: "example/deep", thinking: "high" },
           tools: {
-            lazyLoading: true,
-            coreTools: ["enable_tools", "history_recall"],
+            coreTools: ["memory_search", "history_recall"],
             groups: ["system", "watch"],
             groupTools: {
               system: ["system_info"],

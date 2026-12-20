@@ -193,7 +193,7 @@ describe("ask_user tool & service integration", () => {
   });
 
   test("ask_user is in core tools for main session and deep worker instructions forbid asking directly", () => {
-    const catalog = buildToolCatalog(["ask_user", "memory_search", "enable_tools"]);
+    const catalog = buildToolCatalog(["ask_user", "memory_search", "history_read"]);
     expect(catalog.coreTools).toContain("ask_user");
     expect(DEEP_WORKER_INSTRUCTIONS).toContain("Do not ask the user questions directly");
   });

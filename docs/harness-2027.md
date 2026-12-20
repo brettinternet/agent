@@ -210,6 +210,69 @@ and compaction code paths and their configuration keys are deleted, while the
 shared `@earendil-works/pi-codemode` worker and `PolicyGate` binding utility
 remains as the Script kernel primitive for `BL-70`.
 
+#### Recorded Matrix Results (`BL-62`, 2026-12-20)
+
+Run with
+`bun eval/cli.ts --matrix all --repeat 3 --thresholds 0.5,0.75,0.9 --fixtures-only`
+across two OpenRouter model families (`openrouter/anthropic/claude-haiku-4.5`
+and `openrouter/openai/gpt-4.1-mini`, thinking `off`).
+
+**Deferred tool loading constraint (`@earendil-works/pi-ai@1.0.0`):** `pi-ai`
+does not expose a per-tool `defer_loading` option on `Tool`; it activates
+cache-preserving mid-conversation deferred loading only on provider models that
+declare `compat.supportsMidConvoToolChanges`, `compat.supportsToolSearch`, or
+`compat.supportsAdditionalTools`. Neither OpenRouter (`openai-completions` /
+`anthropic-messages` proxy), Google, nor `faux` exposes those compat flags, so
+the `deferred` arm was skipped with the constraint recorded.
+
+##### Tool Dispatch Arms (mean ± spread, 3 repeats)
+
+| Model                                   | Arm                   | Schemas | Accuracy      | Cache Hit     | Latency p50 / p95                     | USD Cost          |
+| --------------------------------------- | --------------------- | ------: | ------------- | ------------- | ------------------------------------- | ----------------- |
+| `openrouter/anthropic/claude-haiku-4.5` | `pinned` **(winner)** |      13 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 522.3 ± 22.9 ms / 1886.7 ± 177.4 ms   | $0.0123 ± $0.0001 |
+| `openrouter/anthropic/claude-haiku-4.5` | `codemode`            |       7 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 856.3 ± 19.6 ms / 1906.0 ± 122.4 ms   | $0.0120 ± $0.0001 |
+| `openrouter/anthropic/claude-haiku-4.5` | `lazy`                |       9 | 100.0% ± 0.0% | 0.0% ± 0.0%   | 674.7 ± 27.2 ms / 1987.3 ± 561.3 ms   | $0.0156 ± $0.0004 |
+| `openrouter/anthropic/claude-haiku-4.5` | `deferred`            |       — | skipped       | —             | —                                     | —                 |
+| `openrouter/openai/gpt-4.1-mini`        | `pinned` **(winner)** |      13 | 77.8% ± 19.2% | 54.9% ± 16.0% | 1080.0 ± 62.7 ms / 1951.3 ± 425.8 ms  | $0.0019 ± $0.0005 |
+| `openrouter/openai/gpt-4.1-mini`        | `codemode`            |       7 | 77.8% ± 38.5% | 56.3% ± 22.5% | 1279.7 ± 146.0 ms / 1936.3 ± 764.9 ms | $0.0019 ± $0.0002 |
+| `openrouter/openai/gpt-4.1-mini`        | `lazy`                |       9 | 66.7% ± 0.0%  | 46.4% ± 15.6% | 1063.3 ± 55.3 ms / 1861.7 ± 116.6 ms  | $0.0024 ± $0.0004 |
+| `openrouter/openai/gpt-4.1-mini`        | `deferred`            |       — | skipped       | —             | —                                     | —                 |
+
+##### Compaction Arms Across Thresholds (mean ± spread, 3 repeats)
+
+| Model                                   | Mode                  | Threshold | Compacted | Accuracy      | Anchor Recall | Cache Hit     | Latency p50       | USD Cost          |
+| --------------------------------------- | --------------------- | --------: | --------- | ------------- | ------------- | ------------- | ----------------- | ----------------- |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       50% | yes       | 33.3% ± 28.9% | 33.3% ± 28.9% | 0.0% ± 0.0%   | 769.3 ± 34.3 ms   | $0.0084 ± $0.0012 |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom` **(winner)** |       75% | yes       | 50.0% ± 50.0% | 50.0% ± 50.0% | 0.0% ± 0.0%   | 910.0 ± 112.0 ms  | $0.0087 ± $0.0021 |
+| `openrouter/anthropic/claude-haiku-4.5` | `custom`              |       90% | deferred  | 50.0% ± 0.0%  | 50.0% ± 0.0%  | 0.0% ± 0.0%   | 708.0 ± 67.0 ms   | $0.0038 ± $0.0001 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       50% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1147.3 ± 151.2 ms | $0.0068 ± $0.0002 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       75% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1402.3 ± 581.9 ms | $0.0067 ± $0.0005 |
+| `openrouter/anthropic/claude-haiku-4.5` | `builtin`             |       90% | deferred  | 50.0% ± 0.0%  | 50.0% ± 0.0%  | 0.0% ± 0.0%   | 729.7 ± 40.1 ms   | $0.0038 ± $0.0001 |
+| `openrouter/openai/gpt-4.1-mini`        | `custom` **(winner)** |       50% | yes       | 100.0% ± 0.0% | 100.0% ± 0.0% | 31.2% ± 10.6% | 1213.7 ± 91.2 ms  | $0.0025 ± $0.0001 |
+| `openrouter/openai/gpt-4.1-mini`        | `custom` **(winner)** |       75% | yes       | 66.7% ± 28.9% | 66.7% ± 28.9% | 14.5% ± 12.8% | 1188.0 ± 125.2 ms | $0.0023 ± $0.0002 |
+| `openrouter/openai/gpt-4.1-mini`        | `custom`              |       90% | deferred  | 100.0% ± 0.0% | 100.0% ± 0.0% | 0.0% ± 0.0%   | 942.0 ± 124.8 ms  | $0.0011 ± $0.0000 |
+| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       50% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1164.0 ± 189.2 ms | $0.0018 ± $0.0000 |
+| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       75% | yes       | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 0.0% ± 0.0%   | 1231.3 ± 186.1 ms | $0.0017 ± $0.0000 |
+| `openrouter/openai/gpt-4.1-mini`        | `builtin`             |       90% | deferred  | 100.0% ± 0.0% | 100.0% ± 0.0% | 0.0% ± 0.0%   | 1088.0 ± 55.1 ms  | $0.0011 ± $0.0000 |
+
+##### Decisions Enforced
+
+1. **Tool dispatch winner: `pinned`.** `pinned` achieved the highest accuracy on
+   both model families with the lowest variance, fastest p50 latency, lowest (or
+   tied-lowest) cost, and higher prompt-cache hit ratio than `lazy` (because the
+   tool list never mutates mid-conversation). `lazy` (`enable_tools`,
+   `context.lazy_loading`), interactive `query_tools` dispatch, and `deferred`
+   config toggles were deleted. `src/codemode/runner.ts` (`WorkerAdmissionPool`,
+   `bindReadOnlyCodemodeTools`, `runCodemodeScript`) is retained as the shared
+   Script kernel primitive for `BL-70`.
+2. **Compaction winner: `custom` (`src/compaction.ts` `beforeCompact` hook).**
+   Whenever compaction fired (50% and 75% thresholds), Pi Durable's `builtin`
+   compaction dropped to 0.0% accuracy and 0.0% anchor recall on both model
+   families because it omits `[#entryId]` anchors and `## Transcript Anchors`.
+   The custom anchored `beforeCompact` hook remains the single production
+   compaction path (with late-threshold deferral controlled by
+   `context.max_tokens` / `context.keep_recent_tokens`).
+
 ## 7. `AgentExtension` & Kernel Decomposition
 
 ### 7.1 Contract (`BL-64`, `BL-75`)

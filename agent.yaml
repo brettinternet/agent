@@ -63,8 +63,6 @@ context:
   keep_recent_tokens: 12000
   # Cleanly reset active context after this many minutes of silence when no approvals are pending (0 disables).
   idle_rollover_minutes: 480
-  # Lazy-load non-core tool groups on demand via `enable_tools` to keep front-desk turns fast.
-  lazy_loading: true
 
 policy:
   # Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Inbox).

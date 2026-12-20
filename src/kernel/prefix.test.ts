@@ -28,19 +28,12 @@ describe("src/kernel/prefix", () => {
     expect(extractSourceHostFromTurn("watch:fallback-host:99", "plain text")).toBe("fallback-host");
   });
 
-  test("builds static kernel prompt sections in stable order and conditionally appends lazy catalog", () => {
-    const lazyRouting = buildRoutingInstructions({
-      lazyLoading: true,
-      catalog: { renderCatalogPrompt: () => "GROUPS: mail, notes" },
-    });
-    expect(lazyRouting).toContain("enable_tools");
-    expect(lazyRouting).toContain("GROUPS: mail, notes");
-
+  test("builds static kernel prompt sections in stable order with pinned tool routing", () => {
     const pinnedRouting = buildRoutingInstructions({
-      lazyLoading: false,
       catalog: { renderCatalogPrompt: () => "GROUPS: mail, notes" },
     });
     expect(pinnedRouting).not.toContain("enable_tools");
+    expect(pinnedRouting).toContain("GROUPS: mail, notes");
 
     const sections = createKernelPromptSections({
       soulPrompt: "SOUL",

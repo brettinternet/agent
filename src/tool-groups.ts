@@ -1,5 +1,3 @@
-import { Type } from "@earendil-works/pi-ai";
-import { defineTool } from "@earendil-works/pi-durable";
 import { AGENT_EXTENSIONS, getExtensionToolGroups } from "./extensions/registry.ts";
 import type { AgentExtension, ToolGroupSpec } from "./extensions/types.ts";
 
@@ -18,7 +16,6 @@ const CORE_TOOL_NAMES = new Set([
   "web_fetch",
   "extract",
   "skill_read",
-  "enable_tools",
   "ask_user",
   "propose_plan",
   "create_draft",
@@ -167,59 +164,10 @@ export function buildToolCatalog(
     renderCatalogPrompt() {
       if (groups.length === 0) return "";
       const lines = [
-        "Lazy tool groups available via `enable_tools` (or pass to `run_deep_task` `tool_groups`):",
+        "Tool groups available for `run_deep_task` `tool_groups`:",
         ...groups.map((g) => `- \`${g.id}\`: ${g.summary}`),
       ];
       return lines.join("\n");
     },
   };
-}
-
-export function createEnableToolsTool(catalog: ToolCatalog) {
-  return defineTool({
-    name: "enable_tools",
-    description:
-      "Lazy-load one or more additional tool groups into this conversation for immediate use on the next step. Pass group IDs from the lazy tool catalog (e.g. ['comms', 'notes', 'herdr', 'mcp_watch']) or ['all'].",
-    parameters: Type.Object(
-      {
-        groups: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
-          minItems: 1,
-          maxItems: 12,
-          description: "Tool group IDs to enable in this thread.",
-        }),
-      },
-      { additionalProperties: false },
-    ),
-    replay: "safe",
-    async execute(args) {
-      const { tools, unknown, matchedGroups } = catalog.resolveGroups(args.groups);
-      if (tools.length === 0) {
-        const available = catalog.groups.map((g) => g.id).join(", ");
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `No matching tool groups found (${unknown.join(", ")}). Available groups: ${available || "none"}.`,
-            },
-          ],
-        };
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              enabled_groups: matchedGroups,
-              added_tools: tools,
-              ...(unknown.length > 0 ? { unknown_groups: unknown } : {}),
-            }),
-          },
-        ],
-        control: {
-          addTools: tools,
-        },
-      };
-    },
-  });
 }

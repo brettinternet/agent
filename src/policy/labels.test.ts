@@ -612,7 +612,7 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        context: { keep_recent_tokens: 1000, lazy_loading: false },
+        context: { keep_recent_tokens: 1000 },
         policy: { labels: { mode: "enforce" } },
       }),
       onApprovalRequested: (approval) => {
@@ -714,7 +714,6 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       buildModels: () => models,
       model,
       config: AgentConfigSchema.parse({
-        context: { lazy_loading: false },
         policy: {
           hosts: {
             "work-a": { trust_profile: "restricted" },

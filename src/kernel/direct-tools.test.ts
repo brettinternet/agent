@@ -83,7 +83,6 @@ describe("src/kernel/direct-tools", () => {
       toolsByName: new Map([[tool.name, tool]]),
       getConversation: () => fakeConv,
       getSessionArtifactLabels: () => ({ integrity: "trusted", confidentiality: "private" }),
-      lazyLoading: false,
       askForFallbackTool: async () => null,
       now: () => 3000,
     });
@@ -134,7 +133,6 @@ describe("src/kernel/direct-tools", () => {
         toolsByName: new Map([[tool.name, tool]]),
         getConversation: () => ({ id: 1 as unknown as ConversationId }) as Conversation,
         getSessionArtifactLabels: () => ({ integrity: "trusted", confidentiality: "private" }),
-        lazyLoading: false,
         askForFallbackTool: async () => null,
         now: () => 3000,
       });
