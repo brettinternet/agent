@@ -260,6 +260,15 @@ describe("portable handoff artifacts (/handoff, create_handoff, and session seed
             ev.sessionId === created.id && ev.type === "message.created" && ev.data.role === "user",
         ),
       ).toBe(false);
+      expect(
+        durableEvents.some(
+          (ev) =>
+            ev.sessionId === created.id &&
+            ev.type === "message.created" &&
+            ev.data.role === "system" &&
+            ev.data.parts.some((p) => p.type === "text" && p.text.includes(handoff.goal)),
+        ),
+      ).toBe(true);
 
       const reply = await service.ask("req-seeded-1", "What should we tackle first?", "followUp", {
         sessionId: created.id,
