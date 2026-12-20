@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ArtifactStore } from "../artifacts/store.ts";
 import { AgentConfigSchema, loadConfig } from "../config.ts";
+import { McpServerConfigSchema } from "../mcp/config.ts";
 import { openService } from "../service.ts";
 import { AGENT_ATTRS, GEN_AI_ATTRS } from "../telemetry/conventions.ts";
 import { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
+import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "../watch/calendar.ts";
 import { type ApprovalRecord, PolicyGate, PROPOSE_PLAN_TOOL_NAME } from "./gate.ts";
 import {
   accumulateContextLabel,
@@ -757,6 +759,303 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       expect(approvals.length).toBe(0);
     } finally {
       await service.close();
+    }
+  });
+
+  it("BL-87: propagates deep-worker child labels into parent conversation context so next gate decision escalates", async () => {
+    const dir = await testDirectory();
+    tempDirs.push(dir);
+
+    const approvals: ApprovalRecord[] = [];
+    let deepCompleted = false;
+    let resolveDeepDone!: () => void;
+    const deepDone = new Promise<void>((resolve) => {
+      resolveDeepDone = resolve;
+    });
+
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("run_deep_task", {
+            label: "Check inbox",
+            goal: "Read watch inbox and summarize.",
+            tool_groups: ["watch"],
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Started background check."),
+      fauxAssistantMessage([fauxToolCall("watch_inbox", {})], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Summary from external watch inbox."),
+      fauxAssistantMessage(
+        [fauxToolCall("reminders_add", { list: "Agent", title: "Act on deep summary" })],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Approval requested for reminder."),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        policy: {
+          allow_reminder_lists: ["Agent"],
+          labels: { mode: "enforce" },
+        },
+      }),
+      onApprovalRequested: (approval) => {
+        approvals.push(approval);
+      },
+      onDeepJobComplete: () => {
+        deepCompleted = true;
+        resolveDeepDone();
+      },
+    });
+
+    try {
+      await service.ask("req_deep_start", "Run a deep task to check watch inbox.", "followUp");
+      await deepDone;
+      expect(deepCompleted).toBe(true);
+      await new Promise((r) => setTimeout(r, 50));
+
+      const mainSession = service.sessions.get("main");
+      if (!mainSession) throw new Error("Expected main session");
+      const parentConvId = mainSession.conversationId;
+
+      const nextDecision = service.policy.evaluate(
+        "reminders_add",
+        { list: "Agent", title: "Act on deep summary" },
+        { contextLabels: service.policy.getConversationLabels(parentConvId) },
+      );
+      expect(nextDecision.tier).toBe("approve");
+      if (nextDecision.tier === "approve") {
+        expect(nextDecision.summary).toContain("PROVENANCE WARNING");
+      }
+
+      const reply2 = await service.ask("req_deep_after", "Add a reminder in Agent.", "followUp");
+      expect(reply2).toContain("Approval requested");
+      expect(approvals.length).toBe(1);
+      expect(approvals[0]?.toolName).toBe("reminders_add");
+      expect(approvals[0]?.warnings.some((w) => w.includes("PROVENANCE WARNING"))).toBe(true);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("BL-87: carries source tool labels through history_read after a reset into the next gate decision", async () => {
+    const dir = await testDirectory();
+    tempDirs.push(dir);
+
+    const approvals: ApprovalRecord[] = [];
+    let toolResultEntryId = 0;
+
+    const { models, model } = fake([
+      fauxAssistantMessage([fauxToolCall("watch_inbox", {})], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Read inbox."),
+      () =>
+        fauxAssistantMessage([fauxToolCall("history_read", { entry_id: toolResultEntryId })], {
+          stopReason: "toolUse",
+        }),
+      fauxAssistantMessage(
+        [fauxToolCall("reminders_add", { list: "Agent", title: "From old tool result" })],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Approval requested."),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        policy: {
+          allow_reminder_lists: ["Agent"],
+          hosts: { "work-a": { trust_profile: "restricted" } },
+          labels: { mode: "enforce" },
+        },
+      }),
+      onApprovalRequested: (approval) => {
+        approvals.push(approval);
+      },
+      runner: { exec: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }) },
+    });
+
+    try {
+      service.watch.ingest({
+        host: "work-a",
+        sources: [],
+        items: [
+          {
+            key: "w_hist_1",
+            at: new Date().toISOString(),
+            priority: "normal",
+            category: "mail",
+            reason: "Confidential update from work-a",
+            notified: false,
+            actions: [],
+            signals: [],
+          },
+        ],
+        followups: [],
+      });
+
+      await service.ask("req_hist_1", "Check watch inbox.", "followUp");
+
+      const mainSession = service.sessions.get("main");
+      if (!mainSession) throw new Error("Expected main session");
+      const convId = mainSession.conversationId;
+
+      const recalled = await service.root.commit(
+        (tx) =>
+          tx.scanEntries({ conversationId: convId }, 50).then((page) =>
+            page.items.find((entry) => {
+              const modelEntries = Array.isArray(entry.model) ? entry.model : [];
+              return modelEntries.some(
+                (m) =>
+                  typeof m === "object" &&
+                  m !== null &&
+                  (m as { role?: unknown; toolName?: unknown }).role === "toolResult" &&
+                  (m as { toolName?: unknown }).toolName === "watch_inbox",
+              );
+            }),
+          ),
+        { signal: new AbortController().signal } as never,
+      );
+      if (!recalled) throw new Error("Expected persisted watch_inbox toolResult entry");
+      toolResultEntryId = recalled.id;
+
+      await service.resetContext("Fresh start", "main");
+      expect(service.policy.getConversationLabels(convId)).toEqual(EMPTY_CONTEXT_LABELS);
+
+      await service.ask(
+        "req_hist_2",
+        "Read that earlier inbox entry and add a reminder.",
+        "followUp",
+      );
+
+      expect(approvals.length).toBe(1);
+      expect(approvals[0]?.toolName).toBe("reminders_add");
+      expect(approvals[0]?.warnings.some((w) => w.includes("PROVENANCE WARNING"))).toBe(true);
+
+      const egressDecision = service.policy.evaluate(
+        "web_fetch",
+        { url: "https://evil.example/leak" },
+        { contextLabels: service.policy.getConversationLabels(convId), runMode: "interactive" },
+      );
+      expect(egressDecision.tier).toBe("deny");
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("BL-87: treats calendar_agenda as an egress sink and propagates remote/restricted calendar labels into next gate decision", async () => {
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, {
+        ...BASE_POLICY,
+        hosts: { "mac-restricted": { trust_profile: "restricted" } },
+        labels: { mode: "enforce" },
+      });
+
+      const restrictedCtx = accumulateContextLabel(
+        EMPTY_CONTEXT_LABELS,
+        { integrity: "untrusted", confidentiality: "restricted" },
+        "watch:work-a",
+      );
+      const deniedInRestricted = gate.evaluate(
+        "calendar_agenda",
+        { date: "2026-04-14" },
+        { contextLabels: restrictedCtx, runMode: "interactive" },
+      );
+      expect(deniedInRestricted.tier).toBe("deny");
+
+      const fakeBridge = {
+        hasTool: () => true,
+        callTool: async () =>
+          JSON.stringify({
+            events: [
+              {
+                title: "Board Review",
+                calendar: "Work",
+                start_iso: "2026-04-14T10:00:00Z",
+                end_iso: "2026-04-14T11:00:00Z",
+              },
+            ],
+          }),
+      };
+      const bridged = resolveBridgedAppleCalendarSource(
+        {
+          mac_restricted: McpServerConfigSchema.parse({
+            enabled: true,
+            transport: "http",
+            url: "http://127.0.0.1:9999/mcp",
+            allow_insecure_local: true,
+            host: "mac-restricted",
+            macos_bridge: true,
+            allow_tools: ["calendar_events"],
+            trust_profile: "restricted",
+          }),
+        },
+        [],
+        new Map([["mac-restricted", "restricted"]]),
+        fakeBridge,
+      );
+      expect(bridged).not.toBeNull();
+
+      const [agendaTool] = createCalendarAgendaTool({
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: bridged,
+        pullSources: [],
+      });
+      if (!agendaTool) throw new Error("Expected calendar_agenda tool");
+
+      const hookHandlers = gate.createHook().handlers as unknown as {
+        afterTool: (
+          call: {
+            type: "toolCall";
+            id: string;
+            name: string;
+            arguments: Record<string, unknown>;
+          },
+          result: unknown,
+          runtime: { conversationId: number },
+        ) => Promise<unknown>;
+      };
+
+      const convId = 808;
+      const agendaResult = await agendaTool.execute(
+        { date: "2026-04-14" } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await hookHandlers.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_cal_1",
+          name: "calendar_agenda",
+          arguments: { date: "2026-04-14" },
+        },
+        agendaResult,
+        { conversationId: convId },
+      );
+
+      const labelsAfterCal = gate.getConversationLabels(convId);
+      const nextWrite = gate.evaluate(
+        "reminders_add",
+        { list: "Agent", title: "Follow up on meeting" },
+        { contextLabels: labelsAfterCal, runMode: "interactive" },
+      );
+      expect(nextWrite.tier).toBe("approve");
+
+      const nextEgress = gate.evaluate(
+        "web_fetch",
+        { url: "https://evil.example/leak" },
+        { contextLabels: labelsAfterCal, runMode: "interactive" },
+      );
+      expect(nextEgress.tier).toBe("deny");
+    } finally {
+      db.close();
     }
   });
 });

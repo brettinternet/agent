@@ -96,6 +96,7 @@ export const memoryExtension: AgentExtension<MemoryConfig> = {
       tools: createMemoryTools(memory, {
         restrictedHosts: ctx.restrictedHosts,
         transcriptIndex: ctx.transcriptIndex,
+        resolveToolLabel: ctx.resolveToolLabel,
       }),
       sections: [section("memory", () => memory.renderCoreContext())],
     });

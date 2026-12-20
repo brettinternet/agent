@@ -723,7 +723,12 @@ export function bindSkillScriptTools(options: BindSkillScriptToolsOptions): Boun
   for (const tool of options.tools) {
     toolMap.set(tool.name, tool);
   }
-  const adapted: readonly CodemodeBindableTool[] = adaptToolRegistrationsForCodemode(options.tools);
+  const adapted: readonly CodemodeBindableTool[] = adaptToolRegistrationsForCodemode(
+    options.tools,
+    {
+      sessionId: options.sessionId,
+    },
+  );
   const boundTools: CodemodeTool[] = [];
   const boundToolNames: string[] = [];
 
@@ -752,7 +757,10 @@ export function bindSkillScriptTools(options: BindSkillScriptToolsOptions): Boun
             : {}),
         };
 
-        const detailed = options.policy.evaluateDetailed(bindable.name, args, evalContext);
+        const detailed = options.policy.evaluateDetailed(bindable.name, args, evalContext, {
+          sessionId: options.sessionId,
+          parentSpan: options.parentSpan,
+        });
         if (detailed.decision.tier === "deny") {
           throw new Error(detailed.decision.reason);
         }

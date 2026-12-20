@@ -88,6 +88,11 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly telemetry?: SqliteTelemetryContext;
   readonly spendGuard?: SpendGuard;
   readonly resolveSessionId?: (conversationId: ConversationId | undefined) => string;
+  readonly resolveToolLabel?: (
+    toolName: string,
+    args?: Record<string, unknown>,
+    resultText?: string,
+  ) => { readonly label: ToolLabel; readonly sourceTag: string };
   readonly watch?: WatchStore;
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;

@@ -10,7 +10,7 @@ import {
 import { formatDirectApprovalOutput } from "../direct-tool-format.ts";
 import type { SessionEventBus } from "../events/bus.ts";
 import { DEFAULT_SESSION_ID, type MessagePart } from "../events/types.ts";
-import type { ApprovalRecord, PolicyGate } from "../policy/gate.ts";
+import type { ApprovalRecord, PolicyEvalContext, PolicyGate } from "../policy/gate.ts";
 import type { ContentLabel } from "../policy/labels.ts";
 
 export interface ResolveApprovalResult {
@@ -45,6 +45,7 @@ export interface DirectToolExecutorDeps {
     PolicyGate,
     | "evaluate"
     | "consumeApproved"
+    | "getConversationLabels"
     | "getToolLabel"
     | "recordContextLabel"
     | "resolve"
@@ -103,7 +104,14 @@ export function createDirectToolExecutor(deps: DirectToolExecutorDeps): DirectTo
         return { ok: false, message: `Invalid stored arguments for ${id}: ${msg}` };
       }
 
-      const policyCheck = deps.policy.evaluate(resolved.toolName, parsedArgs);
+      const evalContext: PolicyEvalContext = {
+        contextLabels: deps.policy.getConversationLabels(targetConv.id),
+        conversationId: String(targetConv.id),
+        runMode: "interactive",
+      };
+      const policyCheck = deps.policy.evaluate(resolved.toolName, parsedArgs, evalContext, {
+        sessionId: targetSessionId,
+      });
       if (policyCheck.tier === "deny") {
         return { ok: false, message: policyCheck.reason };
       }
@@ -150,7 +158,11 @@ export function createDirectToolExecutor(deps: DirectToolExecutorDeps): DirectTo
         targetSessionId,
       );
       try {
-        const result = await tool.execute(validatedArgs as never, undefined as never, context);
+        const result = await tool.execute(
+          validatedArgs as never,
+          { conversationId: targetConv.id, sessionId: targetSessionId } as never,
+          context,
+        );
         const toolErrored = Boolean(
           typeof result === "object" &&
             result !== null &&
