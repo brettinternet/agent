@@ -1,7 +1,12 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { exportOtlpJsonl, renderTraceTree } from "../src/telemetry/export.ts";
+import { utcDayKey } from "../src/telemetry/conventions.ts";
+import {
+  exportOtlpJsonl,
+  renderShadowPolicySummary,
+  renderTraceTree,
+} from "../src/telemetry/export.ts";
 import { SqliteTelemetryContext, type TraceQueryFilter } from "../src/telemetry/sqlite-adapter.ts";
 
 const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -12,6 +17,10 @@ export interface TracesCliOptions {
   readonly runId?: string;
   readonly sessionId?: string;
   readonly day?: string;
+  readonly fromDay?: string;
+  readonly toDay?: string;
+  readonly days?: number;
+  readonly shadowSummary?: boolean;
   readonly exportFormat?: "jsonl";
   readonly help?: boolean;
 }
@@ -25,6 +34,10 @@ export function parseTracesArgs(
   let runId: string | undefined;
   let sessionId: string | undefined;
   let day: string | undefined;
+  let fromDay: string | undefined;
+  let toDay: string | undefined;
+  let days: number | undefined;
+  let shadowSummary = false;
   let exportFormat: "jsonl" | undefined;
   let help = false;
 
@@ -72,6 +85,34 @@ export function parseTracesArgs(
         day = val;
         break;
       }
+      case "--from": {
+        const val = argv[++i];
+        if (!val || !UTC_DAY_RE.test(val)) {
+          throw new Error("--from requires a UTC date in YYYY-MM-DD format");
+        }
+        fromDay = val;
+        break;
+      }
+      case "--to": {
+        const val = argv[++i];
+        if (!val || !UTC_DAY_RE.test(val)) {
+          throw new Error("--to requires a UTC date in YYYY-MM-DD format");
+        }
+        toDay = val;
+        break;
+      }
+      case "--days": {
+        const val = argv[++i];
+        const parsed = Number(val);
+        if (!val || !Number.isInteger(parsed) || parsed < 1 || parsed > 365) {
+          throw new Error("--days requires an integer between 1 and 365");
+        }
+        days = parsed;
+        break;
+      }
+      case "--shadow-summary":
+        shadowSummary = true;
+        break;
       case "--export": {
         const val = argv[++i];
         if (val !== "jsonl") {
@@ -85,12 +126,29 @@ export function parseTracesArgs(
     }
   }
 
+  if (day && (fromDay || toDay || days !== undefined)) {
+    throw new Error("--day cannot be combined with --from, --to, or --days");
+  }
+  if (days !== undefined && (fromDay || toDay)) {
+    throw new Error("--days cannot be combined with --from or --to");
+  }
+  if (fromDay && toDay && fromDay > toDay) {
+    throw new Error("--from date must be on or before --to date");
+  }
+  if (shadowSummary && exportFormat) {
+    throw new Error("--shadow-summary cannot be combined with --export");
+  }
+
   return {
     stateDir,
     ...(last !== undefined ? { last } : {}),
     ...(runId ? { runId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(day ? { day } : {}),
+    ...(fromDay ? { fromDay } : {}),
+    ...(toDay ? { toDay } : {}),
+    ...(days !== undefined ? { days } : {}),
+    ...(shadowSummary ? { shadowSummary } : {}),
     ...(exportFormat ? { exportFormat } : {}),
     ...(help ? { help } : {}),
   };
@@ -100,22 +158,43 @@ export function tracesUsageText(): string {
   return [
     "Usage: task traces -- [options]",
     "",
-    "Inspect SQLite trace trees or export secret-free OTLP-compatible JSONL.",
+    "Inspect SQLite trace trees, summarize policy.label.shadow spans, or export secret-free OTLP-compatible JSONL.",
     "",
     "Options:",
-    "  --last <N>          Show the latest N traces (default: 10)",
-    "  --run <runId>       Filter traces by run ID",
-    "  --session <id>      Filter traces by session ID",
-    "  --day <YYYY-MM-DD>  Filter traces by UTC day",
-    "  --export jsonl      Export matching traces as OTLP-compatible JSONL",
-    "  --dir <path>        Override state directory (default: .state)",
-    "  -h, --help          Show this help message",
+    "  --last <N>            Show the latest N traces (default: 10)",
+    "  --run <runId>         Filter traces by run ID",
+    "  --session <id>        Filter traces by session ID",
+    "  --day <YYYY-MM-DD>    Filter traces by UTC day",
+    "  --from <YYYY-MM-DD>   Filter traces from UTC day (inclusive)",
+    "  --to <YYYY-MM-DD>     Filter traces through UTC day (inclusive)",
+    "  --days <N>            Filter traces over the last N UTC days ending today",
+    "  --shadow-summary      Summarize policy.label.shadow spans by rule, tool, and would-be tier",
+    "  --export jsonl        Export matching traces as OTLP-compatible JSONL",
+    "  --dir <path>          Override state directory (default: .state)",
+    "  -h, --help            Show this help message",
   ].join("\n");
+}
+
+function resolveDateRange(
+  opts: TracesCliOptions,
+  nowMs: number,
+): { readonly day?: string; readonly fromDay?: string; readonly toDay?: string } {
+  if (opts.day) return { day: opts.day };
+  if (opts.days !== undefined) {
+    const toDay = utcDayKey(nowMs);
+    const fromDay = utcDayKey(nowMs - (opts.days - 1) * 86_400_000);
+    return { fromDay, toDay };
+  }
+  return {
+    ...(opts.fromDay ? { fromDay: opts.fromDay } : {}),
+    ...(opts.toDay ? { toDay: opts.toDay } : {}),
+  };
 }
 
 export function runTracesCli(
   argv: readonly string[],
   defaultStateDir = process.env.AGENT_STATE_DIR || ".state",
+  nowMs = Date.now(),
 ): { exitCode: number; stdout: string; stderr: string } {
   let opts: TracesCliOptions;
   try {
@@ -133,11 +212,17 @@ export function runTracesCli(
     return { exitCode: 0, stdout: `${tracesUsageText()}\n`, stderr: "" };
   }
 
+  const range = resolveDateRange(opts, nowMs);
   const dbPath = join(resolve(opts.stateDir), "app.sqlite");
   if (!existsSync(dbPath)) {
     return {
       exitCode: 0,
-      stdout: opts.exportFormat === "jsonl" ? "" : "No trace spans found.\n",
+      stdout:
+        opts.exportFormat === "jsonl"
+          ? ""
+          : opts.shadowSummary
+            ? `${renderShadowPolicySummary([], range)}\n`
+            : "No trace spans found.\n",
       stderr: "",
     };
   }
@@ -150,7 +235,28 @@ export function runTracesCli(
     if (!tableExists) {
       return {
         exitCode: 0,
-        stdout: opts.exportFormat === "jsonl" ? "" : "No trace spans found.\n",
+        stdout:
+          opts.exportFormat === "jsonl"
+            ? ""
+            : opts.shadowSummary
+              ? `${renderShadowPolicySummary([], range)}\n`
+              : "No trace spans found.\n",
+        stderr: "",
+      };
+    }
+
+    // Reuse SqliteTelemetryContext's read queries over the readonly connection.
+    const reader = Object.create(SqliteTelemetryContext.prototype) as SqliteTelemetryContext;
+    (reader as unknown as { db: Database }).db = db;
+
+    if (opts.shadowSummary) {
+      const shadowSpans = reader.querySpansByName("policy.label.shadow", {
+        ...range,
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      });
+      return {
+        exitCode: 0,
+        stdout: `${renderShadowPolicySummary(shadowSpans, range)}\n`,
         stderr: "",
       };
     }
@@ -159,12 +265,9 @@ export function runTracesCli(
       ...(opts.last !== undefined ? { last: opts.last } : {}),
       ...(opts.runId ? { runId: opts.runId } : {}),
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-      ...(opts.day ? { day: opts.day } : {}),
+      ...range,
     };
 
-    // Reuse SqliteTelemetryContext's read query over the readonly connection.
-    const reader = Object.create(SqliteTelemetryContext.prototype) as SqliteTelemetryContext;
-    (reader as unknown as { db: Database }).db = db;
     const spans = reader.querySpans(filter);
 
     if (opts.exportFormat === "jsonl") {

@@ -135,8 +135,10 @@ packages provide.
   with a visible notice and status `budget_exceeded`, and never retries. Evals
   and shadow runs have their own budgets.
 - **CLI:**
-  `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --export jsonl`
-  (OTLP-compatible JSONL). `/usage` reads `spend_ledger`.
+  `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N | --shadow-summary | --export jsonl`
+  (OTLP-compatible JSONL, plus `--shadow-summary` to summarize
+  `policy.label.shadow` spans by rule, tool, and would-be tier). `/usage` reads
+  `spend_ledger`.
 
 Span attributes are bounded and secret-free: never raw arguments, outputs,
 prompts, or tokens. There is no collector, daemon, or external database.

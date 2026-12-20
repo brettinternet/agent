@@ -87,8 +87,9 @@ tasks:
 
   traces:
     desc:
-      Inspect SQLite trace trees or export OTLP-compatible JSONL (--last, --run,
-      --session, --day, --export jsonl)
+      Inspect SQLite trace trees, summarize policy.label.shadow spans, or export
+      OTLP-compatible JSONL (--last, --run, --session, --day, --from, --to,
+      --days, --shadow-summary, --export jsonl)
     cmd: mise exec bun -- bun scripts/traces.ts {{.CLI_ARGS}}
 
   eval:

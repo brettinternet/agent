@@ -263,7 +263,7 @@ export class SpendGuard {
     if (conversationId !== undefined) {
       const state = this.runs.get(conversationId);
       if (state) {
-        if (caller === "deep_worker") {
+        if (caller === "deep_worker" || state.caller === "deep_worker") {
           if (
             this.budgets.per_deep_job_usd > 0 &&
             state.turnCostUsd >= this.budgets.per_deep_job_usd
@@ -334,22 +334,26 @@ export class SpendGuard {
 
   /**
    * Checks `live_voice_daily_minutes` against accumulated UTC-day seconds.
+   * When a channel-level `channelCapMinutes` is also provided, enforces the tighter
+   * positive cap so Live Voice daily minutes have a single enforcement guard.
    */
   checkLiveVoiceDailyMinutes(
     todaySeconds: number,
     nowMs = this.now(),
+    channelCapMinutes?: number,
   ): { readonly ok: true } | { readonly ok: false; readonly trip: BudgetTrip } {
-    if (this.budgets.live_voice_daily_minutes <= 0) return { ok: true };
+    const guardCap = this.budgets.live_voice_daily_minutes;
+    const channelCap = channelCapMinutes ?? 0;
+    const effectiveCap =
+      guardCap > 0 && channelCap > 0
+        ? Math.min(guardCap, channelCap)
+        : Math.max(guardCap, channelCap);
+    if (effectiveCap <= 0) return { ok: true };
     const minutes = Math.max(0, todaySeconds) / 60;
-    if (minutes >= this.budgets.live_voice_daily_minutes) {
+    if (minutes >= effectiveCap) {
       return {
         ok: false,
-        trip: makeBudgetTrip(
-          "live_voice_daily_minutes",
-          minutes,
-          this.budgets.live_voice_daily_minutes,
-          nowMs,
-        ),
+        trip: makeBudgetTrip("live_voice_daily_minutes", minutes, effectiveCap, nowMs),
       };
     }
     return { ok: true };

@@ -8,12 +8,21 @@ import type { AssistantMessage, Models, Usage } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { createTelemetryAdapterConformance } from "@earendil-works/pi-telemetry/testing";
+import type {
+  LiveProviderEvent,
+  LiveProviderSession,
+  LiveVoiceProvider,
+} from "@unharness/live-voice";
+import { IdempotencyStore, UspSessionHub } from "@unharness/protocol/server";
 import { runTracesCli } from "../../scripts/traces.ts";
 import { formatUsageCommand, handleSlashCommand } from "../channels/commands.ts";
+import { UnharnessLiveVoiceManager } from "../channels/unharness/live-voice.ts";
+import type { UspSessionRuntime } from "../channels/unharness/streams.ts";
 import { AgentConfigSchema } from "../config.ts";
 import { InboxStore } from "../inbox/store.ts";
 import { InboxTriageRunner } from "../inbox/triage.ts";
 import { openService } from "../service.ts";
+import { generateSessionTitle } from "../sessions.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import {
   AGENT_ATTRS,
@@ -214,10 +223,69 @@ describe("OpenTelemetry GenAI v0.1.0 conventions, cost fallback, and secret-free
 });
 
 describe("End-to-end linked spans across callers, retention, CLI, and /usage", () => {
-  it("records linked parent/child spans for main turns, tools, deep workers, triage, compaction, and Live Voice delegations", async () => {
+  it("records linked parent/child spans from production paths for main turns, tools, MCP calls, deep workers, triage, compaction, and Live Voice delegations", async () => {
     const dir = await testDirectory();
     const fixedNow = Date.UTC(2026, 5, 15, 12, 0, 0);
     let clock = fixedNow;
+
+    // Minimal local HTTP MCP server for exercising the real MCP bridge -> ToolTask span path.
+    const mcpServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        if (req.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+        const body = (await req.json()) as {
+          id?: number | string;
+          method: string;
+          params?: { name?: string };
+        };
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: { name: "demo-mcp", version: "1.0.0" },
+              },
+            },
+            { headers: { "mcp-session-id": "mcp-sess-1" } },
+          );
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "ping",
+                  description: "Ping demo MCP server",
+                  inputSchema: { type: "object", properties: {} },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call" && body.params?.name === "ping") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "pong" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          error: { code: -32601, message: "unknown" },
+        });
+      },
+    });
+    const mcpUrl = `http://127.0.0.1:${mcpServer.port}/mcp`;
 
     const usage1 = makeUsage({
       input: 1_000,
@@ -235,27 +303,41 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
     });
 
     const f = fake([
+      // 1a. Main turn calls built-in memory_search + bridged MCP tool mcp_demo_ping
       () => {
         clock += 25;
-        return fauxAssistantMessage(fauxToolCall("memory_search", { query: "project" }), {
-          stopReason: "toolUse",
-        });
+        return fauxAssistantMessage(
+          [fauxToolCall("memory_search", { query: "project" }), fauxToolCall("mcp_demo_ping", {})],
+          { stopReason: "toolUse" },
+        );
       },
+      // 1b. Main turn final answer (long enough to exceed keep_recent_tokens=1000 for compaction)
       () => {
         clock += 30;
-        return fauxAssistantMessage("Main answer after tool.");
+        return fauxAssistantMessage(
+          `Main answer after tool and MCP. ${"Telemetry span verification context. ".repeat(140)}`,
+        );
       },
-      // Deep worker response
+      // 2. Deep worker response
       () => {
         clock += 40;
         return fauxAssistantMessage("Deep worker completed result.");
       },
-      // Live Voice delegated turn response
+      // 3. Live Voice delegated turn response (submitted by real UnharnessLiveVoiceManager)
       () => {
         clock += 20;
-        return fauxAssistantMessage("Live voice delegated reply.");
+        return fauxAssistantMessage(
+          `Live voice delegated reply. ${"Calendar availability details. ".repeat(140)}`,
+        );
       },
-      // Layer-1 triage response
+      // 4. Compaction summary response (invoked by real CompactionTask.beforeCompact)
+      () => {
+        clock += 15;
+        return fauxAssistantMessage(
+          "## Goal\nContinue testing telemetry spans.\n\n## Critical Context\n- MCP ping succeeded.",
+        );
+      },
+      // 5. Layer-1 triage response
       () => {
         clock += 10;
         return fauxAssistantMessage(
@@ -301,6 +383,15 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       },
       {
         usage: makeUsage({
+          input: 900,
+          output: 120,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { input: 0.0012, output: 0.0008, cacheRead: 0, cacheWrite: 0, total: 0.002 },
+        }),
+      },
+      {
+        usage: makeUsage({
           input: 400,
           output: 50,
           cacheRead: 0,
@@ -310,52 +401,170 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       },
     ]);
 
-    const service = await openService({
-      directory: dir,
-      buildModels: () => wrappedModels,
-      model: f.model,
-      config: AgentConfigSchema.parse({
-        channels: { tell: { enabled: false } },
-        context: { max_tokens: 100_000, keep_recent_tokens: 1_000 },
-      }),
-      now: () => clock,
-    });
-
+    let service: Awaited<ReturnType<typeof openService>> | null = null;
     try {
-      // 1. Main turn with tool call
-      const sub1 = await service.submit("req-main-1", "Search memory for project", "followUp");
-      const reply1 = await service.waitForReply(sub1);
-      expect(reply1?.text).toBe("Main answer after tool.");
+      const svc = await openService({
+        directory: dir,
+        buildModels: () => wrappedModels,
+        model: f.model,
+        config: AgentConfigSchema.parse({
+          channels: { tell: { enabled: false } },
+          context: { max_tokens: 100_000, keep_recent_tokens: 1_000 },
+          extensions: {
+            demo: {
+              type: "mcp_remote",
+              enabled: true,
+              transport: "http",
+              url: mcpUrl,
+              allow_insecure_local: true,
+              allow_tools: ["ping"],
+              auto_allow_tools: ["ping"],
+            },
+          },
+        }),
+        now: () => clock,
+      });
+      service = svc;
+
+      // 1. Main turn with built-in tool call + real MCP bridge tool call
+      const sub1 = await svc.submit(
+        "req-main-1",
+        "Search memory for project and ping demo MCP",
+        "followUp",
+      );
+      const reply1 = await svc.waitForReply(sub1);
+      expect(reply1?.text).toContain("Main answer after tool and MCP.");
 
       // 2. Deep worker job
-      const job = await service.startDeepTask({
+      const job = await svc.startDeepTask({
         label: "Investigate trace",
         goal: "Check telemetry",
         toolGroups: [],
       });
       expect(job.id).toBeTruthy();
-      await service.harness.waitForTask(job.taskId, BACKGROUND_CONTEXT);
+      await svc.harness.waitForTask(job.taskId, BACKGROUND_CONTEXT);
 
-      // 4. Live Voice delegation (parent span linked to delegated main turn)
-      const lvSpan = service.telemetry.openSpan({
-        name: "agent.live_voice.delegate",
-        attributes: {
-          [AGENT_ATTRS.CALLER]: "live_voice",
-          [AGENT_ATTRS.SESSION_ID]: "main",
-          [AGENT_ATTRS.LIVE_VOICE_CALL_ID]: "call_test_1",
+      // 3. Live Voice delegation through the real UnharnessLiveVoiceManager production path
+      const lvListeners = new Set<(event: LiveProviderEvent) => void>();
+      let lvSessionRef: LiveProviderSession | null = null;
+      const mockLvProvider: LiveVoiceProvider = {
+        id: "openai",
+        transports: ["websocket"],
+        async startWebSocketCall() {
+          const session: LiveProviderSession = {
+            onEvent(listener) {
+              lvListeners.add(listener);
+              return () => lvListeners.delete(listener);
+            },
+            appendContext() {},
+            async close() {},
+          };
+          lvSessionRef = session;
+          return {
+            providerCallId: "prov_call_1",
+            session,
+            audioSink: {
+              write() {},
+              flush() {},
+              close() {},
+            },
+            audioStream: (async function* () {})(),
+            sampleRate: 24_000,
+            encoding: "pcm16",
+          };
         },
+      };
+
+      const hub = new UspSessionHub({ now: () => clock });
+      const log = hub.createSession({ id: "main", title: "Main", default: true, epoch: "ep_1" });
+      const lvRuntime: UspSessionRuntime = { log, queuedMessages: [], pendingRunStart: false };
+      let delegatedWaitPromise: Promise<unknown> | null = null;
+      const lvManager = new UnharnessLiveVoiceManager({
+        liveVoiceConfig: AgentConfigSchema.parse({
+          channels: { unharness: { live_voice: { enabled: true } } },
+        }).channels.unharness.live_voice,
+        liveVoiceProvider: mockLvProvider,
+        liveMeteringIntervalMs: null,
+        maxAttachmentBytes: 1024 * 1024,
+        defaultBusyMode: "follow_up",
+        soulPrompt: "SOUL",
+        restrictedHosts: new Set(),
+        idempotency: new IdempotencyStore({ now: () => clock }),
+        getAllowedOrigins: () => ["https://app.example.com"],
+        readJsonBody: async (req) => ({ ok: true as const, data: await req.json() }),
+        getSessionRuntime: (sid) => (sid === "main" ? lvRuntime : null),
+        isSessionBusy: () => false,
+        markEmittedRequestId: () => {},
+        emitDurableEvent: () => {},
+        putArtifact: async () => ({ id: "art_1", etag: "etag_1" }),
+        acknowledgeEscalations: async () => {},
+        checkLiveVoiceDailyBudget: (nowMs, channelCapMinutes) =>
+          svc.spendGuard.checkLiveVoiceDailyMinutes(
+            svc.liveVoiceUsage.getDailySeconds(nowMs),
+            nowMs,
+            channelCapMinutes,
+          ),
+        recordLiveVoiceCallStart: (provider, transport, nowMs) =>
+          svc.liveVoiceUsage.recordCallStart(provider, transport, nowMs),
+        recordLiveVoiceSeconds: (provider, transport, deltaSeconds, nowMs) =>
+          svc.liveVoiceUsage.recordSeconds(provider, transport, deltaSeconds, nowMs),
+        openDelegateSpan: (attributes) =>
+          svc.telemetry.openSpan({ name: "agent.live_voice.delegate", attributes }),
+        registerPendingSpanParent: (sid, parent) => svc.registerPendingSpanParent(sid, parent),
+        submitAndWait: async ({ requestId, content, whenBusy, sessionId }) => {
+          const sub = await svc.submit(requestId, content, whenBusy, { sessionId });
+          const wait = () => svc.waitForReply(sub);
+          const p = wait();
+          delegatedWaitPromise = p;
+          return { wait: () => p };
+        },
+        stopSession: async () => {},
+        answerQuestion: () => ({ ok: false }),
+        countPendingApprovals: () => 0,
+        now: () => clock,
       });
-      service.registerPendingSpanParent("main", lvSpan.asParentRef());
-      const subLv = await service.submit(
-        "live:call_test_1:1",
-        "What is on my calendar?",
-        "followUp",
+
+      const createCallRes = await lvManager.handleCreateCall(
+        "main",
+        new Request("http://localhost/sessions/main/live/calls", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            transport: "websocket",
+            idempotency_key: "01900000-0000-7000-8000-000000000001",
+          }),
+        }),
+        "dev_1",
       );
-      const replyLv = await service.waitForReply(subLv);
-      lvSpan.end();
-      expect(replyLv?.text).toBe("Live voice delegated reply.");
-      service.liveVoiceUsage.recordCallStart("openai", "websocket", clock);
+      expect(createCallRes.status).toBe(201);
+      expect(lvSessionRef).not.toBeNull();
+      const createdCall = (await createCallRes.json()) as { call_id: string };
+      for (const listener of lvListeners) {
+        listener({
+          type: "input_transcript",
+          text: "What is on my calendar?",
+          finalized: true,
+          turnId: "lv_turn_1",
+        });
+        listener({
+          type: "action",
+          action: { kind: "delegate", task: "What is on my calendar?" },
+          turnId: "lv_turn_1",
+        });
+      }
+      // Wait for LiveCallController's async delegation to submit and finish.
+      for (let i = 0; i < 50 && !delegatedWaitPromise; i++) {
+        await Bun.sleep(5);
+      }
+      expect(delegatedWaitPromise).not.toBeNull();
+      const lvReply = (await delegatedWaitPromise) as { text?: string } | null;
+      expect(lvReply?.text).toContain("Live voice delegated reply.");
+      await lvManager.handleEndCall("main", createdCall.call_id);
       service.liveVoiceUsage.recordSeconds("openai", "websocket", 90, clock);
+
+      // 4. Production compaction path via service.compactContext() -> CompactionTask.beforeCompact
+      const compactRes = await service.compactContext("Summarize earlier telemetry turns", "main");
+      expect(compactRes.compacted).toBe(true);
 
       // 5. Layer-1 triage
       const inboxStore = new InboxStore(service.store.appDb, { retentionDays: 7 });
@@ -383,7 +592,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       const triageOutcome = await triageRunner.evaluate(recorded.event);
       expect(triageOutcome.ok).toBe(true);
 
-      // Verify linked spans across all callers
+      // Verify linked spans across ALL production callers
       const allSpans = service.telemetry.querySpans({ last: 50 });
       const mainTurn = allSpans.find((s) => s.name === "agent.turn" && s.parentId === null);
       expect(mainTurn).toBeDefined();
@@ -398,13 +607,18 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(mainChats[0]?.cacheMissReason).toBe("prefix_changed");
       expect(mainChats[0]?.durationMs).toBeGreaterThanOrEqual(0);
 
-      const mainTool = allSpans.find(
+      const mainTools = allSpans.filter(
         (s) => s.name === "gen_ai.execute_tool" && s.parentId === mainTurn?.id,
       );
-      expect(mainTool).toBeDefined();
-      expect(mainTool?.toolName).toBe("memory_search");
+      const memoryTool = mainTools.find((s) => s.toolName === "memory_search");
+      expect(memoryTool).toBeDefined();
       // Raw arguments must never appear in span attributes
-      expect(JSON.stringify(mainTool?.attributes)).not.toContain("project");
+      expect(JSON.stringify(memoryTool?.attributes)).not.toContain("project");
+
+      // MCP tool span produced by real openMcpBridge -> ToolTask path
+      const mcpTool = mainTools.find((s) => s.toolName === "mcp_demo_ping");
+      expect(mcpTool).toBeDefined();
+      expect(mcpTool?.status.status).toBe("ok");
 
       const deepRoot = allSpans.find((s) => s.name === "agent.deep_worker");
       expect(deepRoot).toBeDefined();
@@ -414,13 +628,24 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(deepChat).toBeDefined();
       expect(deepChat?.costUsd).toBeCloseTo(0.031, 6);
 
+      // Live Voice delegation span produced by real UnharnessLiveVoiceManager
       const lvDelegate = allSpans.find((s) => s.name === "agent.live_voice.delegate");
       expect(lvDelegate).toBeDefined();
+      expect(lvDelegate?.caller).toBe("live_voice");
+      expect(lvDelegate?.attributes[AGENT_ATTRS.LIVE_VOICE_CALL_ID]).toBe(createdCall.call_id);
       const lvChildTurn = allSpans.find(
         (s) => s.name === "agent.turn" && s.parentId === lvDelegate?.id,
       );
       expect(lvChildTurn).toBeDefined();
       expect(lvChildTurn?.traceId).toBe(lvDelegate?.traceId);
+
+      // Compaction span produced by real CompactionTask.beforeCompact
+      const compactionSpan = allSpans.find((s) => s.name === "agent.compaction");
+      expect(compactionSpan).toBeDefined();
+      expect(compactionSpan?.caller).toBe("compaction");
+      expect(compactionSpan?.sessionId).toBe("main");
+      expect(compactionSpan?.costUsd).toBeCloseTo(0.002, 6);
+      expect(compactionSpan?.inputTokens).toBe(900);
 
       const triageSpan = allSpans.find((s) => s.name === "agent.triage");
       expect(triageSpan).toBeDefined();
@@ -434,6 +659,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(usageReply).toContain("**By caller**");
       expect(usageReply).toContain("`main`");
       expect(usageReply).toContain("`deep_worker`");
+      expect(usageReply).toContain("`compaction`");
       expect(usageReply).toContain("`triage`");
       expect(usageReply).toContain("`live_voice`");
 
@@ -443,11 +669,12 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(treeRes.stdout).toContain("agent.turn");
       expect(treeRes.stdout).toContain("gen_ai.chat");
       expect(treeRes.stdout).toContain("gen_ai.execute_tool");
+      expect(treeRes.stdout).toContain("mcp_demo_ping");
 
       const dayRes = runTracesCli(["--dir", dir, "--day", "2026-06-15", "--export", "jsonl"]);
       expect(dayRes.exitCode).toBe(0);
       const lines = dayRes.stdout.trim().split("\n").filter(Boolean);
-      expect(lines.length).toBeGreaterThanOrEqual(3);
+      expect(lines.length).toBeGreaterThanOrEqual(4);
       for (const line of lines) {
         const parsed = JSON.parse(line) as {
           resourceSpans: Array<{
@@ -463,7 +690,8 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(sessionRes.exitCode).toBe(0);
       expect(sessionRes.stdout).toContain("session=main");
     } finally {
-      await service.close();
+      if (service) await service.close();
+      mcpServer.stop(true);
     }
   });
 
@@ -794,5 +1022,207 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
     expect(usageText).toContain("Prompt cache hit `75.0%`");
     expect(usageText).toContain("$0.01");
     db.close();
+  });
+
+  it("checks per-run (per_turn_usd) and daily budgets for triage, compaction, and auto-title, and enforces Live Voice minutes via SpendGuard", async () => {
+    const dir = await testDirectory();
+    let providerCalls = 0;
+    const f = fake([
+      () => {
+        providerCalls += 1;
+        return fauxAssistantMessage(
+          `Initial reply. ${"Budget check conversation history padding. ".repeat(140)}`,
+        );
+      },
+      () => {
+        providerCalls += 1;
+        return fauxAssistantMessage(
+          `Second reply. ${"Additional history so compaction cut is non-empty. ".repeat(140)}`,
+        );
+      },
+      () => {
+        providerCalls += 1;
+        return fauxAssistantMessage("Should not be called once per-run budget is exhausted.");
+      },
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        context: { max_tokens: 100_000, keep_recent_tokens: 1_000 },
+        budgets: {
+          per_turn_usd: 0.05,
+          daily_usd: 10,
+          live_voice_daily_minutes: 2,
+        },
+      }),
+    });
+
+    try {
+      // Seed two turns so the conversation has enough tokens (>1000) to be eligible for compaction.
+      const sub1 = await service.submit(
+        "req-budget-1",
+        "Seed turn 1 for budget checks",
+        "followUp",
+      );
+      await service.waitForReply(sub1);
+      const sub2 = await service.submit(
+        "req-budget-2",
+        "Seed turn 2 for budget checks",
+        "followUp",
+      );
+      await service.waitForReply(sub2);
+      expect(providerCalls).toBe(2);
+
+      // Simulate an active run on the root conversation that has already reached per_turn_usd ($0.05),
+      // while daily_usd ($10.00) is still nowhere near exhausted.
+      const rootConvId = service.root.id;
+      service.spendGuard.beginRun(rootConvId, "main");
+      service.spendGuard.recordModelUsage({
+        conversationId: rootConvId,
+        caller: "main",
+        provider: "faux",
+        modelId: "faux-1",
+        usage: makeUsage({
+          cost: { input: 0.03, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.05 },
+        }),
+      });
+
+      // 1. Triage checked against per-run budget -> blocked before calling provider
+      const inboxStore = new InboxStore(service.store.appDb, { retentionDays: 7 });
+      const triageRunner = new InboxTriageRunner({
+        models: service.models,
+        modelRef: f.model,
+        thinkingLevel: "off",
+        store: inboxStore,
+        config: {
+          timeout_ms: 5_000,
+          max_recent_events: 5,
+          max_prefs_chars: 1_000,
+          max_feedback_examples: 0,
+        },
+        telemetry: service.telemetry,
+        spendGuard: service.spendGuard,
+        conversationId: rootConvId,
+      });
+      const rec = inboxStore.record("ci-bot", {
+        kind: "completed",
+        urgency: "normal",
+        summary: "Build passed",
+      });
+      const triageRes = await triageRunner.evaluate(rec.event);
+      expect(triageRes.ok).toBe(false);
+      if (!triageRes.ok) {
+        expect(triageRes.kind).toBe("budget_exceeded");
+        expect(triageRes.error).toContain("Per-turn USD spend limit reached");
+      }
+      expect(providerCalls).toBe(2);
+
+      // 2. Auto-title checked against per-run budget -> returns null without calling provider
+      const titleRes = await generateSessionTitle({
+        models: service.models,
+        modelRef: f.model,
+        userText: "Plan next quarter architecture review",
+        telemetry: service.telemetry,
+        spendGuard: service.spendGuard,
+        conversationId: rootConvId,
+        sessionId: "main",
+      });
+      expect(titleRes).toBeNull();
+      expect(providerCalls).toBe(2);
+
+      // 3. Compaction checked against per-run budget -> declines without calling provider
+      const compactBlocked = await service.compactContext("Summarize", "main");
+      expect(compactBlocked.compacted).toBe(false);
+      expect(providerCalls).toBe(2);
+
+      // 4. Live Voice daily minutes enforced through SpendGuard.checkLiveVoiceDailyMinutes
+      const okCheck = service.spendGuard.checkLiveVoiceDailyMinutes(60, undefined, 10);
+      expect(okCheck.ok).toBe(true);
+      const guardTrip = service.spendGuard.checkLiveVoiceDailyMinutes(120, undefined, 10);
+      expect(guardTrip.ok).toBe(false);
+      if (!guardTrip.ok) {
+        expect(guardTrip.trip.limit).toBe("live_voice_daily_minutes");
+        expect(guardTrip.trip.cap).toBe(2);
+      }
+      // Tighter channel cap is also enforced through the same guard
+      const channelTrip = service.spendGuard.checkLiveVoiceDailyMinutes(60, undefined, 1);
+      expect(channelTrip.ok).toBe(false);
+      if (!channelTrip.ok) {
+        expect(channelTrip.trip.cap).toBe(1);
+      }
+    } finally {
+      service.spendGuard.endRun(service.root.id);
+      await service.close();
+    }
+  });
+
+  it("summarizes policy.label.shadow spans by rule, tool, and would-be tier for a date range via task traces", async () => {
+    const dir = await testDirectory();
+    const db = new Database(join(dir, "app.sqlite"), { create: true });
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+
+    const day1 = Date.UTC(2026, 5, 10, 12, 0, 0); // 2026-06-10 (outside range)
+    const day2 = Date.UTC(2026, 5, 12, 12, 0, 0); // 2026-06-12 (in range)
+    const day3 = Date.UTC(2026, 5, 15, 12, 0, 0); // 2026-06-15 (in range)
+
+    const recordShadow = (
+      nowMs: number,
+      rule: string,
+      tool: string,
+      wouldBeTier: "approve" | "deny",
+    ) => {
+      const t = new SqliteTelemetryContext(db, () => nowMs);
+      const span = t.openSpan({
+        name: "policy.label.shadow",
+        attributes: {
+          [GEN_AI_ATTRS.TOOL_NAME]: tool,
+          [AGENT_ATTRS.POLICY_LABEL_MODE]: "shadow",
+          [AGENT_ATTRS.POLICY_RULE]: rule,
+          [AGENT_ATTRS.POLICY_BASE_TIER]: "allow",
+          [AGENT_ATTRS.POLICY_WOULD_BE_TIER]: wouldBeTier,
+        },
+      });
+      span.end();
+    };
+
+    recordShadow(day1, "untrusted_mutation_approve", "notes_append", "approve");
+    recordShadow(day2, "untrusted_mutation_approve", "reminders_add", "approve");
+    recordShadow(day3, "untrusted_mutation_approve", "reminders_add", "approve");
+    recordShadow(day3, "untrusted_egress_background_deny", "web_fetch", "deny");
+    db.close();
+
+    const rangeRes = runTracesCli([
+      "--dir",
+      dir,
+      "--shadow-summary",
+      "--from",
+      "2026-06-12",
+      "--to",
+      "2026-06-15",
+    ]);
+    expect(rangeRes.exitCode).toBe(0);
+    expect(rangeRes.stdout).toContain("policy.label.shadow summary (2026-06-12..2026-06-15)");
+    expect(rangeRes.stdout).toContain("3 would-be escalations");
+    expect(rangeRes.stdout).toContain("untrusted_mutation_approve");
+    expect(rangeRes.stdout).toContain("reminders_add");
+    expect(rangeRes.stdout).toContain("untrusted_egress_background_deny");
+    expect(rangeRes.stdout).toContain("web_fetch");
+    expect(rangeRes.stdout).toContain(
+      "By rule: untrusted_mutation_approve=2, untrusted_egress_background_deny=1",
+    );
+    expect(rangeRes.stdout).toContain("By tool: reminders_add=2, web_fetch=1");
+    expect(rangeRes.stdout).toContain("By would-be tier: approve=2, deny=1");
+    expect(rangeRes.stdout).not.toContain("notes_append");
+
+    // --days 7 ending on 2026-06-15 includes all 4 spans (2026-06-09..2026-06-15)
+    const weekRes = runTracesCli(["--dir", dir, "--shadow-summary", "--days", "7"], dir, day3);
+    expect(weekRes.exitCode).toBe(0);
+    expect(weekRes.stdout).toContain("policy.label.shadow summary (2026-06-09..2026-06-15)");
+    expect(weekRes.stdout).toContain("4 would-be escalations");
+    expect(weekRes.stdout).toContain("notes_append");
   });
 });

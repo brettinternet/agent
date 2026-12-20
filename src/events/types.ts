@@ -1,9 +1,10 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { type ArtifactDraftChannel, ArtifactDraftChannelSchema } from "@unharness/protocol";
 import type { ApprovalProvenance, ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
 import type { RunUsagePayload } from "../telemetry/usp-traces.ts";
 
-export type { RunUsagePayload };
+export type { ArtifactDraftChannel, RunUsagePayload };
 
 export const DEFAULT_SESSION_ID = "main";
 
@@ -19,8 +20,7 @@ export type ArtifactKind =
   | "card"
   | "handoff";
 
-export const ARTIFACT_DRAFT_CHANNELS = ["email", "sms", "other"] as const;
-export type ArtifactDraftChannel = (typeof ARTIFACT_DRAFT_CHANNELS)[number];
+export const ARTIFACT_DRAFT_CHANNELS = ArtifactDraftChannelSchema.options;
 
 export interface ArtifactDraft {
   readonly channel: ArtifactDraftChannel;

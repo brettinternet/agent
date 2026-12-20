@@ -131,6 +131,8 @@ export interface TraceQueryFilter {
   readonly runId?: string;
   readonly sessionId?: string;
   readonly day?: string;
+  readonly fromDay?: string;
+  readonly toDay?: string;
 }
 
 interface InternalSpanState {
@@ -824,6 +826,23 @@ export class SqliteTelemetryContext implements TelemetryContext {
       return rows.map(hydrateRow);
     }
 
+    if (filter.fromDay || filter.toDay) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filter.fromDay) {
+        clauses.push(`utc_day >= ?${params.length + 1}`);
+        params.push(filter.fromDay);
+      }
+      if (filter.toDay) {
+        clauses.push(`utc_day <= ?${params.length + 1}`);
+        params.push(filter.toDay);
+      }
+      const rows = this.db
+        .query(`SELECT * FROM trace_spans WHERE ${clauses.join(" AND ")} ORDER BY id ASC`)
+        .all(...params) as RawTraceSpanRow[];
+      return rows.map(hydrateRow);
+    }
+
     const limit = Math.max(1, Math.min(500, filter.last ?? 10));
     const rootTraces = this.db
       .query(
@@ -839,6 +858,44 @@ export class SqliteTelemetryContext implements TelemetryContext {
     const rows = this.db
       .query(`SELECT * FROM trace_spans WHERE trace_id IN (${placeholders}) ORDER BY id ASC`)
       .all(...rootTraces.map((r) => r.trace_id)) as RawTraceSpanRow[];
+    return rows.map(hydrateRow);
+  }
+
+  /**
+   * Queries spans by exact span name (e.g. `policy.label.shadow`) with optional
+   * UTC day / date-range and session filters.
+   */
+  querySpansByName(
+    name: string,
+    filter: {
+      readonly day?: string;
+      readonly fromDay?: string;
+      readonly toDay?: string;
+      readonly sessionId?: string;
+    } = {},
+  ): StoredTraceSpan[] {
+    const clauses: string[] = ["name = ?1"];
+    const params: string[] = [name];
+    if (filter.sessionId) {
+      clauses.push(`session_id = ?${params.length + 1}`);
+      params.push(filter.sessionId);
+    }
+    if (filter.day) {
+      clauses.push(`utc_day = ?${params.length + 1}`);
+      params.push(filter.day);
+    } else {
+      if (filter.fromDay) {
+        clauses.push(`utc_day >= ?${params.length + 1}`);
+        params.push(filter.fromDay);
+      }
+      if (filter.toDay) {
+        clauses.push(`utc_day <= ?${params.length + 1}`);
+        params.push(filter.toDay);
+      }
+    }
+    const rows = this.db
+      .query(`SELECT * FROM trace_spans WHERE ${clauses.join(" AND ")} ORDER BY id ASC`)
+      .all(...params) as RawTraceSpanRow[];
     return rows.map(hydrateRow);
   }
 

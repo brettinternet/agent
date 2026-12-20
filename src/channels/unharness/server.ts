@@ -811,8 +811,12 @@ export class UnharnessChannel {
       putArtifact: (input) => this.service.artifacts.put(input),
       acknowledgeEscalations: (target, reason, sessionId) =>
         this.service.acknowledgeEscalations(target, reason, sessionId),
-      getDailyBudgetMinutes: () => this.service.spendGuard.getBudgets().live_voice_daily_minutes,
-      getDailyLiveVoiceSeconds: (nowMs) => this.service.liveVoiceUsage.getDailySeconds(nowMs),
+      checkLiveVoiceDailyBudget: (nowMs, channelCapMinutes) =>
+        this.service.spendGuard.checkLiveVoiceDailyMinutes(
+          this.service.liveVoiceUsage.getDailySeconds(nowMs),
+          nowMs,
+          channelCapMinutes,
+        ),
       recordLiveVoiceCallStart: (provider, transport, nowMs) =>
         this.service.liveVoiceUsage.recordCallStart(provider, transport, nowMs),
       recordLiveVoiceSeconds: (provider, transport, deltaSeconds, nowMs) =>

@@ -42,6 +42,7 @@ import {
   OTEL_GENAI_CONVENTION_VERSION,
   sanitizeSpanAttributes,
 } from "../../telemetry/conventions.ts";
+import type { BudgetTrip } from "../../telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "../../telemetry/sqlite-adapter.ts";
 import {
   type AgentLiveContextPolicy,
@@ -139,8 +140,10 @@ export interface UnharnessLiveVoiceDeps {
     reason: string,
     sessionId: string,
   ) => Promise<unknown>;
-  readonly getDailyBudgetMinutes: () => number;
-  readonly getDailyLiveVoiceSeconds: (nowMs: number) => number;
+  readonly checkLiveVoiceDailyBudget: (
+    nowMs: number,
+    channelCapMinutes?: number,
+  ) => { readonly ok: true } | { readonly ok: false; readonly trip: BudgetTrip };
   readonly recordLiveVoiceCallStart: (
     provider: string,
     transport: LiveVoiceTransport,
@@ -559,18 +562,13 @@ export class UnharnessLiveVoiceManager {
 
     const lvConfig = this.liveVoiceConfig;
     const provider = this.liveVoiceProvider;
-    const configBudgetSeconds = lvConfig.daily_budget_minutes * 60;
-    const guardBudgetSeconds = this.deps.getDailyBudgetMinutes() * 60;
-    const dailyBudgetSeconds =
-      configBudgetSeconds > 0 && guardBudgetSeconds > 0
-        ? Math.min(configBudgetSeconds, guardBudgetSeconds)
-        : Math.max(configBudgetSeconds, guardBudgetSeconds);
-    if (
-      dailyBudgetSeconds > 0 &&
-      this.deps.getDailyLiveVoiceSeconds(this.deps.now()) >= dailyBudgetSeconds
-    ) {
+    const dailyBudgetCheck = this.deps.checkLiveVoiceDailyBudget(
+      this.deps.now(),
+      lvConfig.daily_budget_minutes,
+    );
+    if (!dailyBudgetCheck.ok) {
       return problemResponse(429, "rate_limited", {
-        detail: "Daily Live Voice budget reached",
+        detail: dailyBudgetCheck.trip.notice,
       });
     }
 
@@ -967,14 +965,14 @@ export class UnharnessLiveVoiceManager {
                 sample.deltaSeconds,
                 this.deps.now(),
               );
-              if (
-                !sample.final &&
-                dailyBudgetSeconds > 0 &&
-                this.deps.getDailyLiveVoiceSeconds(this.deps.now()) >= dailyBudgetSeconds
-              ) {
-                this.trackLiveCallEnd(
-                  controller.end("max_duration", "Daily Live Voice budget reached"),
+              if (!sample.final) {
+                const meterCheck = this.deps.checkLiveVoiceDailyBudget(
+                  this.deps.now(),
+                  lvConfig.daily_budget_minutes,
                 );
+                if (!meterCheck.ok) {
+                  this.trackLiveCallEnd(controller.end("max_duration", meterCheck.trip.notice));
+                }
               }
             },
           });

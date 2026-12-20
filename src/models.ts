@@ -310,19 +310,6 @@ export function describeDeferredToolSupport(
   };
 }
 
-export function supportsDeferredToolLoading(
-  model:
-    | {
-        readonly provider: string;
-        readonly id: string;
-        readonly api: string;
-        readonly compat?: unknown;
-      }
-    | undefined,
-): boolean {
-  return describeDeferredToolSupport(model).supported;
-}
-
 export function buildAgentModels(
   credentials: CredentialStore,
   provider: string,

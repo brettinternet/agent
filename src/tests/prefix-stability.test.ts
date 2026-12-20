@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { resolve } from "node:path";
-import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Message, Tool, TranscriptContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { AgentConfigSchema } from "../config.ts";
 import { openService } from "../service.ts";
 import { SkillCatalog } from "../skills/loader.ts";
@@ -16,14 +17,29 @@ function serializeSystemPrefix(messages: readonly Message[]): {
   readonly systemCount: number;
   readonly serialized: string;
   readonly sectionKeys: string[];
+  readonly sectionsSerialized: string;
+  readonly memorySection: string;
+  readonly tools: readonly Tool[];
+  readonly toolNames: string[];
+  readonly toolsSerialized: string;
+  readonly toolsRemovedCount: number;
 } {
   const systemMessages = messages.filter((m) => m.role === "system");
   const sectionKeys: string[] = [];
+  const sections: Record<string, string | null> = {};
+  let toolsRemovedCount = 0;
   for (const msg of systemMessages) {
     if ("sections" in msg && msg.sections && typeof msg.sections === "object") {
-      sectionKeys.push(...Object.keys(msg.sections));
+      for (const [key, value] of Object.entries(msg.sections)) {
+        sectionKeys.push(key);
+        sections[key] = value;
+      }
+    }
+    if ("toolsRemoved" in msg && Array.isArray(msg.toolsRemoved)) {
+      toolsRemovedCount += msg.toolsRemoved.length;
     }
   }
+  const tools = getCurrentTools(messages);
   // Strip per-entry timestamp from comparison so we assert exact content/schema byte identity.
   const normalized = systemMessages.map((m) => {
     const { timestamp: _ts, ...rest } = m as unknown as Record<string, unknown>;
@@ -33,6 +49,12 @@ function serializeSystemPrefix(messages: readonly Message[]): {
     systemCount: systemMessages.length,
     serialized: JSON.stringify(normalized),
     sectionKeys,
+    sectionsSerialized: JSON.stringify(sections),
+    memorySection: typeof sections.memory === "string" ? sections.memory : "",
+    tools,
+    toolNames: tools.map((t) => t.name),
+    toolsSerialized: JSON.stringify(tools),
+    toolsRemovedCount,
   };
 }
 
@@ -128,10 +150,28 @@ describe("Prompt-cache prefix stability and on-demand self-diagnosis skill (BL-6
       // Prefix (static sections + tool declarations + core memory) is byte-identical across turns.
       expect(p2.serialized).toBe(p1.serialized);
       expect(p3.serialized).toBe(p1.serialized);
+      expect(p2.sectionsSerialized).toBe(p1.sectionsSerialized);
+      expect(p3.sectionsSerialized).toBe(p1.sectionsSerialized);
+
+      // Tool declarations are present, pinned in exact schema + order, and never mutated or removed across turns.
+      expect(p1.tools.length).toBeGreaterThan(0);
+      expect(p1.toolNames).toContain("skill_read");
+      expect(p1.toolNames).toContain("memory_search");
+      expect(p1.toolNames).toContain("memory_update_core");
+      expect(p1.toolNames).toContain("create_draft");
+      expect(p1.toolNames).toContain("run_deep_task");
+      expect(p2.toolsSerialized).toBe(p1.toolsSerialized);
+      expect(p3.toolsSerialized).toBe(p1.toolsSerialized);
+      expect(p1.toolsRemovedCount).toBe(0);
+      expect(p2.toolsRemovedCount).toBe(0);
+      expect(p3.toolsRemovedCount).toBe(0);
 
       // Prefix order: static sections first, curated core memory last.
       expect(p1.sectionKeys).toEqual(["identity", "safety", "routing", "skills", "memory"]);
-      expect(p1.serialized).toContain("Operator timezone: UTC");
+      expect(p1.memorySection).toContain("Operator timezone: UTC");
+      expect(p1.memorySection).toContain("Keep replies concise.");
+      expect(p2.memorySection).toBe(p1.memorySection);
+      expect(p3.memorySection).toBe(p1.memorySection);
       expect(p1.serialized).toContain("`self-diagnosis`");
       expect(p1.serialized).not.toContain("three-repo ownership boundary");
 
