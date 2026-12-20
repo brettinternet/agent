@@ -213,6 +213,14 @@ export interface ResolveToolLabelOptions {
 
 /** Computes the static information-flow label for an MCP tool from its resolved host policy. */
 export function computeMcpToolLabel(mcpMeta: McpResolvedToolPolicy): ToolLabel {
+  if (mcpMeta.sandbox) {
+    // Ephemeral, network-less compute sidecar: introduces no external data or sinks.
+    // Output artifacts inherit the exact lattice join of their input artifact handles.
+    return {
+      integrity: "trusted",
+      confidentiality: "public",
+    };
+  }
   const isRestricted = mcpMeta.trustProfile === "restricted";
   const isRemoteHost = mcpMeta.host.trim().toLowerCase() !== "local";
   const isBrowserTool = mcpMeta.rawToolName.toLowerCase().startsWith("browser_");

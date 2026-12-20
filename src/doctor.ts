@@ -17,6 +17,7 @@ import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registr
 import type { AgentExtension } from "./extensions/types.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
+import { HttpMcpClient } from "./mcp/bridge.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
   resolveCompactionModelSelection,
@@ -24,6 +25,7 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
+import type { SandboxIsolationReport } from "./sandbox/isolation.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -586,6 +588,60 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       [...(options.extensions ?? AGENT_EXTENSIONS), ...mcpExtensions],
     )),
   );
+
+  // 8b. Compute sandbox sidecar isolation probes (inside-sidecar egress, state mounts, env secrets)
+  for (const [serverName, srv] of Object.entries(config.mcp.servers)) {
+    if (!srv.enabled || !srv.sandbox || srv.allow_tools.length === 0) continue;
+    const sandboxCheckName = `sandbox:${serverName}`;
+    if (offline) {
+      checks.push({
+        name: sandboxCheckName,
+        status: "info",
+        detail: "offline; skipped live sidecar isolation check",
+      });
+      continue;
+    }
+    const client = new HttpMcpClient(serverName, srv, { env, fetchImpl });
+    try {
+      await client.start();
+      const raw = await client.callTool("check_isolation", {});
+      const parsed = JSON.parse(raw) as Partial<SandboxIsolationReport>;
+      const subChecks = Array.isArray(parsed.checks) ? parsed.checks : [];
+      const required = ["egress", "state_mounts", "env_secrets"] as const;
+      const bySubName = new Map(subChecks.map((c) => [c.name, c]));
+      const missingRequired = required.filter((name) => !bySubName.has(name));
+      const failed = subChecks.filter((c) => !c.ok);
+
+      if (parsed.ok === true && missingRequired.length === 0 && failed.length === 0) {
+        checks.push({
+          name: sandboxCheckName,
+          status: "pass",
+          detail: `isolated (uid=${parsed.uid ?? "?"}; no egress, no state mounts, no env secrets, no container socket)`,
+        });
+      } else {
+        const reasons: string[] = [];
+        if (missingRequired.length > 0) {
+          reasons.push(`missing required check(s): ${missingRequired.join(", ")}`);
+        }
+        for (const item of failed) {
+          reasons.push(`${item.name}: ${item.detail}`);
+        }
+        checks.push({
+          name: sandboxCheckName,
+          status: "fail",
+          detail: `isolation check failed (${reasons.join("; ") || "unverified report"})`,
+        });
+      }
+    } catch (error) {
+      checks.push({
+        name: sandboxCheckName,
+        status: "fail",
+        detail: `sidecar isolation probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      await client.close();
+    }
+  }
 
   // 9. Service
   checks.push(checkLaunchdService(platform));

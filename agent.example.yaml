@@ -288,6 +288,17 @@ mcp:
   #     auth:
   #       type: bearer
   #     allow_tools: [search, get_item]
+  #   # Isolated compute sidecar (separate container on an internal network; see docs/containers.md):
+  #   sandbox:
+  #     enabled: true
+  #     transport: http
+  #     host: local
+  #     sandbox: true
+  #     url: http://compute-sandbox:8780/mcp
+  #     allow_insecure_local: true
+  #     allow_tools: [run_script, check_isolation]
+  #     auto_allow_tools: [run_script, check_isolation]
+  #     timeout_ms: 35000
 
 inbox:
   # Enable the authenticated Streamable HTTP MCP (/mcp) + JSON (/v1/events) inbox for local/Tailscale coding agents and monitors.
