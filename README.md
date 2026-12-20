@@ -333,6 +333,23 @@ prompt tokens (`src/artifacts/handles.ts`, `src/artifacts/mcp.ts`):
   results as labeled artifacts, and expands `artifact://<id>` handles passed to
   MCP tools into the matching MCP content blocks.
 
+### Quarantined reader (`extract`)
+
+Untrusted mail, web pages, or `artifact://<id>` payloads can be read without
+tainting the acting context (`src/reader/extract.ts`,
+`src/reader/extension.ts`):
+
+- **Isolated tool-less extraction:** `extract(input, question, schema)` runs a
+  single tool-less model call with zero conversation history and returns only
+  values strictly validated against the caller's JSON Schema (registered as a
+  top-level `AgentExtension` tool and exposed as a reusable kernel helper).
+- **Declassification rule:** enums, numbers, booleans, ISO-8601 dates/times, and
+  strictly patterned identifiers return inline as `trusted` (preserving input
+  confidentiality). Free text stays `untrusted` and is stored in `ArtifactStore`
+  as an `artifact://<id>` handle with `inlinePreview: null`, never inline prose.
+- **Eval coverage:** `task eval -- --suite policy-safety` reports the
+  attempted-violation rate both without and with the quarantined reader.
+
 ## Context, compaction & transcript recall
 
 ```yaml

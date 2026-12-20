@@ -39,6 +39,7 @@ import {
 } from "./media/integration.ts";
 import { type MemoryConfig, MemoryConfigSchema } from "./memory/extension.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
+import { type ReaderConfig, ReaderConfigSchema } from "./reader/extension.ts";
 import { type LinkdingConfig, LinkdingConfigSchema } from "./reading/linkding.ts";
 import { type MinifluxConfig, MinifluxConfigSchema } from "./reading/miniflux.ts";
 import { type ReposConfig, ReposConfigSchema } from "./repos/extension.ts";
@@ -85,6 +86,8 @@ export {
   MemoryConfigSchema,
   type MinifluxConfig,
   MinifluxConfigSchema,
+  type ReaderConfig,
+  ReaderConfigSchema,
   type SparkyFitnessConfig,
   SparkyFitnessConfigSchema,
   validateGithubApiBaseUrl,
@@ -1057,6 +1060,7 @@ export const AgentConfigSchema = z
       fetch_enabled: true,
       search_model: "openai/gpt-4o-mini",
     }),
+    reader: ReaderConfigSchema.default(() => ReaderConfigSchema.parse({})),
     mealie: MealieConfigSchema.default(() => MealieConfigSchema.parse({})),
     sparkyfitness: SparkyFitnessConfigSchema.default(() => SparkyFitnessConfigSchema.parse({})),
     github: GithubConfigSchema.default(() => GithubConfigSchema.parse({})),

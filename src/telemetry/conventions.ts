@@ -13,6 +13,7 @@ export type TelemetryCaller =
   | "main"
   | "deep_worker"
   | "triage"
+  | "reader"
   | "compaction"
   | "live_voice"
   | "schedule"

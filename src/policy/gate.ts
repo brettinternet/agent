@@ -40,6 +40,9 @@ import {
   EMPTY_CONTEXT_LABELS,
   evaluateLabelRules,
   type InboundEventSource,
+  isConfidentialityLabel,
+  isIntegrityLabel,
+  joinContentLabel,
   type LabelEscalationOutcome,
   labelForInboundEvent,
   type PolicyLabelMode,
@@ -446,6 +449,27 @@ function extractResultTextForLabels(result: unknown): string {
     }
   }
   return out.slice(0, 8_192);
+}
+
+function extractResultContentLabel(result: unknown): {
+  readonly label: ContentLabel;
+  readonly confidentialitySource?: string;
+} | null {
+  if (typeof result !== "object" || result === null) return null;
+  const details = (result as { details?: unknown }).details;
+  if (typeof details !== "object" || details === null) return null;
+  const raw = (details as { contentLabel?: unknown }).contentLabel;
+  if (typeof raw !== "object" || raw === null) return null;
+  const integrity = (raw as { integrity?: unknown }).integrity;
+  const confidentiality = (raw as { confidentiality?: unknown }).confidentiality;
+  if (!isIntegrityLabel(integrity) || !isConfidentialityLabel(confidentiality)) return null;
+  const rawSource = (details as { confidentialitySource?: unknown }).confidentialitySource;
+  return {
+    label: { integrity, confidentiality },
+    ...(typeof rawSource === "string" && rawSource.trim().length > 0
+      ? { confidentialitySource: rawSource.trim() }
+      : {}),
+  };
 }
 
 function buildApprovalPresentation(
@@ -1657,7 +1681,15 @@ export class PolicyGate {
           return undefined;
         }
         const { label, sourceTag } = this.getToolLabel(call.name, args, resultText);
-        this.recordContextLabel(conversationId, label, sourceTag);
+        const resultLabelInfo = extractResultContentLabel(result);
+        const effectiveLabel = resultLabelInfo
+          ? joinContentLabel(label, resultLabelInfo.label)
+          : label;
+        const effectiveSource =
+          resultLabelInfo?.confidentialitySource && effectiveLabel.confidentiality === "restricted"
+            ? resultLabelInfo.confidentialitySource
+            : sourceTag;
+        this.recordContextLabel(conversationId, effectiveLabel, effectiveSource);
         return undefined;
       },
     });

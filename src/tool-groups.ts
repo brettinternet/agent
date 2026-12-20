@@ -16,6 +16,7 @@ const CORE_TOOL_NAMES = new Set([
   "schedule_create",
   "web_search",
   "web_fetch",
+  "extract",
   "skill_read",
   "enable_tools",
   "ask_user",

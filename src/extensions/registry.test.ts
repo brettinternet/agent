@@ -66,6 +66,7 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       "skills",
       "visuals",
       "macos",
+      "reader",
       "memory",
     ];
     expect(AGENT_EXTENSIONS.map((e) => e.id)).toEqual(expectedIds);
@@ -114,12 +115,14 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       const snap = registry.snapshot();
       expect(snap.extension("memory")).toBeDefined();
       expect(snap.extension("web")).toBeDefined();
+      expect(snap.extension("reader")).toBeDefined();
       expect(snap.sections().some((s) => s.section.key === "memory")).toBe(true);
       const toolNames = new Set(snap.tools().map((t) => t.tool.name));
       expect(toolNames.has("memory_search")).toBe(true);
       expect(toolNames.has("memory_save")).toBe(true);
       expect(toolNames.has("web_search")).toBe(true);
       expect(toolNames.has("web_fetch")).toBe(true);
+      expect(toolNames.has("extract")).toBe(true);
     } finally {
       db.close();
     }

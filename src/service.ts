@@ -133,6 +133,7 @@ import {
   QuestionStore,
 } from "./questions/store.ts";
 import { createQuestionTools } from "./questions/tools.ts";
+import { type BoundExtractHelper, createExtractHelper } from "./reader/extract.ts";
 import { createReminderTask, type ReminderNotifyFn, scheduleReminder } from "./reminders.ts";
 import { resolveSelfRepoDisplayPath } from "./repos/git-inspect.ts";
 import { computeNextRun, parseScheduleInput } from "./schedules/cron.ts";
@@ -430,6 +431,7 @@ export interface AgentService {
   readonly liveVoiceUsage: LiveVoiceUsageStore;
   readonly telemetry: SqliteTelemetryContext;
   readonly spendGuard: SpendGuard;
+  readonly extract: BoundExtractHelper;
   registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
   getRunTrace(sessionId: string, runId: string): UspRunTraceResponse | null;
   readonly soulPrompt: string;
@@ -1285,6 +1287,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   };
 
+  let modelsRef: Models | null = null;
+  const readerModelRef: ModelRef = (() => {
+    const raw = config.reader.model?.trim();
+    if (raw) {
+      const slash = raw.indexOf("/");
+      if (slash > 0 && slash < raw.length - 1) {
+        return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
+      }
+    }
+    return options.model;
+  })();
+
   const installedAgentExtensions = instantiateAgentExtensions(
     {
       config,
@@ -1299,6 +1313,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       restrictedHosts,
       hostTrustProfiles,
       mcpBridge,
+      artifacts,
+      models: () => modelsRef ?? undefined,
+      readerModelRef,
+      readerThinkingLevel: config.reader.thinking,
+      telemetry,
+      spendGuard,
+      resolveSessionId: resolveSessionIdForConversation,
       watch,
       localWatchPath,
       herdr,
@@ -1892,7 +1913,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return parts.length > 0 ? parts.join("\n") : undefined;
   };
 
-  let modelsRef: Models | null = null;
+  // modelsRef is declared above instantiateAgentExtensions and assigned once models are built.
   let onSessionCompactedRef: ((conversationId: ConversationId, summary: string) => void) | null =
     null;
   const compactionHook = createCompactionHook({
@@ -3457,6 +3478,18 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       liveVoiceUsage,
       telemetry,
       spendGuard,
+      extract: createExtractHelper({
+        models,
+        modelRef: readerModelRef,
+        thinkingLevel: config.reader.thinking,
+        artifacts,
+        maxInputChars: config.reader.max_input_chars,
+        maxTokens: config.reader.max_tokens,
+        timeoutMs: config.reader.timeout_ms,
+        telemetry,
+        spendGuard,
+        now: nowFn,
+      }),
       registerPendingSpanParent: (sessionId: string, parent: TraceSpanParentRef) => {
         const conv = sessionConversations.get(sessionId) ?? root;
         telemetryHooks.registerPendingParent(conv.id, {
