@@ -1170,6 +1170,57 @@ export interface RecentIMessage {
   text: string;
 }
 
+const NSSTRING_MARKER = Buffer.from("NSString");
+
+/**
+ * Decodes plain UTF-8 message text from an Apple Messages `attributedBody` (`NSAttributedString`
+ * typedstream) blob when `message.text` is null on modern macOS.
+ */
+export function decodeIMessageAttributedBody(
+  blob: Uint8Array | Buffer | null | undefined,
+): string | null {
+  if (!blob || blob.byteLength === 0) return null;
+  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob);
+  const markerIdx = buf.indexOf(NSSTRING_MARKER);
+  if (markerIdx === -1) return null;
+
+  const searchEnd = Math.min(buf.length, markerIdx + NSSTRING_MARKER.length + 24);
+  let plusIdx = -1;
+  for (let i = markerIdx + NSSTRING_MARKER.length; i < searchEnd; i++) {
+    if (buf[i] === 0x2b) {
+      plusIdx = i;
+      break;
+    }
+  }
+  if (plusIdx === -1 || plusIdx + 2 >= buf.length) return null;
+
+  const lenByte = buf[plusIdx + 1];
+  if (lenByte === undefined) return null;
+  let textStart = plusIdx + 2;
+  let textLen = 0;
+
+  if (lenByte < 0x80) {
+    textLen = lenByte;
+  } else if (lenByte === 0x81 && plusIdx + 4 <= buf.length) {
+    textLen = buf.readUInt16LE(plusIdx + 2);
+    textStart = plusIdx + 4;
+  } else if ((lenByte === 0x82 || lenByte === 0x83) && plusIdx + 6 <= buf.length) {
+    textLen = buf.readUInt32LE(plusIdx + 2);
+    textStart = plusIdx + 6;
+  } else {
+    return null;
+  }
+
+  if (textLen <= 0 || textStart + textLen > buf.length) return null;
+  const decoded = buf
+    .subarray(textStart, textStart + textLen)
+    .toString("utf8")
+    .replace(/\uFFFC/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return decoded.length > 0 ? decoded : null;
+}
+
 /**
  * Queries Apple Messages `chat.db` strictly read-only with parameterized SQL.
  * Requires Full Disk Access when pointing at ~/Library/Messages/chat.db.
@@ -1184,16 +1235,25 @@ export function queryRecentIMessages(
   const limit = Math.min(Math.max(options.limit ?? 20, 1), 50);
   const db = new Database(chatDbPath, { readonly: true });
   try {
-    const where: string[] = ["m.text IS NOT NULL", "length(trim(m.text)) > 0"];
+    const cols = db.prepare("PRAGMA table_info(message)").all() as Array<{ name: string }>;
+    const hasAttributedBody = cols.some((c) => c.name === "attributedBody");
+    const queryNeedle = options.query?.trim().toLowerCase() ?? "";
+
+    const where: string[] = [
+      hasAttributedBody
+        ? "((m.text IS NOT NULL AND length(trim(m.text)) > 0) OR m.attributedBody IS NOT NULL)"
+        : "(m.text IS NOT NULL AND length(trim(m.text)) > 0)",
+    ];
     const params: (string | number)[] = [];
     if (options.handle) {
       where.push("lower(coalesce(h.id, '')) LIKE ?");
       params.push(`%${options.handle.trim().toLowerCase()}%`);
     }
-    if (options.query) {
+    if (queryNeedle && !hasAttributedBody) {
       where.push("lower(m.text) LIKE ?");
-      params.push(`%${options.query.trim().toLowerCase()}%`);
+      params.push(`%${queryNeedle}%`);
     }
+    const scanLimit = hasAttributedBody ? Math.min(limit * 8, 400) : limit;
     const rows = db
       .prepare(
         `SELECT
@@ -1201,33 +1261,42 @@ export function queryRecentIMessages(
            coalesce(h.id, 'unknown') AS handle,
            m.is_from_me AS is_from_me,
            m.date AS raw_date,
-           m.text AS text
+           m.text AS text${hasAttributedBody ? ", m.attributedBody AS attributed_body" : ""}
          FROM message m
          LEFT JOIN handle h ON m.handle_id = h.ROWID
          WHERE ${where.join(" AND ")}
          ORDER BY m.date DESC
          LIMIT ?`,
       )
-      .all(...params, limit) as Array<{
+      .all(...params, scanLimit) as Array<{
       id: number;
       handle: string;
       is_from_me: number;
       raw_date: number;
-      text: string;
+      text: string | null;
+      attributed_body?: Uint8Array | null;
     }>;
 
-    return rows.map((r) => {
+    const out: RecentIMessage[] = [];
+    for (const r of rows) {
+      const resolvedText =
+        r.text?.replace(/\uFFFC/g, "").trim() ||
+        (hasAttributedBody ? decodeIMessageAttributedBody(r.attributed_body) : null);
+      if (!resolvedText) continue;
+      if (queryNeedle && !resolvedText.toLowerCase().includes(queryNeedle)) continue;
       // Apple Messages stores nanoseconds since 2001-01-01 on modern macOS (seconds on legacy).
       const offsetMs = r.raw_date > 1e12 ? Math.floor(r.raw_date / 1e6) : r.raw_date * 1000;
       const dateIso = new Date(APPLE_EPOCH_OFFSET_MS + offsetMs).toISOString();
-      return {
+      out.push({
         id: r.id,
         handle: r.handle,
         is_from_me: Boolean(r.is_from_me),
         date_iso: dateIso,
-        text: r.text.slice(0, 1000),
-      };
-    });
+        text: resolvedText.slice(0, 1000),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   } finally {
     db.close();
   }

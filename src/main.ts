@@ -12,10 +12,18 @@ import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import { UnharnessChannel } from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
-import { loadConfig, resolveHostTrustProfile, resolveLocalPath } from "./config.ts";
+import {
+  collectRestrictedHosts,
+  loadConfig,
+  resolveHostTrustProfile,
+  resolveLocalPath,
+} from "./config.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import { getExtensionConfig } from "./extensions/registry.ts";
 import { ProactiveFeedbackStore } from "./feedback/store.ts";
+import { followupsExtension } from "./followups/extension.ts";
+import { FollowupRouter } from "./followups/router.ts";
+import { FollowupTriageRunner } from "./followups/triage.ts";
 import { herdrExtension } from "./herdr/extension.ts";
 import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
 import { DeskPresenceTracker } from "./inbox/presence.ts";
@@ -48,6 +56,7 @@ async function main() {
   const config = loadConfig(process.cwd(), process.env);
   const watchConfig = getExtensionConfig(config.extensions, watchExtension);
   const herdrConfig = getExtensionConfig(config.extensions, herdrExtension);
+  const followupsConfig = getExtensionConfig(config.extensions, followupsExtension);
   const mcpServers = getMcpRemoteServers(config.extensions);
   const primary = resolveModelSelection(process.env, config.models.primary);
   const deep = resolveDeepModelSelection(process.env, primary, config.models.deep);
@@ -57,7 +66,8 @@ async function main() {
     config.models.compaction,
   );
   const triage =
-    (config.inbox.enabled || herdrConfig.enabled) && config.inbox.triage.enabled
+    (config.inbox.enabled || herdrConfig.enabled || followupsConfig.enabled) &&
+    config.inbox.triage.enabled
       ? resolveTriageModelSelection(process.env, primary, config.models.triage)
       : null;
   const { model, thinkingLevel } = primary;
@@ -147,6 +157,7 @@ async function main() {
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
   let inboxPresence: DeskPresenceTracker | null = null;
+  let followupRouter: FollowupRouter | null = null;
   const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
     ? async (alert: {
         host: string;
@@ -240,6 +251,61 @@ async function main() {
   }
 
   const feedbackStore = new ProactiveFeedbackStore(service.store.appDb);
+  if (followupsConfig.enabled) {
+    const restrictedHosts = collectRestrictedHosts(config);
+    const followupTriageRunner = triage
+      ? new FollowupTriageRunner({
+          models: service.models,
+          modelRef: triage.model,
+          thinkingLevel: triage.thinkingLevel,
+          timeoutMs: config.inbox.triage.timeout_ms,
+          maxPrefsChars: config.inbox.triage.max_prefs_chars,
+          telemetry: service.telemetry,
+          spendGuard: service.spendGuard,
+          loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
+        })
+      : null;
+    followupRouter = new FollowupRouter({
+      store: service.followups,
+      config: followupsConfig,
+      restrictedHosts,
+      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+      triageCandidate: followupTriageRunner
+        ? (host, candidate) => followupTriageRunner.evaluate(host, candidate)
+        : undefined,
+      deliverToTelegram: async (text) => {
+        const lastChatId = telegram?.getLastChatId();
+        if (!telegram || !lastChatId) return false;
+        await telegram.sendText(lastChatId, text);
+        return true;
+      },
+      emitToEventBus: async (alert) => {
+        service.events.emitDurable(
+          {
+            type: "message.created",
+            messageId: alert.messageId,
+            role: "assistant",
+            origin: "proactive",
+            source: alert.source,
+            pushUrgency: alert.pushUrgency,
+            notificationTag: alert.notificationTag,
+            parts: [{ type: "text", text: alert.text }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+        await service
+          .recordProactiveAlert({
+            messageId: alert.messageId,
+            source: alert.source,
+            title: alert.source,
+            body: alert.text,
+          })
+          .catch(() => {});
+      },
+    });
+    followupRouter.start();
+  }
+
   if (config.inbox.enabled || service.herdr) {
     inboxStore = new InboxStore(service.store.appDb, {
       retentionDays: config.inbox.retention_days,
@@ -414,6 +480,14 @@ async function main() {
         allowQueryToken: config.inbox.allow_query_token,
         onEvent: async (event) => {
           await inboxRouter?.handleEvent(event);
+        },
+        recordFollowupIdempotencyKey: (client, key) =>
+          service.followups.recordIdempotencyKey(client, key),
+        onFollowupCandidate: async (client, candidate) => {
+          await followupRouter?.handleCandidate(client, candidate);
+        },
+        onFollowupSync: (client, sync) => {
+          followupRouter?.handleSync(client, sync);
         },
       });
     }
@@ -637,6 +711,7 @@ async function main() {
       inboxPresence?.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();
+      followupRouter?.stop();
 
       // Phase 2: Drain active turns and outbound replies within the grace window.
       if (shutdownDrainMs > 0) {

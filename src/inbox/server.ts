@@ -12,6 +12,12 @@ import {
 import { z } from "zod";
 import { isLoopbackHost } from "../config-primitives.ts";
 import {
+  type RelayFollowupCandidateEventInput,
+  RelayFollowupCandidateEventInputSchema,
+  type RelayFollowupSyncEventInput,
+  RelayFollowupSyncEventInputSchema,
+} from "../followups/store.ts";
+import {
   buildGotifyReceipt,
   buildNtfyReceipt,
   buildPushoverReceipt,
@@ -339,6 +345,12 @@ export interface InboxServerOptions {
   allowQueryToken?: boolean;
   now?: () => number;
   onEvent?: (event: InboxEventRecord) => void | Promise<void>;
+  onFollowupCandidate?: (
+    client: string,
+    candidate: RelayFollowupCandidateEventInput,
+  ) => void | Promise<void>;
+  onFollowupSync?: (client: string, sync: RelayFollowupSyncEventInput) => void | Promise<void>;
+  recordFollowupIdempotencyKey?: (client: string, key: string) => boolean;
 }
 
 export interface InboxServer {
@@ -922,6 +934,105 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
                 reported_state: parsed.data.state,
                 state: result.state,
                 expires_at: result.expiresAt,
+              },
+              202,
+            );
+          }
+
+          if (record.kind === "followup_candidate") {
+            const parsed = RelayFollowupCandidateEventInputSchema.safeParse(record);
+            if (!parsed.success) {
+              const issue = parsed.error.issues[0];
+              const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+              return jsonResponse(
+                {
+                  error: "invalid_event",
+                  message: `${field}${issue?.message ?? "Invalid followup_candidate payload"}`,
+                },
+                400,
+              );
+            }
+            if (parsed.data.node_id !== client) {
+              return jsonResponse(
+                {
+                  error: "node_id_mismatch",
+                  message: "Payload node_id does not match authenticated client.",
+                },
+                403,
+              );
+            }
+            if (!limiter.allow(client)) {
+              return jsonResponse(
+                {
+                  error: "rate_limited",
+                  message: "Rate limit exceeded for this client; retry later.",
+                },
+                429,
+              );
+            }
+            const deduplicated = options.recordFollowupIdempotencyKey
+              ? !options.recordFollowupIdempotencyKey(client, parsed.data.idempotency_key)
+              : false;
+            if (!deduplicated && options.onFollowupCandidate) {
+              void Promise.resolve(options.onFollowupCandidate(client, parsed.data)).catch(
+                () => {},
+              );
+            }
+            return jsonResponse(
+              {
+                accepted: true,
+                deduplicated,
+                client,
+                anchor_key: parsed.data.anchor_key,
+              },
+              202,
+            );
+          }
+
+          if (record.kind === "followup_sync") {
+            const parsed = RelayFollowupSyncEventInputSchema.safeParse(record);
+            if (!parsed.success) {
+              const issue = parsed.error.issues[0];
+              const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+              return jsonResponse(
+                {
+                  error: "invalid_event",
+                  message: `${field}${issue?.message ?? "Invalid followup_sync payload"}`,
+                },
+                400,
+              );
+            }
+            if (parsed.data.node_id !== client) {
+              return jsonResponse(
+                {
+                  error: "node_id_mismatch",
+                  message: "Payload node_id does not match authenticated client.",
+                },
+                403,
+              );
+            }
+            if (!limiter.allow(client)) {
+              return jsonResponse(
+                {
+                  error: "rate_limited",
+                  message: "Rate limit exceeded for this client; retry later.",
+                },
+                429,
+              );
+            }
+            const deduplicated = options.recordFollowupIdempotencyKey
+              ? !options.recordFollowupIdempotencyKey(client, parsed.data.idempotency_key)
+              : false;
+            if (!deduplicated && options.onFollowupSync) {
+              void Promise.resolve(options.onFollowupSync(client, parsed.data)).catch(() => {});
+            }
+            return jsonResponse(
+              {
+                accepted: true,
+                deduplicated,
+                client,
+                source_kind: parsed.data.source_kind,
+                source: parsed.data.source,
               },
               202,
             );

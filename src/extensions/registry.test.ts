@@ -56,6 +56,7 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       "media",
       "web",
       "reminders",
+      "followups",
       "schedules",
       "calendar",
       "notes",

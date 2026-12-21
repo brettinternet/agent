@@ -1,6 +1,7 @@
 import type { Extension } from "@earendil-works/pi-durable";
 import { visualsExtension } from "../channels/visuals-extension.ts";
 import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
+import { followupsExtension } from "../followups/extension.ts";
 import { githubIntegration } from "../github/integration.ts";
 import { herdrExtension } from "../herdr/extension.ts";
 import { homeAssistantIntegration } from "../home-assistant/integration.ts";
@@ -64,6 +65,7 @@ export const AGENT_EXTENSIONS: readonly AgentExtension[] = [
   mediaIntegration,
   webExtension,
   remindersExtension,
+  followupsExtension,
   schedulesExtension,
   calendarExtension,
   notesExtension,

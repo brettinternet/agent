@@ -290,6 +290,18 @@ extensions:
       - Agent
       - Watch
 
+  followups:
+    # Agent-owned cross-source follow-up ledger (receives Watch relay followup_candidate/followup_sync events).
+    enabled: true
+    digest:
+      enabled: true
+      schedule: "0 9,16 * * *"
+      max_items: 15
+      min_renotify_hours: 24
+      max_notifications_per_item: 3
+    retention_days: 30
+    restricted_retention_days: 2
+
   calendar:
     # Apple Calendar names where the assistant may create/update events without asking.
     allow_calendars: []

@@ -234,6 +234,16 @@ extensions:
     fetch_enabled: true
     search_model: openai/gpt-4o-mini
 
+  followups:
+    # Cross-source follow-up ledger fed by Watch edge collectors (`imessage`, `mail`, etc.) and manual `followup_track`.
+    enabled: true
+    digest:
+      enabled: true
+      schedule: "0 9,16 * * *"
+      max_items: 15
+      min_renotify_hours: 24
+      max_notifications_per_item: 3
+
   mealie:
     # Narrow, fail-closed Mealie recipe/meal-plan/shopping-list integration (requires MEALIE_API_TOKEN in .env.local).
     enabled: false

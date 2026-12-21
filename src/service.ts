@@ -36,6 +36,7 @@ import {
   getExtensionStatusSummary,
   instantiateAgentExtensions,
 } from "./extensions/registry.ts";
+import { FollowupStore } from "./followups/store.ts";
 // Deliberate composition-root extension wiring: AgentService exposes these runtime handles
 // directly to main.ts, channels, and inbox (memory, watch, herdr, skills, reminders, schedules,
 // reader, and remote MCP). All config selection, status summaries, and domain store/task
@@ -189,6 +190,7 @@ export interface AgentService extends KernelService {
   readonly memory: MemoryStore;
   readonly transcriptIndex: TranscriptIndex;
   readonly watch: WatchStore;
+  readonly followups: FollowupStore;
   readonly liveVoiceUsage: LiveVoiceUsageStore;
   readonly extract: BoundExtractHelper;
   readonly skillScripts: SkillScriptStore;
@@ -274,6 +276,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     rootDir,
     restrictedHosts,
   });
+  const followups = new FollowupStore(stores.store.appDb);
   const mcpAuth = openMcpAuthStore(stores.store.path);
   const mcpBridge = await openMcpBridge(
     mcpServers,
@@ -904,6 +907,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       resolveToolLabel: (toolName, args, resultText) =>
         policy.getToolLabel(toolName, args, resultText),
       watch,
+      followups,
       localWatchPath,
       herdr,
       skills,
@@ -1183,6 +1187,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     memory,
     transcriptIndex,
     watch,
+    followups,
     liveVoiceUsage,
     extract: boundExtract,
     skillScripts,

@@ -663,4 +663,45 @@ describe("macOS host tools safety and boundaries", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("decodes attributedBody when message.text is NULL in chat.db", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-imsg-blob-"));
+    const dbPath = join(dir, "chat.db");
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.exec(`
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE message (
+          ROWID INTEGER PRIMARY KEY,
+          handle_id INTEGER,
+          is_from_me INTEGER,
+          date INTEGER,
+          text TEXT,
+          attributedBody BLOB
+        );
+      `);
+      db.prepare("INSERT INTO handle (ROWID, id) VALUES (1, '+15550001111')").run();
+      const text = "Modern macOS attributedBody message";
+      const bytes = Buffer.from(text, "utf8");
+      const blob = Buffer.concat([
+        Buffer.from([0x04, 0x0b]),
+        Buffer.from("streamtyped"),
+        Buffer.from([0x81, 0xe8, 0x03]),
+        Buffer.from("NSString"),
+        Buffer.from([0x01, 0x94, 0x84, 0x01, 0x2b, bytes.length]),
+        bytes,
+        Buffer.from([0x86, 0x84]),
+      ]);
+      db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text, attributedBody) VALUES (1, 1, 0, 780000000000000000, NULL, ?)",
+      ).run(blob);
+      db.close();
+
+      const msgs = queryRecentIMessages(dbPath, { query: "attributedBody" });
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]?.text).toBe(text);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

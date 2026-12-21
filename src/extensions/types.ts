@@ -12,6 +12,7 @@ import type { TellNotifier } from "../channels/tell.ts";
 import type { CreateVisualToolsOptions, VisualSender } from "../channels/visuals.ts";
 import type { AgentConfig } from "../config.ts";
 import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
+import type { FollowupStore } from "../followups/store.ts";
 import type { HerdrClient } from "../herdr/client.ts";
 import type { HerdrWatcher } from "../herdr/watcher.ts";
 import type { CommandRunner } from "../macos/runner.ts";
@@ -95,6 +96,7 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
     resultText?: string,
   ) => { readonly label: ToolLabel; readonly sourceTag: string };
   readonly watch?: WatchStore;
+  readonly followups?: FollowupStore;
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;
   readonly skills?: SkillCatalog;
