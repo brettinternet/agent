@@ -83,6 +83,13 @@ const BLOCKED_NAVIGATION_MARKERS = [
   "http 403",
 ] as const;
 
+const BROWSER_LAUNCH_ERROR_MARKERS = [
+  "browsertype.launch",
+  "failed to launch the browser process",
+  "chrome_crashpad_handler",
+  "executable doesn't exist",
+] as const;
+
 export interface BrowserDoctorProbeResult {
   readonly isError?: boolean;
   readonly content?: ReadonlyArray<{ readonly type?: string; readonly text?: string }>;
@@ -91,15 +98,20 @@ export interface BrowserDoctorProbeResult {
 /**
  * Returns true if a `browser_navigate` MCP result proves the destination was blocked
  * (either via an MCP error or an explicit egress-proxy/Chromium block response).
+ * Returns false if Chromium itself failed to launch so doctor never treats a broken
+ * sidecar as a working egress block.
  */
 export function isBrowserNavigationBlocked(result: BrowserDoctorProbeResult | undefined): boolean {
   if (!result) return false;
-  if (result.isError) return true;
   const combinedText = (result.content ?? [])
     .filter((b) => b?.type === "text" && typeof b.text === "string")
     .map((b) => b.text as string)
     .join("\n")
     .toLowerCase();
+  if (combinedText && BROWSER_LAUNCH_ERROR_MARKERS.some((m) => combinedText.includes(m))) {
+    return false;
+  }
+  if (result.isError) return true;
   if (!combinedText) return false;
   return BLOCKED_NAVIGATION_MARKERS.some((marker) => combinedText.includes(marker));
 }

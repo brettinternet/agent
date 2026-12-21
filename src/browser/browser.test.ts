@@ -14,7 +14,11 @@ import {
   resolveToolLabel,
 } from "../policy/labels.ts";
 import { type EgressProxyHandle, startEgressProxyServer } from "./egress-proxy.ts";
-import { BROWSER_ALLOWED_TOOLS, BROWSER_DENIED_TOOLS } from "./policy.ts";
+import {
+  BROWSER_ALLOWED_TOOLS,
+  BROWSER_DENIED_TOOLS,
+  isBrowserNavigationBlocked,
+} from "./policy.ts";
 
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8J8AAAAASUVORK5CYII=";
@@ -508,5 +512,38 @@ describe("browser Playwright MCP sidecar integration", () => {
       await bridge.close();
       db.close();
     }
+  });
+
+  it("does not treat Chromium launch crashes as egress-proxy blocks in doctor checks", () => {
+    expect(
+      isBrowserNavigationBlocked({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "Error: browserType.launch: Failed to launch the browser process.\nchrome_crashpad_handler: --database is required",
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    expect(
+      isBrowserNavigationBlocked({
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: "Blocked by browser egress proxy: blocked IP address 169.254.169.254",
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    expect(
+      isBrowserNavigationBlocked({
+        isError: true,
+        content: [{ type: "text", text: "net::ERR_TUNNEL_CONNECTION_FAILED" }],
+      }),
+    ).toBe(true);
   });
 });
