@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
+import { PolicyGate } from "../policy/gate.ts";
 import { openMcpAuthStore } from "./auth.ts";
 import {
   classifyMcpTool,
@@ -956,6 +958,63 @@ serveStdio(() => {
       expect(Date.now() - started).toBeLessThan(3000);
     } finally {
       await client.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps bridged MCP tools eligible for propose_plan and populates lazy macos_bridge schemas", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-lazy-macos-"));
+    const servers = {
+      mac_host: {
+        enabled: true,
+        host: "mac-host",
+        macos_bridge: true,
+        lazy: true,
+        command: ["echo"],
+        allow_tools: ["calendar_list", "calendar_create"],
+      },
+    };
+    const bridge = await openMcpBridge(servers, dir);
+    try {
+      const createTool = bridge.tools.find((t) => t.name === "mcp_mac_host_calendar_create");
+      expect(createTool).toBeDefined();
+      expect(createTool?.execute.length).toBeLessThanOrEqual(1);
+      expect(createTool?.description).toContain("batched `events`");
+      const params = createTool?.parameters as { properties?: Record<string, unknown> } | undefined;
+      expect(params?.properties?.events).toBeDefined();
+
+      const db = new Database(":memory:");
+      const gate = new PolicyGate(
+        db,
+        { deny: [], approve: [] },
+        {
+          mcpServers: servers,
+        },
+      );
+      gate.setTools(bridge.tools);
+      try {
+        const validation = gate.validatePlanStep(
+          {
+            tool_name: "mcp_mac_host_calendar_create",
+            args: {
+              calendar: "Personal",
+              events: [
+                {
+                  title: "Sync",
+                  start_iso: "2026-12-22T15:00:00Z",
+                  end_iso: "2026-12-22T15:30:00Z",
+                },
+              ],
+            },
+          },
+          1,
+        );
+        expect(validation.ok).toBe(true);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await bridge.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

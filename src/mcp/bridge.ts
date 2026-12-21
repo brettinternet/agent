@@ -26,6 +26,7 @@ import type { ArtifactRecord, ArtifactStore } from "../artifacts/store.ts";
 import { isBrowserAllowedTool } from "../browser/policy.ts";
 import { resolveLocalPath, type TrustProfile } from "../config-primitives.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { createMacosTools } from "../macos/tools.ts";
 import { resolveToolLabel } from "../policy/labels.ts";
 import {
   type FetchFn,
@@ -1250,6 +1251,34 @@ export interface McpBridgeHandle {
  * Connects all enabled MCP servers (stdio or Streamable HTTP), filters strictly by `allow_tools`,
  * and exposes bounded Pi Durable tools (`mcp_<server>_<tool>`).
  */
+let cachedMacosBridgeDescriptors: ReadonlyMap<string, McpToolDescriptor> | null = null;
+
+function getMacosBridgeDescriptors(): ReadonlyMap<string, McpToolDescriptor> {
+  if (cachedMacosBridgeDescriptors) return cachedMacosBridgeDescriptors;
+  const descriptors = new Map<string, McpToolDescriptor>();
+  for (const tool of createMacosTools({
+    config: {
+      app_name: "Personal Agent",
+      calendar: true,
+      reminders: true,
+      contacts: true,
+      notes: true,
+      mail: true,
+      imessage_read: true,
+      imessage_send: true,
+    },
+    platform: "darwin",
+  })) {
+    descriptors.set(tool.name, {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.parameters as unknown as Record<string, unknown>,
+    });
+  }
+  cachedMacosBridgeDescriptors = descriptors;
+  return descriptors;
+}
+
 export async function openMcpBridge(
   servers: Record<string, McpServerConfig | McpServerConfigInput>,
   rootDir: string,
@@ -1356,8 +1385,13 @@ export async function openMcpBridge(
         description: `${labelPrefix} ${desc.description ?? desc.name}`,
         parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
         replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
-        async execute(args, api) {
-          const rawSessionId = (api as unknown as { sessionId?: unknown } | undefined)?.sessionId;
+        // Keep execute.length === 1 (optional runtime via rest) so MCP tools remain eligible
+        // for propose_plan batch plans and direct-host approval execution.
+        async execute(args, ...rest: unknown[]) {
+          const api = rest[0] as
+            | { readonly conversationId?: ConversationId; readonly sessionId?: unknown }
+            | undefined;
+          const rawSessionId = api?.sessionId;
           const explicitSessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
           const sessionId =
             explicitSessionId ||
@@ -1384,8 +1418,9 @@ export async function openMcpBridge(
         cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
       );
       serverClients.set(serverName, { client, cfg, hostTrust, allowedTools });
+      const macosDescriptors = cfg.macos_bridge ? getMacosBridgeDescriptors() : null;
       for (const allowedName of allowedTools) {
-        registerTool({ name: allowedName });
+        registerTool(macosDescriptors?.get(allowedName) ?? { name: allowedName });
       }
       toolsByServer.set(serverName, serverTools);
       continue;

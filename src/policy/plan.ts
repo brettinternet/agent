@@ -149,9 +149,16 @@ export function createProposePlanTool(
         }
 
         try {
+          const stepRuntime =
+            conversationId !== undefined || sessionId
+              ? {
+                  ...(conversationId !== undefined ? { conversationId } : {}),
+                  ...(sessionId ? { sessionId } : {}),
+                }
+              : undefined;
           const result = await revalidation.tool.execute(
             revalidation.validatedArgs as never,
-            undefined as never,
+            stepRuntime as never,
             ctx as never,
           );
           const outputText = extractResultText(result);
