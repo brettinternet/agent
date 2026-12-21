@@ -173,7 +173,13 @@ describe("Prompt-cache prefix stability and on-demand self-diagnosis skill (BL-6
       expect(p2.memorySection).toBe(p1.memorySection);
       expect(p3.memorySection).toBe(p1.memorySection);
       expect(p1.serialized).toContain("`self-diagnosis`");
+      expect(p1.serialized).toContain("`notifications.md`");
+      expect(p1.serialized).toContain("`memory_update_core`");
       expect(p1.serialized).not.toContain("three-repo ownership boundary");
+      const updateCoreTool = p1.tools.find((t) => t.name === "memory_update_core");
+      const saveMemoryTool = p1.tools.find((t) => t.name === "memory_save");
+      expect(updateCoreTool?.description).toContain("notifications.md");
+      expect(saveMemoryTool?.description).toContain("memory_update_core");
 
       // Turn 1: latest user turn carries timestamp, <client_context>, <inbox_hint>, <presence_hint>.
       const turn1Users = (observedContexts[0]?.messages ?? [])

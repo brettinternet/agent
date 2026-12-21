@@ -363,9 +363,10 @@ Noise-rule reading:
    answer recall shows `custom` reaching 83.3%–88.9% and beating `builtin`
    outside combined spread on both model families at 50% (and on
    `claude-haiku-4.5` at 75%). No new compaction strategy is needed.
-3. **`SOUL.md` removal follow-up filed (`BL-96`).** Restoring concise
-   `notifications.md` → `memory_update_core` routing guidance is tracked in
-   `BL-96`.
+3. **`SOUL.md` removal follow-up (`BL-96`).** Concise `notifications.md` →
+   `memory_update_core` routing guidance for user alert-volume, muting, and
+   batching updates was restored in `SOUL.md` and `src/memory/tools.ts`
+   (`memory_update_core` and `memory_save` tool descriptions).
 
 ## 7. `AgentExtension` & Kernel Decomposition
 

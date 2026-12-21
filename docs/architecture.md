@@ -213,8 +213,10 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     cases in BL-92 at 100.0% F1 on `claude-haiku-4.5` and 88.9% F1 on
     `openai/gpt-5.4-mini`). Real-case `tool-routing` A/B re-checking in BL-92
     found that removing the `notifications.md` → `memory_update_core` guidance
-    regressed user alert-volume update turns on both model families (follow-up
-    tracked in `BL-96`).
+    regressed user alert-volume update turns on both model families, so BL-96
+    restored concise routing guidance in `SOUL.md` and the `memory_update_core`
+    / `memory_save` tool descriptions (`src/memory/tools.ts`) without altering
+    prompt-cache prefix stability.
   - _Herdr coding-agent supervision & alert-triage tool lists_: enforced in code
     (`src/herdr/tools.ts`, `src/policy/gate.ts`, tool catalog) and confirmed
     unnecessary on real Herdr and homelab alert-triage replay cases in BL-92
