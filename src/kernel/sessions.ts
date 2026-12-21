@@ -30,7 +30,11 @@ import {
 } from "../context.ts";
 import type { SessionEventBus } from "../events/bus.ts";
 import { attachPiEventBridge, type PiEventBridge } from "../events/pi-bridge.ts";
-import { type ActiveSubagentSummary, DEFAULT_SESSION_ID } from "../events/types.ts";
+import {
+  type ActiveSubagentSummary,
+  DEFAULT_SESSION_ID,
+  type MessagePart,
+} from "../events/types.ts";
 import {
   buildHandoffFromContext,
   filterEntriesForHandoff,
@@ -64,6 +68,8 @@ export interface ReplyResult {
   answerId: number;
   text: string | null;
   status?: "completed" | "budget_exceeded";
+  /** Ephemeral conversation ID when the turn executed outside a persistent session (e.g. inbox digests). */
+  conversationId?: ConversationId;
 }
 
 export interface SubmitOptions {
@@ -178,6 +184,8 @@ export interface KernelSessionManagerDeps {
   readonly sessionBridges: Map<string, PiEventBridge>;
   readonly activeSubagentsBySession: Map<string, Map<string, ActiveSubagentSummary>>;
   readonly activeScheduleRunIds: Map<string, string>;
+  readonly scheduleConversationRunIds: Map<ConversationId, string>;
+  readonly childConversationArtifactIds: Map<ConversationId, string[]>;
   readonly shouldRunLlmAutoTitle: boolean;
   readonly autoTitleAbort: AbortController;
   readonly isClosing: () => boolean;
@@ -246,6 +254,10 @@ export interface KernelSessionManager {
 
 export function createKernelSessionManager(deps: KernelSessionManagerDeps): KernelSessionManager {
   const submissionToSession = new Map<number, string>();
+  const ephemeralDigestSubmissions = new Map<
+    number,
+    { readonly conv: Conversation; readonly requestId: string }
+  >();
   const sessionChangeListeners = new Set<SessionChangeListener>();
   const TITLE_EVOLVE_TURN_THRESHOLD = 3;
   const MAX_STORED_TITLE_EXCERPTS = 4;
@@ -894,11 +906,9 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     }
     deps.validateUserInput?.(content);
 
-    const sessionId =
-      submitOptions?.sessionId ??
-      (requestId.startsWith("inbox:digest:")
-        ? (await ensureScheduleSession("inbox_digest", "Inbox Digests")).id
-        : DEFAULT_SESSION_ID);
+    const isEphemeralDigest =
+      submitOptions?.sessionId === undefined && requestId.startsWith("inbox:digest:");
+    const sessionId = submitOptions?.sessionId ?? DEFAULT_SESSION_ID;
     const sessionRec = deps.sessions.get(sessionId);
     if (!sessionRec) {
       throw new Error(`Session "${sessionId}" not found`);
@@ -906,8 +916,24 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     if (sessionRec.archived) {
       throw new Error(`Session "${sessionId}" is archived`);
     }
-    const conv = getSessionConversation(sessionId);
-    const bridge = deps.sessionBridges.get(sessionId);
+    const conv = isEphemeralDigest
+      ? await deps.harness.createConversation(
+          {
+            ownership: { kind: "ownerless" },
+            agent: {
+              model: deps.model,
+              thinkingLevel: getThinkingLevel(DEFAULT_SESSION_ID),
+              extensions: deps.allExtensions,
+              tools: deps.rootTools,
+            },
+          },
+          context,
+        )
+      : getSessionConversation(sessionId);
+    const bridge = isEphemeralDigest ? undefined : deps.sessionBridges.get(sessionId);
+    if (isEphemeralDigest) {
+      deps.scheduleConversationRunIds.set(conv.id, `run_digest_${randomUUID().slice(0, 8)}`);
+    }
 
     const sourceHost = submitOptions?.sourceHost?.trim();
     if (sourceHost) {
@@ -919,7 +945,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       deps.envelopeStore.recordClientContext(sessionId, requestId, normalizedClientContext);
     }
 
-    if (!sessionRec.isDefault && sessionRec.kind === "user") {
+    if (!isEphemeralDigest && !sessionRec.isDefault && sessionRec.kind === "user") {
       const plainText = extractPlainTextFromUserInput(content);
       const excerpts = recordSessionTitleExcerpt(sessionId, plainText);
       if (sessionRec.titleSource === "default") {
@@ -1039,12 +1065,22 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       deps.policy.recordContextLabel(conv.id, { integrity: "trusted", confidentiality: "private" });
     }
 
-    deps.sessions.touch(sessionId, deps.now());
-    bridge?.recordPendingRequest(requestId);
+    if (!isEphemeralDigest) {
+      deps.sessions.touch(sessionId, deps.now());
+      bridge?.recordPendingRequest(requestId);
+    }
     const submission = await conv.submit(
       { type: "input", requestId, content: finalContent, whenBusy },
       context,
     );
+    if (isEphemeralDigest) {
+      ephemeralDigestSubmissions.set(submission.id, { conv, requestId });
+      if (ephemeralDigestSubmissions.size > 1024) {
+        const oldest = ephemeralDigestSubmissions.keys().next().value;
+        if (oldest !== undefined) ephemeralDigestSubmissions.delete(oldest);
+      }
+      return submission;
+    }
     bridge?.recordSubmissionRequest(submission.id, requestId);
     submissionToSession.set(submission.id, sessionId);
     if (submissionToSession.size > 1024) {
@@ -1057,6 +1093,80 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
   async function waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
   ): Promise<ReplyResult | null> {
+    const ephemeralDigest = ephemeralDigestSubmissions.get(submission.id);
+    if (ephemeralDigest) {
+      ephemeralDigestSubmissions.delete(submission.id);
+      let runError: string | undefined;
+      try {
+        const settled = await submission.wait(context);
+        const draftArtifactIds =
+          deps.childConversationArtifactIds.get(ephemeralDigest.conv.id) ?? [];
+        deps.childConversationArtifactIds.delete(ephemeralDigest.conv.id);
+        if (settled.status !== "done" || settled.type !== "input") {
+          if (
+            settled.status === "unanswered" &&
+            settled.type === "input" &&
+            typeof settled.detail === "string" &&
+            isBudgetExceededMessage(settled.detail)
+          ) {
+            runError = stripBudgetExceededPrefix(settled.detail);
+            return {
+              entryId: settled.entry ?? 0,
+              answerId: 0,
+              text: runError,
+              status: "budget_exceeded",
+              conversationId: ephemeralDigest.conv.id,
+            };
+          }
+          runError = "Digest run did not produce a completed answer.";
+          return null;
+        }
+        const entry = await ephemeralDigest.conv.commit(
+          (tx) => tx.entry(AssistantEntry, settled.answer),
+          context,
+        );
+        const text = extractAssistantText(entry);
+        const trimmed = text?.trim() ?? "";
+        const isSilent = trimmed.length === 0 || trimmed.toUpperCase() === "NO_REPLY";
+        if (!isSilent && text !== null) {
+          deps.sessions.touch(DEFAULT_SESSION_ID, deps.now());
+          const parts: MessagePart[] = [{ type: "text", text }];
+          for (const artifactId of draftArtifactIds) {
+            parts.push({ type: "artifact", artifactId });
+          }
+          // Emit as a UI-only assistant message on main without writing into main's model
+          // context or tainting main's PolicyGate labels with untrusted/restricted digest data.
+          deps.events.emitDurable(
+            {
+              type: "message.created",
+              messageId: `msg_digest_${randomUUID().slice(0, 8)}`,
+              role: "assistant",
+              origin: "proactive",
+              source: ephemeralDigest.requestId,
+              pushUrgency: "low",
+              notificationTag: "inbox:digest",
+              parts,
+            },
+            DEFAULT_SESSION_ID,
+          );
+        }
+        return {
+          entryId: settled.entry,
+          answerId: settled.answer,
+          text,
+          status: "completed",
+          conversationId: ephemeralDigest.conv.id,
+        };
+      } catch (err) {
+        runError = err instanceof Error ? err.message : String(err);
+        throw err;
+      } finally {
+        deps.childConversationArtifactIds.delete(ephemeralDigest.conv.id);
+        deps.scheduleConversationRunIds.delete(ephemeralDigest.conv.id);
+        deps.telemetryHooks.closeActiveRun(ephemeralDigest.conv.id, runError);
+      }
+    }
+
     const settled = await submission.wait(context);
     const sessionId = submissionToSession.get(submission.id) ?? DEFAULT_SESSION_ID;
     submissionToSession.delete(submission.id);

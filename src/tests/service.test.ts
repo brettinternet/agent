@@ -1606,10 +1606,11 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
-  it("delivers inbox digests in their own conversation without labeling main and keeps unauthenticated payload hosts from asserting provenance", async () => {
+  it("runs inbox digests in ephemeral isolated conversations, delivers non-silent output to main without tainting main, suppresses NO_REPLY, and archives legacy Inbox Digests sessions", async () => {
     const directory = await testDirectory();
     const f = fake([
       fauxAssistantMessage("Digest summary: 2 queued events."),
+      fauxAssistantMessage("NO_REPLY"),
       fauxAssistantMessage("Unauthenticated watch delta ack."),
       fauxAssistantMessage("Restricted payload watch delta ack."),
     ]);
@@ -1637,6 +1638,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(mainBefore.confidentiality).toBe("public");
       expect(mainBefore.untrustedSources).toEqual([]);
 
+      const capturedDigestConvIds: number[] = [];
       const inboxStore = new InboxStore(service.store.appDb, { retentionDays: 7 });
       const router = new InboxRouter({
         store: inboxStore,
@@ -1645,10 +1647,15 @@ describe("AgentService core durability, security, and approval gates", () => {
         resolveTrustProfile: (host) => (host === "work-a" ? "restricted" : "standard"),
         submitAndWait: async (requestId, prompt, sourceHost) => {
           const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });
-          return service.waitForReply(submission);
+          const reply = await service.waitForReply(submission);
+          if (reply?.conversationId !== undefined) {
+            capturedDigestConvIds.push(reply.conversationId);
+          }
+          return reply;
         },
       });
       try {
+        // 1. Non-silent digest with a restricted host event.
         const restrictedEvt = inboxStore.record("work-a", {
           kind: "update",
           urgency: "low",
@@ -1666,22 +1673,73 @@ describe("AgentService core durability, security, and approval gates", () => {
         expect(digestResult.flushed).toBe(2);
         expect(digestResult.delivered).toBe(true);
 
-        // Main session must NOT be labeled by the untrusted/restricted digest.
+        // No spontaneous "Inbox Digests" session is created; only main exists.
+        expect(service.listSessions({ includeArchived: true }).map((s) => s.id)).toEqual(["main"]);
+
+        // Digest executed in its own ephemeral conversation carrying restricted + untrusted labels.
+        expect(capturedDigestConvIds).toHaveLength(1);
+        const firstDigestConvId = capturedDigestConvIds[0];
+        if (firstDigestConvId === undefined) throw new Error("Expected ephemeral conversationId");
+        expect(firstDigestConvId).not.toBe(mainSession.conversationId);
+        const digestLabels = service.policy.getConversationLabels(firstDigestConvId);
+        expect(digestLabels.integrity).toBe("untrusted");
+        expect(digestLabels.confidentiality).toBe("restricted");
+
+        // Non-silent digest output was delivered as a proactive UI message into main.
+        const mainEventsAfterFirst = service.events.replay("main", 0).events;
+        const digestMessagesAfterFirst = mainEventsAfterFirst.filter(
+          (e) =>
+            e.type === "message.created" &&
+            e.data.origin === "proactive" &&
+            typeof e.data.source === "string" &&
+            e.data.source.startsWith("inbox:digest:"),
+        );
+        expect(digestMessagesAfterFirst).toHaveLength(1);
+        const delivered = digestMessagesAfterFirst[0];
+        if (delivered?.type !== "message.created") {
+          throw new Error("Expected message.created");
+        }
+        expect(delivered.data.role).toBe("assistant");
+        expect(delivered.data.pushUrgency).toBe("low");
+        expect(delivered.data.notificationTag).toBe("inbox:digest");
+        expect(delivered.data.parts[0]).toEqual({
+          type: "text",
+          text: "Digest summary: 2 queued events.",
+        });
+
+        // Main session's model context and PolicyGate labels remain completely untainted.
+        const mainContextAfter = await service.root.context(context);
+        expect(mainContextAfter.entries).toHaveLength(0);
         const mainAfter = service.policy.getConversationLabels(mainSession.conversationId);
         expect(mainAfter.integrity).toBe("trusted");
         expect(mainAfter.confidentiality).toBe("public");
         expect(mainAfter.untrustedSources).toEqual([]);
         expect(mainAfter.restrictedSources).toEqual([]);
 
-        // Digest must have run in its own dedicated conversation carrying the restricted label.
-        const digestSession = service
-          .listSessions()
-          .find((s) => s.id !== "main" && s.kind === "schedule");
-        if (!digestSession) throw new Error("Expected dedicated digest session");
-        expect(digestSession.conversationId).not.toBe(mainSession.conversationId);
-        const digestLabels = service.policy.getConversationLabels(digestSession.conversationId);
-        expect(digestLabels.integrity).toBe("untrusted");
-        expect(digestLabels.confidentiality).toBe("restricted");
+        // 2. NO_REPLY digest remains silent and emits no message in main.
+        const silentEvt = inboxStore.record("home-b", {
+          kind: "update",
+          urgency: "low",
+          summary: "Low-priority no-op update",
+        });
+        expect((await router.handleEvent(silentEvt.event)).action).toBe("queued");
+        const silentDigestResult = await router.flushDigest();
+        expect(silentDigestResult.flushed).toBe(1);
+        expect(silentDigestResult.delivered).toBe(false);
+        expect(capturedDigestConvIds).toHaveLength(2);
+        expect(capturedDigestConvIds[1]).not.toBe(firstDigestConvId);
+        expect(capturedDigestConvIds[1]).not.toBe(mainSession.conversationId);
+
+        const digestMessagesAfterSilent = service.events
+          .replay("main", 0)
+          .events.filter(
+            (e) =>
+              e.type === "message.created" &&
+              e.data.origin === "proactive" &&
+              typeof e.data.source === "string" &&
+              e.data.source.startsWith("inbox:digest:"),
+          );
+        expect(digestMessagesAfterSilent).toHaveLength(1);
       } finally {
         await router.stop();
       }
@@ -1714,8 +1772,35 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(restrictedLabels.confidentiality).toBe("restricted");
       expect(restrictedLabels.untrustedSources).toContain("watch:unknown");
       expect(restrictedLabels.restrictedSources).toContain("watch:work-a");
+
+      // 3. Simulate a legacy BL-88 sched_inbox_digest session in SQLite and verify restart archives it.
+      const legacySession = await service.createSession({
+        id: "sched_inbox_digest",
+        title: "Inbox Digests",
+        kind: "schedule",
+        scheduleId: "inbox_digest",
+      });
+      expect(legacySession.archived).toBe(false);
     } finally {
       await service.close();
+    }
+
+    const reopened = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+    });
+    try {
+      const legacyAfterReopen = reopened.getSession("sched_inbox_digest");
+      expect(legacyAfterReopen?.archived).toBe(true);
+      expect(
+        reopened
+          .listSessions({ includeArchived: false })
+          .some((s) => s.id === "sched_inbox_digest"),
+      ).toBe(false);
+    } finally {
+      await reopened.close();
     }
   });
 });

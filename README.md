@@ -471,7 +471,7 @@ per-source `inbox.sources.<client>.rules` actions (including
 ```text
 POST /mcp | /v1/events | /gotify/message | /ntfy/:topic | /pushover/1/messages.json
   └─▶ Layer 0 (host, $0): source & tag rules (immediate | batch | digest | drop | run) · min_urgency · cooldown · flap debounce · quiet_hours · SQLite wake budget
-        ├─▶ drop / self_resolved / digest queue ──▶ scheduled digest flush (0 LLM calls when empty)
+        ├─▶ drop / self_resolved / digest queue ──▶ scheduled digest flush (0 LLM calls when empty; runs in ephemeral isolated context and posts non-silent summary to main without tainting main)
         ├─▶ budget exhausted + high urgency     ──▶ fail-open redacted alert card (Unharness Web Push + Telegram)
         └─▶ Layer 1 (opt-in `model.triage`, tool-free, bounded `notifications.md` + recent history)
               ├─▶ ignore / batch  ──▶ silent or queued for digest

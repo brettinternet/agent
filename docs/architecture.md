@@ -292,17 +292,19 @@ structural boundaries enforce safety:
    secret-redacted high-urgency fail-open direct delivery onto `SessionEventBus`
    as native Unharness alert cards and Telegram, ntfy emoji shortcode tag
    mapping in `src/inbox/adapters.ts`, and zero-LLM-on-empty scheduled digest
-   flushes delivered in their own dedicated `Inbox Digests`
-   (`sched_inbox_digest`) conversation so untrusted digests never label `main`),
-   optionally classifies immediate events via a stateless, tool-free Layer-1
-   triage model (`src/inbox/triage.ts`, `models.triage` / `inbox.triage`) with
-   bounded `notifications.md` preferences and per-client history injected as
-   demarcated untrusted data (waking the main Pi Durable session only on
-   `escalate_to_main`), accepts optional structured Herdr coordinates (`herdr`:
-   `machine`, `agent`, `pane_id`, `workspace_id` in JSON body or `X-Herdr-*`
-   headers) where payload-named machines can only tighten restricted-host
-   attribution (never loosen it), and injects triaged events inside escaped
-   `<external_agent_event>` untrusted-data tags.
+   flushes that execute in ephemeral isolated conversations (enforcing
+   authenticated source/restricted labels per digest) and deliver non-silent
+   summaries into the default `Personal Assistant` (`main`) session as UI-only
+   proactive messages without writing into `main`'s model context or tainting
+   `main`'s labels), optionally classifies immediate events via a stateless,
+   tool-free Layer-1 triage model (`src/inbox/triage.ts`, `models.triage` /
+   `inbox.triage`) with bounded `notifications.md` preferences and per-client
+   history injected as demarcated untrusted data (waking the main Pi Durable
+   session only on `escalate_to_main`), accepts optional structured Herdr
+   coordinates (`herdr`: `machine`, `agent`, `pane_id`, `workspace_id` in JSON
+   body or `X-Herdr-*` headers) where payload-named machines can only tighten
+   restricted-host attribution (never loosen it), and injects triaged events
+   inside escaped `<external_agent_event>` untrusted-data tags.
 4. **Provenance-tagged memory:** Core Markdown files are injected inside
    `<curated_memory_data>` demarcation; FTS5 records tag `user_stated`,
    `external_observed`, and `inferred` separately.

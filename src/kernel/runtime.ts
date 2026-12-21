@@ -316,7 +316,16 @@ export function createBaseKernelTools(deps: {
     ...createDraftTools({
       saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
         const targetSessionId = stores.resolveSessionIdForConversation(conversationId);
-        const artLabels = getSessionArtifactLabels(targetSessionId);
+        const artLabels = stores.conversationToSession.has(conversationId)
+          ? getSessionArtifactLabels(targetSessionId)
+          : (() => {
+              const base = policy.getConversationLabels(conversationId);
+              return {
+                integrity: base.integrity,
+                confidentiality:
+                  base.confidentiality === "public" ? ("private" as const) : base.confidentiality,
+              };
+            })();
         const record = await stores.artifacts.put({
           sessionId: targetSessionId,
           kind: "draft",
@@ -516,6 +525,7 @@ export async function assembleKernelRuntime(
       envelopeStore,
       isDeepWorkerConversation: (conversationId) => deepWorkerConversations.has(conversationId),
       isScheduleSession: (conversationId) => {
+        if (stores.scheduleConversationRunIds.has(conversationId)) return true;
         const sid = stores.resolveSessionIdForConversation(conversationId);
         return stores.sessions.get(sid)?.kind === "schedule";
       },
@@ -537,7 +547,10 @@ export async function assembleKernelRuntime(
       }
       const sessionId = stores.resolveSessionIdForConversation(conversationId);
       const sessionRecord = stores.sessions.get(sessionId);
-      const caller: TelemetryCaller = sessionRecord?.kind === "schedule" ? "schedule" : "main";
+      const caller: TelemetryCaller =
+        stores.scheduleConversationRunIds.has(conversationId) || sessionRecord?.kind === "schedule"
+          ? "schedule"
+          : "main";
       const runId =
         stores.scheduleConversationRunIds.get(conversationId) ??
         stores.sessionBridges.get(sessionId)?.getCurrentRunId() ??
@@ -1026,6 +1039,8 @@ export async function assembleKernelRuntime(
       sessionBridges: stores.sessionBridges,
       activeSubagentsBySession: stores.activeSubagentsBySession,
       activeScheduleRunIds: stores.activeScheduleRunIds,
+      scheduleConversationRunIds: stores.scheduleConversationRunIds,
+      childConversationArtifactIds: stores.childConversationArtifactIds,
       shouldRunLlmAutoTitle,
       autoTitleAbort,
       isClosing: () => closing,
@@ -1072,6 +1087,16 @@ export async function assembleKernelRuntime(
       stores.sessionConversations.set(rec.id, conv);
       stores.conversationToSession.set(conv.id, rec.id);
       await sessionManager.attachSessionBridge(rec.id, conv.id);
+      // Archive any legacy BL-88 "Inbox Digests" session now that digests execute ephemerally
+      // and deliver into the default Personal Assistant session.
+      if (
+        rec.id === "sched_inbox_digest" &&
+        rec.kind === "schedule" &&
+        rec.scheduleId === "inbox_digest" &&
+        !rec.archived
+      ) {
+        await sessionManager.archiveSession(rec.id);
+      }
     }
 
     stores.events.setSnapshotStateProvider((sessionId) => ({
