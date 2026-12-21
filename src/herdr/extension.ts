@@ -60,7 +60,9 @@ export const HerdrConfigSchema = z.object({
   default_worktree: z.boolean().default(true),
   ignore_focused: z.boolean().default(true),
   auto_watch_blocked: z.boolean().default(false),
+  auto_watch_done: z.boolean().default(false),
   auto_watch_dwell_seconds: z.number().int().min(0).max(3_600).default(60),
+  auto_watch_done_min_working_seconds: z.number().int().min(0).max(86_400).default(300),
 });
 
 export type HerdrConfig = z.infer<typeof HerdrConfigSchema>;
@@ -87,7 +89,9 @@ export function createHerdrRuntime(
   const watcher = new HerdrWatcher(options.appDb, client, {
     ignoreFocused: config.ignore_focused,
     autoWatchBlocked: config.auto_watch_blocked,
+    autoWatchDone: config.auto_watch_done,
     autoWatchDwellMs: config.auto_watch_dwell_seconds * 1000,
+    autoWatchDoneMinWorkingMs: config.auto_watch_done_min_working_seconds * 1000,
     onAlert: options.onAlert,
   });
   return { client, watcher };

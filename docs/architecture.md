@@ -517,6 +517,15 @@ extensions:
     supervise via bounded `herdr --machine <label> agent list` polling with
     exponential backoff when a remote host is asleep or unreachable (avoiding
     spammy error or false `absent` alerts).
+  - Opt-in local auto-watch (`auto_watch_blocked`, `auto_watch_done`) applies
+    unfocused dwell (`auto_watch_dwell_seconds`, default `60`) before emitting
+    `blocked` or `done` (`kind: completed`). For completions, `HerdrWatcher`
+    tracks continuous `working` duration per pane and emits `done` only when
+    continuous working time meets `auto_watch_done_min_working_seconds` (default
+    `300`), preventing short interactive turns from notifying. Pairing
+    `desk_suppress_kinds: [completed]` on `inbox.sources.<client>` drops
+    active-desk completions at Layer 0 with no model call while away-time
+    completions can invoke `agent-review/away-finished`.
   - Herdr watch transitions map through the canonical
     `mapHerdrWatchAlertToInboxEvent` / `createHerdrInboxRouterHandler` pipeline
     (shared with `host-mcp-bridge`) into `InboxStore` + `InboxRouter` with

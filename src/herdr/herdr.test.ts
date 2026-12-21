@@ -5,6 +5,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { DeskPresenceTracker } from "../inbox/presence.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
@@ -814,6 +815,317 @@ describe("HerdrWatcher socket supervision", () => {
         status: "resolved",
         paneId: "w1:p2",
       });
+    } finally {
+      watcher.stop();
+      db.close();
+    }
+  });
+
+  it("autoWatchDone tracks continuous working duration, filters short turns, applies unfocused dwell, and suppresses completions at Layer 0 while desk is active", async () => {
+    const db = new Database(":memory:");
+    const alerts: WatchAlertEvent[] = [];
+    let currentTime = 1_000_000;
+    const runner: CommandRunner = {
+      async exec(argv) {
+        if (argv.includes("read")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              result: {
+                type: "pane_read",
+                read: {
+                  pane_id: "w1:p3",
+                  text: "All 42 tests passed.\n",
+                  truncated: false,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+
+    const client = new HerdrClient(baseHerdrConfig([]), runner);
+    const watcher = new HerdrWatcher(db, client, {
+      ignoreFocused: true,
+      autoWatchDone: true,
+      autoWatchDwellMs: 35,
+      autoWatchDoneMinWorkingMs: 300_000, // 5m
+      now: () => currentTime,
+      onAlert: (ev) => {
+        alerts.push(ev);
+      },
+    });
+    (watcher as unknown as { stopped: boolean }).stopped = false;
+
+    try {
+      // 1. Agent already done on startup (never observed working) -> never emits.
+      await watcher.reconcile([
+        {
+          name: "stale-done",
+          pane_id: "w1:p0",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      await Bun.sleep(50);
+      expect(alerts).toHaveLength(0);
+
+      // 2. Short interactive turn (30s < 5m) -> never emits completion.
+      await watcher.reconcile([
+        {
+          name: "short-turn",
+          pane_id: "w1:p1",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      currentTime += 30_000;
+      await watcher.reconcile([
+        {
+          name: "short-turn",
+          pane_id: "w1:p1",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(50);
+      expect(alerts).toHaveLength(0);
+
+      // 3. Interrupted working (4m working -> blocked -> 2m working -> done) resets continuous duration -> 0 alerts.
+      await watcher.reconcile([
+        {
+          name: "interrupted",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      currentTime += 240_000;
+      await watcher.reconcile([
+        {
+          name: "interrupted",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "blocked",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      currentTime += 10_000;
+      await watcher.reconcile([
+        {
+          name: "interrupted",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 3,
+        },
+      ]);
+      currentTime += 120_000;
+      await watcher.reconcile([
+        {
+          name: "interrupted",
+          pane_id: "w1:p2",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 4,
+        },
+      ]);
+      await Bun.sleep(50);
+      expect(alerts).toHaveLength(0);
+
+      // 4. Long-running turn (>= 5m) focused before dwell elapses -> cancelled and does not re-emit on later unfocus.
+      await watcher.reconcile([
+        {
+          name: "focused-early",
+          pane_id: "w1:p4",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      currentTime += 320_000;
+      await watcher.reconcile([
+        {
+          name: "focused-early",
+          pane_id: "w1:p4",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(10);
+      await watcher.reconcile([
+        {
+          name: "focused-early",
+          pane_id: "w1:p4",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: true,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(50);
+      await watcher.reconcile([
+        {
+          name: "focused-early",
+          pane_id: "w1:p4",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(50);
+      expect(alerts).toHaveLength(0);
+
+      // 5. Long-running turn (>= 5m) stays unfocused past dwell -> emits done with cwd & workingDurationSeconds.
+      await watcher.reconcile([
+        {
+          name: "long-worker",
+          pane_id: "w1:p3",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          cwd: "/Users/example/dev/acme-app",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      currentTime += 180_000;
+      // Intermediate reconcile while still working preserves original workingSince.
+      await watcher.reconcile([
+        {
+          name: "long-worker",
+          pane_id: "w1:p3",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          cwd: "/Users/example/dev/acme-app",
+          agent_status: "working",
+          focused: false,
+          state_change_seq: 1,
+        },
+      ]);
+      currentTime += 135_000; // total 315s >= 300s
+      await watcher.reconcile([
+        {
+          name: "long-worker",
+          pane_id: "w1:p3",
+          tab_id: "w1:t1",
+          workspace_id: "w1",
+          cwd: "/Users/example/dev/acme-app",
+          agent_status: "done",
+          focused: false,
+          state_change_seq: 2,
+        },
+      ]);
+      await Bun.sleep(60);
+      expect(alerts).toHaveLength(1);
+      const completedAlert = alerts[0];
+      if (!completedAlert) throw new Error("expected completed alert");
+      expect(completedAlert).toMatchObject({
+        name: "long-worker",
+        status: "done",
+        paneId: "w1:p3",
+        cwd: "/Users/example/dev/acme-app",
+        workingDurationSeconds: 315,
+        tail: "All 42 tests passed.",
+      });
+
+      const mapped = mapHerdrWatchAlertToInboxEvent(completedAlert, currentTime);
+      expect(mapped.client).toBe("herdr:local");
+      expect(mapped.input.kind).toBe("completed");
+      expect(mapped.input.details).toContain("cwd: /Users/example/dev/acme-app");
+      expect(mapped.input.details).toContain("working_seconds: 315");
+
+      // 6. Layer-0 desk_suppress_kinds drops completed while active with 0 model calls, and routes while away.
+      const inboxStore = new InboxStore(db, { now: () => currentTime });
+      const presence = new DeskPresenceTracker({
+        now: () => currentTime,
+        autoScheduleTimers: false,
+      });
+      let llmCalls = 0;
+      const router = new InboxRouter({
+        store: inboxStore,
+        config: {
+          budget: {
+            max_per_source_per_hour: 10,
+            max_total_per_day: 50,
+            fail_open_high_urgency: false,
+          },
+          digest: {
+            enabled: false,
+            schedule: "0 8 * * *",
+            max_events_per_digest: 50,
+            include_self_resolved: true,
+          },
+          sources: {
+            "herdr:local": {
+              mode: "immediate",
+              min_urgency: "low",
+              cooldown_seconds: 0,
+              flap_debounce_seconds: 0,
+              batch_window_seconds: 60,
+              desk_suppress_kinds: ["completed"],
+            },
+          },
+        },
+        presence,
+        autoScheduleTimers: false,
+        now: () => currentTime,
+        submitAndWait: async () => {
+          llmCalls += 1;
+          return { text: "Reviewed completion." };
+        },
+      });
+
+      const handler = createHerdrInboxRouterHandler({
+        store: inboxStore,
+        router,
+        now: () => currentTime,
+      });
+
+      // Active desk -> suppressed at Layer 0, 0 model calls.
+      presence.report("desktop-1", { state: "active", ttl_seconds: 180 });
+      expect(presence.getState()).toBe("active");
+      await handler(completedAlert);
+      expect(llmCalls).toBe(0);
+      const recentActive = inboxStore.listRecent(5);
+      expect(recentActive[0]?.status).toBe("suppressed");
+      expect(recentActive[0]?.decisionNote).toBe("desk_suppressed");
+
+      // Away desk -> routed normally.
+      currentTime += 10 * 60_000;
+      expect(presence.getState()).toBe("away");
+      await handler(completedAlert);
+      expect(llmCalls).toBe(1);
+      await router.stop();
     } finally {
       watcher.stop();
       db.close();

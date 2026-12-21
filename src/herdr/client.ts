@@ -215,7 +215,9 @@ export type HerdrClientConfig = Omit<
   | "machine_trust_profiles"
   | "restricted_read_roots"
   | "auto_watch_blocked"
+  | "auto_watch_done"
   | "auto_watch_dwell_seconds"
+  | "auto_watch_done_min_working_seconds"
 > &
   Partial<
     Pick<
@@ -223,7 +225,9 @@ export type HerdrClientConfig = Omit<
       | "machine_trust_profiles"
       | "restricted_read_roots"
       | "auto_watch_blocked"
+      | "auto_watch_done"
       | "auto_watch_dwell_seconds"
+      | "auto_watch_done_min_working_seconds"
     >
   >;
 

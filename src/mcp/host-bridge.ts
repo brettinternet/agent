@@ -516,7 +516,9 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     herdrWatcher = new HerdrWatcher(db, client, {
       ignoreFocused: herdrConfig.ignore_focused,
       autoWatchBlocked: herdrConfig.auto_watch_blocked,
+      autoWatchDone: herdrConfig.auto_watch_done,
       autoWatchDwellMs: herdrConfig.auto_watch_dwell_seconds * 1000,
+      autoWatchDoneMinWorkingMs: herdrConfig.auto_watch_done_min_working_seconds * 1000,
       onAlert: herdrInboxHandler,
       socketPath: options.herdrSocketPath,
       remotePollIntervalMs: options.herdrRemotePollIntervalMs,

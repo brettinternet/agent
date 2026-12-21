@@ -313,6 +313,15 @@ cache-stable across turns, while tool groups scope `run_deep_task` workers:
   `run: <skill>/<script>`), reusing router cooldown, dedupe, quiet hours, and
   budgets, recording zero model tokens in `trace_spans` on nominal runs and
   escalating unhandled errors to an assistant turn.
+- **Herdr auto-watch completions (`extensions.herdr`):** Alongside
+  `auto_watch_blocked`, opt-in `auto_watch_done: true` tracks continuous
+  `working` duration per local agent pane and emits `kind: completed` only when
+  working duration meets `auto_watch_done_min_working_seconds` (default `300`,
+  filtering out short interactive turns) and unfocused dwell
+  (`auto_watch_dwell_seconds`, default `60`) elapses. Configure
+  `desk_suppress_kinds: [completed]` on the matching `inbox.sources.<client>`
+  entry so active-desk completions drop at Layer 0 with zero model calls, and
+  route away-time completions to `run: agent-review/away-finished`.
 
 ### Optional service integrations
 

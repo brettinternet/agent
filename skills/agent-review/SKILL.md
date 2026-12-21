@@ -11,10 +11,13 @@ When a watched coding agent finishes while the operator is away, run
 `agent-review/away-finished` to inspect the repository diff and CI status
 read-only with zero model tokens:
 
-- **Triggers:** Configure an `inbox.sources.<client>` rule with `mode: run`,
-  `run: agent-review/away-finished`, and `desk_suppress_kinds: [completed]`, or
-  invoke manually with
-  `/run agent-review/away-finished {"repository":"...","github_repo":"owner/repo"}`.
+- **Triggers:** Enable Phase 2 Herdr completion auto-watch
+  (`extensions.herdr.auto_watch_done: true`,
+  `auto_watch_done_min_working_seconds: 300`, `auto_watch_dwell_seconds: 60`)
+  and configure an `inbox.sources.<client>` rule with
+  `desk_suppress_kinds: [completed]` and a `match: { kind: completed }` rule
+  with `run: agent-review/away-finished` (or invoke manually with
+  `/run agent-review/away-finished {"repository":"...","github_repo":"owner/repo"}`).
 - **Approval:** Approve the script's SHA-256 via `/approve <id>` on first run
   and whenever its bytes change.
 - **Behavior:**

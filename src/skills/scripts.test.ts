@@ -808,12 +808,40 @@ describe("BL-70: Skill scripts as codemode programs", () => {
       expect(alerts[1]?.text).toContain("CI failed");
       expect(alerts[1]?.text).toContain("ci/test (failure)");
 
-      // Zero model tokens spent across all 4 runs!
+      // Case 5: Plain-text HerdrWatcher details with cwd: header -> resolves repo and notifies!
+      gitDiffStdout = "M\0src/watcher.ts\0";
+      const evt5 = inboxStore.record("herdr", {
+        kind: "completed",
+        urgency: "normal",
+        project: "herdr:local",
+        summary: 'Herdr agent "long-worker" is done',
+        details: [
+          "machine: local",
+          "status: done",
+          "pane_id: w1:p3",
+          `cwd: ${repoDir}`,
+          "working_seconds: 315",
+          "",
+          "All tests passed.",
+        ].join("\n"),
+      }).event;
+      const out5 = await router.handleEvent(evt5);
+      expect(out5.action).toBe("script_run");
+      if (out5.action === "script_run") {
+        expect(out5.delivered).toBe(true);
+        expect(out5.noReply).toBe(false);
+      }
+      expect(alerts.length).toBe(3);
+      expect(alerts[2]?.pushUrgency).toBe("normal");
+      expect(alerts[2]?.text).toContain("reviewable changes");
+      expect(alerts[2]?.text).toContain("src/watcher.ts");
+
+      // Zero model tokens spent across all 5 runs!
       expect(provider.state.callCount).toBe(0);
       const scriptSpans = service.telemetry
         .querySpans({ last: 50 })
         .filter((s) => s.name === "skill_script.run");
-      expect(scriptSpans.length).toBe(4);
+      expect(scriptSpans.length).toBe(5);
       for (const span of scriptSpans) {
         expect(span.inputTokens).toBe(0);
         expect(span.outputTokens).toBe(0);

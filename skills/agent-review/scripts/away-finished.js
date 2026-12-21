@@ -9,14 +9,25 @@ if (presence === "active") {
   return { notify: false, reason: "operator_active" };
 }
 
-function parseDetailsJson(raw) {
+function parseDetailsMetadata(raw) {
   if (!raw || typeof raw !== "string") return {};
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
   } catch {
-    return {};
+    // Fall through to plain-text key: value metadata headers (e.g. HerdrWatcher events).
   }
+  const headerBlock = raw.split(/\r?\n\r?\n/, 1)[0] || "";
+  const out = {};
+  for (const line of headerBlock.split(/\r?\n/)) {
+    const match = /^([a-z0-9_]+):\s*(.+)$/i.exec(line.trim());
+    if (match) {
+      out[match[1].toLowerCase()] = match[2].trim();
+    }
+  }
+  return out;
 }
 
 function extractGithubJson(raw) {
@@ -40,8 +51,10 @@ function extractGithubJson(raw) {
   }
 }
 
-const details = parseDetailsJson(event.details);
-const repository = payload.repository || details.repository || event.project || "";
+const details = parseDetailsMetadata(event.details);
+const projectRepo =
+  typeof event.project === "string" && !event.project.startsWith("herdr:") ? event.project : "";
+const repository = payload.repository || details.repository || details.cwd || projectRepo || "";
 const githubRepo = payload.github_repo || details.github_repo || "";
 const gitRef = payload.ref || details.ref || "";
 const gitBranch = payload.branch || details.branch || "";
