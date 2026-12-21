@@ -349,7 +349,10 @@ extensions:
     ignore_focused: true
     # Opt in to auto-watch all unfocused local blocked agents after a local dwell period.
     auto_watch_blocked: false
+    # Opt in to auto-watch unfocused local completions after continuous working >= min threshold and dwell.
+    auto_watch_done: false
     auto_watch_dwell_seconds: 60
+    auto_watch_done_min_working_seconds: 300
 
   web:
     # Read-only public web search (via OpenRouter Perplexity) and SSRF-safe URL fetch.
@@ -415,6 +418,7 @@ extensions:
       - ./skills
     allow:
       - self-diagnosis
+      - agent-review
     max_chars: 12000
 
   home_assistant:

@@ -38,6 +38,8 @@ export interface WatchAlertEvent {
   status: WatchAlertStatus;
   paneId?: string;
   workspaceId?: string;
+  cwd?: string;
+  workingDurationSeconds?: number;
   tail?: string;
 }
 
@@ -114,6 +116,10 @@ export function mapHerdrWatchAlertToInboxEvent(
   const metaLines = [`machine: ${machineLabel || "local"}`, `status: ${event.status}`];
   if (event.workspaceId) metaLines.push(`workspace_id: ${event.workspaceId}`);
   if (event.paneId) metaLines.push(`pane_id: ${event.paneId}`);
+  if (event.cwd?.trim()) metaLines.push(`cwd: ${event.cwd.trim()}`);
+  if (event.workingDurationSeconds !== undefined) {
+    metaLines.push(`working_seconds: ${Math.max(0, Math.round(event.workingDurationSeconds))}`);
+  }
   const tail = event.tail?.trim();
   const detailsRaw = tail ? `${metaLines.join("\n")}\n\n${tail}` : metaLines.join("\n");
   const details = detailsRaw.slice(0, 4096);
@@ -190,11 +196,15 @@ const DEFAULT_REMOTE_POLL_INTERVAL_MS = 10_000;
 const DEFAULT_REMOTE_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
 
 const DEFAULT_AUTO_WATCH_DWELL_MS = 60_000;
+const DEFAULT_AUTO_WATCH_DONE_MIN_WORKING_MS = 300_000;
 
 export interface HerdrWatcherOptions {
   ignoreFocused?: boolean;
   autoWatchBlocked?: boolean;
+  autoWatchDone?: boolean;
   autoWatchDwellMs?: number;
+  autoWatchDoneMinWorkingMs?: number;
+  now?: () => number;
   onAlert?: WatchAlertHandler;
   socketPath?: string;
   remotePollIntervalMs?: number;
@@ -207,9 +217,18 @@ interface PendingAutoDwell {
   seq: number;
 }
 
-interface EmittedAutoBlocked {
+interface PendingAutoDoneDwell extends PendingAutoDwell {
+  workingDurationSeconds: number;
+}
+
+interface EmittedAutoState {
   agent: HerdrAgentInfo;
   seq: number;
+}
+
+function resolveAgentCwd(agent: HerdrAgentInfo): string | undefined {
+  const cwd = agent.foreground_cwd?.trim() || agent.cwd?.trim();
+  return cwd || undefined;
 }
 
 /**
@@ -222,7 +241,10 @@ export class HerdrWatcher {
   private readonly client: HerdrClient;
   private readonly ignoreFocused: boolean;
   private readonly autoWatchBlocked: boolean;
+  private readonly autoWatchDone: boolean;
   private readonly autoWatchDwellMs: number;
+  private readonly autoWatchDoneMinWorkingMs: number;
+  private readonly now: () => number;
   private readonly remotePollIntervalMs: number;
   private readonly remoteBackoffMs: readonly number[];
   private onAlert?: WatchAlertHandler;
@@ -232,7 +254,10 @@ export class HerdrWatcher {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly remotePolls = new Map<string, RemotePollState>();
   private readonly pendingAutoDwell = new Map<string, PendingAutoDwell>();
-  private readonly emittedAutoBlocked = new Map<string, EmittedAutoBlocked>();
+  private readonly emittedAutoBlocked = new Map<string, EmittedAutoState>();
+  private readonly workingSinceByPane = new Map<string, number>();
+  private readonly pendingAutoDoneDwell = new Map<string, PendingAutoDoneDwell>();
+  private readonly emittedAutoDone = new Map<string, EmittedAutoState>();
   private stopped = true;
   private reconnectAttempt = 0;
 
@@ -241,7 +266,13 @@ export class HerdrWatcher {
     this.client = client;
     this.ignoreFocused = options.ignoreFocused ?? true;
     this.autoWatchBlocked = options.autoWatchBlocked ?? false;
+    this.autoWatchDone = options.autoWatchDone ?? false;
     this.autoWatchDwellMs = Math.max(0, options.autoWatchDwellMs ?? DEFAULT_AUTO_WATCH_DWELL_MS);
+    this.autoWatchDoneMinWorkingMs = Math.max(
+      0,
+      options.autoWatchDoneMinWorkingMs ?? DEFAULT_AUTO_WATCH_DONE_MIN_WORKING_MS,
+    );
+    this.now = options.now ?? Date.now;
     this.remotePollIntervalMs = options.remotePollIntervalMs ?? DEFAULT_REMOTE_POLL_INTERVAL_MS;
     this.remoteBackoffMs =
       options.remoteBackoffMs && options.remoteBackoffMs.length > 0
@@ -250,6 +281,10 @@ export class HerdrWatcher {
     this.onAlert = options.onAlert;
     this.socketOverride = options.socketPath;
     this.initSchema();
+  }
+
+  private get autoWatchEnabled(): boolean {
+    return this.autoWatchBlocked || this.autoWatchDone;
   }
 
   setAlertHandler(handler: WatchAlertHandler | undefined): void {
@@ -425,6 +460,12 @@ export class HerdrWatcher {
     }
     this.pendingAutoDwell.clear();
     this.emittedAutoBlocked.clear();
+    for (const pending of this.pendingAutoDoneDwell.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingAutoDoneDwell.clear();
+    this.emittedAutoDone.clear();
+    this.workingSinceByPane.clear();
   }
 
   private async emitAutoBlocked(paneId: string, seq: number): Promise<WatchAlertEvent | null> {
@@ -447,12 +488,49 @@ export class HerdrWatcher {
 
     if (this.stopped) return null;
     this.emittedAutoBlocked.set(paneId, { agent: live, seq });
+    const cwd = resolveAgentCwd(live);
     const event: WatchAlertEvent = {
       machine: "",
       name,
       status: "blocked",
       paneId: live.pane_id,
       workspaceId: live.workspace_id,
+      ...(cwd ? { cwd } : {}),
+      tail,
+    };
+    await this.deliver(event);
+    return event;
+  }
+
+  private async emitAutoDone(paneId: string, seq: number): Promise<WatchAlertEvent | null> {
+    const pending = this.pendingAutoDoneDwell.get(paneId);
+    if (!pending || pending.seq !== seq) return null;
+    this.pendingAutoDoneDwell.delete(paneId);
+    if (this.stopped) return null;
+
+    const live = pending.agent;
+    const name = live.name?.trim();
+    if (!name) return null;
+
+    let tail = "";
+    try {
+      const read = await this.client.readTarget(live.pane_id, { lines: 40 });
+      tail = read.text.slice(-2000).trim();
+    } catch {
+      tail = "";
+    }
+
+    if (this.stopped) return null;
+    this.emittedAutoDone.set(paneId, { agent: live, seq });
+    const cwd = resolveAgentCwd(live);
+    const event: WatchAlertEvent = {
+      machine: "",
+      name,
+      status: "done",
+      paneId: live.pane_id,
+      workspaceId: live.workspace_id,
+      ...(cwd ? { cwd } : {}),
+      workingDurationSeconds: pending.workingDurationSeconds,
       tail,
     };
     await this.deliver(event);
@@ -559,6 +637,153 @@ export class HerdrWatcher {
     }
   }
 
+  private async reconcileAutoDone(
+    agents: readonly HerdrAgentInfo[],
+    explicitNames: ReadonlySet<string>,
+    emitted: WatchAlertEvent[],
+  ): Promise<void> {
+    const liveByPane = new Map<string, HerdrAgentInfo>();
+    for (const agent of agents) {
+      if (agent.pane_id) liveByPane.set(agent.pane_id, agent);
+    }
+
+    for (const paneId of this.workingSinceByPane.keys()) {
+      if (!liveByPane.has(paneId)) {
+        this.workingSinceByPane.delete(paneId);
+      }
+    }
+    for (const [paneId, pending] of this.pendingAutoDoneDwell) {
+      if (!liveByPane.has(paneId)) {
+        clearTimeout(pending.timer);
+        this.pendingAutoDoneDwell.delete(paneId);
+      }
+    }
+    for (const paneId of this.emittedAutoDone.keys()) {
+      if (!liveByPane.has(paneId)) {
+        this.emittedAutoDone.delete(paneId);
+      }
+    }
+
+    const nowMs = this.now();
+    for (const live of agents) {
+      const name = live.name?.trim();
+      const paneId = live.pane_id;
+      if (!name || !paneId) continue;
+
+      if (explicitNames.has(name)) {
+        this.workingSinceByPane.delete(paneId);
+        const pending = this.pendingAutoDoneDwell.get(paneId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingAutoDoneDwell.delete(paneId);
+        }
+        this.emittedAutoDone.delete(paneId);
+        continue;
+      }
+
+      if (live.agent_status === "working") {
+        if (!this.workingSinceByPane.has(paneId)) {
+          this.workingSinceByPane.set(paneId, nowMs);
+        }
+        const pending = this.pendingAutoDoneDwell.get(paneId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingAutoDoneDwell.delete(paneId);
+        }
+        this.emittedAutoDone.delete(paneId);
+        continue;
+      }
+
+      if (live.agent_status === "done") {
+        const isDoneUnfocused = !this.ignoreFocused || !live.focused;
+        const seq = live.state_change_seq ?? 0;
+
+        if (!isDoneUnfocused) {
+          this.workingSinceByPane.delete(paneId);
+          const pending = this.pendingAutoDoneDwell.get(paneId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingAutoDoneDwell.delete(paneId);
+          }
+          continue;
+        }
+
+        const alreadyEmitted = this.emittedAutoDone.get(paneId);
+        if (alreadyEmitted && alreadyEmitted.seq === seq) {
+          this.workingSinceByPane.delete(paneId);
+          continue;
+        }
+
+        const existingPending = this.pendingAutoDoneDwell.get(paneId);
+        if (existingPending && existingPending.seq === seq) {
+          existingPending.agent = live;
+          this.workingSinceByPane.delete(paneId);
+          continue;
+        }
+
+        const workingSince = this.workingSinceByPane.get(paneId);
+        this.workingSinceByPane.delete(paneId);
+        if (workingSince === undefined) {
+          if (existingPending) {
+            clearTimeout(existingPending.timer);
+            this.pendingAutoDoneDwell.delete(paneId);
+          }
+          continue;
+        }
+
+        const workingMs = Math.max(0, nowMs - workingSince);
+        if (workingMs < this.autoWatchDoneMinWorkingMs) {
+          if (existingPending) {
+            clearTimeout(existingPending.timer);
+            this.pendingAutoDoneDwell.delete(paneId);
+          }
+          continue;
+        }
+
+        if (existingPending) {
+          clearTimeout(existingPending.timer);
+          this.pendingAutoDoneDwell.delete(paneId);
+        }
+
+        const workingDurationSeconds = Math.floor(workingMs / 1000);
+        if (this.autoWatchDwellMs === 0) {
+          this.pendingAutoDoneDwell.set(paneId, {
+            timer: setTimeout(() => {}, 0),
+            agent: live,
+            seq,
+            workingDurationSeconds,
+          });
+          const pending = this.pendingAutoDoneDwell.get(paneId);
+          if (pending) clearTimeout(pending.timer);
+          const fired = await this.emitAutoDone(paneId, seq);
+          if (fired) emitted.push(fired);
+          continue;
+        }
+
+        const timer = setTimeout(() => {
+          void this.emitAutoDone(paneId, seq);
+        }, this.autoWatchDwellMs);
+        timer.unref?.();
+        this.pendingAutoDoneDwell.set(paneId, {
+          timer,
+          agent: live,
+          seq,
+          workingDurationSeconds,
+        });
+        continue;
+      }
+
+      // Any non-working, non-done state breaks continuous working duration.
+      this.workingSinceByPane.delete(paneId);
+      const pending = this.pendingAutoDoneDwell.get(paneId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingAutoDoneDwell.delete(paneId);
+      }
+      this.emittedAutoDone.delete(paneId);
+    }
+  }
+
   /** Evaluates current live agents against persisted watches for one machine and emits alerts cleanly. */
   async reconcile(
     agentsOverride?: readonly HerdrAgentInfo[],
@@ -566,7 +791,7 @@ export class HerdrWatcher {
   ): Promise<WatchAlertEvent[]> {
     const normalizedMachine = this.client.assertAllowedMachine(machine);
     const watches = this.list(normalizedMachine);
-    const runAuto = this.autoWatchBlocked && normalizedMachine === "";
+    const runAuto = this.autoWatchEnabled && normalizedMachine === "";
     if (watches.length === 0 && !runAuto) return [];
 
     let agents: readonly HerdrAgentInfo[];
@@ -624,12 +849,14 @@ export class HerdrWatcher {
           .run(seq, normalizedMachine, entry.name);
       }
 
+      const cwd = resolveAgentCwd(live);
       const event: WatchAlertEvent = {
         machine: normalizedMachine,
         name: entry.name,
         status: live.agent_status,
         paneId: live.pane_id,
         workspaceId: live.workspace_id,
+        ...(cwd ? { cwd } : {}),
         tail,
       };
       emitted.push(event);
@@ -638,7 +865,12 @@ export class HerdrWatcher {
 
     if (runAuto) {
       const explicitNames = new Set(watches.map((w) => w.name));
-      await this.reconcileAutoBlocked(agents, explicitNames, emitted);
+      if (this.autoWatchBlocked) {
+        await this.reconcileAutoBlocked(agents, explicitNames, emitted);
+      }
+      if (this.autoWatchDone) {
+        await this.reconcileAutoDone(agents, explicitNames, emitted);
+      }
     }
 
     return emitted;
@@ -770,10 +1002,10 @@ export class HerdrWatcher {
     const id = `agent-herdr-sub:${Date.now()}`;
     const watchedNames = new Set(this.list("").map((w) => w.name));
     let paneIds: string[] = [];
-    if (watchedNames.size > 0 || this.autoWatchBlocked) {
+    if (watchedNames.size > 0 || this.autoWatchEnabled) {
       try {
         const live = await this.client.listAgents();
-        paneIds = this.autoWatchBlocked
+        paneIds = this.autoWatchEnabled
           ? live.filter((a) => Boolean(a.pane_id)).map((a) => a.pane_id)
           : live.filter((a) => a.name && watchedNames.has(a.name)).map((a) => a.pane_id);
       } catch {
@@ -791,7 +1023,7 @@ export class HerdrWatcher {
       const subscriptions: Array<Record<string, string>> = [
         ...paneIds.map((pane_id) => ({ type: "pane.agent_status_changed", pane_id })),
         { type: "pane.agent_detected" },
-        ...(this.autoWatchBlocked
+        ...(this.autoWatchEnabled
           ? [{ type: "pane.focused" }, { type: "tab.focused" }, { type: "workspace.focused" }]
           : []),
         { type: "pane.closed" },
@@ -819,7 +1051,7 @@ export class HerdrWatcher {
           const msg = JSON.parse(line) as { event?: string };
           if (
             msg.event === "pane.agent_detected" &&
-            (this.list("").length > 0 || this.autoWatchBlocked)
+            (this.list("").length > 0 || this.autoWatchEnabled)
           ) {
             this.resubscribe();
             return;
