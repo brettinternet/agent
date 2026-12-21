@@ -64,6 +64,7 @@ const WORKER_BASE_CORE_TOOLS = [
   "calendar_agenda",
   "web_search",
   "web_fetch",
+  "extract",
   "skill_read",
   "create_draft",
 ];
