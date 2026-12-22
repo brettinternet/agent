@@ -35,6 +35,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json agent.yaml SOUL.md ./
 COPY src ./src
 COPY scripts ./scripts
+COPY skills ./skills
 
 # Mount `@unharness/protocol` and `@unharness/live-voice` under `/unharness/packages/`
 # so `tsconfig.json` path aliases (`../unharness/packages/...`) resolve cleanly
