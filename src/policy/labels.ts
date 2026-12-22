@@ -534,7 +534,7 @@ export function evaluateLabelRules(input: {
     return {
       rule: "restricted_egress_deny",
       tier: "deny",
-      reason: `Egress tool "${toolName}" is denied while restricted content is in context (sources: ${sources.join(", ")}).`,
+      reason: `Egress tool "${toolName}" is denied while restricted content is in context (sources: ${sources.join(", ")}). Start a fresh session (e.g. via /new) for personal calendar, web, or other external actions.`,
       sources,
     };
   }

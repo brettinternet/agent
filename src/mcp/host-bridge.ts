@@ -495,6 +495,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         macosCalendarEnabled: selectedGroups.has("macos") && isDarwin && macosConfig.calendar,
         localWatchPath: selectedGroups.has("watch") ? localWatchPath : null,
         pullSources: selectedGroups.has("watch") ? watchConfig.pull_sources : [],
+        restrictedHosts,
         runner,
       }),
     );

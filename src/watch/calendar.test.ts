@@ -583,4 +583,193 @@ describe("unified calendar_agenda across Apple Calendar and Watch Outlook source
       },
     ]);
   });
+
+  it("isolates restricted-host calendar details by default in calendar_agenda and calendar_free_slots and exposes full details only on explicit opt-in", async () => {
+    const localIso = (hour: number, minute = 0) =>
+      new Date(2026, 11, 14, hour, minute, 0, 0).toISOString();
+
+    const mockRunner: CommandRunner = {
+      async exec(argv) {
+        if (argv[0] === "/usr/bin/osascript") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                id: "evt-personal",
+                calendar: "Personal",
+                summary: "Dentist",
+                start: localIso(10, 0),
+                end: localIso(11, 0),
+                location: "Downtown",
+                all_day: false,
+                availability: "busy",
+              },
+              {
+                id: "evt-personal-allday",
+                calendar: "Holidays",
+                summary: "Family Day",
+                start: localIso(0, 0),
+                end: new Date(2026, 11, 15, 0, 0, 0, 0).toISOString(),
+                location: "",
+                all_day: true,
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (argv[0] === "ssh" && argv[6] === "work-a") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                title: "Confidential Patient Review",
+                start: localIso(13, 0),
+                end: localIso(14, 0),
+                calendar: "clinician@work.example",
+                response: "Yes",
+                url: "https://outlook.office365.com/owa/?itemid=secret-1",
+                joinUrl: "https://teams.microsoft.com/l/meetup-join/secret",
+                source: "work-ws",
+              },
+              {
+                title: "Restricted All-Day On-Call",
+                calendar: "clinician@work.example",
+                source: "work-ws",
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+
+    const opts = {
+      macosCalendarEnabled: true,
+      pullSources: [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }],
+      restrictedHosts: new Set(["work-a"]),
+      runner: mockRunner,
+    };
+
+    const [agendaTool, freeSlotsTool] = createCalendarAgendaTool(opts);
+    if (!agendaTool || !freeSlotsTool) throw new Error("Expected calendar tools");
+
+    const readText = (res: { content?: ReadonlyArray<{ type: string; text?: string }> }) =>
+      res.content?.[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+    // 1. Default calendar_agenda: scrubs restricted events and stays confidentiality: private.
+    const defaultAgendaExec = await agendaTool.execute(
+      { date: "2026-12-14" } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const defaultAgendaText = readText(defaultAgendaExec);
+    expect(defaultAgendaText).not.toContain("Confidential Patient Review");
+    expect(defaultAgendaText).not.toContain("Restricted All-Day On-Call");
+    expect(defaultAgendaText).not.toContain("clinician@work.example");
+    expect(defaultAgendaText).not.toContain("teams.microsoft.com");
+    expect(defaultAgendaText).not.toContain("outlook.office365.com");
+    expect(defaultAgendaText).not.toContain("work-ws");
+    const defaultAgenda = JSON.parse(defaultAgendaText) as {
+      events: Array<{
+        source: string;
+        title: string;
+        start: string | null;
+        end: string | null;
+        location?: string;
+        calendar?: string;
+        url?: string;
+        join_url?: string;
+      }>;
+    };
+    expect(
+      defaultAgenda.events.find((e) => e.source === "apple" && e.title === "Dentist"),
+    ).toBeDefined();
+    const scrubbedWork = defaultAgenda.events.filter((e) => e.source === "work-a");
+    expect(scrubbedWork).toHaveLength(2);
+    for (const ev of scrubbedWork) {
+      expect(ev.title).toBe("Busy (restricted)");
+      expect(ev.calendar).toBeUndefined();
+      expect(ev.location).toBeUndefined();
+      expect(ev.url).toBeUndefined();
+      expect(ev.join_url).toBeUndefined();
+    }
+    expect(defaultAgendaExec.details).toMatchObject({
+      contentLabel: { integrity: "untrusted", confidentiality: "private" },
+    });
+    expect(
+      (defaultAgendaExec.details as { confidentialitySource?: string }).confidentialitySource,
+    ).toBeUndefined();
+
+    // 2. Default calendar_free_slots: factors in restricted busy intervals, omits restricted all-day titles, stays private.
+    const defaultSlotsExec = await freeSlotsTool.execute(
+      { date: "2026-12-14", work_start: "09:00", work_end: "17:00", duration_minutes: 30 } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const defaultSlotsText = readText(defaultSlotsExec);
+    expect(defaultSlotsText).not.toContain("Confidential Patient Review");
+    expect(defaultSlotsText).not.toContain("Restricted All-Day On-Call");
+    const defaultSlots = JSON.parse(defaultSlotsText) as {
+      slots: Array<{ date: string; start: string; end: string; duration_minutes: number }>;
+      all_day_events: Array<{ date: string; title: string; source: string; calendar?: string }>;
+    };
+    // Busy: 10:00-11:00 (apple) and 13:00-14:00 (work-a) -> slots 09:00-10:00, 11:00-13:00, 14:00-17:00
+    expect(defaultSlots.slots).toEqual([
+      { date: "2026-12-14", start: localIso(9, 0), end: localIso(10, 0), duration_minutes: 60 },
+      { date: "2026-12-14", start: localIso(11, 0), end: localIso(13, 0), duration_minutes: 120 },
+      { date: "2026-12-14", start: localIso(14, 0), end: localIso(17, 0), duration_minutes: 180 },
+    ]);
+    expect(defaultSlots.all_day_events).toEqual([
+      { date: "2026-12-14", title: "Family Day", source: "apple", calendar: "Holidays" },
+    ]);
+    expect(defaultSlotsExec.details).toMatchObject({
+      contentLabel: { integrity: "untrusted", confidentiality: "private" },
+    });
+
+    // 3. Explicit include_restricted: true returns full details and elevates to confidentiality: restricted.
+    const optedInExec = await agendaTool.execute(
+      { date: "2026-12-14", include_restricted: true } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const optedInText = readText(optedInExec);
+    expect(optedInText).toContain("Confidential Patient Review");
+    expect(optedInText).toContain("teams.microsoft.com");
+    expect(optedInExec.details).toMatchObject({
+      contentLabel: { integrity: "untrusted", confidentiality: "restricted" },
+      confidentialitySource: "watch:work-a",
+    });
+
+    // 4. Explicit restricted source ("watch:work-a") returns full details and elevates to confidentiality: restricted.
+    const explicitSourceExec = await agendaTool.execute(
+      { date: "2026-12-14", sources: ["watch:work-a"] } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const explicitSourceText = readText(explicitSourceExec);
+    expect(explicitSourceText).toContain("Confidential Patient Review");
+    expect(explicitSourceExec.details).toMatchObject({
+      contentLabel: { integrity: "untrusted", confidentiality: "restricted" },
+      confidentialitySource: "watch:work-a",
+    });
+
+    // 5. Explicit include_restricted: true on calendar_free_slots includes restricted all-day titles and elevates confidentiality.
+    const optedInSlotsExec = await freeSlotsTool.execute(
+      {
+        date: "2026-12-14",
+        work_start: "09:00",
+        work_end: "17:00",
+        include_restricted: true,
+      } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const optedInSlotsText = readText(optedInSlotsExec);
+    expect(optedInSlotsText).toContain("Restricted All-Day On-Call");
+    expect(optedInSlotsExec.details).toMatchObject({
+      contentLabel: { integrity: "untrusted", confidentiality: "restricted" },
+      confidentialitySource: "watch:work-a",
+    });
+  });
 });
