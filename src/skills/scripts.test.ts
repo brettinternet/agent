@@ -207,6 +207,14 @@ describe("BL-70: Skill scripts as codemode programs", () => {
       expect(parsed1.hasSkillDoc).toBe(true);
       expect(parsed1.runCount).toBe(1);
 
+      // Verify Tier-2 approval requested from inside the script emitted an approval.requested event.
+      const scriptToolApprovalEvents = service.events
+        .replay("main", 0)
+        .events.filter(
+          (e) => e.data.type === "approval.requested" && e.data.toolName === "schedule_create",
+        );
+      expect(scriptToolApprovalEvents.length).toBe(1);
+
       // Verify schedule_create never executed (0 schedules created).
       expect((await service.listSchedules(true)).length).toBe(0);
 
@@ -263,6 +271,14 @@ describe("BL-70: Skill scripts as codemode programs", () => {
         script: "hash-skill/check",
         sha256: v1Hash,
       });
+      const requestedEvents1 = service.events
+        .replay("main", 0)
+        .events.filter(
+          (e) =>
+            e.data.type === "approval.requested" &&
+            e.data.approvalId === refused1.outcome?.approvalId,
+        );
+      expect(requestedEvents1.length).toBe(1);
 
       // 2. Approve via /approve and run -> succeeds.
       const approveReply = await handleSlashCommand(
@@ -290,6 +306,14 @@ describe("BL-70: Skill scripts as codemode programs", () => {
       expect(refused2.outcome?.approvedSha256).toBe(v1Hash);
       expect(refused2.outcome?.error).toContain("bytes changed");
       expect(refused2.outcome?.approvalId).toBeTruthy();
+      const requestedEvents2 = service.events
+        .replay("main", 0)
+        .events.filter(
+          (e) =>
+            e.data.type === "approval.requested" &&
+            e.data.approvalId === refused2.outcome?.approvalId,
+        );
+      expect(requestedEvents2.length).toBe(1);
 
       // 4. TOCTOU protection: tamper again before approving v2 -> /approve refuses!
       const v3Code = `return { notify: true, message: "v3-toctou" };\n`;

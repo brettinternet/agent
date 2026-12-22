@@ -1687,6 +1687,14 @@ export class PolicyGate {
       sessionId,
       evalContext,
     });
+    await this.notifyApprovalRequested(pending);
+    return {
+      block: `Approval required (${pending.id}): ${pending.summary}. Tell the user an approval request was sent and wait for their confirmation before retrying with the exact same arguments.`,
+    };
+  }
+
+  /** Dispatches an already-created pending approval to registered listeners (event bus, push, Telegram). */
+  async notifyApprovalRequested(pending: ApprovalRecord): Promise<void> {
     for (const listener of this.approvalListeners) {
       try {
         await listener(pending);
@@ -1701,9 +1709,6 @@ export class PolicyGate {
         // Never bypass approval if notification delivery fails.
       }
     }
-    return {
-      block: `Approval required (${pending.id}): ${pending.summary}. Tell the user an approval request was sent and wait for their confirmation before retrying with the exact same arguments.`,
-    };
   }
 
   /** Creates the Pi Durable `ToolTask` hook enforcing the 3-tier policy and accumulating tool result labels. */
