@@ -16,6 +16,44 @@ export type FollowupStatus = z.infer<typeof FollowupStatusSchema>;
 export const FollowupUrgencySchema = z.enum(["low", "normal", "high"]);
 export type FollowupUrgency = z.infer<typeof FollowupUrgencySchema>;
 
+export const USER_DONE_RESOLVED_REASON = "marked done by user" as const;
+
+/**
+ * Normalizes an `http:` or `https:` URL for cross-source correlation (lowercased protocol/host,
+ * stripped default port, fragment, and trailing slash except root `/`).
+ */
+export function normalizeFollowupUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.hostname || parsed.username !== "" || parsed.password !== "") return null;
+  parsed.hash = "";
+  if (
+    (parsed.protocol === "http:" && parsed.port === "80") ||
+    (parsed.protocol === "https:" && parsed.port === "443")
+  ) {
+    parsed.port = "";
+  }
+  if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+  }
+  return parsed.href;
+}
+
+export interface FollowupCorrelationMatch {
+  readonly followupId?: string | null;
+  readonly host?: string | null;
+  readonly anchorKey?: string | null;
+  readonly url?: string | null;
+  readonly dismissedIds?: readonly string[];
+}
+
 const IDEMPOTENCY_KEY_RE = /^[a-zA-Z0-9._:/-]+$/;
 
 /**
@@ -598,6 +636,144 @@ export class FollowupStore {
       )
       .run(now, safeReason, now, existing.id);
     return this.get(existing.id);
+  }
+
+  /**
+   * Dismisses matching `open` or `snoozed` follow-ups correlated to a proactive card
+   * (by `followupId`, `(host, anchorKey)` / `anchorKey`, or normalized `url`) with
+   * `resolved_reason = "marked done by user"`. Zero LLM calls.
+   */
+  dismissByCorrelation(match: FollowupCorrelationMatch, now = Date.now()): FollowupRecord[] {
+    const matchedIds = new Set<string>();
+    const followupId = match.followupId?.trim();
+    if (followupId) {
+      const row = this.db
+        .prepare("SELECT id FROM followups WHERE id = ? AND status IN ('open', 'snoozed') LIMIT 1")
+        .get(followupId) as { id: string } | null;
+      if (row) matchedIds.add(row.id);
+    }
+
+    const anchorKey = match.anchorKey?.trim();
+    const host = match.host?.trim();
+    if (anchorKey) {
+      const rows = (
+        host
+          ? this.db
+              .prepare(
+                "SELECT id FROM followups WHERE host = ? AND anchor_key = ? AND status IN ('open', 'snoozed')",
+              )
+              .all(host, anchorKey)
+          : this.db
+              .prepare(
+                "SELECT id FROM followups WHERE anchor_key = ? AND status IN ('open', 'snoozed')",
+              )
+              .all(anchorKey)
+      ) as Array<{ id: string }>;
+      for (const row of rows) matchedIds.add(row.id);
+    }
+
+    const normUrl = normalizeFollowupUrl(match.url);
+    if (normUrl) {
+      const urlRows = this.db
+        .prepare(
+          "SELECT id, url FROM followups WHERE url IS NOT NULL AND status IN ('open', 'snoozed')",
+        )
+        .all() as Array<{ id: string; url: string | null }>;
+      for (const row of urlRows) {
+        if (normalizeFollowupUrl(row.url) === normUrl) {
+          matchedIds.add(row.id);
+        }
+      }
+    }
+
+    if (matchedIds.size === 0) return [];
+    const updateStmt = this.db.prepare(
+      `UPDATE followups
+       SET status = 'dismissed', snoozed_until = NULL, resolved_at = ?, resolved_reason = ?, updated_at = ?
+       WHERE id = ? AND status IN ('open', 'snoozed')`,
+    );
+    const updated: FollowupRecord[] = [];
+    const tx = this.db.transaction(() => {
+      for (const id of matchedIds) {
+        const res = updateStmt.run(now, USER_DONE_RESOLVED_REASON, now, id);
+        if (res.changes > 0) {
+          const rec = this.get(id);
+          if (rec) updated.push(rec);
+        }
+      }
+    });
+    tx();
+    return updated;
+  }
+
+  /**
+   * Re-opens follow-ups ONLY if they were dismissed by the user Done action
+   * (`status = 'dismissed' AND resolved_reason = 'marked done by user'`),
+   * never overriding deterministic `followup_sync` resolutions.
+   */
+  reopenByCorrelation(match: FollowupCorrelationMatch, now = Date.now()): FollowupRecord[] {
+    const candidateIds = new Set<string>();
+    if (match.dismissedIds && match.dismissedIds.length > 0) {
+      for (const id of match.dismissedIds) {
+        const trimmed = id.trim();
+        if (trimmed) candidateIds.add(trimmed);
+      }
+    } else {
+      const followupId = match.followupId?.trim();
+      if (followupId) {
+        candidateIds.add(followupId);
+      }
+      const anchorKey = match.anchorKey?.trim();
+      const host = match.host?.trim();
+      if (anchorKey) {
+        const rows = (
+          host
+            ? this.db
+                .prepare(
+                  "SELECT id FROM followups WHERE host = ? AND anchor_key = ? AND status = 'dismissed' AND resolved_reason = ?",
+                )
+                .all(host, anchorKey, USER_DONE_RESOLVED_REASON)
+            : this.db
+                .prepare(
+                  "SELECT id FROM followups WHERE anchor_key = ? AND status = 'dismissed' AND resolved_reason = ?",
+                )
+                .all(anchorKey, USER_DONE_RESOLVED_REASON)
+        ) as Array<{ id: string }>;
+        for (const row of rows) candidateIds.add(row.id);
+      }
+      const normUrl = normalizeFollowupUrl(match.url);
+      if (normUrl) {
+        const urlRows = this.db
+          .prepare(
+            "SELECT id, url FROM followups WHERE url IS NOT NULL AND status = 'dismissed' AND resolved_reason = ?",
+          )
+          .all(USER_DONE_RESOLVED_REASON) as Array<{ id: string; url: string | null }>;
+        for (const row of urlRows) {
+          if (normalizeFollowupUrl(row.url) === normUrl) {
+            candidateIds.add(row.id);
+          }
+        }
+      }
+    }
+
+    if (candidateIds.size === 0) return [];
+    const reopenStmt = this.db.prepare(
+      `UPDATE followups
+       SET status = 'open', snoozed_until = NULL, resolved_at = NULL, resolved_reason = NULL, updated_at = ?
+       WHERE id = ? AND status = 'dismissed' AND resolved_reason = ?`,
+    );
+    const reopened: FollowupRecord[] = [];
+    const tx = this.db.transaction(() => {
+      for (const id of candidateIds) {
+        const res = reopenStmt.run(now, id, USER_DONE_RESOLVED_REASON);
+        if (res.changes > 0) {
+          const rec = this.get(id);
+          if (rec) reopened.push(rec);
+        }
+      }
+    });
+    tx();
+    return reopened;
   }
 
   resolve(idOrPrefix: string, reason?: string, now = Date.now()): FollowupRecord | null {

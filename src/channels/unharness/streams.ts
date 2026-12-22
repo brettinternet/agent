@@ -593,6 +593,18 @@ export class UnharnessStreamBridge {
         );
         break;
       }
+      case "message.resolution": {
+        sessionLog.appendDurable(
+          "message.resolution",
+          {
+            message_id: event.data.messageId,
+            state: event.data.state,
+            ...(event.data.updatedBy ? { updated_by: event.data.updatedBy } : {}),
+          },
+          durableOpts,
+        );
+        break;
+      }
       case "message.deleted": {
         sessionLog.appendDurable(
           "message.deleted",

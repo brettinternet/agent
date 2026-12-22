@@ -3028,4 +3028,42 @@ describe("Relay node_id, tags, ../watch push contract, and tag-based router rule
       }
     },
   );
+
+  it("buildInboxAlertCard places Mute similar in overflow while keeping Open and Focus in Herdr primary, and acknowledge suppresses digest surfacing", () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new InboxStore(db);
+      const { event } = store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Agent waiting for input",
+        details: "URL: https://example.test/pr/99",
+        herdr: { machine: "dev-box", agent: "worker-1", pane_id: "pane-7" },
+        tags: [],
+      });
+
+      const card = buildInboxAlertCard(event, {
+        mode: "triage",
+        herdrFocusBaseUrl: "https://herdr.example.test",
+      });
+      const actionsBlock = card.blocks.find((b) => b.type === "actions");
+      expect(actionsBlock?.type).toBe("actions");
+      if (actionsBlock?.type === "actions") {
+        const focus = actionsBlock.items.find((i) => i.label === "Focus in Herdr");
+        const open = actionsBlock.items.find((i) => i.label === "Open");
+        const mute = actionsBlock.items.find((i) => i.label === "Mute similar");
+        expect(focus?.placement).toBeUndefined();
+        expect(open?.placement).toBeUndefined();
+        expect(mute?.placement).toBe("overflow");
+      }
+
+      expect(store.listQueuedForDigest(10).map((e) => e.id)).toContain(event.id);
+      expect(store.acknowledge(event.id)).toBe(true);
+      expect(store.listQueuedForDigest(10).map((e) => e.id)).not.toContain(event.id);
+      expect(store.unacknowledge(event.id)).toBe(true);
+      expect(store.listQueuedForDigest(10).map((e) => e.id)).toContain(event.id);
+    } finally {
+      db.close();
+    }
+  });
 });

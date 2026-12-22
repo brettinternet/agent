@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { CardArtifactSchema } from "@unharness/protocol";
+import type { DirectEventBusAlert } from "../inbox/router.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import { FollowupsConfigSchema } from "./extension.ts";
@@ -357,6 +359,66 @@ describe("FollowupStore & FollowupRouter", () => {
       expect(receivedSyncs).toHaveLength(1);
     } finally {
       await server.stop();
+    }
+  });
+
+  it("FollowupRouter immediate notify_now alerts emit correlated CardArtifacts with safe Open URL", async () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new FollowupStore(db);
+      const alerts: DirectEventBusAlert[] = [];
+      const router = new FollowupRouter({
+        store,
+        config: FollowupsConfigSchema.parse({ enabled: true }),
+        autoScheduleTimers: false,
+        triageCandidate: async () => ({
+          ok: true,
+          decision: {
+            action: "notify_now",
+            urgency: "high",
+            summary: "Urgent reply needed on PR #7",
+            reason: "blocking release",
+          },
+        }),
+        emitToEventBus: (alert) => {
+          alerts.push(alert);
+        },
+      });
+
+      const res = await router.handleCandidate(
+        "work-a",
+        makeCandidate({
+          idempotency_key: "fup:cand:card:1",
+          anchor_key: "github:acme/app#7",
+          source_kind: "github",
+          source: "acme/app",
+          channel: "PR #7",
+          url: "https://github.com/acme/app/pull/7",
+        }),
+      );
+      expect(res.action).toBe("tracked");
+      expect(alerts).toHaveLength(1);
+      const alert = alerts[0];
+      expect(alert?.card).toBeDefined();
+      expect(alert?.correlation).toMatchObject({
+        inboxClient: "work-a",
+        followupId: res.followupId,
+        anchorKey: "github:acme/app#7",
+        url: "https://github.com/acme/app/pull/7",
+      });
+      const parsedCard = CardArtifactSchema.parse(JSON.parse(alert?.card?.json ?? "{}"));
+      expect(parsedCard.title).toContain("Urgent reply needed on PR #7");
+      const actionsBlock = parsedCard.blocks.find((b) => b.type === "actions");
+      expect(actionsBlock?.type).toBe("actions");
+      if (actionsBlock?.type === "actions") {
+        expect(actionsBlock.items[0]).toMatchObject({
+          action: "open_url",
+          label: "Open",
+          url: "https://github.com/acme/app/pull/7",
+        });
+      }
+    } finally {
+      db.close();
     }
   });
 });

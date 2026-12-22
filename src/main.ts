@@ -20,6 +20,7 @@ import {
 } from "./config.ts";
 import { DEFAULT_SESSION_ID } from "./events/types.ts";
 import { getExtensionConfig } from "./extensions/registry.ts";
+import { ProactiveResolutionStore } from "./feedback/resolutions.ts";
 import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
@@ -27,7 +28,7 @@ import { FollowupTriageRunner } from "./followups/triage.ts";
 import { herdrExtension } from "./herdr/extension.ts";
 import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
 import { DeskPresenceTracker } from "./inbox/presence.ts";
-import { InboxRouter } from "./inbox/router.ts";
+import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
 import { InboxTriageRunner } from "./inbox/triage.ts";
@@ -251,6 +252,93 @@ async function main() {
   }
 
   const feedbackStore = new ProactiveFeedbackStore(service.store.appDb);
+  const resolutionStore = new ProactiveResolutionStore(service.store.appDb);
+  const emitProactiveEventBusAlert = async (alert: DirectEventBusAlert): Promise<void> => {
+    resolutionStore.recordCorrelation({
+      messageId: alert.messageId,
+      sessionId: DEFAULT_SESSION_ID,
+      origin: "proactive",
+      source: alert.source,
+      inboxClient: alert.correlation?.inboxClient,
+      inboxEventId: alert.correlation?.inboxEventId,
+      followupId: alert.correlation?.followupId,
+      anchorKey: alert.correlation?.anchorKey,
+      url: alert.correlation?.url,
+    });
+    const recordPassive = () =>
+      service
+        .recordProactiveAlert({
+          messageId: alert.messageId,
+          source: alert.source,
+          title: alert.card?.title ?? alert.source,
+          body: alert.text,
+        })
+        .catch(() => {});
+
+    if (alert.card) {
+      try {
+        const cardInlinePreview =
+          Buffer.byteLength(alert.card.json, "utf8") <= MAX_INLINE_PREVIEW_BYTES
+            ? alert.card.json
+            : null;
+        const cardRecord = await service.artifacts.put({
+          sessionId: DEFAULT_SESSION_ID,
+          kind: "card",
+          title: alert.card.title,
+          mimeType: CARD_ARTIFACT_MIME_TYPE,
+          data: alert.card.json,
+          inlinePreview: cardInlinePreview,
+        });
+        service.events.emitDurable(
+          {
+            type: "artifact.created",
+            artifactId: cardRecord.id,
+            messageId: alert.messageId,
+            kind: cardRecord.kind,
+            title: cardRecord.title,
+            mimeType: cardRecord.mimeType,
+            byteSize: cardRecord.sizeBytes,
+            etag: cardRecord.etag,
+            ...(cardRecord.inlinePreview !== null
+              ? { inlinePreview: cardRecord.inlinePreview }
+              : {}),
+          },
+          DEFAULT_SESSION_ID,
+        );
+        service.events.emitDurable(
+          {
+            type: "message.created",
+            messageId: alert.messageId,
+            role: "assistant",
+            origin: "proactive",
+            source: alert.source,
+            pushUrgency: alert.pushUrgency,
+            notificationTag: alert.notificationTag,
+            parts: [{ type: "artifact", artifactId: cardRecord.id }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+        await recordPassive();
+        return;
+      } catch {
+        // Fall back to plain-text alert emission if artifact persistence fails.
+      }
+    }
+    service.events.emitDurable(
+      {
+        type: "message.created",
+        messageId: alert.messageId,
+        role: "assistant",
+        origin: "proactive",
+        source: alert.source,
+        pushUrgency: alert.pushUrgency,
+        notificationTag: alert.notificationTag,
+        parts: [{ type: "text", text: alert.text }],
+      },
+      DEFAULT_SESSION_ID,
+    );
+    await recordPassive();
+  };
   if (followupsConfig.enabled) {
     const restrictedHosts = collectRestrictedHosts(config);
     const followupTriageRunner = triage
@@ -279,29 +367,7 @@ async function main() {
         await telegram.sendText(lastChatId, text);
         return true;
       },
-      emitToEventBus: async (alert) => {
-        service.events.emitDurable(
-          {
-            type: "message.created",
-            messageId: alert.messageId,
-            role: "assistant",
-            origin: "proactive",
-            source: alert.source,
-            pushUrgency: alert.pushUrgency,
-            notificationTag: alert.notificationTag,
-            parts: [{ type: "text", text: alert.text }],
-          },
-          DEFAULT_SESSION_ID,
-        );
-        await service
-          .recordProactiveAlert({
-            messageId: alert.messageId,
-            source: alert.source,
-            title: alert.source,
-            body: alert.text,
-          })
-          .catch(() => {});
-      },
+      emitToEventBus: emitProactiveEventBusAlert,
     });
     followupRouter.start();
   }
@@ -385,81 +451,7 @@ async function main() {
         await telegram.sendText(lastChatId, text, { entryId });
         return true;
       },
-      emitToEventBus: async (alert) => {
-        const recordPassive = () =>
-          service
-            .recordProactiveAlert({
-              messageId: alert.messageId,
-              source: alert.source,
-              title: alert.card?.title ?? alert.source,
-              body: alert.text,
-            })
-            .catch(() => {});
-
-        if (alert.card) {
-          try {
-            const cardInlinePreview =
-              Buffer.byteLength(alert.card.json, "utf8") <= MAX_INLINE_PREVIEW_BYTES
-                ? alert.card.json
-                : null;
-            const cardRecord = await service.artifacts.put({
-              sessionId: DEFAULT_SESSION_ID,
-              kind: "card",
-              title: alert.card.title,
-              mimeType: CARD_ARTIFACT_MIME_TYPE,
-              data: alert.card.json,
-              inlinePreview: cardInlinePreview,
-            });
-            service.events.emitDurable(
-              {
-                type: "artifact.created",
-                artifactId: cardRecord.id,
-                messageId: alert.messageId,
-                kind: cardRecord.kind,
-                title: cardRecord.title,
-                mimeType: cardRecord.mimeType,
-                byteSize: cardRecord.sizeBytes,
-                etag: cardRecord.etag,
-                ...(cardRecord.inlinePreview !== null
-                  ? { inlinePreview: cardRecord.inlinePreview }
-                  : {}),
-              },
-              DEFAULT_SESSION_ID,
-            );
-            service.events.emitDurable(
-              {
-                type: "message.created",
-                messageId: alert.messageId,
-                role: "assistant",
-                origin: "proactive",
-                source: alert.source,
-                pushUrgency: alert.pushUrgency,
-                notificationTag: alert.notificationTag,
-                parts: [{ type: "artifact", artifactId: cardRecord.id }],
-              },
-              DEFAULT_SESSION_ID,
-            );
-            await recordPassive();
-            return;
-          } catch {
-            // Fall back to plain-text alert emission if artifact persistence fails.
-          }
-        }
-        service.events.emitDurable(
-          {
-            type: "message.created",
-            messageId: alert.messageId,
-            role: "assistant",
-            origin: "proactive",
-            source: alert.source,
-            pushUrgency: alert.pushUrgency,
-            notificationTag: alert.notificationTag,
-            parts: [{ type: "text", text: alert.text }],
-          },
-          DEFAULT_SESSION_ID,
-        );
-        await recordPassive();
-      },
+      emitToEventBus: emitProactiveEventBusAlert,
     });
     inboxPresence.setTransitionHandler((from, to) => {
       if (from === "active" && to === "away") {
@@ -672,6 +664,8 @@ async function main() {
       staticDir,
       messageFeedback: uhCfg.message_feedback,
       feedbackStore,
+      resolutionStore,
+      inboxStore: inboxStore ?? undefined,
       liveVoiceConfig: uhCfg.live_voice,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice

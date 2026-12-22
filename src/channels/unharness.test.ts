@@ -51,6 +51,7 @@ import {
   timezonesDiffer,
 } from "../context.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { ProactiveResolutionStore } from "../feedback/resolutions.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
 import { InboxRouter } from "../inbox/router.ts";
@@ -2957,6 +2958,332 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel2.stop();
       await service2.close();
+    }
+  });
+
+  test("PUT .../resolution enforces auth/scopes/guards/501, persists correlation across restart, replays SSE, and suppresses/undoes follow-ups & inbox digests with zero LLM calls", async () => {
+    const dir = await testDirectory();
+    const model = fake([]);
+    const config = AgentConfigSchema.parse({
+      channels: { telegram: { enabled: false }, tell: { enabled: false } },
+    });
+    const service1 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const inboxStore1 = new InboxStore(service1.store.appDb);
+    const resolutionStore1 = new ProactiveResolutionStore(service1.store.appDb);
+    const channel1 = new UnharnessChannel({
+      service: service1,
+      bind: "127.0.0.1",
+      port: 0,
+      inboxStore: inboxStore1,
+      resolutionStore: resolutionStore1,
+    });
+    channel1.start();
+
+    const pairWithScopes = async (
+      channel: UnharnessChannel,
+      scopes: ("read" | "send")[],
+      name: string,
+    ) => {
+      const minted = await channel.mintPairingCode({ scopes });
+      const res = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: name, credential: "bearer" }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { token: string }).token;
+    };
+    const putResolution = (
+      channel: UnharnessChannel,
+      token: string | null,
+      messageId: string,
+      body: unknown,
+      sessionId = DEFAULT_SESSION_ID,
+    ) =>
+      fetch(`${channel.url}/usp/v1/sessions/${sessionId}/messages/${messageId}/resolution`, {
+        method: "PUT",
+        headers: {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          "Content-Type": "application/json",
+        },
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      });
+
+    try {
+      const fullToken = await pairWithScopes(channel1, ["read", "send"], "Full");
+      const readOnly = await pairWithScopes(channel1, ["read"], "Viewer");
+      const sendOnly = await pairWithScopes(channel1, ["send"], "Shortcut");
+
+      const infoRes = await fetch(`${channel1.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${fullToken}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { message_resolution?: boolean } };
+      expect(info.capabilities.message_resolution).toBe(true);
+
+      const recordedInbox = inboxStore1.record("work-a", {
+        kind: "alert",
+        urgency: "normal",
+        summary: "PR #42 needs review",
+        details: "URL: https://github.com/acme/web/pull/42/",
+        tags: [],
+      });
+      expect(inboxStore1.listQueuedForDigest(20).map((e) => e.id)).toContain(
+        recordedInbox.event.id,
+      );
+
+      const fupByUrl = service1.followups.recordCandidateDecision({
+        host: "work-a",
+        candidate: {
+          version: 1,
+          kind: "followup_candidate",
+          node_id: "work-a",
+          idempotency_key: "fup:cand:url:1",
+          anchor_key: "github:acme/web#42",
+          source_kind: "github",
+          source: "acme/web",
+          channel: "PR #42",
+          summary: "Review PR #42",
+          url: "https://github.com/acme/web/pull/42#discussion",
+          first_seen_at: "2026-12-22T10:00:00.000Z",
+          last_activity_at: "2026-12-22T10:00:00.000Z",
+          urgency_hint: "normal",
+          tags: [],
+        },
+        decision: {
+          status: "open",
+          urgency: "normal",
+          summary: "Review PR #42",
+          triageReason: "ok",
+        },
+        trustProfile: "standard",
+      });
+      const fupSynced = service1.followups.recordCandidateDecision({
+        host: "work-a",
+        candidate: {
+          version: 1,
+          kind: "followup_candidate",
+          node_id: "work-a",
+          idempotency_key: "fup:cand:sync:2",
+          anchor_key: "slack:acme:C1:123",
+          source_kind: "slack",
+          source: "acme",
+          channel: "#eng",
+          summary: "Reply to thread",
+          first_seen_at: "2026-12-22T10:00:00.000Z",
+          last_activity_at: "2026-12-22T10:00:00.000Z",
+          urgency_hint: "normal",
+          tags: [],
+        },
+        decision: {
+          status: "open",
+          urgency: "normal",
+          summary: "Reply to thread",
+          triageReason: "ok",
+        },
+        trustProfile: "standard",
+      });
+
+      const alertMsgId = `msg_inbox_triage_${recordedInbox.event.id}`;
+      const fupMsgId = "msg_fup_synced_1";
+      resolutionStore1.recordCorrelation({
+        messageId: alertMsgId,
+        sessionId: DEFAULT_SESSION_ID,
+        origin: "proactive",
+        source: "inbox:triage:work-a",
+        inboxClient: "work-a",
+        inboxEventId: recordedInbox.event.id,
+        url: "https://github.com/acme/web/pull/42/",
+      });
+      resolutionStore1.recordCorrelation({
+        messageId: fupMsgId,
+        sessionId: DEFAULT_SESSION_ID,
+        origin: "proactive",
+        source: "followup:slack",
+        inboxClient: "work-a",
+        followupId: fupSynced.id,
+        anchorKey: fupSynced.anchorKey,
+      });
+
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: alertMsgId,
+          role: "assistant",
+          origin: "proactive",
+          source: "inbox:triage:work-a",
+          parts: [{ type: "text", text: "PR #42 alert" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: fupMsgId,
+          role: "assistant",
+          origin: "proactive",
+          source: "followup:slack",
+          parts: [{ type: "text", text: "Slack follow-up" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_res_user",
+          role: "user",
+          origin: "user",
+          parts: [{ type: "text", text: "hi" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_res_deleted",
+          role: "assistant",
+          origin: "proactive",
+          parts: [{ type: "text", text: "gone" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      service1.events.emitDurable(
+        { type: "message.deleted", messageId: "msg_res_deleted" },
+        DEFAULT_SESSION_ID,
+      );
+
+      expect((await putResolution(channel1, null, alertMsgId, { state: "done" })).status).toBe(401);
+      expect((await putResolution(channel1, readOnly, alertMsgId, { state: "done" })).status).toBe(
+        403,
+      );
+      expect((await putResolution(channel1, sendOnly, alertMsgId, { state: "done" })).status).toBe(
+        403,
+      );
+      expect(
+        (await putResolution(channel1, fullToken, alertMsgId, { state: "archived" })).status,
+      ).toBe(400);
+      expect(
+        (await putResolution(channel1, fullToken, "msg_res_user", { state: "done" })).status,
+      ).toBe(409);
+      expect(
+        (await putResolution(channel1, fullToken, "msg_res_deleted", { state: "done" })).status,
+      ).toBe(404);
+      expect(
+        (await putResolution(channel1, fullToken, "msg_missing", { state: "done" })).status,
+      ).toBe(404);
+
+      const doneRes = await putResolution(channel1, fullToken, alertMsgId, { state: "done" });
+      expect(doneRes.status).toBe(200);
+      expect(await doneRes.json()).toMatchObject({ message_id: alertMsgId, state: "done" });
+      expect(service1.followups.get(fupByUrl.id)).toMatchObject({
+        status: "dismissed",
+        resolvedReason: "marked done by user",
+      });
+      expect(inboxStore1.listQueuedForDigest(20).map((e) => e.id)).not.toContain(
+        recordedInbox.event.id,
+      );
+
+      expect((await putResolution(channel1, fullToken, fupMsgId, { state: "done" })).status).toBe(
+        200,
+      );
+      expect(service1.followups.get(fupSynced.id)?.status).toBe("dismissed");
+      service1.followups.resolve(fupSynced.id, "replied_by_user");
+      expect((await putResolution(channel1, fullToken, fupMsgId, { state: null })).status).toBe(
+        200,
+      );
+      expect(service1.followups.get(fupSynced.id)).toMatchObject({
+        status: "resolved",
+        resolvedReason: "replied_by_user",
+      });
+
+      const events1 = service1.events.replay(DEFAULT_SESSION_ID, 0, 500).events;
+      expect(events1.some((ev) => ev.data.type === "run.started")).toBe(false);
+    } finally {
+      await channel1.stop();
+      await service1.close();
+    }
+
+    const service2 = await openService({
+      directory: dir,
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const inboxStore2 = new InboxStore(service2.store.appDb);
+    const resolutionStore2 = new ProactiveResolutionStore(service2.store.appDb);
+    const channel2 = new UnharnessChannel({
+      service: service2,
+      bind: "127.0.0.1",
+      port: 0,
+      inboxStore: inboxStore2,
+      resolutionStore: resolutionStore2,
+    });
+    channel2.start();
+    try {
+      const token = await pairWithScopes(channel2, ["read", "send"], "Full2");
+      const histRes = await fetch(
+        `${channel2.url}/usp/v1/sessions/${DEFAULT_SESSION_ID}/history?limit=100`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      const hist = (await histRes.json()) as HistoryResponse;
+      const resEvents = hist.events.filter((ev) => ev.event === "message.resolution");
+      expect(resEvents.length).toBeGreaterThanOrEqual(3);
+
+      const alertDoneEv = resEvents.find(
+        (ev) =>
+          ev.event === "message.resolution" &&
+          typeof ev.data.message_id === "string" &&
+          ev.data.message_id.startsWith("msg_inbox_triage_") &&
+          ev.data.state === "done",
+      );
+      expect(alertDoneEv).toBeDefined();
+      const alertMsgId =
+        alertDoneEv?.event === "message.resolution" &&
+        typeof alertDoneEv.data.message_id === "string"
+          ? alertDoneEv.data.message_id
+          : "";
+
+      const undoRes = await putResolution(channel2, token, alertMsgId, { state: null });
+      expect(undoRes.status).toBe(200);
+      expect(service2.followups.list({ status: "open" }).map((f) => f.anchorKey)).toContain(
+        "github:acme/web#42",
+      );
+      expect(inboxStore2.listQueuedForDigest(20).length).toBe(1);
+    } finally {
+      await channel2.stop();
+      await service2.close();
+    }
+
+    const serviceDisabled = await openService({
+      directory: await testDirectory(),
+      buildModels: () => model.models,
+      model: model.model,
+      config,
+    });
+    const channelDisabled = new UnharnessChannel({
+      service: serviceDisabled,
+      bind: "127.0.0.1",
+      port: 0,
+      messageResolution: false,
+    });
+    channelDisabled.start();
+    try {
+      const token = await pairWithScopes(channelDisabled, ["read", "send"], "Disabled");
+      const infoRes = await fetch(`${channelDisabled.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const info = (await infoRes.json()) as { capabilities: { message_resolution?: boolean } };
+      expect(info.capabilities.message_resolution).toBe(false);
+      const res = await putResolution(channelDisabled, token, "msg_any", { state: "done" });
+      expect(res.status).toBe(501);
+      expect(((await res.json()) as { code: string }).code).toBe("capability_unsupported");
+    } finally {
+      await channelDisabled.stop();
+      await serviceDisabled.close();
     }
   });
 

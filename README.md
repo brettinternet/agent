@@ -101,35 +101,40 @@ extensions:
   transcription (`POST /usp/v1/transcribe`), thumbs up/down feedback on
   assistant messages (`PUT /usp/v1/sessions/:id/messages/:messageId/feedback` +
   `message.feedback`, capability `message_feedback`, toggle with
-  `channels.unharness.message_feedback`; never starts a turn), attachment
-  round-tripping (images, text, JSON, and PDFs stored in `ArtifactStore`, echoed
-  as `artifact` parts on user messages, advertised via
-  `accepted_attachment_types` in `GET /usp/v1/info`, and framed as bounded
-  untrusted data alongside Telegram media), provider wait status
-  (`capabilities.wait_status`, non-durable `run.wait.updated`, and
-  `POST /usp/v1/sessions/:id/retry` for early `retry_now`), per-session options
-  (`capabilities.session_options`, `GET /usp/v1/sessions/:id/options`,
-  `PUT /usp/v1/sessions/:id/options/:option_id`, and non-durable
-  `session.options.updated` live sync exposing thinking effort limited to the
-  active model's supported levels alongside `/think`), advisory per-turn
-  `client_context` hints (`device`, `input`, `timezone` — concise mobile/voice
-  replies and device-timezone relative-time interpretation without storing
-  memory or re-zoning stored schedules), typed `create_draft` artifacts
-  (`channel: "email" | "sms" | "other"`, optional `to`/`subject` flowing into
-  `artifact.created.draft` and delivered as standalone copyable messages on
-  Telegram when enabled), native alert/tool cards
-  (`application/vnd.unharness.card+json`), per-run execution traces
-  (`capabilities.run_traces`, `GET /usp/v1/sessions/:id/runs/:runId/trace` under
-  the `read` scope serving bounded metadata-only spans with restricted-host
-  redaction, plus enriched `RunUsage` on `run.finished` for main, deep-worker,
-  and Live Voice runs), and opt-in full-duplex **Live Voice**
-  (`channels.unharness.live_voice`, off by default: realtime voice model
-  fronting the durable session via `websocket` audio relay by default or
-  explicitly opted-in `webrtc`, with `SOUL.md` persona only, screen-only
-  approvals, untrusted-framed context egress that withholds restricted-host data
-  from third-party providers, call-end transcript artifacts, and daily budget
-  metering in `/usage`). Pair devices with `task pair` (or `agent pair` in
-  containers).
+  `channels.unharness.message_feedback`; never starts a turn), stateful
+  proactive card completion
+  (`PUT /usp/v1/sessions/:id/messages/:messageId/resolution`
+  - `message.resolution`, capability `message_resolution`, persisting completion
+    and alert correlation in `proactive_message_resolutions` in `app.sqlite` to
+    suppress correlated follow-ups and inbox digests with zero LLM calls, with
+    undo via `state: null`), attachment round-tripping (images, text, JSON, and
+    PDFs stored in `ArtifactStore`, echoed as `artifact` parts on user messages,
+    advertised via `accepted_attachment_types` in `GET /usp/v1/info`, and framed
+    as bounded untrusted data alongside Telegram media), provider wait status
+    (`capabilities.wait_status`, non-durable `run.wait.updated`, and
+    `POST /usp/v1/sessions/:id/retry` for early `retry_now`), per-session
+    options (`capabilities.session_options`, `GET /usp/v1/sessions/:id/options`,
+    `PUT /usp/v1/sessions/:id/options/:option_id`, and non-durable
+    `session.options.updated` live sync exposing thinking effort limited to the
+    active model's supported levels alongside `/think`), advisory per-turn
+    `client_context` hints (`device`, `input`, `timezone` — concise mobile/voice
+    replies and device-timezone relative-time interpretation without storing
+    memory or re-zoning stored schedules), typed `create_draft` artifacts
+    (`channel: "email" | "sms" | "other"`, optional `to`/`subject` flowing into
+    `artifact.created.draft` and delivered as standalone copyable messages on
+    Telegram when enabled), native alert/tool cards
+    (`application/vnd.unharness.card+json`), per-run execution traces
+    (`capabilities.run_traces`, `GET /usp/v1/sessions/:id/runs/:runId/trace`
+    under the `read` scope serving bounded metadata-only spans with
+    restricted-host redaction, plus enriched `RunUsage` on `run.finished` for
+    main, deep-worker, and Live Voice runs), and opt-in full-duplex **Live
+    Voice** (`channels.unharness.live_voice`, off by default: realtime voice
+    model fronting the durable session via `websocket` audio relay by default or
+    explicitly opted-in `webrtc`, with `SOUL.md` persona only, screen-only
+    approvals, untrusted-framed context egress that withholds restricted-host
+    data from third-party providers, call-end transcript artifacts, and daily
+    budget metering in `/usage`). Pair devices with `task pair` (or `agent pair`
+    in containers).
 - **Telegram (optional fallback):** Disabled by default
   (`channels.telegram.enabled: false` is a first-class mode; prompt formatting
   adapts automatically to active channels). When enabled, supports text,
