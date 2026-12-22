@@ -65,7 +65,7 @@ let ciFailures = [];
 let ciPending = [];
 let ciPassed = 0;
 
-if (githubRepo && typeof tools.github_checks_list === "function") {
+if (githubRepo && "github_checks_list" in tools && typeof tools.github_checks_list === "function") {
   const checkArgs = { repo: githubRepo };
   if (gitRef) checkArgs.ref = gitRef;
   if (gitBranch) checkArgs.branch = gitBranch;
@@ -108,12 +108,42 @@ if (githubRepo && typeof tools.github_checks_list === "function") {
   }
 }
 
-// 2. Inspect repository diff and status read-only.
+function unwrapToolText(raw) {
+  let text = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
+  text = text.trim();
+  text = text.replace(/^\[host=[^\n]+\]\r?\n/, "").trim();
+  const framed = /^<external_data\b[^>]*>([\s\S]*?)<\/external_data>$/i.exec(text);
+  if (framed) {
+    text = framed[1].trim();
+  }
+  return text;
+}
+
+function findGitInspectTool() {
+  if ("git_inspect" in tools && typeof tools.git_inspect === "function") {
+    return tools.git_inspect;
+  }
+  const preferredHost = String(details.machine || event.client || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_");
+  const bridgedNames = Object.keys(tools).filter((name) =>
+    /^mcp_[a-z0-9_]+_git_inspect$/.test(name),
+  );
+  if (bridgedNames.length === 0) return null;
+  if (preferredHost) {
+    const exact = bridgedNames.find((name) => name === `mcp_${preferredHost}_git_inspect`);
+    if (exact) return tools[exact];
+  }
+  const macHost = bridgedNames.find((name) => name === "mcp_mac_host_git_inspect");
+  return tools[macHost || bridgedNames[0]];
+}
+
+// 2. Inspect repository diff, status, and branch divergence read-only.
+const gitInspect = findGitInspectTool();
 let hasDiff = false;
 let diffSummary = "";
-if (repository && typeof tools.git_inspect === "function") {
-  const rawDiff = await tools.git_inspect({ action: "diff", repository });
-  const textDiff = typeof rawDiff === "string" ? rawDiff.trim() : JSON.stringify(rawDiff);
+if (repository && gitInspect) {
+  const textDiff = unwrapToolText(await gitInspect({ action: "diff", repository }));
   if (
     textDiff &&
     !/\(no visible changed files\)|no visible (?:(?:un)?staged )?changes|\(no diff\)|^no changes/i.test(
@@ -124,15 +154,47 @@ if (repository && typeof tools.git_inspect === "function") {
     diffSummary = textDiff.slice(0, 600);
   }
   if (!hasDiff) {
-    const rawStatus = await tools.git_inspect({ action: "status", repository });
-    const textStatus = typeof rawStatus === "string" ? rawStatus.trim() : JSON.stringify(rawStatus);
-    const dirtyLines = textStatus
+    const textStatus = unwrapToolText(await gitInspect({ action: "status", repository }));
+    const lines = textStatus
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line && !line.startsWith("## ") && !/working tree clean/i.test(line));
+      .filter(Boolean);
+    const branchLine = lines.find((line) => line.startsWith("## ")) || "";
+    const dirtyLines = lines.filter(
+      (line) => !line.startsWith("## ") && !/working tree clean/i.test(line),
+    );
     if (dirtyLines.length > 0) {
       hasDiff = true;
       diffSummary = dirtyLines.join("\n").slice(0, 600);
+    } else if (/\[ahead \d+/i.test(branchLine)) {
+      hasDiff = true;
+      diffSummary = branchLine.slice(0, 600);
+    } else {
+      const branchName = branchLine.replace(/^##\s+/, "").split("...")[0].trim();
+      if (
+        branchName &&
+        branchName !== "main" &&
+        branchName !== "master" &&
+        !branchName.startsWith("HEAD")
+      ) {
+        try {
+          const textDiv = unwrapToolText(
+            await gitInspect({
+              action: "branch_divergence",
+              repository,
+              base_revision: "main",
+              head_revision: "HEAD",
+            }),
+          );
+          const aheadMatch = /\b(\d+)\s+ahead\b/i.exec(textDiv);
+          if (aheadMatch && Number(aheadMatch[1]) > 0) {
+            hasDiff = true;
+            diffSummary = textDiv.slice(0, 600);
+          }
+        } catch {
+          // Repo may not have a local `main` ref; keep working-tree result.
+        }
+      }
     }
   }
 }

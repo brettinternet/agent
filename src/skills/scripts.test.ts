@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { Type } from "@earendil-works/pi-ai";
@@ -24,7 +24,11 @@ import { AGENT_ATTRS } from "../telemetry/conventions.ts";
 import { SqliteTelemetryContext } from "../telemetry/sqlite-adapter.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { SkillCatalog } from "./loader.ts";
-import { bindSkillScriptTools, SKILL_SCRIPT_APPROVE_TOOL_NAME } from "./scripts.ts";
+import {
+  bindSkillScriptTools,
+  createSkillScriptGlobals,
+  SKILL_SCRIPT_APPROVE_TOOL_NAME,
+} from "./scripts.ts";
 
 function sha256Hex(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
@@ -856,6 +860,76 @@ describe("BL-70: Skill scripts as codemode programs", () => {
       await service.close();
       rmSync(stateDir, { recursive: true, force: true });
     }
+  });
+
+  test("away-finished resolves bridged mcp_mac_host_git_inspect, unwraps framed output, and detects clean committed feature branches", async () => {
+    const scriptCode = readFileSync(
+      join(import.meta.dir, "..", "..", "skills", "agent-review", "scripts", "away-finished.js"),
+      "utf8",
+    );
+    const frame = (body: string) =>
+      `[host=work-a]\n<external_data source="mcp:mac_host:git_inspect">\n${body}\n</external_data>`;
+
+    let statusText = "## main\nWorking tree clean (0 visible changes).";
+    let divergenceText =
+      "HEAD vs main: 0 ahead, 0 behind\n\nChanged files:\n(no visible changed files)";
+    const calls: string[] = [];
+
+    const bridgedTools = [
+      {
+        name: "mcp_mac_host_git_inspect",
+        description: "Bridged read-only git inspection",
+        execute(rawArgs: unknown) {
+          const args = (rawArgs ?? {}) as Record<string, unknown>;
+          const action = String(args.action ?? "");
+          calls.push(action);
+          if (action === "diff") return frame("No visible unstaged changes.");
+          if (action === "status") return frame(statusText);
+          if (action === "branch_divergence") return frame(divergenceText);
+          throw new Error(`Unexpected action: ${action}`);
+        },
+      },
+    ];
+
+    const runWithInput = async (input: Record<string, unknown>) => {
+      const res = await runCodemodeScript(scriptCode, bridgedTools, {
+        globals: createSkillScriptGlobals({ input, sessionId: "script-test" }),
+        timeoutMs: 5_000,
+      });
+      expect(res.error).toBeUndefined();
+      expect(res.ok).toBe(true);
+      return res.value as Record<string, unknown>;
+    };
+
+    // 1. Clean main with framed MCP output stays silent (not misparsed as dirty).
+    const cleanOut = await runWithInput({
+      presence: "away",
+      event: {
+        client: "mac-bridge",
+        project: "herdr:local",
+        details: "machine: local\ncwd: /Users/example/dev/app\nworking_seconds: 320",
+      },
+    });
+    expect(cleanOut).toEqual({ notify: false, reason: "nothing_to_review" });
+    expect(calls).toEqual(["diff", "status"]);
+
+    // 2. Clean feature branch with commits ahead of main triggers normal review notification.
+    calls.length = 0;
+    statusText = "## bl-42-feature\nWorking tree clean (0 visible changes).";
+    divergenceText = "HEAD vs main: 2 ahead, 0 behind\n\nChanged files:\nM\tsrc/feature.ts";
+    const branchOut = await runWithInput({
+      presence: "away",
+      event: {
+        client: "mac-bridge",
+        project: "herdr:local",
+        details: "machine: local\ncwd: /Users/example/dev/app\nworking_seconds: 410",
+      },
+    });
+    expect(branchOut.notify).toBe(true);
+    expect(branchOut.urgency).toBe("normal");
+    expect(String(branchOut.message)).toContain("HEAD vs main: 2 ahead");
+    expect(String(branchOut.message)).toContain("src/feature.ts");
+    expect(calls).toEqual(["diff", "status", "branch_divergence"]);
   });
 
   test("BL-87: skill script tool calls run with the script's own session and refuse foreign-session artifact handles in both directions", async () => {
