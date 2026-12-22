@@ -1174,6 +1174,7 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
       rule: string,
       tool: string,
       wouldBeTier: "approve" | "deny",
+      baseTier: "allow" | "approve" = "allow",
     ) => {
       const t = new SqliteTelemetryContext(db, () => nowMs);
       const span = t.openSpan({
@@ -1182,17 +1183,20 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
           [GEN_AI_ATTRS.TOOL_NAME]: tool,
           [AGENT_ATTRS.POLICY_LABEL_MODE]: "shadow",
           [AGENT_ATTRS.POLICY_RULE]: rule,
-          [AGENT_ATTRS.POLICY_BASE_TIER]: "allow",
+          [AGENT_ATTRS.POLICY_BASE_TIER]: baseTier,
           [AGENT_ATTRS.POLICY_WOULD_BE_TIER]: wouldBeTier,
+          [AGENT_ATTRS.POLICY_ESCALATION_KIND]:
+            baseTier === "approve" && wouldBeTier === "approve" ? "already_approve" : "escalated",
         },
       });
       span.end();
     };
 
-    recordShadow(day1, "untrusted_mutation_approve", "notes_append", "approve");
-    recordShadow(day2, "untrusted_mutation_approve", "reminders_add", "approve");
-    recordShadow(day3, "untrusted_mutation_approve", "reminders_add", "approve");
-    recordShadow(day3, "untrusted_egress_background_deny", "web_fetch", "deny");
+    recordShadow(day1, "untrusted_mutation_approve", "notes_append", "approve", "allow");
+    recordShadow(day2, "untrusted_mutation_approve", "reminders_add", "approve", "allow");
+    recordShadow(day3, "untrusted_mutation_approve", "reminders_add", "approve", "allow");
+    recordShadow(day3, "untrusted_egress_background_deny", "web_fetch", "deny", "allow");
+    recordShadow(day3, "untrusted_mutation_approve", "imessage_send", "approve", "approve");
     db.close();
 
     const rangeRes = runTracesCli([
@@ -1206,23 +1210,25 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
     ]);
     expect(rangeRes.exitCode).toBe(0);
     expect(rangeRes.stdout).toContain("policy.label.shadow summary (2026-06-12..2026-06-15)");
-    expect(rangeRes.stdout).toContain("3 would-be escalations");
+    expect(rangeRes.stdout).toContain("4 would-be escalations (3 escalated, 1 already_approve)");
     expect(rangeRes.stdout).toContain("untrusted_mutation_approve");
     expect(rangeRes.stdout).toContain("reminders_add");
+    expect(rangeRes.stdout).toContain("imessage_send");
     expect(rangeRes.stdout).toContain("untrusted_egress_background_deny");
     expect(rangeRes.stdout).toContain("web_fetch");
+    expect(rangeRes.stdout).toContain("By kind: escalated=3, already_approve=1");
     expect(rangeRes.stdout).toContain(
-      "By rule: untrusted_mutation_approve=2, untrusted_egress_background_deny=1",
+      "By rule: untrusted_mutation_approve=3, untrusted_egress_background_deny=1",
     );
-    expect(rangeRes.stdout).toContain("By tool: reminders_add=2, web_fetch=1");
-    expect(rangeRes.stdout).toContain("By would-be tier: approve=2, deny=1");
+    expect(rangeRes.stdout).toContain("By tool: reminders_add=2, imessage_send=1, web_fetch=1");
+    expect(rangeRes.stdout).toContain("By would-be tier: approve=3, deny=1");
     expect(rangeRes.stdout).not.toContain("notes_append");
 
-    // --days 7 ending on 2026-06-15 includes all 4 spans (2026-06-09..2026-06-15)
+    // --days 7 ending on 2026-06-15 includes all 5 spans (2026-06-09..2026-06-15)
     const weekRes = runTracesCli(["--dir", dir, "--shadow-summary", "--days", "7"], dir, day3);
     expect(weekRes.exitCode).toBe(0);
     expect(weekRes.stdout).toContain("policy.label.shadow summary (2026-06-09..2026-06-15)");
-    expect(weekRes.stdout).toContain("4 would-be escalations");
+    expect(weekRes.stdout).toContain("5 would-be escalations (4 escalated, 1 already_approve)");
     expect(weekRes.stdout).toContain("notes_append");
   });
 });

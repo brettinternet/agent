@@ -100,6 +100,12 @@ function toUspProvenance(
     integrity: provenance.integrity,
     ...(provenance.confidentiality ? { confidentiality: provenance.confidentiality } : {}),
     ...(provenance.sources !== undefined ? { sources: [...provenance.sources] } : {}),
+    ...(provenance.untrusted_sources !== undefined
+      ? { untrusted_sources: [...provenance.untrusted_sources] }
+      : {}),
+    ...(provenance.restricted_sources !== undefined
+      ? { restricted_sources: [...provenance.restricted_sources] }
+      : {}),
   };
 }
 

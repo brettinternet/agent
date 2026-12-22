@@ -388,7 +388,31 @@ Under `policy.labels.mode: enforce`:
   with Live Voice withholding).
 
 The default `policy.labels.mode: shadow` logs secret-free would-be escalations
-as `policy.label.shadow` spans in `trace_spans` without blocking.
+as `policy.label.shadow` spans in `trace_spans` without blocking. Use
+`task traces -- --shadow-summary --days 7` to review counts broken down by
+escalation kind (`escalated` Tier-1 calls vs `already_approve` Tier-2 calls),
+rule, tool, and would-be tier.
+
+Operators can refine labels per host capability or authenticated source strictly
+in hub config (never from inbound payloads), while unconfigured sources remain
+fail-closed:
+
+- **Per-capability host overrides (`policy.hosts.<name>.capabilities.<cap>`):**
+  override `confidentiality` (`public | private | restricted`) and/or
+  `integrity` (`trusted | untrusted`) for `calendar`, `standup`, `inbox`,
+  `followups`, `sources`, `watch`, `mcp`, or `herdr`. For example, a
+  `trust_profile: restricted` host can mark `calendar` as `private` while
+  keeping `inbox` and Slack `restricted`.
+- **Per-source overrides (`policy.labels.sources.<source>`):** override
+  `integrity` and/or `confidentiality` for an authenticated source tag or tool
+  name (e.g. `mcp:mac-host:calendar_events`, `watch:work-a`). A `trusted` +
+  `restricted` source still enforces `restricted_egress_deny` without tainting
+  integrity as `untrusted`.
+- **Axis-separated approval provenance:** `ApprovalProvenance` emits
+  `untrusted_sources` and `restricted_sources` alongside the deduplicated union
+  `sources`, surfacing restricted-only contexts without falsely labeling them as
+  untrusted while preserving `risk: "high"` whenever
+  `integrity === "untrusted"`.
 
 ### Artifact-as-handle data plane (`artifact://<id>`)
 

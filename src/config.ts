@@ -2,12 +2,22 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import {
+  CONFIDENTIALITY_LABELS,
+  ConfidentialityLabelSchema,
+  HOST_CAPABILITIES,
   HOST_LABEL_RE,
+  type HostCapability,
+  HostCapabilitySchema,
   type HostConfig,
   HostConfigSchema,
   type HostTrustEntry,
+  INTEGRITY_LABELS,
+  IntegrityLabelSchema,
   isLoopbackHost,
   isValidTimezone,
+  LABEL_SOURCE_KEY_RE,
+  type LabelOverride,
+  LabelOverrideSchema,
   resolveLocalPath,
   TRUST_PROFILES,
   type TrustProfile,
@@ -26,11 +36,21 @@ import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 
 export {
+  CONFIDENTIALITY_LABELS,
+  ConfidentialityLabelSchema,
+  HOST_CAPABILITIES,
   HOST_LABEL_RE,
+  type HostCapability,
+  HostCapabilitySchema,
   type HostConfig,
   HostConfigSchema,
   type HostTrustEntry,
+  INTEGRITY_LABELS,
+  IntegrityLabelSchema,
   isLoopbackHost,
+  LABEL_SOURCE_KEY_RE,
+  type LabelOverride,
+  LabelOverrideSchema,
   resolveLocalPath,
   TRUST_PROFILES,
   type TrustProfile,
@@ -685,7 +705,14 @@ export const AgentConfigSchema = z
         labels: z
           .object({
             mode: z.enum(["shadow", "enforce"]).default("shadow"),
+            sources: z
+              .record(
+                z.string().regex(LABEL_SOURCE_KEY_RE, "invalid label source key"),
+                LabelOverrideSchema,
+              )
+              .optional(),
           })
+          .strict()
           .default({ mode: "shadow" }),
         hosts: z
           .record(z.string().regex(HOST_LABEL_RE, "invalid host label"), HostConfigSchema)

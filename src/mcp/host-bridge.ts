@@ -25,6 +25,7 @@ import { macosExtension } from "../macos/extension.ts";
 import { resolveNotesVaultDir } from "../macos/notes-extension.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
+import { buildPolicyLabelOverrides } from "../policy/labels.ts";
 import { remindersExtension } from "../reminders-extension.ts";
 import { reposExtension } from "../repos/extension.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
@@ -496,6 +497,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         localWatchPath: selectedGroups.has("watch") ? localWatchPath : null,
         pullSources: selectedGroups.has("watch") ? watchConfig.pull_sources : [],
         restrictedHosts,
+        labelOverrides: buildPolicyLabelOverrides(config.policy),
         runner,
       }),
     );

@@ -2,14 +2,49 @@ import { resolve } from "node:path";
 import { z } from "zod";
 
 export const HOST_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+export const LABEL_SOURCE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 export const TRUST_PROFILES = ["standard", "restricted"] as const;
 export type TrustProfile = (typeof TRUST_PROFILES)[number];
 export const TrustProfileSchema = z.enum(TRUST_PROFILES);
 
-export const HostConfigSchema = z.object({
-  trust_profile: TrustProfileSchema.default("standard"),
-});
+export const INTEGRITY_LABELS = ["trusted", "untrusted"] as const;
+export const IntegrityLabelSchema = z.enum(INTEGRITY_LABELS);
+
+export const CONFIDENTIALITY_LABELS = ["public", "private", "restricted"] as const;
+export const ConfidentialityLabelSchema = z.enum(CONFIDENTIALITY_LABELS);
+
+export const HOST_CAPABILITIES = [
+  "calendar",
+  "standup",
+  "inbox",
+  "followups",
+  "sources",
+  "watch",
+  "mcp",
+  "herdr",
+] as const;
+export type HostCapability = (typeof HOST_CAPABILITIES)[number];
+export const HostCapabilitySchema = z.enum(HOST_CAPABILITIES);
+
+export const LabelOverrideSchema = z
+  .object({
+    integrity: IntegrityLabelSchema.optional(),
+    confidentiality: ConfidentialityLabelSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (val) => val.integrity !== undefined || val.confidentiality !== undefined,
+    "label override must specify at least one of integrity or confidentiality",
+  );
+export type LabelOverride = z.infer<typeof LabelOverrideSchema>;
+
+export const HostConfigSchema = z
+  .object({
+    trust_profile: TrustProfileSchema.default("standard"),
+    capabilities: z.partialRecord(HostCapabilitySchema, LabelOverrideSchema).optional(),
+  })
+  .strict();
 export type HostConfig = z.infer<typeof HostConfigSchema>;
 
 export interface HostTrustEntry {

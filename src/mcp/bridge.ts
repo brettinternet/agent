@@ -27,7 +27,7 @@ import { isBrowserAllowedTool } from "../browser/policy.ts";
 import { resolveLocalPath, type TrustProfile } from "../config-primitives.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import { createMacosTools } from "../macos/tools.ts";
-import { resolveToolLabel } from "../policy/labels.ts";
+import { type PolicyLabelOverrides, resolveToolLabel } from "../policy/labels.ts";
 import {
   type FetchFn,
   isOAuthCredentialExpiring,
@@ -96,6 +96,7 @@ export interface OpenMcpBridgeOptions {
   fetchImpl?: FetchFn;
   now?: () => number;
   hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
+  labelOverrides?: PolicyLabelOverrides;
   /** Optional shared or custom response cache store for SEP-2549 ttlMs/cacheScope hints. */
   responseCacheStore?: ResponseCacheStore;
   /** Optional ArtifactStore enabling the artifact-as-handle data plane for MCP content. */
@@ -1317,6 +1318,7 @@ export async function openMcpBridge(
     }
     const { label: toolLabel } = resolveToolLabel(resolved.normalizedName, args, {
       mcpMeta: resolved,
+      labelOverrides: options.labelOverrides,
     });
     const baseLabel = {
       integrity: toolLabel.integrity,

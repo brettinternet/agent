@@ -8,6 +8,15 @@ import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { queryAppleCalendarEvents } from "../macos/tools.ts";
 import { type McpBridgeHandle, normalizeMcpToolName, resolveMcpToolPolicy } from "../mcp/bridge.ts";
 import type { McpServerConfig } from "../mcp/config.ts";
+import {
+  applyLabelOverrides,
+  type ConfidentialityLabel,
+  type ContentLabel,
+  type IntegrityLabel,
+  joinConfidentiality,
+  joinIntegrity,
+  type PolicyLabelOverrides,
+} from "../policy/labels.ts";
 import type { WatchPullSourceConfig } from "./extension.ts";
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -127,35 +136,80 @@ export interface CalendarAgendaOptions {
   localWatchPath?: string | null;
   pullSources: readonly WatchPullSource[];
   restrictedHosts?: ReadonlySet<string>;
+  labelOverrides?: PolicyLabelOverrides;
   runner?: CommandRunner;
 }
 
-function isSourceKeyRestricted(options: CalendarAgendaOptions, sourceKey: string): boolean {
+function resolveCalendarSourceLabel(
+  options: CalendarAgendaOptions,
+  sourceKey: string,
+): { readonly label: ContentLabel; readonly sourceTag: string } {
   const restrictedHosts = options.restrictedHosts ?? new Set<string>();
   const trimmed = sourceKey.trim();
-  if (!trimmed) return false;
   if (trimmed === "apple") {
-    if (options.macosCalendarEnabled || !options.bridgedAppleCalendar) return false;
-    const bridgeHost = (
-      options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
-    )
-      .trim()
-      .toLowerCase();
-    return (
-      options.bridgedAppleCalendar.trustProfile === "restricted" || restrictedHosts.has(bridgeHost)
-    );
+    if (options.bridgedAppleCalendar && !options.macosCalendarEnabled) {
+      const bridgeHost = (
+        options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
+      ).trim();
+      const sourceTag = `mcp:${bridgeHost}:calendar_events`;
+      const isRestricted =
+        options.bridgedAppleCalendar.trustProfile === "restricted" ||
+        restrictedHosts.has(bridgeHost.toLowerCase());
+      return {
+        label: applyLabelOverrides(
+          { integrity: "untrusted", confidentiality: isRestricted ? "restricted" : "private" },
+          { host: bridgeHost, capability: "calendar", sourceTags: [sourceTag] },
+          options.labelOverrides,
+        ),
+        sourceTag,
+      };
+    }
+    const sourceTag = "calendar:apple";
+    return {
+      label: applyLabelOverrides(
+        { integrity: "untrusted", confidentiality: "private" },
+        { sourceTags: [sourceTag] },
+        options.labelOverrides,
+      ),
+      sourceTag,
+    };
   }
-  if (trimmed === "local") {
-    return restrictedHosts.has("local");
-  }
-  const hostPart = (trimmed.split(":")[0]?.trim() ?? trimmed).toLowerCase();
-  if (restrictedHosts.has(hostPart)) return true;
-  const pullSource = options.pullSources.find((s) => s.host.trim().toLowerCase() === hostPart);
-  if (!pullSource) return false;
-  return (
-    restrictedHosts.has(pullSource.host.trim().toLowerCase()) ||
-    restrictedHosts.has(pullSource.ssh.trim().toLowerCase())
+
+  const hostPart = trimmed.split(":")[0]?.trim() ?? trimmed;
+  const pullSource = options.pullSources.find(
+    (s) => s.host.trim().toLowerCase() === hostPart.toLowerCase(),
   );
+  if (pullSource) {
+    const host = pullSource.host.trim();
+    const sourceTag = `watch:${host}`;
+    const isRestricted =
+      restrictedHosts.has(host.toLowerCase()) ||
+      restrictedHosts.has(pullSource.ssh.trim().toLowerCase());
+    return {
+      label: applyLabelOverrides(
+        { integrity: "untrusted", confidentiality: isRestricted ? "restricted" : "private" },
+        { host, capability: "calendar", sourceTags: [sourceTag] },
+        options.labelOverrides,
+      ),
+      sourceTag,
+    };
+  }
+
+  const sourceTag = `watch:${hostPart}`;
+  const isRestricted = restrictedHosts.has(hostPart.toLowerCase());
+  return {
+    label: applyLabelOverrides(
+      { integrity: "untrusted", confidentiality: isRestricted ? "restricted" : "private" },
+      { host: hostPart, capability: "calendar", sourceTags: [sourceTag] },
+      options.labelOverrides,
+    ),
+    sourceTag,
+  };
+}
+
+function isSourceKeyRestricted(options: CalendarAgendaOptions, sourceKey: string): boolean {
+  if (!sourceKey.trim()) return false;
+  return resolveCalendarSourceLabel(options, sourceKey).label.confidentiality === "restricted";
 }
 
 function shouldIncludeRestrictedDetails(query: {
@@ -182,60 +236,51 @@ function scrubRestrictedEvent(ev: UnifiedCalendarEvent): UnifiedCalendarEvent {
   return scrubbed;
 }
 
-function computeCalendarResultLabelDetails(
+export function computeCalendarResultLabelDetails(
   options: CalendarAgendaOptions,
   sourcesQueried: readonly string[],
-  includeRestrictedDetails: boolean,
+  includeRestrictedDetails = true,
 ): {
   readonly contentLabel: {
-    readonly integrity: "untrusted";
-    readonly confidentiality: "private" | "restricted";
+    readonly integrity: IntegrityLabel;
+    readonly confidentiality: ConfidentialityLabel;
   };
+  readonly authoritativeLabel: true;
   readonly untrustedSource?: string;
   readonly confidentialitySource?: string;
+  readonly untrustedSources?: string[];
+  readonly restrictedSources?: string[];
 } {
-  let confidentiality: "private" | "restricted" = "private";
-  let confidentialitySource: string | undefined;
-  let untrustedSource: string | undefined;
+  let integrity: IntegrityLabel = "trusted";
+  let confidentiality: ConfidentialityLabel = "private";
+  const untrustedSources: string[] = [];
+  const restrictedSources: string[] = [];
 
   for (const sourceKey of sourcesQueried) {
     const trimmed = sourceKey.trim();
     if (!trimmed) continue;
-    const isRestricted = isSourceKeyRestricted(options, trimmed);
-    if (trimmed === "apple" && options.bridgedAppleCalendar && !options.macosCalendarEnabled) {
-      const bridgeHost = (
-        options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
-      ).trim();
-      const sourceTag = `mcp:${bridgeHost}:calendar_events`;
-      if (!untrustedSource) untrustedSource = sourceTag;
-      if (isRestricted && includeRestrictedDetails) {
-        confidentiality = "restricted";
-        if (!confidentialitySource) confidentialitySource = sourceTag;
-      }
-      continue;
+    const { label, sourceTag } = resolveCalendarSourceLabel(options, trimmed);
+    const effectiveConfidentiality: ConfidentialityLabel =
+      label.confidentiality === "restricted" && !includeRestrictedDetails
+        ? "private"
+        : label.confidentiality;
+    integrity = joinIntegrity(integrity, label.integrity);
+    confidentiality = joinConfidentiality(confidentiality, effectiveConfidentiality);
+    if (label.integrity === "untrusted" && !untrustedSources.includes(sourceTag)) {
+      untrustedSources.push(sourceTag);
     }
-
-    const hostPart = trimmed.split(":")[0]?.trim() ?? trimmed;
-    const pullSource = options.pullSources.find(
-      (s) => s.host.trim().toLowerCase() === hostPart.toLowerCase(),
-    );
-    if (pullSource) {
-      const sourceTag = `watch:${pullSource.host.trim()}`;
-      if (!untrustedSource) untrustedSource = sourceTag;
-      if (isRestricted && includeRestrictedDetails) {
-        confidentiality = "restricted";
-        if (!confidentialitySource) confidentialitySource = sourceTag;
-      }
-    } else if (trimmed === "local" && isRestricted && includeRestrictedDetails) {
-      confidentiality = "restricted";
-      if (!confidentialitySource) confidentialitySource = "watch:local";
+    if (effectiveConfidentiality === "restricted" && !restrictedSources.includes(sourceTag)) {
+      restrictedSources.push(sourceTag);
     }
   }
 
   return {
-    contentLabel: { integrity: "untrusted", confidentiality },
-    ...(untrustedSource ? { untrustedSource } : {}),
-    ...(confidentialitySource ? { confidentialitySource } : {}),
+    contentLabel: { integrity, confidentiality },
+    authoritativeLabel: true,
+    ...(untrustedSources[0] ? { untrustedSource: untrustedSources[0] } : {}),
+    ...(restrictedSources[0] ? { confidentialitySource: restrictedSources[0] } : {}),
+    ...(untrustedSources.length > 0 ? { untrustedSources } : {}),
+    ...(restrictedSources.length > 0 ? { restrictedSources } : {}),
   };
 }
 

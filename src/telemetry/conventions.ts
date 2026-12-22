@@ -66,6 +66,7 @@ export const AGENT_ATTRS = {
   POLICY_RULE: "agent.policy.rule",
   POLICY_BASE_TIER: "agent.policy.base_tier",
   POLICY_WOULD_BE_TIER: "agent.policy.would_be_tier",
+  POLICY_ESCALATION_KIND: "agent.policy.escalation_kind",
   POLICY_INTEGRITY: "agent.policy.integrity",
   POLICY_CONFIDENTIALITY: "agent.policy.confidentiality",
   POLICY_RUN_MODE: "agent.policy.run_mode",

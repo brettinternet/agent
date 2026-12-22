@@ -1080,11 +1080,13 @@ export function formatSkillScriptEscalationPrompt(input: {
 function buildInitialContextLabels(
   input: SkillScriptTaskInput,
   restrictedHosts: ReadonlySet<string>,
+  labelOverrides?: ReturnType<PolicyGate["getLabelOverrides"]>,
 ): ContextLabelState {
   if (input.trigger === "inbox" && input.sourceHost) {
     const inbound = labelForInboundEvent(
       { kind: "inbox", authenticatedSource: input.sourceHost },
       restrictedHosts,
+      labelOverrides,
     );
     return accumulateContextLabel(EMPTY_CONTEXT_LABELS, inbound.label, inbound.sourceTag);
   }
@@ -1193,6 +1195,7 @@ export function createSkillScriptTask(options: CreateSkillScriptTaskOptions) {
         const initialLabels = buildInitialContextLabels(
           input,
           options.restrictedHosts ?? new Set(),
+          options.policy.getLabelOverrides(),
         );
         const bound = bindSkillScriptTools({
           tools: options.getTools(),
