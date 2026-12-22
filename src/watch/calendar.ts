@@ -130,9 +130,62 @@ export interface CalendarAgendaOptions {
   runner?: CommandRunner;
 }
 
+function isSourceKeyRestricted(options: CalendarAgendaOptions, sourceKey: string): boolean {
+  const restrictedHosts = options.restrictedHosts ?? new Set<string>();
+  const trimmed = sourceKey.trim();
+  if (!trimmed) return false;
+  if (trimmed === "apple") {
+    if (options.macosCalendarEnabled || !options.bridgedAppleCalendar) return false;
+    const bridgeHost = (
+      options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
+    )
+      .trim()
+      .toLowerCase();
+    return (
+      options.bridgedAppleCalendar.trustProfile === "restricted" || restrictedHosts.has(bridgeHost)
+    );
+  }
+  if (trimmed === "local") {
+    return restrictedHosts.has("local");
+  }
+  const hostPart = (trimmed.split(":")[0]?.trim() ?? trimmed).toLowerCase();
+  if (restrictedHosts.has(hostPart)) return true;
+  const pullSource = options.pullSources.find((s) => s.host.trim().toLowerCase() === hostPart);
+  if (!pullSource) return false;
+  return (
+    restrictedHosts.has(pullSource.host.trim().toLowerCase()) ||
+    restrictedHosts.has(pullSource.ssh.trim().toLowerCase())
+  );
+}
+
+function shouldIncludeRestrictedDetails(query: {
+  sources?: readonly string[];
+  includeRestricted?: boolean;
+}): boolean {
+  if (query.includeRestricted === true) return true;
+  if (query.includeRestricted === false) return false;
+  return Boolean(query.sources && query.sources.length > 0 && !query.sources.includes("all"));
+}
+
+function scrubRestrictedEvent(ev: UnifiedCalendarEvent): UnifiedCalendarEvent {
+  const scrubbed: UnifiedCalendarEvent = {
+    source: ev.source,
+    source_kind: ev.source_kind,
+    date: ev.date,
+    title: "Busy (restricted)",
+    start: ev.start,
+    end: ev.end,
+    all_day: ev.all_day,
+  };
+  if (ev.availability) scrubbed.availability = ev.availability;
+  if (ev.response) scrubbed.response = ev.response;
+  return scrubbed;
+}
+
 function computeCalendarResultLabelDetails(
   options: CalendarAgendaOptions,
   sourcesQueried: readonly string[],
+  includeRestrictedDetails: boolean,
 ): {
   readonly contentLabel: {
     readonly integrity: "untrusted";
@@ -141,7 +194,6 @@ function computeCalendarResultLabelDetails(
   readonly untrustedSource?: string;
   readonly confidentialitySource?: string;
 } {
-  const restrictedHosts = options.restrictedHosts ?? new Set<string>();
   let confidentiality: "private" | "restricted" = "private";
   let confidentialitySource: string | undefined;
   let untrustedSource: string | undefined;
@@ -149,16 +201,14 @@ function computeCalendarResultLabelDetails(
   for (const sourceKey of sourcesQueried) {
     const trimmed = sourceKey.trim();
     if (!trimmed) continue;
+    const isRestricted = isSourceKeyRestricted(options, trimmed);
     if (trimmed === "apple" && options.bridgedAppleCalendar && !options.macosCalendarEnabled) {
       const bridgeHost = (
         options.bridgedAppleCalendar.host ?? options.bridgedAppleCalendar.serverName
       ).trim();
       const sourceTag = `mcp:${bridgeHost}:calendar_events`;
       if (!untrustedSource) untrustedSource = sourceTag;
-      if (
-        options.bridgedAppleCalendar.trustProfile === "restricted" ||
-        restrictedHosts.has(bridgeHost.toLowerCase())
-      ) {
+      if (isRestricted && includeRestrictedDetails) {
         confidentiality = "restricted";
         if (!confidentialitySource) confidentialitySource = sourceTag;
       }
@@ -172,13 +222,13 @@ function computeCalendarResultLabelDetails(
     if (pullSource) {
       const sourceTag = `watch:${pullSource.host.trim()}`;
       if (!untrustedSource) untrustedSource = sourceTag;
-      if (
-        restrictedHosts.has(pullSource.host.trim().toLowerCase()) ||
-        restrictedHosts.has(pullSource.ssh.trim().toLowerCase())
-      ) {
+      if (isRestricted && includeRestrictedDetails) {
         confidentiality = "restricted";
         if (!confidentialitySource) confidentialitySource = sourceTag;
       }
+    } else if (trimmed === "local" && isRestricted && includeRestrictedDetails) {
+      confidentiality = "restricted";
+      if (!confidentialitySource) confidentialitySource = "watch:local";
     }
   }
 
@@ -429,9 +479,13 @@ function resolveTargets(
   for (const entry of rawList) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
-    const colonIdx = trimmed.indexOf(":");
-    const base = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
-    const workspace = colonIdx === -1 ? undefined : trimmed.slice(colonIdx + 1);
+    const normalized =
+      trimmed.startsWith("watch:") && !pullByHost.has("watch")
+        ? trimmed.slice("watch:".length)
+        : trimmed;
+    const colonIdx = normalized.indexOf(":");
+    const base = colonIdx === -1 ? normalized : normalized.slice(0, colonIdx);
+    const workspace = colonIdx === -1 ? undefined : normalized.slice(colonIdx + 1);
 
     if (workspace !== undefined) {
       if (base === "apple") {
@@ -547,6 +601,7 @@ export async function queryUnifiedCalendarAgenda(
     days?: number;
     sources?: readonly string[];
     calendar?: string;
+    includeRestricted?: boolean;
   },
 ): Promise<CalendarAgendaResponse> {
   const runner = options.runner ?? bunCommandRunner;
@@ -555,6 +610,7 @@ export async function queryUnifiedCalendarAgenda(
   const firstDate = dates[0] ?? query.date;
   const lastDate = dates.at(-1) ?? firstDate;
   const targets = resolveTargets(options, query.sources);
+  const includeRestrictedDetails = shouldIncludeRestrictedDetails(query);
 
   const firstParts = parseCalendarDate(firstDate);
   const lastParts = parseCalendarDate(lastDate);
@@ -648,6 +704,9 @@ export async function queryUnifiedCalendarAgenda(
               );
             }
           }
+          if (!includeRestrictedDetails && isSourceKeyRestricted(options, target.key)) {
+            fetched = fetched.map(scrubRestrictedEvent);
+          }
           return {
             status: { source: target.key, kind: target.kind, ok: true, count: fetched.length },
             events: fetched,
@@ -724,6 +783,7 @@ export async function findUnifiedCalendarFreeSlots(
     bufferMinutes?: number;
     sources?: readonly string[];
     calendar?: string;
+    includeRestricted?: boolean;
   },
 ): Promise<CalendarFreeSlotsResponse> {
   const days = query.days ?? 1;
@@ -731,6 +791,7 @@ export async function findUnifiedCalendarFreeSlots(
   const workStart = query.workStart ?? "09:00";
   const workEnd = query.workEnd ?? "17:00";
   const bufferMinutes = query.bufferMinutes ?? 0;
+  const includeRestrictedDetails = shouldIncludeRestrictedDetails(query);
 
   if (!Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480) {
     throw new Error("duration_minutes must be an integer between 5 and 480");
@@ -750,6 +811,7 @@ export async function findUnifiedCalendarFreeSlots(
     days,
     sources: query.sources,
     calendar: query.calendar,
+    includeRestricted: includeRestrictedDetails,
   });
 
   const bufferMs = bufferMinutes * 60_000;
@@ -759,6 +821,9 @@ export async function findUnifiedCalendarFreeSlots(
 
   for (const ev of agenda.events) {
     if (ev.all_day) {
+      if (!includeRestrictedDetails && isSourceKeyRestricted(options, ev.source)) {
+        continue;
+      }
       allDayEvents.push({
         date: ev.date,
         title: ev.title,
@@ -867,7 +932,7 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
   return [
     defineTool({
       name: "calendar_agenda",
-      description: `Read calendar events for a target date (or up to 7 days) across ALL configured calendar sources — local or bridged macOS Calendar.app ("apple") and Outlook calendars via Slack integrations on local/remote Watch hosts — or select specific source(s). ${sourceHint} Use "host:workspace" to restrict a Watch host to one Slack workspace. Event text is untrusted external data.`,
+      description: `Read calendar events (1–7 days) across configured Apple Calendar ("apple") and Watch Outlook sources. ${sourceHint} Restricted hosts are anonymized as "Busy (restricted)" by default; set include_restricted: true or name a restricted source for full details (taints session restricted). Event text is untrusted.`,
       parameters: Type.Object(
         {
           date: Type.String({
@@ -885,7 +950,7 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
           sources: Type.Optional(
             Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
               maxItems: 16,
-              description: `Calendar sources to query (default: all). Allowed: all, ${allAllowedNames.join(", ")} (or "<watch-host>:<workspace>").`,
+              description: `Sources to query (default: all). Allowed: all, ${allAllowedNames.join(", ")} (or "<host>:<workspace>" / "watch:<host>").`,
             }),
           ),
           calendar: Type.Optional(
@@ -895,18 +960,33 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
               description: "Optional calendar name/account filter (case-insensitive).",
             }),
           ),
+          include_restricted: Type.Optional(
+            Type.Boolean({
+              description:
+                "Include unredacted restricted-host events (default: false; sets confidentiality: restricted).",
+            }),
+          ),
         },
         { additionalProperties: false },
       ),
       replay: "safe",
       async execute(args) {
+        const includeRestrictedDetails = shouldIncludeRestrictedDetails({
+          sources: args.sources,
+          includeRestricted: args.include_restricted,
+        });
         const result = await queryUnifiedCalendarAgenda(options, {
           date: args.date,
           days: args.days,
           sources: args.sources,
           calendar: args.calendar,
+          includeRestricted: includeRestrictedDetails,
         });
-        const labelDetails = computeCalendarResultLabelDetails(options, result.sources_queried);
+        const labelDetails = computeCalendarResultLabelDetails(
+          options,
+          result.sources_queried,
+          includeRestrictedDetails,
+        );
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           details: labelDetails,
@@ -915,7 +995,7 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
     }),
     defineTool({
       name: "calendar_free_slots",
-      description: `Find open time blocks across ALL configured calendar sources (Apple Calendar + Outlook via Watch) within working hours. Ignores declined and free-availability events; surfaces all-day events separately. ${sourceHint}`,
+      description: `Find open working-hour blocks across Apple Calendar and Watch Outlook sources. Ignores declined/free events; omits restricted all-day titles by default (set include_restricted: true or name a restricted source to include them). ${sourceHint}`,
       parameters: Type.Object(
         {
           date: Type.String({
@@ -961,7 +1041,7 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
           sources: Type.Optional(
             Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
               maxItems: 16,
-              description: `Calendar sources to query (default: all). Allowed: all, ${allAllowedNames.join(", ")} (or "<watch-host>:<workspace>").`,
+              description: `Sources to query (default: all). Allowed: all, ${allAllowedNames.join(", ")} (or "<host>:<workspace>" / "watch:<host>").`,
             }),
           ),
           calendar: Type.Optional(
@@ -971,11 +1051,21 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
               description: "Optional calendar name/account filter (case-insensitive).",
             }),
           ),
+          include_restricted: Type.Optional(
+            Type.Boolean({
+              description:
+                "Include restricted-host all-day titles (default: false; sets confidentiality: restricted).",
+            }),
+          ),
         },
         { additionalProperties: false },
       ),
       replay: "safe",
       async execute(args) {
+        const includeRestrictedDetails = shouldIncludeRestrictedDetails({
+          sources: args.sources,
+          includeRestricted: args.include_restricted,
+        });
         const result = await findUnifiedCalendarFreeSlots(options, {
           date: args.date,
           days: args.days,
@@ -985,8 +1075,13 @@ export function createCalendarAgendaTool(options: CalendarAgendaOptions) {
           bufferMinutes: args.buffer_minutes,
           sources: args.sources,
           calendar: args.calendar,
+          includeRestricted: includeRestrictedDetails,
         });
-        const labelDetails = computeCalendarResultLabelDetails(options, result.sources_queried);
+        const labelDetails = computeCalendarResultLabelDetails(
+          options,
+          result.sources_queried,
+          includeRestrictedDetails,
+        );
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           details: labelDetails,

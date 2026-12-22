@@ -986,16 +986,15 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       const fakeBridge = {
         hasTool: () => true,
         callTool: async () =>
-          JSON.stringify({
-            events: [
-              {
-                title: "Board Review",
-                calendar: "Work",
-                start_iso: "2026-04-14T10:00:00Z",
-                end_iso: "2026-04-14T11:00:00Z",
-              },
-            ],
-          }),
+          JSON.stringify([
+            {
+              title: "Board Review",
+              calendar: "Work",
+              start: "2026-04-14T10:00:00Z",
+              end: "2026-04-14T11:00:00Z",
+              all_day: false,
+            },
+          ]),
       };
       const bridged = resolveBridgedAppleCalendarSource(
         {
@@ -1036,9 +1035,36 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         ) => Promise<unknown>;
       };
 
+      // Default query scrubs restricted events and keeps confidentiality: private (integrity stays untrusted).
+      const convDefault = 807;
+      const defaultResult = await agendaTool.execute(
+        { date: "2026-04-14" } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await hookHandlers.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_cal_default",
+          name: "calendar_agenda",
+          arguments: { date: "2026-04-14" },
+        },
+        defaultResult,
+        { conversationId: convDefault },
+      );
+      expect(gate.getConversationLabels(convDefault).confidentiality).toBe("private");
+      expect(
+        gate.evaluate(
+          "reminders_add",
+          { list: "Agent", title: "Follow up on meeting" },
+          { contextLabels: gate.getConversationLabels(convDefault), runMode: "interactive" },
+        ).tier,
+      ).toBe("approve");
+
+      // Explicit include_restricted: true returns full details and propagates confidentiality: restricted.
       const convId = 808;
       const agendaResult = await agendaTool.execute(
-        { date: "2026-04-14" } as never,
+        { date: "2026-04-14", include_restricted: true } as never,
         undefined as never,
         undefined as never,
       );
@@ -1047,7 +1073,7 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
           type: "toolCall",
           id: "tc_cal_1",
           name: "calendar_agenda",
-          arguments: { date: "2026-04-14" },
+          arguments: { date: "2026-04-14", include_restricted: true },
         },
         agendaResult,
         { conversationId: convId },
@@ -1067,6 +1093,256 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         { contextLabels: labelsAfterCal, runMode: "interactive" },
       );
       expect(nextEgress.tier).toBe("deny");
+      if (nextEgress.tier === "deny") {
+        expect(nextEgress.reason).toContain("/new");
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("BL-98: keeps main untainted for normal scheduling + personal bridged calendar_create and web_search while enforcing restricted_egress_deny on explicit restricted reads", async () => {
+    const db = new Database(":memory:");
+    try {
+      const telemetry = new SqliteTelemetryContext(db);
+      const mcpServers = {
+        mac_personal: McpServerConfigSchema.parse({
+          enabled: true,
+          transport: "http",
+          url: "http://127.0.0.1:9998/mcp",
+          allow_insecure_local: true,
+          host: "mac-personal",
+          macos_bridge: true,
+          allow_tools: ["calendar_events", "calendar_list", "calendar_create"],
+          approve_tools: ["calendar_create"],
+        }),
+        work_restricted: McpServerConfigSchema.parse({
+          enabled: true,
+          transport: "http",
+          url: "http://127.0.0.1:9999/mcp",
+          allow_insecure_local: true,
+          host: "work-a",
+          trust_profile: "restricted",
+          allow_tools: ["calendar_agenda"],
+        }),
+      };
+      const hostTrustProfiles = new Map<string, "standard" | "restricted">([
+        ["work-a", "restricted"],
+      ]);
+
+      const mockRunner = {
+        async exec(argv: string[]) {
+          if (argv[0] === "ssh" && argv[6] === "work-a") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  title: "Restricted Sync",
+                  start: "2026-12-14T15:00:00.000Z",
+                  end: "2026-12-14T15:30:00.000Z",
+                  calendar: "me@work.example",
+                  response: "Yes",
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "[]", stderr: "" };
+        },
+      };
+
+      const personalBridge = {
+        serverName: "mac_personal",
+        host: "mac-personal",
+        trustProfile: "standard" as const,
+        async queryEvents() {
+          return JSON.stringify([
+            {
+              id: "evt-1",
+              calendar: "Personal",
+              summary: "Lunch",
+              start: "2026-12-14T12:00:00.000Z",
+              end: "2026-12-14T13:00:00.000Z",
+              all_day: false,
+            },
+          ]);
+        },
+      };
+
+      const [agendaTool, freeSlotsTool] = createCalendarAgendaTool({
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: personalBridge,
+        pullSources: [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }],
+        restrictedHosts: new Set(["work-a"]),
+        runner: mockRunner,
+      });
+      if (!agendaTool || !freeSlotsTool) throw new Error("Expected calendar tools");
+
+      // 1. Shadow mode: normal workflow records zero restricted_egress_deny shadow spans.
+      const shadowGate = new PolicyGate(
+        db,
+        { ...BASE_POLICY, labels: { mode: "shadow" } },
+        { mcpServers, hostTrustProfiles, telemetry },
+      );
+      const shadowHooks = shadowGate.createHook().handlers as unknown as {
+        afterTool: (
+          call: { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> },
+          result: unknown,
+          runtime: { conversationId: number },
+        ) => Promise<unknown>;
+      };
+
+      const mainConv = 9801;
+      const agendaRes = await agendaTool.execute(
+        { date: "2026-12-14" } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await shadowHooks.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_1",
+          name: "calendar_agenda",
+          arguments: { date: "2026-12-14" },
+        },
+        agendaRes,
+        { conversationId: mainConv },
+      );
+      const slotsRes = await freeSlotsTool.execute(
+        { date: "2026-12-14" } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await shadowHooks.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_2",
+          name: "calendar_free_slots",
+          arguments: { date: "2026-12-14" },
+        },
+        slotsRes,
+        { conversationId: mainConv },
+      );
+
+      expect(shadowGate.getConversationLabels(mainConv).confidentiality).toBe("private");
+      expect(shadowGate.getConversationLabels(mainConv).restrictedSources).toEqual([]);
+
+      shadowGate.evaluate(
+        "mcp_mac_personal_calendar_create",
+        {
+          calendar: "Personal",
+          title: "Dinner",
+          start_iso: "2026-12-14T18:00:00Z",
+          end_iso: "2026-12-14T19:00:00Z",
+        },
+        {
+          contextLabels: shadowGate.getConversationLabels(mainConv),
+          runMode: "interactive",
+          conversationId: String(mainConv),
+        },
+      );
+      shadowGate.evaluate(
+        "web_search",
+        { query: "best pizza near me" },
+        {
+          contextLabels: shadowGate.getConversationLabels(mainConv),
+          runMode: "interactive",
+          conversationId: String(mainConv),
+        },
+      );
+
+      const restrictedSpans = telemetry
+        .querySpans({ last: 20 })
+        .filter(
+          (s) =>
+            s.name === "policy.label.shadow" &&
+            s.attributes[AGENT_ATTRS.POLICY_RULE] === "restricted_egress_deny",
+        );
+      expect(restrictedSpans).toHaveLength(0);
+
+      // 2. Enforce mode: explicit restricted queries (include_restricted, explicit source, or direct MCP)
+      // propagate confidentiality: restricted and deny subsequent egress sinks with /new hint.
+      const enforceGate = new PolicyGate(
+        db,
+        { ...BASE_POLICY, labels: { mode: "enforce" } },
+        { mcpServers, hostTrustProfiles },
+      );
+      const enforceHooks = enforceGate.createHook().handlers as unknown as {
+        afterTool: (
+          call: { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> },
+          result: unknown,
+          runtime: { conversationId: number },
+        ) => Promise<unknown>;
+      };
+
+      const explicitSourceConv = 9802;
+      const explicitRes = await agendaTool.execute(
+        { date: "2026-12-14", sources: ["watch:work-a"] } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await enforceHooks.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_3",
+          name: "calendar_agenda",
+          arguments: { date: "2026-12-14", sources: ["watch:work-a"] },
+        },
+        explicitRes,
+        { conversationId: explicitSourceConv },
+      );
+      expect(enforceGate.getConversationLabels(explicitSourceConv).confidentiality).toBe(
+        "restricted",
+      );
+      for (const [tool, args] of [
+        [
+          "mcp_mac_personal_calendar_create",
+          {
+            calendar: "Personal",
+            title: "Dinner",
+            start_iso: "2026-12-14T18:00:00Z",
+            end_iso: "2026-12-14T19:00:00Z",
+          },
+        ],
+        ["web_search", { query: "weather" }],
+      ] as const) {
+        const dec = enforceGate.evaluate(tool, args, {
+          contextLabels: enforceGate.getConversationLabels(explicitSourceConv),
+          runMode: "interactive",
+        });
+        expect(dec.tier).toBe("deny");
+        if (dec.tier === "deny") {
+          expect(dec.reason).toContain("watch:work-a");
+          expect(dec.reason).toContain("/new");
+        }
+      }
+
+      // Direct restricted MCP calendar tool also propagates confidentiality: restricted and denies egress.
+      const directMcpConv = 9803;
+      await enforceHooks.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_4",
+          name: "mcp_work_restricted_calendar_agenda",
+          arguments: { date: "2026-12-14" },
+        },
+        { content: [{ type: "text", text: "[]" }] },
+        { conversationId: directMcpConv },
+      );
+      expect(enforceGate.getConversationLabels(directMcpConv).confidentiality).toBe("restricted");
+      const directDeny = enforceGate.evaluate(
+        "web_search",
+        { query: "weather" },
+        {
+          contextLabels: enforceGate.getConversationLabels(directMcpConv),
+          runMode: "interactive",
+        },
+      );
+      expect(directDeny.tier).toBe("deny");
+      if (directDeny.tier === "deny") {
+        expect(directDeny.reason).toContain("mcp:work-a:calendar_agenda");
+        expect(directDeny.reason).toContain("/new");
+      }
     } finally {
       db.close();
     }
