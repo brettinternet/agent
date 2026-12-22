@@ -256,6 +256,7 @@ export interface InboxEventRecord {
   readonly groupKey?: string | null;
   readonly resolvedByEventId?: string | null;
   readonly digestedAt?: number | null;
+  readonly acknowledgedAt?: number | null;
 }
 
 export interface RecordEventResult {
@@ -298,6 +299,7 @@ interface RawInboxRow {
   group_key: string | null;
   resolved_by_event_id: string | null;
   digested_at: number | null;
+  acknowledged_at: number | null;
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -390,6 +392,7 @@ function mapRow(row: RawInboxRow): InboxEventRecord {
     groupKey: row.group_key,
     resolvedByEventId: row.resolved_by_event_id,
     digestedAt: row.digested_at,
+    acknowledgedAt: row.acknowledged_at ?? null,
   };
 }
 
@@ -952,6 +955,7 @@ export function buildInboxAlertCard(
     action: "send_message",
     label: "Mute similar",
     text: `Suppress similar alerts from ${safeClient}: "${shortTitle}"`,
+    placement: "overflow",
   });
   blocks.push({ type: "actions", items: actions });
 
@@ -1006,7 +1010,8 @@ export class InboxStore {
         summary_hash TEXT,
         group_key TEXT,
         resolved_by_event_id TEXT,
-        digested_at INTEGER
+        digested_at INTEGER,
+        acknowledged_at INTEGER
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_inbox_client_idem
         ON agent_inbox_events(client, idempotency_key)
@@ -1042,6 +1047,7 @@ export class InboxStore {
       ["group_key", "TEXT"],
       ["resolved_by_event_id", "TEXT"],
       ["digested_at", "INTEGER"],
+      ["acknowledged_at", "INTEGER"],
     ];
     for (const [col, def] of additions) {
       if (!existingCols.has(col)) {
@@ -1140,6 +1146,7 @@ export class InboxStore {
         groupKey: summaryHash,
         resolvedByEventId: null,
         digestedAt: null,
+        acknowledgedAt: null,
       },
     };
   }
@@ -1245,7 +1252,7 @@ export class InboxStore {
   listDebounced(): InboxEventRecord[] {
     const rows = this.db
       .query<RawInboxRow, []>(
-        "SELECT * FROM agent_inbox_events WHERE status = 'debounced' ORDER BY created_at ASC",
+        "SELECT * FROM agent_inbox_events WHERE status = 'debounced' AND acknowledged_at IS NULL ORDER BY created_at ASC",
       )
       .all();
     return rows.map(mapRow);
@@ -1256,7 +1263,7 @@ export class InboxStore {
     const rows = this.db
       .query<RawInboxRow, [string, number]>(
         `SELECT * FROM agent_inbox_events
-         WHERE client = ? AND status = 'queued' AND decision_note = 'mode_batch'
+         WHERE client = ? AND status = 'queued' AND decision_note = 'mode_batch' AND acknowledged_at IS NULL
          ORDER BY created_at ASC
          LIMIT ?`,
       )
@@ -1270,6 +1277,7 @@ export class InboxStore {
       .query<RawInboxRow, [number]>(
         `SELECT * FROM agent_inbox_events
          WHERE status = 'queued'
+           AND acknowledged_at IS NULL
            AND (decision_note IS NULL OR decision_note != 'mode_batch')
          ORDER BY created_at ASC
          LIMIT ?`,
@@ -1283,12 +1291,26 @@ export class InboxStore {
     const rows = this.db
       .query<RawInboxRow, [number]>(
         `SELECT * FROM agent_inbox_events
-         WHERE status = 'self_resolved' AND digested_at IS NULL
+         WHERE status = 'self_resolved' AND digested_at IS NULL AND acknowledged_at IS NULL
          ORDER BY created_at ASC
          LIMIT ?`,
       )
       .all(safeLimit);
     return rows.map(mapRow);
+  }
+
+  acknowledge(id: string): boolean {
+    const res = this.db
+      .query("UPDATE agent_inbox_events SET acknowledged_at = ? WHERE id = ?")
+      .run(this.now(), id);
+    return res.changes > 0;
+  }
+
+  unacknowledge(id: string): boolean {
+    const res = this.db
+      .query("UPDATE agent_inbox_events SET acknowledged_at = NULL WHERE id = ?")
+      .run(id);
+    return res.changes > 0;
   }
 
   markDigested(

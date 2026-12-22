@@ -22,6 +22,7 @@ import {
   computeFlapGroupKey,
   computeHerdrGroupKey,
   computeSummaryHash,
+  extractFirstSafeUrl,
   formatFailOpenAlert,
   formatInboxBatchPrompt,
   formatInboxDigestPrompt,
@@ -143,6 +144,14 @@ export interface InboxSubmitReply {
   readonly answerId?: number;
 }
 
+export interface DirectEventBusAlertCorrelation {
+  readonly inboxClient?: string;
+  readonly inboxEventId?: string;
+  readonly followupId?: string;
+  readonly anchorKey?: string;
+  readonly url?: string;
+}
+
 export interface DirectEventBusAlert {
   readonly messageId: string;
   readonly source: string;
@@ -153,6 +162,7 @@ export interface DirectEventBusAlert {
     readonly title: string;
     readonly json: string;
   };
+  readonly correlation?: DirectEventBusAlertCorrelation;
 }
 
 export type RouteOutcome =
@@ -617,6 +627,7 @@ export class InboxRouter {
       });
       const tag = `inbox:${safeClient}:${event.id}`;
       if (this.emitToEventBus) {
+        const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;
         await this.emitToEventBus({
           messageId: `msg_inbox_script_${event.id}`,
           source: `inbox:script:${safeClient}`,
@@ -626,6 +637,11 @@ export class InboxRouter {
           card: {
             title: outcome.notificationTitle ?? card.title ?? event.summary,
             json: JSON.stringify(card),
+          },
+          correlation: {
+            inboxClient: event.client,
+            inboxEventId: event.id,
+            ...(alertUrl ? { url: alertUrl } : {}),
           },
         });
       }
@@ -723,6 +739,7 @@ export class InboxRouter {
         });
         const tag = `inbox:${safeClient}:${event.id}`;
         if (this.emitToEventBus) {
+          const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;
           await this.emitToEventBus({
             messageId: `msg_inbox_triage_${event.id}`,
             source: `inbox:triage:${safeClient}`,
@@ -732,6 +749,11 @@ export class InboxRouter {
             card: {
               title: card.title ?? event.summary,
               json: JSON.stringify(card),
+            },
+            correlation: {
+              inboxClient: event.client,
+              inboxEventId: event.id,
+              ...(alertUrl ? { url: alertUrl } : {}),
             },
           });
         }
@@ -794,6 +816,7 @@ export class InboxRouter {
     const tag = `inbox:${safeClient}:${event.id}`;
 
     if (this.emitToEventBus) {
+      const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;
       await this.emitToEventBus({
         messageId: `msg_inbox_${event.id}`,
         source: `inbox:failopen:${safeClient}`,
@@ -803,6 +826,11 @@ export class InboxRouter {
         card: {
           title: card.title ?? event.summary,
           json: JSON.stringify(card),
+        },
+        correlation: {
+          inboxClient: event.client,
+          inboxEventId: event.id,
+          ...(alertUrl ? { url: alertUrl } : {}),
         },
       });
     }

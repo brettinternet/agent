@@ -292,9 +292,15 @@ structural boundaries enforce safety:
    `min_urgency`, cooldown dedup, down/up flap debounce/self-resolution,
    `quiet_hours` downgrade, restart-safe SQLite proactive LLM wake budgets,
    secret-redacted high-urgency fail-open direct delivery onto `SessionEventBus`
-   as native Unharness alert cards and Telegram, ntfy emoji shortcode tag
-   mapping in `src/inbox/adapters.ts`, and zero-LLM-on-empty scheduled digest
-   flushes that execute in ephemeral isolated conversations (enforcing
+   as native Unharness alert cards (with secondary actions such as
+   `Mute similar` placed in the card overflow menu and restart-safe alert
+   correlation persisted in `proactive_message_resolutions` so marking a
+   proactive card `Done` via
+   `PUT /usp/v1/sessions/:id/messages/:messageId/resolution` dismisses
+   correlated `FollowupStore` items and acknowledges correlated
+   `agent_inbox_events` with zero LLM calls) and Telegram, ntfy emoji shortcode
+   tag mapping in `src/inbox/adapters.ts`, and zero-LLM-on-empty scheduled
+   digest flushes that execute in ephemeral isolated conversations (enforcing
    authenticated source/restricted labels per digest) and deliver non-silent
    summaries into the default `Personal Assistant` (`main`) session as UI-only
    proactive messages without writing into `main`'s model context or tainting

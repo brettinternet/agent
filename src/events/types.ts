@@ -95,6 +95,12 @@ export type DurableEventPayload =
       updatedBy?: string;
     }
   | {
+      type: "message.resolution";
+      messageId: string;
+      state: "done" | null;
+      updatedBy?: string;
+    }
+  | {
       type: "message.deleted";
       messageId: string;
     }

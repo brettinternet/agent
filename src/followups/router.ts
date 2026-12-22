@@ -1,6 +1,17 @@
 import { randomBytes } from "node:crypto";
+import {
+  type CardAction,
+  type CardArtifact,
+  type CardBlock,
+  type CardFieldItem,
+  parseSafeCardUrl,
+} from "@unharness/protocol";
 import type { InboxQuietHoursConfig, TrustProfile } from "../config.ts";
-import { type DirectEventBusAlert, isInQuietHours } from "../inbox/router.ts";
+import {
+  type DirectEventBusAlert,
+  type DirectEventBusAlertCorrelation,
+  isInQuietHours,
+} from "../inbox/router.ts";
 import { redactInboxText } from "../inbox/store.ts";
 import { computeNextRun, parseInboxDigestSchedule, type ScheduleSpec } from "../schedules/cron.ts";
 import {
@@ -89,6 +100,43 @@ export function formatImmediateFollowupAlert(item: FollowupRecord, now: number):
   const age = formatAge(now - item.lastActivityAt);
   const summary = redactInboxText(item.summary).trim();
   return `**Follow-up (${item.sourceKind}/${item.channel}, ${age})** \`${item.id}\`\n${summary}`;
+}
+
+/** Builds a structured Unharness `CardArtifact` (`version: 1`) for an immediate `notify_now` follow-up alert. */
+export function buildFollowupAlertCard(item: FollowupRecord, now: number): CardArtifact {
+  const age = formatAge(now - item.lastActivityAt);
+  const title = redactInboxText(item.summary).trim().slice(0, 300) || `Follow-up ${item.id}`;
+  const subtitle = `${redactInboxText(item.sourceKind)}/${redactInboxText(item.channel)} · ${age}`;
+  const fields: CardFieldItem[] = [
+    { label: "Source", value: redactInboxText(item.source).slice(0, 120) },
+    ...(item.author
+      ? [{ label: "Author", value: redactInboxText(item.author).slice(0, 120) }]
+      : []),
+    { label: "ID", value: item.id, mono: true },
+  ];
+  const blocks: CardBlock[] = [{ type: "fields", items: fields }];
+
+  const safeDetails = item.details ? redactInboxText(item.details).trim() : "";
+  if (safeDetails) {
+    const bounded =
+      safeDetails.length > 600 ? `${safeDetails.slice(0, 599).trimEnd()}…` : safeDetails;
+    blocks.push({ type: "callout", tone: "neutral", text: bounded });
+  }
+
+  const safeUrl = item.url ? parseSafeCardUrl(item.url) : null;
+  if (safeUrl) {
+    const actions: CardAction[] = [{ action: "open_url", label: "Open", url: safeUrl.href }];
+    blocks.push({ type: "actions", items: actions });
+  }
+
+  return {
+    version: 1,
+    title,
+    subtitle,
+    badge: item.urgency === "high" ? "High" : "Follow-up",
+    tone: item.urgency === "high" ? "warn" : "accent",
+    blocks,
+  };
 }
 
 /**
@@ -252,11 +300,22 @@ export class FollowupRouter {
         isInQuietHours(now, this.config.digest.quiet_hours);
       if (!quiet) {
         const text = formatImmediateFollowupAlert(record, now);
+        const card = buildFollowupAlertCard(record, now);
         notifiedImmediately = await this.deliverAlert({
           source: `followup:${record.sourceKind}`,
           text,
           pushUrgency: record.urgency,
           notificationTag: `followup:${record.id}`,
+          card: {
+            title: card.title ?? "Follow-up",
+            json: JSON.stringify(card),
+          },
+          correlation: {
+            inboxClient: record.host,
+            followupId: record.id,
+            anchorKey: record.anchorKey,
+            ...(record.url ? { url: record.url } : {}),
+          },
         });
         if (notifiedImmediately) {
           this.store.markNotified([record.id], now);
@@ -325,6 +384,8 @@ export class FollowupRouter {
     text: string;
     pushUrgency: "low" | "normal" | "high";
     notificationTag: string;
+    card?: { readonly title: string; readonly json: string };
+    correlation?: DirectEventBusAlertCorrelation;
   }): Promise<boolean> {
     let delivered = false;
     if (this.emitToEventBus) {
@@ -335,6 +396,8 @@ export class FollowupRouter {
           text: opts.text,
           pushUrgency: opts.pushUrgency,
           notificationTag: opts.notificationTag,
+          ...(opts.card ? { card: opts.card } : {}),
+          ...(opts.correlation ? { correlation: opts.correlation } : {}),
         });
         delivered = true;
       } catch {

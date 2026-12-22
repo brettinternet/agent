@@ -19,6 +19,8 @@ import {
   MessageFeedbackRequestSchema,
   type MessageFeedbackResponse,
   type MessagePart,
+  MessageResolutionRequestSchema,
+  type MessageResolutionResponse,
   PushSubscriptionRequestSchema,
   type PushSubscriptionResponse,
   type QuestionRequest,
@@ -74,8 +76,10 @@ import {
 import type { UnharnessLiveVoiceConfig } from "../../config.ts";
 import { parseClientContext } from "../../context.ts";
 import { type MessagePart as BusMessagePart, DEFAULT_SESSION_ID } from "../../events/types.ts";
+import { ProactiveResolutionStore } from "../../feedback/resolutions.ts";
 import { ProactiveFeedbackStore } from "../../feedback/store.ts";
 import { formatHandoffReplyText } from "../../handoff.ts";
+import type { InboxStore } from "../../inbox/store.ts";
 import type { ApprovalRecord } from "../../policy/gate.ts";
 import type { AgentService } from "../../service.ts";
 import type { AgentSessionRecord } from "../../sessions.ts";
@@ -557,6 +561,8 @@ export interface UnharnessChannelOptions {
   pushTransport?: PushTransport;
   /** Advertise and accept `PUT .../feedback` thumbs up/down on assistant messages (default: true). */
   messageFeedback?: boolean;
+  /** Advertise and accept `PUT .../resolution` Done/open on assistant messages (default: true). */
+  messageResolution?: boolean;
   /** Optional Live Voice (`usp/1 live_voice`) configuration. Off by default. */
   liveVoiceConfig?: UnharnessLiveVoiceConfig;
   /** Optional custom/fake `LiveVoiceProvider` override (primarily for tests). */
@@ -569,6 +575,10 @@ export interface UnharnessChannelOptions {
   liveMeteringIntervalMs?: number | null;
   /** Durable feedback store (defaults to one backed by the service `appDb`). */
   feedbackStore?: ProactiveFeedbackStore;
+  /** Durable resolution & alert-correlation store (defaults to one backed by `appDb`). */
+  resolutionStore?: ProactiveResolutionStore;
+  /** Optional InboxStore so marking a proactive card Done acknowledges correlated inbox events. */
+  inboxStore?: InboxStore;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
   now?: () => number;
@@ -639,6 +649,9 @@ export class UnharnessChannel {
   private readonly now: () => number;
   private readonly messageFeedbackEnabled: boolean;
   private readonly feedbackStore: ProactiveFeedbackStore;
+  private readonly messageResolutionEnabled: boolean;
+  private readonly resolutionStore: ProactiveResolutionStore;
+  private readonly inboxStore?: InboxStore;
 
   private readonly streams: UnharnessStreamBridge;
   private readonly liveVoice: UnharnessLiveVoiceManager;
@@ -693,9 +706,13 @@ export class UnharnessChannel {
     this.mediaDeps = options.mediaDeps;
     this.now = options.now ?? Date.now;
     this.messageFeedbackEnabled = options.messageFeedback ?? true;
+    this.messageResolutionEnabled = options.messageResolution ?? true;
 
     const db = this.service.store.appDb;
     this.feedbackStore = options.feedbackStore ?? new ProactiveFeedbackStore(db, { now: this.now });
+    this.resolutionStore =
+      options.resolutionStore ?? new ProactiveResolutionStore(db, { now: this.now });
+    this.inboxStore = options.inboxStore;
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
     this.pairingStore = new SqlitePairingCodeStore(db);
@@ -1429,6 +1446,23 @@ export class UnharnessChannel {
       );
     }
 
+    const messageResolutionMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)\/resolution$/.exec(
+      subPath,
+    );
+    if (method === "PUT" && messageResolutionMatch?.[1] && messageResolutionMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleMessageResolution(
+        request,
+        auth.device.device_id,
+        decodeURIComponent(messageResolutionMatch[1]),
+        decodeURIComponent(messageResolutionMatch[2]),
+      );
+    }
+
     const messageDeleteMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && messageDeleteMatch?.[1] && messageDeleteMatch[2]) {
       const auth = await this.devices.authenticateRequest(request, {
@@ -1803,6 +1837,7 @@ export class UnharnessChannel {
         batch_approvals: true,
         questions: true,
         message_feedback: this.messageFeedbackEnabled,
+        message_resolution: this.messageResolutionEnabled,
         artifacts: true,
         run_traces: true,
         voice_stt: this.isVoiceSttEnabled(),
@@ -2652,6 +2687,151 @@ export class UnharnessChannel {
       rating,
       ...(rating !== null && note ? { note } : {}),
       updated_at: new Date(updatedAt).toISOString(),
+    };
+    return jsonResponse(response, 200);
+  }
+
+  private async handleMessageResolution(
+    request: Request,
+    deviceId: string,
+    sessionId: string,
+    messageId: string,
+  ): Promise<Response> {
+    if (!this.messageResolutionEnabled) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "This backend does not accept message resolution",
+      });
+    }
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", { detail: `Session "${sessionId}" not found` });
+    }
+    const bodyResult = await this.readJsonBody(request, MAX_FEEDBACK_BODY_BYTES);
+    if (!bodyResult.ok) return bodyResult.response;
+    const parsed = MessageResolutionRequestSchema.safeParse(bodyResult.data);
+    if (!parsed.success) {
+      return problemResponse(400, "invalid_request", { detail: parsed.error.message });
+    }
+
+    if (runtime.log.isMessageDeleted(messageId) || !runtime.log.hasMessage(messageId)) {
+      return problemResponse(404, "not_found", { detail: `Message "${messageId}" not found` });
+    }
+    if (runtime.log.getMessageRole(messageId) !== "assistant") {
+      return problemResponse(409, "invalid_request", {
+        detail: "Resolution state is only accepted on assistant messages",
+      });
+    }
+
+    const { state } = parsed.data;
+    const now = this.now();
+    const meta = this.streams.assistantMessageMeta.get(messageId);
+    const existing = this.resolutionStore.get(messageId);
+    const source = existing?.source ?? meta?.source ?? null;
+    const origin = existing?.origin ?? meta?.origin ?? null;
+
+    let dismissedFollowupIds: string[] = [];
+    if (state === "done") {
+      const preStored = this.resolutionStore.setResolution({
+        messageId,
+        sessionId,
+        state: "done",
+        origin,
+        source,
+        updatedBy: deviceId,
+      });
+      const dismissed = this.service.followups.dismissByCorrelation(
+        {
+          followupId: preStored.followupId,
+          host: preStored.inboxClient,
+          anchorKey: preStored.anchorKey,
+          url: preStored.url,
+        },
+        now,
+      );
+      dismissedFollowupIds = [
+        ...new Set([
+          ...(existing?.dismissedFollowupIds ?? []),
+          ...dismissed.map((item) => item.id),
+        ]),
+      ];
+      if (preStored.inboxEventId && this.inboxStore) {
+        this.inboxStore.acknowledge(preStored.inboxEventId);
+      }
+      const stored = this.resolutionStore.setResolution({
+        messageId,
+        sessionId,
+        state: "done",
+        origin,
+        source,
+        dismissedFollowupIds,
+        updatedBy: deviceId,
+      });
+      this.service.events.emitDurable(
+        {
+          type: "message.resolution",
+          messageId,
+          state: "done",
+          updatedBy: deviceId,
+        },
+        sessionId,
+      );
+      void this.service
+        .recordProactiveAlert({
+          messageId: `${messageId}:done:${stored.updatedAt}`,
+          source: source ?? "proactive",
+          title: `Marked done (${messageId})`,
+          body: `User marked proactive alert ${messageId} done. Do not follow up on it unless new activity occurs.`,
+          timestamp: stored.updatedAt,
+        })
+        .catch(() => {});
+
+      const response: MessageResolutionResponse = {
+        message_id: messageId,
+        state: "done",
+        updated_at: new Date(stored.updatedAt).toISOString(),
+      };
+      return jsonResponse(response, 200);
+    }
+
+    // Undo (state: null): re-open only follow-ups dismissed by this user Done action.
+    if (existing) {
+      this.service.followups.reopenByCorrelation(
+        {
+          dismissedIds:
+            existing.dismissedFollowupIds.length > 0 ? existing.dismissedFollowupIds : undefined,
+          followupId: existing.followupId,
+          host: existing.inboxClient,
+          anchorKey: existing.anchorKey,
+          url: existing.url,
+        },
+        now,
+      );
+      if (existing.inboxEventId && this.inboxStore) {
+        this.inboxStore.unacknowledge(existing.inboxEventId);
+      }
+    }
+    const stored = this.resolutionStore.setResolution({
+      messageId,
+      sessionId,
+      state: null,
+      origin,
+      source,
+      dismissedFollowupIds: [],
+      updatedBy: deviceId,
+    });
+    this.service.events.emitDurable(
+      {
+        type: "message.resolution",
+        messageId,
+        state: null,
+        updatedBy: deviceId,
+      },
+      sessionId,
+    );
+    const response: MessageResolutionResponse = {
+      message_id: messageId,
+      state: null,
+      updated_at: new Date(stored.updatedAt).toISOString(),
     };
     return jsonResponse(response, 200);
   }
