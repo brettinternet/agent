@@ -519,7 +519,7 @@ export function verifySkillScriptApproval(options: {
       approvedSha256: null,
       pendingApproval: pending,
       message: pending
-        ? `Skill script "${source.ref}" (sha256:${source.sha256}) is not approved. Approval required (${pending.id}): /approve ${pending.id}`
+        ? `Skill script "${source.ref}" (sha256:${source.sha256}) is not approved. Approval requested (${pending.id}); approve it to enable execution.`
         : `Skill script "${source.ref}" (sha256:${source.sha256}) is not approved.`,
     };
   }
@@ -543,7 +543,7 @@ export function verifySkillScriptApproval(options: {
       approvedSha256: approval.approvedSha256,
       pendingApproval: pending,
       message: pending
-        ? `Skill script "${source.ref}" bytes changed (approved sha256:${approval.approvedSha256}, current sha256:${source.sha256}); execution refused. Approval required (${pending.id}): /approve ${pending.id}`
+        ? `Skill script "${source.ref}" bytes changed (approved sha256:${approval.approvedSha256}, current sha256:${source.sha256}); execution refused. Approval requested (${pending.id}); approve it to re-enable execution.`
         : `Skill script "${source.ref}" bytes changed (approved sha256:${approval.approvedSha256}, current sha256:${source.sha256}); execution refused.`,
     };
   }
@@ -780,6 +780,7 @@ export function bindSkillScriptTools(options: BindSkillScriptToolsOptions): Boun
               now(),
               { sessionId: options.sessionId, evalContext },
             );
+            await options.policy.notifyApprovalRequested(pending);
             throw new Error(`Approval required (${pending.id}): ${pending.summary}`);
           }
         }
@@ -1134,6 +1135,9 @@ export function createSkillScriptTask(options: CreateSkillScriptTaskOptions) {
         });
 
         if (!check.ok) {
+          if (check.pendingApproval) {
+            await options.policy.notifyApprovalRequested(check.pendingApproval);
+          }
           const refusedOutcome: SkillScriptRunOutcome = {
             runId: input.runId,
             scriptRef: check.source?.ref ?? input.scriptRef,
