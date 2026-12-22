@@ -1,10 +1,14 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRunner } from "../macos/runner.ts";
 import { McpServerConfigSchema } from "../mcp/config.ts";
+import { PolicyGate } from "../policy/gate.ts";
+import { buildPolicyLabelOverrides } from "../policy/labels.ts";
 import {
+  computeCalendarResultLabelDetails,
   createCalendarAgendaTool,
   expandDateRange,
   findUnifiedCalendarFreeSlots,
@@ -771,5 +775,188 @@ describe("unified calendar_agenda across Apple Calendar and Watch Outlook source
       contentLabel: { integrity: "untrusted", confidentiality: "restricted" },
       confidentialitySource: "watch:work-a",
     });
+  });
+
+  it("BL-99: computes per-source calendar integrity and confidentiality overrides and joins cleanly across axes", async () => {
+    const bridged = {
+      serverName: "mac_host",
+      host: "mac-host",
+      trustProfile: "standard" as const,
+      queryEvents: async () =>
+        JSON.stringify({
+          events: [
+            {
+              title: "Dentist",
+              calendar: "Personal",
+              start_iso: "2026-12-14T10:00:00Z",
+              end_iso: "2026-12-14T10:30:00Z",
+            },
+          ],
+        }),
+    };
+    const pullSources = [{ host: "work-a", ssh: "work-a", path: "~/dev/watch" }];
+    const restrictedHosts = new Set(["work-a"]);
+
+    // 1. Default fail-closed: restricted host calendar is untrusted + restricted.
+    const defaultDetails = computeCalendarResultLabelDetails(
+      {
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: bridged,
+        pullSources,
+        restrictedHosts,
+      },
+      ["apple", "work-a:acme"],
+    );
+    expect(defaultDetails.contentLabel).toEqual({
+      integrity: "untrusted",
+      confidentiality: "restricted",
+    });
+    expect(defaultDetails.untrustedSources).toEqual([
+      "mcp:mac-host:calendar_events",
+      "watch:work-a",
+    ]);
+    expect(defaultDetails.restrictedSources).toEqual(["watch:work-a"]);
+
+    // 2. Restricted host marks calendar capability as private while bridged personal calendar is trusted.
+    const privateCalOverrides = buildPolicyLabelOverrides({
+      hosts: {
+        "work-a": {
+          trust_profile: "restricted",
+          capabilities: { calendar: { confidentiality: "private" } },
+        },
+      },
+      labels: {
+        sources: {
+          "mcp:mac-host:calendar_events": {
+            integrity: "trusted",
+            confidentiality: "private",
+          },
+        },
+      },
+    });
+    const mixedDetails = computeCalendarResultLabelDetails(
+      {
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: bridged,
+        pullSources,
+        restrictedHosts,
+        labelOverrides: privateCalOverrides,
+      },
+      ["apple", "work-a:acme"],
+    );
+    expect(mixedDetails.contentLabel).toEqual({
+      integrity: "untrusted",
+      confidentiality: "private",
+    });
+    expect(mixedDetails.untrustedSources).toEqual(["watch:work-a"]);
+    expect(mixedDetails.restrictedSources).toBeUndefined();
+
+    // When a restricted host marks calendar as private, BL-98 does not scrub titles to Busy (restricted).
+    const unmaskedAgenda = await queryUnifiedCalendarAgenda(
+      {
+        macosCalendarEnabled: false,
+        bridgedAppleCalendar: bridged,
+        pullSources,
+        restrictedHosts,
+        labelOverrides: privateCalOverrides,
+        runner: {
+          exec: async () => ({
+            stdout: JSON.stringify([{ title: "Team Sync", start: "2026-12-14T14:00:00Z" }]),
+            stderr: "",
+            exitCode: 0,
+          }),
+        },
+      },
+      { date: "2026-12-14" },
+    );
+    expect(unmaskedAgenda.events.map((e) => e.title)).toContain("Team Sync");
+    expect(unmaskedAgenda.events.map((e) => e.title)).not.toContain("Busy (restricted)");
+
+    // 3. Trusted + restricted calendar propagates trusted+restricted through PolicyGate afterTool
+    //    without being clobbered by calendar_agenda's static untrusted default.
+    const trustedRestrictedOverrides = buildPolicyLabelOverrides({
+      hosts: {
+        "work-a": {
+          trust_profile: "restricted",
+          capabilities: { calendar: { integrity: "trusted" } },
+        },
+      },
+      labels: {
+        sources: {
+          "mcp:mac-host:calendar_events": { integrity: "trusted", confidentiality: "private" },
+        },
+      },
+    });
+    const [agendaTool] = createCalendarAgendaTool({
+      macosCalendarEnabled: false,
+      bridgedAppleCalendar: bridged,
+      pullSources,
+      restrictedHosts,
+      labelOverrides: trustedRestrictedOverrides,
+      runner: {
+        exec: async () => ({
+          stdout: JSON.stringify([{ title: "Clinic huddle", start: "2026-12-14T14:00:00Z" }]),
+          stderr: "",
+          exitCode: 0,
+        }),
+      },
+    });
+    if (!agendaTool) throw new Error("Expected calendar_agenda tool");
+
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(db, {
+        deny: [],
+        approve: ["imessage_send"],
+        labels: {
+          mode: "enforce",
+          sources: {
+            "mcp:mac-host:calendar_events": { integrity: "trusted", confidentiality: "private" },
+          },
+        },
+        hosts: {
+          "work-a": {
+            trust_profile: "restricted",
+            capabilities: { calendar: { integrity: "trusted" } },
+          },
+        },
+      });
+      const hookHandlers = gate.createHook().handlers as unknown as {
+        afterTool: (
+          call: {
+            type: "toolCall";
+            id: string;
+            name: string;
+            arguments: Record<string, unknown>;
+          },
+          result: unknown,
+          runtime: { conversationId: number },
+        ) => Promise<unknown>;
+      };
+      const result = await agendaTool.execute(
+        { date: "2026-12-14", include_restricted: true } as never,
+        undefined as never,
+        undefined as never,
+      );
+      await hookHandlers.afterTool(
+        {
+          type: "toolCall",
+          id: "tc_cal_bl99",
+          name: "calendar_agenda",
+          arguments: { date: "2026-12-14" },
+        },
+        result,
+        { conversationId: 909 },
+      );
+      const convLabels = gate.getConversationLabels(909);
+      expect(convLabels).toEqual({
+        integrity: "trusted",
+        confidentiality: "restricted",
+        untrustedSources: [],
+        restrictedSources: ["watch:work-a"],
+      });
+    } finally {
+      db.close();
+    }
   });
 });

@@ -270,18 +270,25 @@ export function renderTraceTree(spans: readonly StoredTraceSpan[]): string {
   return blocks.join("\n\n");
 }
 
+export type ShadowEscalationKind = "escalated" | "already_approve" | "unknown";
+
 export interface ShadowPolicySummaryRow {
   readonly rule: string;
   readonly tool: string;
+  readonly baseTier: string;
   readonly wouldBeTier: string;
+  readonly escalationKind: ShadowEscalationKind;
   readonly count: number;
 }
 
 export interface ShadowPolicySummary {
   readonly total: number;
+  readonly escalatedCount: number;
+  readonly alreadyApproveCount: number;
   readonly firstDay: string | null;
   readonly lastDay: string | null;
   readonly rows: readonly ShadowPolicySummaryRow[];
+  readonly byEscalationKind: readonly { readonly key: string; readonly count: number }[];
   readonly byRule: readonly { readonly key: string; readonly count: number }[];
   readonly byTool: readonly { readonly key: string; readonly count: number }[];
   readonly byWouldBeTier: readonly { readonly key: string; readonly count: number }[];
@@ -292,6 +299,23 @@ function readAttrString(span: StoredTraceSpan, key: string, fallback: string): s
   return typeof val === "string" && val.length > 0 ? val : fallback;
 }
 
+function classifyShadowEscalation(
+  baseTier: string,
+  wouldBeTier: string,
+  explicitKind: string,
+): ShadowEscalationKind {
+  if (explicitKind === "escalated" || explicitKind === "already_approve") {
+    return explicitKind;
+  }
+  if (baseTier === "approve" && wouldBeTier === "approve") {
+    return "already_approve";
+  }
+  if (baseTier === "allow" || (baseTier === "approve" && wouldBeTier === "deny")) {
+    return "escalated";
+  }
+  return "unknown";
+}
+
 function sortedBuckets(map: Map<string, number>): Array<{ key: string; count: number }> {
   return [...map.entries()]
     .map(([key, count]) => ({ key, count }))
@@ -299,15 +323,19 @@ function sortedBuckets(map: Map<string, number>): Array<{ key: string; count: nu
 }
 
 /**
- * Aggregates `policy.label.shadow` spans by rule, tool, and would-be tier.
+ * Aggregates `policy.label.shadow` spans by rule, tool, base tier, would-be tier,
+ * and escalation kind (`escalated` vs `already_approve`).
  */
 export function summarizeShadowPolicySpans(spans: readonly StoredTraceSpan[]): ShadowPolicySummary {
   const grouped = new Map<string, ShadowPolicySummaryRow>();
+  const byEscalationKind = new Map<string, number>();
   const byRule = new Map<string, number>();
   const byTool = new Map<string, number>();
   const byWouldBeTier = new Map<string, number>();
 
   let total = 0;
+  let escalatedCount = 0;
+  let alreadyApproveCount = 0;
   let firstDay: string | null = null;
   let lastDay: string | null = null;
 
@@ -321,16 +349,30 @@ export function summarizeShadowPolicySpans(spans: readonly StoredTraceSpan[]): S
 
     const rule = readAttrString(span, AGENT_ATTRS.POLICY_RULE, "unknown");
     const tool = span.toolName ?? readAttrString(span, GEN_AI_ATTRS.TOOL_NAME, "unknown");
+    const baseTier = readAttrString(span, AGENT_ATTRS.POLICY_BASE_TIER, "unknown");
     const wouldBeTier = readAttrString(span, AGENT_ATTRS.POLICY_WOULD_BE_TIER, "unknown");
+    const explicitKind = readAttrString(span, AGENT_ATTRS.POLICY_ESCALATION_KIND, "");
+    const escalationKind = classifyShadowEscalation(baseTier, wouldBeTier, explicitKind);
 
-    const composite = `${rule}\0${tool}\0${wouldBeTier}`;
+    if (escalationKind === "escalated") escalatedCount += 1;
+    else if (escalationKind === "already_approve") alreadyApproveCount += 1;
+
+    const composite = `${rule}\0${tool}\0${baseTier}\0${wouldBeTier}\0${escalationKind}`;
     const existing = grouped.get(composite);
     if (existing) {
       grouped.set(composite, { ...existing, count: existing.count + 1 });
     } else {
-      grouped.set(composite, { rule, tool, wouldBeTier, count: 1 });
+      grouped.set(composite, {
+        rule,
+        tool,
+        baseTier,
+        wouldBeTier,
+        escalationKind,
+        count: 1,
+      });
     }
 
+    byEscalationKind.set(escalationKind, (byEscalationKind.get(escalationKind) ?? 0) + 1);
     byRule.set(rule, (byRule.get(rule) ?? 0) + 1);
     byTool.set(tool, (byTool.get(tool) ?? 0) + 1);
     byWouldBeTier.set(wouldBeTier, (byWouldBeTier.get(wouldBeTier) ?? 0) + 1);
@@ -339,16 +381,21 @@ export function summarizeShadowPolicySpans(spans: readonly StoredTraceSpan[]): S
   const rows = [...grouped.values()].sort(
     (a, b) =>
       b.count - a.count ||
+      a.escalationKind.localeCompare(b.escalationKind) ||
       a.rule.localeCompare(b.rule) ||
       a.tool.localeCompare(b.tool) ||
+      a.baseTier.localeCompare(b.baseTier) ||
       a.wouldBeTier.localeCompare(b.wouldBeTier),
   );
 
   return {
     total,
+    escalatedCount,
+    alreadyApproveCount,
     firstDay,
     lastDay,
     rows,
+    byEscalationKind: sortedBuckets(byEscalationKind),
     byRule: sortedBuckets(byRule),
     byTool: sortedBuckets(byTool),
     byWouldBeTier: sortedBuckets(byWouldBeTier),
@@ -357,7 +404,7 @@ export function summarizeShadowPolicySpans(spans: readonly StoredTraceSpan[]): S
 
 /**
  * Renders a human-readable summary of `policy.label.shadow` spans by rule, tool,
- * and would-be tier for operator soak review.
+ * base tier, would-be tier, and escalation kind for operator soak review.
  */
 export function renderShadowPolicySummary(
   spans: readonly StoredTraceSpan[],
@@ -380,26 +427,29 @@ export function renderShadowPolicySummary(
 
   const ruleWidth = Math.max("RULE".length, ...summary.rows.map((r) => r.rule.length));
   const toolWidth = Math.max("TOOL".length, ...summary.rows.map((r) => r.tool.length));
+  const baseTierWidth = Math.max("BASE_TIER".length, ...summary.rows.map((r) => r.baseTier.length));
   const tierWidth = Math.max(
     "WOULD_BE_TIER".length,
     ...summary.rows.map((r) => r.wouldBeTier.length),
   );
+  const kindWidth = Math.max("KIND".length, ...summary.rows.map((r) => r.escalationKind.length));
 
   const lines: string[] = [
-    `policy.label.shadow summary (${rangeLabel}) — ${summary.total} would-be escalation${summary.total === 1 ? "" : "s"}`,
+    `policy.label.shadow summary (${rangeLabel}) — ${summary.total} would-be escalation${summary.total === 1 ? "" : "s"} (${summary.escalatedCount} escalated, ${summary.alreadyApproveCount} already_approve)`,
     "",
-    `${"RULE".padEnd(ruleWidth)}  ${"TOOL".padEnd(toolWidth)}  ${"WOULD_BE_TIER".padEnd(tierWidth)}  COUNT`,
-    `${"-".repeat(ruleWidth)}  ${"-".repeat(toolWidth)}  ${"-".repeat(tierWidth)}  -----`,
+    `${"RULE".padEnd(ruleWidth)}  ${"TOOL".padEnd(toolWidth)}  ${"BASE_TIER".padEnd(baseTierWidth)}  ${"WOULD_BE_TIER".padEnd(tierWidth)}  ${"KIND".padEnd(kindWidth)}  COUNT`,
+    `${"-".repeat(ruleWidth)}  ${"-".repeat(toolWidth)}  ${"-".repeat(baseTierWidth)}  ${"-".repeat(tierWidth)}  ${"-".repeat(kindWidth)}  -----`,
   ];
 
   for (const row of summary.rows) {
     lines.push(
-      `${row.rule.padEnd(ruleWidth)}  ${row.tool.padEnd(toolWidth)}  ${row.wouldBeTier.padEnd(tierWidth)}  ${row.count}`,
+      `${row.rule.padEnd(ruleWidth)}  ${row.tool.padEnd(toolWidth)}  ${row.baseTier.padEnd(baseTierWidth)}  ${row.wouldBeTier.padEnd(tierWidth)}  ${row.escalationKind.padEnd(kindWidth)}  ${row.count}`,
     );
   }
 
   lines.push(
     "",
+    `By kind: ${summary.byEscalationKind.map((b) => `${b.key}=${b.count}`).join(", ")}`,
     `By rule: ${summary.byRule.map((b) => `${b.key}=${b.count}`).join(", ")}`,
     `By tool: ${summary.byTool.map((b) => `${b.key}=${b.count}`).join(", ")}`,
     `By would-be tier: ${summary.byWouldBeTier.map((b) => `${b.key}=${b.count}`).join(", ")}`,

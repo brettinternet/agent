@@ -14,12 +14,15 @@ import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "../
 import { type ApprovalRecord, PolicyGate, PROPOSE_PLAN_TOOL_NAME } from "./gate.ts";
 import {
   accumulateContextLabel,
+  buildApprovalProvenance,
+  buildPolicyLabelOverrides,
   EMPTY_CONTEXT_LABELS,
   extractUrlsFromText,
   hasEgressSink,
   hasMutationSink,
   isOperatorSuppliedDestination,
   labelForInboundEvent,
+  resolveApprovalRisk,
 } from "./labels.ts";
 
 const BASE_POLICY = {
@@ -664,6 +667,8 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
           integrity: "untrusted",
           confidentiality: "private",
           sources: ["watch_inbox"],
+          untrusted_sources: ["watch_inbox"],
+          restricted_sources: [],
         });
       }
 
@@ -1343,6 +1348,184 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         expect(directDeny.reason).toContain("mcp:work-a:calendar_agenda");
         expect(directDeny.reason).toContain("/new");
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("BL-99: applies hub-configured per-capability and per-source overrides, enforces trusted+restricted independently, and records shadow escalation kind", () => {
+    const db = new Database(":memory:");
+    try {
+      const telemetry = new SqliteTelemetryContext(db, () => Date.UTC(2026, 5, 15, 12, 0, 0));
+      const policyConfig = {
+        ...BASE_POLICY,
+        labels: {
+          mode: "enforce" as const,
+          sources: {
+            "mcp:mac-host:calendar_events": {
+              integrity: "trusted" as const,
+              confidentiality: "private" as const,
+            },
+            "watch:work-trusted": {
+              integrity: "trusted" as const,
+            },
+          },
+        },
+        hosts: {
+          "work-a": {
+            trust_profile: "restricted" as const,
+            capabilities: {
+              calendar: { confidentiality: "private" as const },
+            },
+          },
+          "work-trusted": {
+            trust_profile: "restricted" as const,
+          },
+        },
+      };
+
+      const gate = new PolicyGate(db, policyConfig, {
+        hostTrustProfiles: new Map([
+          ["work-a", "restricted"],
+          ["work-trusted", "restricted"],
+          ["mac-host", "standard"],
+        ]),
+        mcpServers: {
+          work: {
+            enabled: true,
+            host: "work-a",
+            trust_profile: "restricted",
+            command: ["echo"],
+            allow_tools: ["calendar_events", "slack_read"],
+            approve_tools: [],
+          },
+          mac: {
+            enabled: true,
+            host: "mac-host",
+            command: ["echo"],
+            allow_tools: ["calendar_events"],
+            approve_tools: [],
+          },
+        },
+        telemetry,
+      });
+
+      // Restricted host calendar capability override: private confidentiality, default untrusted integrity.
+      const workCal = gate.getToolLabel("mcp_work_calendar_events");
+      expect(workCal.label.confidentiality).toBe("private");
+      expect(workCal.label.integrity).toBe("untrusted");
+
+      // Unconfigured capabilities on the same restricted host stay restricted.
+      const workSlack = gate.getToolLabel("mcp_work_slack_read");
+      expect(workSlack.label.confidentiality).toBe("restricted");
+      expect(workSlack.label.integrity).toBe("untrusted");
+      const workInbox = gate.getToolLabel("watch_inbox", { host: "work-a" });
+      expect(workInbox.label.confidentiality).toBe("restricted");
+      expect(workInbox.label.integrity).toBe("untrusted");
+
+      // Explicit per-source override for bridged personal Apple Calendar.
+      const macCal = gate.getToolLabel("mcp_mac_calendar_events");
+      expect(macCal.label.integrity).toBe("trusted");
+      expect(macCal.label.confidentiality).toBe("private");
+
+      // Trusted + restricted inbound event: enforces restricted_egress_deny without untrusted taint.
+      const overrides = buildPolicyLabelOverrides(policyConfig);
+      const restrictedTrustedInbound = labelForInboundEvent(
+        { kind: "watch", authenticatedSource: "work-trusted" },
+        new Set(["work-a", "work-trusted"]),
+        overrides,
+      );
+      expect(restrictedTrustedInbound.label).toEqual({
+        integrity: "trusted",
+        confidentiality: "restricted",
+      });
+
+      const convId = "conv-trusted-restricted";
+      const ctx = gate.recordInboundEvent(convId, {
+        kind: "watch",
+        authenticatedSource: "work-trusted",
+      });
+      expect(ctx.integrity).toBe("trusted");
+      expect(ctx.confidentiality).toBe("restricted");
+      expect(ctx.untrustedSources).toEqual([]);
+      expect(ctx.restrictedSources).toEqual(["watch:work-trusted"]);
+
+      // Egress is still hard-denied by restricted_egress_deny.
+      const egressDecision = gate.evaluate(
+        "web_fetch",
+        { url: "https://example.com" },
+        { contextLabels: ctx, runMode: "interactive" },
+      );
+      expect(egressDecision.tier).toBe("deny");
+
+      // Allowlisted local mutation is NOT falsely escalated as untrusted.
+      const allowlistedGate = new PolicyGate(
+        db,
+        { ...policyConfig, approve: ["imessage_send"] },
+        {
+          integrations: { reminders: { allow_lists: ["Agent"] } },
+        },
+      );
+      const localWrite = allowlistedGate.evaluate(
+        "reminders_add",
+        { list: "Agent", title: "Follow up" },
+        { contextLabels: ctx, runMode: "interactive" },
+      );
+      expect(localWrite.tier).toBe("allow");
+
+      // Axis-separated provenance surfaces trusted+restricted without false UNTRUSTED risk.
+      const provenance = buildApprovalProvenance(ctx);
+      expect(provenance).toEqual({
+        integrity: "trusted",
+        confidentiality: "restricted",
+        sources: ["watch:work-trusted"],
+        untrusted_sources: [],
+        restricted_sources: ["watch:work-trusted"],
+      });
+      expect(resolveApprovalRisk({ provenance })).toBe("normal");
+
+      // Shadow spans distinguish Tier-1 escalated calls from already-Tier-2 approvals.
+      const shadowGate = new PolicyGate(
+        db,
+        { ...BASE_POLICY, labels: { mode: "shadow" } },
+        {
+          integrations: { reminders: { allow_lists: ["Agent"] } },
+          telemetry,
+        },
+      );
+      const untrustedCtx = accumulateContextLabel(
+        EMPTY_CONTEXT_LABELS,
+        { integrity: "untrusted", confidentiality: "private" },
+        "web_fetch",
+      );
+      // Tier-1 allowlisted reminders_add -> escalated
+      shadowGate.evaluate(
+        "reminders_add",
+        { list: "Agent", title: "Tainted allowlisted write" },
+        { contextLabels: untrustedCtx, runMode: "interactive" },
+        { recordShadow: true },
+      );
+      // Already Tier-2 imessage_send -> already_approve
+      shadowGate.evaluate(
+        "imessage_send",
+        { recipient: "alice@example.com", text: "Hello" },
+        { contextLabels: untrustedCtx, runMode: "interactive" },
+        { recordShadow: true },
+      );
+
+      const shadowSpans = telemetry.querySpansByName("policy.label.shadow");
+      const escalatedSpan = shadowSpans.find(
+        (s) => s.attributes[GEN_AI_ATTRS.TOOL_NAME] === "reminders_add",
+      );
+      const alreadyApproveSpan = shadowSpans.find(
+        (s) => s.attributes[GEN_AI_ATTRS.TOOL_NAME] === "imessage_send",
+      );
+      expect(escalatedSpan?.attributes[AGENT_ATTRS.POLICY_BASE_TIER]).toBe("allow");
+      expect(escalatedSpan?.attributes[AGENT_ATTRS.POLICY_ESCALATION_KIND]).toBe("escalated");
+      expect(alreadyApproveSpan?.attributes[AGENT_ATTRS.POLICY_BASE_TIER]).toBe("approve");
+      expect(alreadyApproveSpan?.attributes[AGENT_ATTRS.POLICY_ESCALATION_KIND]).toBe(
+        "already_approve",
+      );
     } finally {
       db.close();
     }

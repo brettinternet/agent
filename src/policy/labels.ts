@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { HostCapability, HostConfig, LabelOverride } from "../config-primitives.ts";
 import type { McpResolvedToolPolicy } from "../mcp/bridge.ts";
 
 export type IntegrityLabel = "trusted" | "untrusted";
@@ -10,6 +11,15 @@ export type PolicyRunMode = "interactive" | "background";
 export interface ContentLabel {
   readonly integrity: IntegrityLabel;
   readonly confidentiality: ConfidentialityLabel;
+}
+
+export interface PolicyLabelOverrides {
+  /** Per-host capability overrides from `policy.hosts.<host>.capabilities.<capability>`. Keys are lowercased. */
+  readonly hostCapabilities?: Readonly<
+    Record<string, Readonly<Partial<Record<HostCapability, LabelOverride>>>>
+  >;
+  /** Explicit per-source or per-tool overrides from `policy.labels.sources.<key>`. Keys are lowercased. */
+  readonly sources?: Readonly<Record<string, LabelOverride>>;
 }
 
 export interface ToolLabel extends ContentLabel {
@@ -29,6 +39,8 @@ export interface ApprovalProvenance {
   readonly integrity: IntegrityLabel;
   readonly confidentiality?: ConfidentialityLabel;
   readonly sources?: readonly string[];
+  readonly untrusted_sources?: readonly string[];
+  readonly restricted_sources?: readonly string[];
 }
 
 export type PolicyLabelRule =
@@ -170,22 +182,112 @@ export function formatProvenanceWarning(sources: readonly string[]): string {
   return `PROVENANCE WARNING: untrusted content in context (sources: ${unique.join(", ")})`;
 }
 
+/** Builds normalized hub-config label overrides from `policy.hosts` and `policy.labels.sources`. */
+export function buildPolicyLabelOverrides(
+  policy:
+    | {
+        readonly hosts?: Readonly<Record<string, HostConfig>>;
+        readonly labels?: {
+          readonly sources?: Readonly<Record<string, LabelOverride>>;
+        };
+      }
+    | undefined,
+): PolicyLabelOverrides | undefined {
+  if (!policy) return undefined;
+  const hostCapabilities: Record<string, Partial<Record<HostCapability, LabelOverride>>> = {};
+  for (const [host, cfg] of Object.entries(policy.hosts ?? {})) {
+    const caps = cfg.capabilities;
+    if (!caps) continue;
+    const hostKey = host.trim().toLowerCase();
+    if (!hostKey) continue;
+    const entries = Object.entries(caps).filter(
+      (entry): entry is [HostCapability, LabelOverride] => entry[1] !== undefined,
+    );
+    if (entries.length === 0) continue;
+    hostCapabilities[hostKey] = Object.fromEntries(entries);
+  }
+  const sources: Record<string, LabelOverride> = {};
+  for (const [sourceKey, override] of Object.entries(policy.labels?.sources ?? {})) {
+    const normalized = sourceKey.trim().toLowerCase();
+    if (!normalized) continue;
+    sources[normalized] = override;
+  }
+  const hasHostCaps = Object.keys(hostCapabilities).length > 0;
+  const hasSources = Object.keys(sources).length > 0;
+  if (!hasHostCaps && !hasSources) return undefined;
+  return {
+    ...(hasHostCaps ? { hostCapabilities } : {}),
+    ...(hasSources ? { sources } : {}),
+  };
+}
+
+/**
+ * Applies hub-configured per-host capability overrides and per-source overrides to a base label.
+ * Integrity and confidentiality are overridden independently; unconfigured axes retain `base`.
+ */
+export function applyLabelOverrides(
+  base: ContentLabel,
+  target: {
+    readonly host?: string;
+    readonly capability?: HostCapability;
+    readonly sourceTags?: readonly string[];
+  },
+  overrides: PolicyLabelOverrides | undefined,
+): ContentLabel {
+  if (!overrides) return base;
+  let integrity = base.integrity;
+  let confidentiality = base.confidentiality;
+
+  const hostKey = target.host?.trim().toLowerCase();
+  if (hostKey && target.capability) {
+    const capOverride = overrides.hostCapabilities?.[hostKey]?.[target.capability];
+    if (capOverride) {
+      if (capOverride.integrity !== undefined) integrity = capOverride.integrity;
+      if (capOverride.confidentiality !== undefined) {
+        confidentiality = capOverride.confidentiality;
+      }
+    }
+  }
+
+  if (overrides.sources && target.sourceTags) {
+    for (const rawTag of target.sourceTags) {
+      const key = rawTag.trim().toLowerCase();
+      if (!key) continue;
+      const srcOverride = overrides.sources[key];
+      if (!srcOverride) continue;
+      if (srcOverride.integrity !== undefined) integrity = srcOverride.integrity;
+      if (srcOverride.confidentiality !== undefined) {
+        confidentiality = srcOverride.confidentiality;
+      }
+    }
+  }
+
+  if (integrity === base.integrity && confidentiality === base.confidentiality) {
+    return base;
+  }
+  return { integrity, confidentiality };
+}
+
 /** Derives structured approval provenance from a run's accumulated context labels. */
 export function buildApprovalProvenance(
   contextLabels: ContextLabelState | undefined,
 ): ApprovalProvenance | undefined {
   if (!contextLabels) return undefined;
+  const untrusted_sources = [...contextLabels.untrustedSources];
+  const restricted_sources = [...contextLabels.restrictedSources];
   let sources: string[] = [];
-  for (const source of contextLabels.untrustedSources) {
+  for (const source of untrusted_sources) {
     sources = appendBoundedUnique(sources, source);
   }
-  for (const source of contextLabels.restrictedSources) {
+  for (const source of restricted_sources) {
     sources = appendBoundedUnique(sources, source);
   }
   return {
     integrity: contextLabels.integrity,
     confidentiality: contextLabels.confidentiality,
     sources,
+    untrusted_sources,
+    restricted_sources,
   };
 }
 
@@ -207,10 +309,36 @@ export function mergeApprovalProvenance(
   for (const source of incoming.sources ?? []) {
     sources = appendBoundedUnique(sources, source);
   }
+  const hasUntrusted =
+    existing.untrusted_sources !== undefined || incoming.untrusted_sources !== undefined;
+  let untrusted_sources: string[] | undefined;
+  if (hasUntrusted) {
+    untrusted_sources = [];
+    for (const source of existing.untrusted_sources ?? []) {
+      untrusted_sources = appendBoundedUnique(untrusted_sources, source);
+    }
+    for (const source of incoming.untrusted_sources ?? []) {
+      untrusted_sources = appendBoundedUnique(untrusted_sources, source);
+    }
+  }
+  const hasRestricted =
+    existing.restricted_sources !== undefined || incoming.restricted_sources !== undefined;
+  let restricted_sources: string[] | undefined;
+  if (hasRestricted) {
+    restricted_sources = [];
+    for (const source of existing.restricted_sources ?? []) {
+      restricted_sources = appendBoundedUnique(restricted_sources, source);
+    }
+    for (const source of incoming.restricted_sources ?? []) {
+      restricted_sources = appendBoundedUnique(restricted_sources, source);
+    }
+  }
   return {
     integrity: joinIntegrity(existing.integrity, incoming.integrity),
     ...(confidentiality ? { confidentiality } : {}),
     sources,
+    ...(untrusted_sources !== undefined ? { untrusted_sources } : {}),
+    ...(restricted_sources !== undefined ? { restricted_sources } : {}),
   };
 }
 
@@ -232,24 +360,34 @@ export function resolveApprovalRisk(input: {
 
 /**
  * Assigns information-flow labels for an inbound event strictly from the
- * hub-authenticated source identifier and host trust profile config.
+ * hub-authenticated source identifier, host trust profile config, and
+ * hub-configured label overrides.
  * Any trust/label claims inside the sender's payload are ignored.
  */
 export function labelForInboundEvent(
   source: InboundEventSource,
   restrictedHosts: ReadonlySet<string>,
+  labelOverrides?: PolicyLabelOverrides,
 ): { readonly label: ContentLabel; readonly sourceTag: string } {
   const authSource = source.authenticatedSource.trim() || "unknown";
   const normalized = authSource.toLowerCase();
   const bareHost = normalized.startsWith("watch:") ? normalized.slice("watch:".length) : normalized;
   const isRestricted = restrictedHosts.has(normalized) || restrictedHosts.has(bareHost);
-  return {
-    label: {
-      integrity: "untrusted",
-      confidentiality: isRestricted ? "restricted" : "private",
-    },
-    sourceTag: `${source.kind}:${authSource}`,
+  const sourceTag = `${source.kind}:${authSource}`;
+  const base: ContentLabel = {
+    integrity: "untrusted",
+    confidentiality: isRestricted ? "restricted" : "private",
   };
+  const label = applyLabelOverrides(
+    base,
+    {
+      host: bareHost,
+      capability: source.kind,
+      sourceTags: normalized !== bareHost ? [normalized, sourceTag] : [sourceTag],
+    },
+    labelOverrides,
+  );
+  return { label, sourceTag };
 }
 
 /**
@@ -278,6 +416,49 @@ export interface ResolveToolLabelOptions {
   readonly restrictedHosts?: ReadonlySet<string>;
   readonly resultText?: string;
   readonly extensionLabels?: Readonly<Record<string, ToolLabel>>;
+  readonly labelOverrides?: PolicyLabelOverrides;
+}
+
+function mcpCapabilityForTool(rawToolName: string): HostCapability {
+  const lower = rawToolName.toLowerCase();
+  if (lower.startsWith("calendar_")) return "calendar";
+  if (lower.includes("standup")) return "standup";
+  if (lower.includes("followup")) return "followups";
+  if (lower.includes("inbox")) return "inbox";
+  return "mcp";
+}
+
+function watchCapabilityForTool(toolName: string): HostCapability {
+  switch (toolName) {
+    case "watch_sources":
+      return "sources";
+    case "watch_inbox":
+      return "inbox";
+    case "watch_followups":
+      return "followups";
+    case "watch_standup":
+      return "standup";
+    default:
+      return "watch";
+  }
+}
+
+function applyToolLabelOverrides(
+  base: ToolLabel,
+  target: {
+    readonly host?: string;
+    readonly capability?: HostCapability;
+    readonly sourceTags?: readonly string[];
+  },
+  overrides: PolicyLabelOverrides | undefined,
+): ToolLabel {
+  const overridden = applyLabelOverrides(base, target, overrides);
+  if (overridden === base) return base;
+  return {
+    integrity: overridden.integrity,
+    confidentiality: overridden.confidentiality,
+    ...(base.sink !== undefined ? { sink: base.sink } : {}),
+  };
 }
 
 /** Computes the static information-flow label for an MCP tool from its resolved host policy. */
@@ -340,12 +521,22 @@ export function resolveToolLabel(
   args: Record<string, unknown> = {},
   options: ResolveToolLabelOptions = {},
 ): { readonly label: ToolLabel; readonly sourceTag: string } {
-  const { mcpMeta, restrictedHosts, resultText, extensionLabels } = options;
+  const { mcpMeta, restrictedHosts, resultText, extensionLabels, labelOverrides } = options;
 
   if (mcpMeta) {
+    const baseLabel = extensionLabels?.[toolName] ?? computeMcpToolLabel(mcpMeta);
+    const sourceTag = `mcp:${mcpMeta.host}:${mcpMeta.rawToolName}`;
     return {
-      label: extensionLabels?.[toolName] ?? computeMcpToolLabel(mcpMeta),
-      sourceTag: `mcp:${mcpMeta.host}:${mcpMeta.rawToolName}`,
+      label: applyToolLabelOverrides(
+        baseLabel,
+        {
+          host: mcpMeta.host,
+          capability: mcpCapabilityForTool(mcpMeta.rawToolName),
+          sourceTags: [toolName, sourceTag],
+        },
+        labelOverrides,
+      ),
+      sourceTag,
     };
   }
 
@@ -357,20 +548,36 @@ export function resolveToolLabel(
     };
   }
 
-  // Dynamic restricted-host elevation for Watch tools.
-  if (toolName.startsWith("watch_") && restrictedHosts && restrictedHosts.size > 0) {
+  // Dynamic restricted-host elevation and capability overrides for Watch tools.
+  if (toolName.startsWith("watch_")) {
+    const capability = watchCapabilityForTool(toolName);
     const argHost = typeof args.host === "string" ? args.host.trim() : "";
-    if (argHost && restrictedHosts.has(argHost.toLowerCase())) {
+    if (argHost) {
+      const isRestricted = Boolean(restrictedHosts?.has(argHost.toLowerCase()));
+      const baseLabel: ToolLabel = isRestricted
+        ? { ...staticLabel, confidentiality: "restricted" }
+        : staticLabel;
+      const sourceTag = `watch:${argHost}`;
       return {
-        label: { ...staticLabel, confidentiality: "restricted" },
-        sourceTag: `watch:${argHost}`,
+        label: applyToolLabelOverrides(
+          baseLabel,
+          { host: argHost, capability, sourceTags: [toolName, sourceTag] },
+          labelOverrides,
+        ),
+        sourceTag,
       };
     }
     const resultHost = findMentionedRestrictedHost(resultText, restrictedHosts);
     if (resultHost) {
+      const baseLabel: ToolLabel = { ...staticLabel, confidentiality: "restricted" };
+      const sourceTag = `watch:${resultHost}`;
       return {
-        label: { ...staticLabel, confidentiality: "restricted" },
-        sourceTag: `watch:${resultHost}`,
+        label: applyToolLabelOverrides(
+          baseLabel,
+          { host: resultHost, capability, sourceTags: [toolName, sourceTag] },
+          labelOverrides,
+        ),
+        sourceTag,
       };
     }
   }
@@ -380,24 +587,33 @@ export function resolveToolLabel(
     const machine = typeof args.machine === "string" ? args.machine.trim() : "";
     const isRemote = Boolean(machine) && machine.toLowerCase() !== "local";
     const isRestricted = Boolean(machine && restrictedHosts?.has(machine.toLowerCase()));
-    if (isRestricted || isRemote) {
+    const sourceTag = machine ? `herdr:${machine}` : toolName;
+    if (isRestricted || isRemote || machine) {
       const sinks: ToolSink[] = [];
       if (hasEgressSink(staticLabel) || isRemote) sinks.push("egress");
       if (hasMutationSink(staticLabel)) sinks.push("mutation");
       const sink: ToolLabel["sink"] =
         sinks.length === 0 ? undefined : sinks.length === 1 ? sinks[0] : sinks;
+      const baseLabel: ToolLabel = {
+        ...staticLabel,
+        confidentiality: isRestricted ? "restricted" : staticLabel.confidentiality,
+        ...(sink ? { sink } : {}),
+      };
       return {
-        label: {
-          ...staticLabel,
-          confidentiality: isRestricted ? "restricted" : staticLabel.confidentiality,
-          ...(sink ? { sink } : {}),
-        },
-        sourceTag: machine ? `herdr:${machine}` : toolName,
+        label: applyToolLabelOverrides(
+          baseLabel,
+          { host: machine || undefined, capability: "herdr", sourceTags: [toolName, sourceTag] },
+          labelOverrides,
+        ),
+        sourceTag,
       };
     }
   }
 
-  return { label: staticLabel, sourceTag: toolName };
+  return {
+    label: applyToolLabelOverrides(staticLabel, { sourceTags: [toolName] }, labelOverrides),
+    sourceTag: toolName,
+  };
 }
 
 const URL_IN_TEXT_RE = /https?:\/\/[^\s<>"'`]+/gi;

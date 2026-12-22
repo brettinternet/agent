@@ -1170,4 +1170,111 @@ describe("config loading and merging", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates fail-closed per-capability host overrides and policy.labels.sources overrides", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "policy:",
+          "  labels:",
+          "    mode: enforce",
+          "    sources:",
+          "      mcp:mac-host:calendar_events:",
+          "        integrity: trusted",
+          "        confidentiality: private",
+          "      watch:work-a:",
+          "        integrity: trusted",
+          "  hosts:",
+          "    work-a:",
+          "      trust_profile: restricted",
+          "      capabilities:",
+          "        calendar:",
+          "          confidentiality: private",
+          "        inbox:",
+          "          integrity: untrusted",
+          "          confidentiality: restricted",
+        ].join("\n"),
+      );
+
+      const cfg = loadConfig(dir, {});
+      expect(cfg.policy.hosts["work-a"]?.trust_profile).toBe("restricted");
+      expect(cfg.policy.hosts["work-a"]?.capabilities?.calendar).toEqual({
+        confidentiality: "private",
+      });
+      expect(cfg.policy.hosts["work-a"]?.capabilities?.inbox).toEqual({
+        integrity: "untrusted",
+        confidentiality: "restricted",
+      });
+      expect(cfg.policy.labels.sources?.["mcp:mac-host:calendar_events"]).toEqual({
+        integrity: "trusted",
+        confidentiality: "private",
+      });
+      expect(cfg.policy.labels.sources?.["watch:work-a"]).toEqual({
+        integrity: "trusted",
+      });
+
+      // Rejects unknown capability names (fail-closed).
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    work-a:",
+          "      trust_profile: restricted",
+          "      capabilities:",
+          "        calender:",
+          "          confidentiality: private",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Rejects empty label override objects.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "policy:",
+          "  hosts:",
+          "    work-a:",
+          "      trust_profile: restricted",
+          "      capabilities:",
+          "        calendar: {}",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      // Rejects invalid integrity/confidentiality values and unknown keys under policy.labels.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "policy:",
+          "  labels:",
+          "    mode: shadow",
+          "    sources:",
+          "      watch:work-a:",
+          "        integrity: maybe",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "policy:",
+          "  labels:",
+          "    mode: shadow",
+          "    unknown_key: true",
+        ].join("\n"),
+      );
+      expect(() => loadConfig(dir, {})).toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

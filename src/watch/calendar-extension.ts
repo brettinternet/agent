@@ -5,6 +5,7 @@ import { trimApprovalText } from "../integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "../macos/extension.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { getMcpRemoteServers } from "../mcp/config.ts";
+import { buildPolicyLabelOverrides } from "../policy/labels.ts";
 import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./calendar.ts";
 import { type WatchConfig, WatchConfigSchema } from "./extension.ts";
 
@@ -185,6 +186,7 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
           localWatchPath: ctx.localWatchPath ?? null,
           pullSources: watchConfig.pull_sources,
           restrictedHosts: ctx.restrictedHosts,
+          labelOverrides: buildPolicyLabelOverrides(ctx.fullConfig.policy),
           runner: ctx.runner,
         }),
         ...createMacosTools({

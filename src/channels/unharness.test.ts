@@ -5790,6 +5790,8 @@ describe("UnharnessChannel (USP v0)", () => {
           integrity: "untrusted",
           confidentiality: "private",
           sources: ["watch_inbox"],
+          untrusted_sources: ["watch_inbox"],
+          restricted_sources: [],
         });
         expect(await computeActionHash(untrustedEvent.tool_name, untrustedEvent.args)).toBe(
           untrustedEvent.action_hash,
@@ -5808,6 +5810,8 @@ describe("UnharnessChannel (USP v0)", () => {
           integrity: "untrusted",
           confidentiality: "private",
           sources: ["watch_inbox"],
+          untrusted_sources: ["watch_inbox"],
+          restricted_sources: [],
         });
 
         // Wait for the first run to finish, then reset context and trigger a trusted approval.
@@ -5837,6 +5841,43 @@ describe("UnharnessChannel (USP v0)", () => {
           integrity: "trusted",
           confidentiality: "private",
           sources: [],
+          untrusted_sources: [],
+          restricted_sources: [],
+        });
+
+        // Trusted + restricted context surfaces restricted_sources cleanly without false UNTRUSTED risk.
+        await stream.waitForFrame((f) => f.event === "run.finished", "second run.finished");
+        const mainSession = enforceService.sessions.get("main");
+        if (!mainSession) throw new Error("Expected main session");
+        const restrictedTrustedCtx = enforceService.policy.recordContextLabel(
+          String(mainSession.conversationId),
+          { integrity: "trusted", confidentiality: "restricted" },
+          "watch:work-a",
+        );
+        const restrictedRecord = enforceService.policy.requestApproval(
+          "schedule_create",
+          { label: "Restricted trusted write", every_minutes: 60, goal: "Check" },
+          "Create schedule: Restricted trusted write",
+          Date.now(),
+          { sessionId: "main", evalContext: { contextLabels: restrictedTrustedCtx } },
+        );
+        enforceChannel.syncPendingApprovals();
+        const restrictedFrame = await stream.waitForFrame(
+          (f) =>
+            f.event === "approval.requested" &&
+            JSON.parse(f.data).approval_id === restrictedRecord.id,
+          "trusted+restricted approval.requested",
+        );
+        const restrictedEvent = ApprovalRequestedEventSchema.parse(
+          JSON.parse(restrictedFrame.data),
+        );
+        expect(restrictedEvent.risk).toBe("normal");
+        expect(restrictedEvent.provenance).toEqual({
+          integrity: "trusted",
+          confidentiality: "restricted",
+          sources: ["watch:work-a"],
+          untrusted_sources: [],
+          restricted_sources: ["watch:work-a"],
         });
       } finally {
         stream.close();
@@ -5953,6 +5994,8 @@ describe("UnharnessChannel (USP v0)", () => {
           integrity: "untrusted",
           confidentiality: "private",
           sources: ["watch_inbox"],
+          untrusted_sources: ["watch_inbox"],
+          restricted_sources: [],
         });
       } finally {
         stream.close();
@@ -6067,6 +6110,8 @@ describe("UnharnessChannel (USP v0)", () => {
         integrity: "untrusted",
         confidentiality: "restricted",
         sources: ["watch:work-a"],
+        untrusted_sources: ["watch:work-a"],
+        restricted_sources: ["watch:work-a"],
       });
     } finally {
       await channel.stop();

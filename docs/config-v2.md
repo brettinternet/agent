@@ -21,41 +21,41 @@ extension's own Zod schema.
 
 ## v1-to-v2 Key Mapping
 
-| v1 Key                                                | v2 Key                                                | Notes                                                                  |
-| ----------------------------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------- |
-| _(no `schema_version`)_                               | `schema_version: 2`                                   | Required in both `agent.yaml` and `agent.local.yaml`                   |
-| `model.*`                                             | `models.primary.*`                                    | `provider`, `id`, `thinking`, `max_tokens`                             |
-| `models.fallback`                                     | `models.fallbacks`                                    | Array of `{ provider, id, thinking?, max_tokens? }`                    |
-| `models.deep` / `models.triage` / `models.compaction` | `models.deep` / `models.triage` / `models.compaction` | Unchanged named profile keys under `models`                            |
-| `budgets.*`                                           | `budgets.*`                                           | Unchanged                                                              |
-| `context.idle_reset_hours`                            | `context.idle_rollover_minutes`                       | Multiply hours by 60 (e.g. `8` -> `480`, `4` -> `240`, `0` -> `0`)     |
-| `tools.lazy_loading`                                  | _(removed in BL-62)_                                  | Pinned tool dispatch won the BL-62 benchmark; lazy loading was deleted |
-| `tools.always_loaded_groups`                          | _(removed in BL-62)_                                  | Pinned tool dispatch loads all enabled tools in a fixed order          |
-| `hosts.<name>.*`                                      | `policy.hosts.<name>.*`                               | Per-host `trust_profile` (`standard` or `restricted`)                  |
-| `policy.allow_reminder_lists`                         | `extensions.reminders.allow_lists`                    | Moved to owning `reminders` extension                                  |
-| `policy.allow_note_folders`                           | `extensions.notes.allow_folders`                      | Moved to owning `notes` extension                                      |
-| `policy.allow_calendars`                              | `extensions.calendar.allow_calendars`                 | Moved to owning `calendar` extension                                   |
-| `policy.*`                                            | `policy.*`                                            | Core policy keys (`deny`, `approve`, `labels`, `hosts`)                |
-| `inbox.*`                                             | `inbox.*`                                             | Unchanged                                                              |
-| `channels.*`                                          | `channels.*`                                          | Unchanged (`telegram`, `tell`, `unharness`)                            |
-| `memory.*`                                            | `extensions.memory.*`                                 | Moved under `extensions`                                               |
-| `macos.notes_vault_dir`                               | `extensions.notes.vault_dir`                          | Legacy alias removed; use `extensions.notes.vault_dir`                 |
-| `macos.*`                                             | `extensions.macos.*`                                  | Moved under `extensions`                                               |
-| `web.*`                                               | `extensions.web.*`                                    | Moved under `extensions`                                               |
-| `reader.*`                                            | `extensions.reader.*`                                 | Moved under `extensions`                                               |
-| `herdr.*`                                             | `extensions.herdr.*`                                  | Moved under `extensions`                                               |
-| `system.*`                                            | `extensions.system.*`                                 | Moved under `extensions`                                               |
-| `repos.*`                                             | `extensions.repos.*`                                  | Moved under `extensions`                                               |
-| `skills.*`                                            | `extensions.skills.*`                                 | Moved under `extensions`                                               |
-| `watch.*`                                             | `extensions.watch.*`                                  | Moved under `extensions`                                               |
-| `home_assistant.*`                                    | `extensions.home_assistant.*`                         | Moved under `extensions`                                               |
-| `github.*`                                            | `extensions.github.*`                                 | Moved under `extensions`                                               |
-| `miniflux.*`                                          | `extensions.miniflux.*`                               | Moved under `extensions`                                               |
-| `linkding.*`                                          | `extensions.linkding.*`                               | Moved under `extensions`                                               |
-| `mealie.*`                                            | `extensions.mealie.*`                                 | Moved under `extensions`                                               |
-| `sparkyfitness.*`                                     | `extensions.sparkyfitness.*`                          | Moved under `extensions`                                               |
-| `media.*`                                             | `extensions.media.*`                                  | Moved under `extensions`                                               |
-| `mcp.servers.<id>.*`                                  | `extensions.<id>.*` with `type: mcp_remote`           | Add `type: mcp_remote` to each remote MCP server block                 |
+| v1 Key                                                | v2 Key                                                | Notes                                                                                                   |
+| ----------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| _(no `schema_version`)_                               | `schema_version: 2`                                   | Required in both `agent.yaml` and `agent.local.yaml`                                                    |
+| `model.*`                                             | `models.primary.*`                                    | `provider`, `id`, `thinking`, `max_tokens`                                                              |
+| `models.fallback`                                     | `models.fallbacks`                                    | Array of `{ provider, id, thinking?, max_tokens? }`                                                     |
+| `models.deep` / `models.triage` / `models.compaction` | `models.deep` / `models.triage` / `models.compaction` | Unchanged named profile keys under `models`                                                             |
+| `budgets.*`                                           | `budgets.*`                                           | Unchanged                                                                                               |
+| `context.idle_reset_hours`                            | `context.idle_rollover_minutes`                       | Multiply hours by 60 (e.g. `8` -> `480`, `4` -> `240`, `0` -> `0`)                                      |
+| `tools.lazy_loading`                                  | _(removed in BL-62)_                                  | Pinned tool dispatch won the BL-62 benchmark; lazy loading was deleted                                  |
+| `tools.always_loaded_groups`                          | _(removed in BL-62)_                                  | Pinned tool dispatch loads all enabled tools in a fixed order                                           |
+| `hosts.<name>.*`                                      | `policy.hosts.<name>.*`                               | Per-host `trust_profile` (`standard` or `restricted`) and optional `capabilities.<cap>` label overrides |
+| `policy.allow_reminder_lists`                         | `extensions.reminders.allow_lists`                    | Moved to owning `reminders` extension                                                                   |
+| `policy.allow_note_folders`                           | `extensions.notes.allow_folders`                      | Moved to owning `notes` extension                                                                       |
+| `policy.allow_calendars`                              | `extensions.calendar.allow_calendars`                 | Moved to owning `calendar` extension                                                                    |
+| `policy.*`                                            | `policy.*`                                            | Core policy keys (`deny`, `approve`, `labels`, `hosts`)                                                 |
+| `inbox.*`                                             | `inbox.*`                                             | Unchanged                                                                                               |
+| `channels.*`                                          | `channels.*`                                          | Unchanged (`telegram`, `tell`, `unharness`)                                                             |
+| `memory.*`                                            | `extensions.memory.*`                                 | Moved under `extensions`                                                                                |
+| `macos.notes_vault_dir`                               | `extensions.notes.vault_dir`                          | Legacy alias removed; use `extensions.notes.vault_dir`                                                  |
+| `macos.*`                                             | `extensions.macos.*`                                  | Moved under `extensions`                                                                                |
+| `web.*`                                               | `extensions.web.*`                                    | Moved under `extensions`                                                                                |
+| `reader.*`                                            | `extensions.reader.*`                                 | Moved under `extensions`                                                                                |
+| `herdr.*`                                             | `extensions.herdr.*`                                  | Moved under `extensions`                                                                                |
+| `system.*`                                            | `extensions.system.*`                                 | Moved under `extensions`                                                                                |
+| `repos.*`                                             | `extensions.repos.*`                                  | Moved under `extensions`                                                                                |
+| `skills.*`                                            | `extensions.skills.*`                                 | Moved under `extensions`                                                                                |
+| `watch.*`                                             | `extensions.watch.*`                                  | Moved under `extensions`                                                                                |
+| `home_assistant.*`                                    | `extensions.home_assistant.*`                         | Moved under `extensions`                                                                                |
+| `github.*`                                            | `extensions.github.*`                                 | Moved under `extensions`                                                                                |
+| `miniflux.*`                                          | `extensions.miniflux.*`                               | Moved under `extensions`                                                                                |
+| `linkding.*`                                          | `extensions.linkding.*`                               | Moved under `extensions`                                                                                |
+| `mealie.*`                                            | `extensions.mealie.*`                                 | Moved under `extensions`                                                                                |
+| `sparkyfitness.*`                                     | `extensions.sparkyfitness.*`                          | Moved under `extensions`                                                                                |
+| `media.*`                                             | `extensions.media.*`                                  | Moved under `extensions`                                                                                |
+| `mcp.servers.<id>.*`                                  | `extensions.<id>.*` with `type: mcp_remote`           | Add `type: mcp_remote` to each remote MCP server block                                                  |
 
 ## Migrating `agent.local.yaml`
 

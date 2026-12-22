@@ -32,7 +32,9 @@ import type { SqliteTelemetryContext, TraceSpanParentRef } from "../telemetry/sq
 import {
   type ApprovalProvenance,
   accumulateContextLabel,
+  applyLabelOverrides,
   buildApprovalProvenance,
+  buildPolicyLabelOverrides,
   type ContentLabel,
   type ContextLabelState,
   ContextLabelStore,
@@ -46,6 +48,7 @@ import {
   labelForInboundEvent,
   mergeApprovalProvenance,
   type PolicyLabelMode,
+  type PolicyLabelOverrides,
   type PolicyRunMode,
   resolveApprovalRisk,
   resolveToolLabel,
@@ -61,12 +64,13 @@ export type {
   IntegrityLabel,
   LabelEscalationOutcome,
   PolicyLabelMode,
+  PolicyLabelOverrides,
   PolicyLabelRule,
   PolicyRunMode,
   ToolLabel,
   ToolSink,
 } from "./labels.ts";
-export { buildApprovalProvenance, resolveApprovalRisk };
+export { buildApprovalProvenance, buildPolicyLabelOverrides, resolveApprovalRisk };
 
 export type PolicyDecision =
   | { tier: "allow" }
@@ -456,10 +460,21 @@ function extractResultTextForLabels(result: unknown): string {
   return out.slice(0, 8_192);
 }
 
+function parseBoundedStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map((item) => item.trim())
+    .slice(0, 16);
+}
+
 function extractResultContentLabel(result: unknown): {
   readonly label: ContentLabel;
+  readonly authoritativeLabel?: boolean;
   readonly untrustedSource?: string;
   readonly confidentialitySource?: string;
+  readonly untrustedSources?: readonly string[];
+  readonly restrictedSources?: readonly string[];
 } | null {
   if (typeof result !== "object" || result === null) return null;
   const details = (result as { details?: unknown }).details;
@@ -469,16 +484,27 @@ function extractResultContentLabel(result: unknown): {
   const integrity = (raw as { integrity?: unknown }).integrity;
   const confidentiality = (raw as { confidentiality?: unknown }).confidentiality;
   if (!isIntegrityLabel(integrity) || !isConfidentialityLabel(confidentiality)) return null;
+  const authoritativeLabel =
+    (details as { authoritativeLabel?: unknown }).authoritativeLabel === true;
   const rawUntrusted = (details as { untrustedSource?: unknown }).untrustedSource;
   const rawSource = (details as { confidentialitySource?: unknown }).confidentialitySource;
+  const untrustedSources = parseBoundedStringArray(
+    (details as { untrustedSources?: unknown }).untrustedSources,
+  );
+  const restrictedSources = parseBoundedStringArray(
+    (details as { restrictedSources?: unknown }).restrictedSources,
+  );
   return {
     label: { integrity, confidentiality },
+    ...(authoritativeLabel ? { authoritativeLabel: true } : {}),
     ...(typeof rawUntrusted === "string" && rawUntrusted.trim().length > 0
       ? { untrustedSource: rawUntrusted.trim() }
       : {}),
     ...(typeof rawSource === "string" && rawSource.trim().length > 0
       ? { confidentialitySource: rawSource.trim() }
       : {}),
+    ...(untrustedSources && untrustedSources.length > 0 ? { untrustedSources } : {}),
+    ...(restrictedSources && restrictedSources.length > 0 ? { restrictedSources } : {}),
   };
 }
 
@@ -616,16 +642,15 @@ function parseProvenanceJson(raw: string | null | undefined): ApprovalProvenance
     const confidentiality = isConfidentialityLabel(parsed.confidentiality)
       ? parsed.confidentiality
       : undefined;
-    const sources = Array.isArray(parsed.sources)
-      ? parsed.sources
-          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-          .map((item) => item.trim())
-          .slice(0, 16)
-      : undefined;
+    const sources = parseBoundedStringArray(parsed.sources);
+    const untrusted_sources = parseBoundedStringArray(parsed.untrusted_sources);
+    const restricted_sources = parseBoundedStringArray(parsed.restricted_sources);
     return {
       integrity: parsed.integrity,
       ...(confidentiality ? { confidentiality } : {}),
       ...(sources !== undefined ? { sources } : {}),
+      ...(untrusted_sources !== undefined ? { untrusted_sources } : {}),
+      ...(restricted_sources !== undefined ? { restricted_sources } : {}),
     };
   } catch {
     return undefined;
@@ -668,6 +693,7 @@ export class PolicyGate {
   private readonly extensions: readonly AgentExtension[];
   private readonly extensionLabels: Readonly<Record<string, ToolLabel>>;
   private readonly labelMode: PolicyLabelMode;
+  private readonly labelOverrides?: PolicyLabelOverrides;
   private readonly contextLabels: ContextLabelStore;
   private readonly artifacts?: ArtifactStore;
   private readonly telemetry?: SqliteTelemetryContext;
@@ -702,6 +728,7 @@ export class PolicyGate {
     this.db = db;
     this.denySet = new Set(policy.deny);
     this.labelMode = policy.labels?.mode ?? "shadow";
+    this.labelOverrides = buildPolicyLabelOverrides(policy);
     this.contextLabels = new ContextLabelStore(db);
     this.artifacts = options.artifacts;
     this.telemetry = options.telemetry;
@@ -728,6 +755,12 @@ export class PolicyGate {
       ? collectMcpToolPolicies(options.mcpServers, options.hostTrustProfiles)
       : new Map();
     const restricted = new Set<string>();
+    for (const [host, cfg] of Object.entries(policy.hosts ?? {})) {
+      if (cfg.trust_profile === "restricted") {
+        const key = host.trim().toLowerCase();
+        if (key) restricted.add(key);
+      }
+    }
     for (const [host, profile] of options.hostTrustProfiles ?? []) {
       if (profile === "restricted") {
         const key = host.trim().toLowerCase();
@@ -781,6 +814,10 @@ export class PolicyGate {
     return this.labelMode;
   }
 
+  getLabelOverrides(): PolicyLabelOverrides | undefined {
+    return this.labelOverrides;
+  }
+
   getToolLabel(
     toolName: string,
     args: Record<string, unknown> = {},
@@ -791,6 +828,7 @@ export class PolicyGate {
       restrictedHosts: this.restrictedHosts,
       resultText,
       extensionLabels: this.extensionLabels,
+      labelOverrides: this.labelOverrides,
     });
   }
 
@@ -812,7 +850,11 @@ export class PolicyGate {
     source: InboundEventSource,
     now = Date.now(),
   ): ContextLabelState {
-    const { label, sourceTag } = labelForInboundEvent(source, this.restrictedHosts);
+    const { label, sourceTag } = labelForInboundEvent(
+      source,
+      this.restrictedHosts,
+      this.labelOverrides,
+    );
     return this.contextLabels.accumulate(String(conversationId), label, sourceTag, now);
   }
 
@@ -1313,6 +1355,10 @@ export class PolicyGate {
     const conversationId = evalContext?.conversationId;
     const parent =
       parentSpan ?? (conversationId ? this.getParentSpan?.(conversationId) : undefined);
+    const escalationKind =
+      baseDecision.tier === "approve" && labelOutcome.tier === "approve"
+        ? "already_approve"
+        : "escalated";
     const span = this.telemetry.openSpan(
       {
         name: "policy.label.shadow",
@@ -1326,6 +1372,7 @@ export class PolicyGate {
           [AGENT_ATTRS.POLICY_RULE]: labelOutcome.rule,
           [AGENT_ATTRS.POLICY_BASE_TIER]: baseDecision.tier,
           [AGENT_ATTRS.POLICY_WOULD_BE_TIER]: labelOutcome.tier,
+          [AGENT_ATTRS.POLICY_ESCALATION_KIND]: escalationKind,
           [AGENT_ATTRS.POLICY_INTEGRITY]:
             effectiveContextLabels?.integrity ?? evalContext?.contextLabels?.integrity ?? "trusted",
           [AGENT_ATTRS.POLICY_CONFIDENTIALITY]:
@@ -1733,34 +1780,50 @@ export class PolicyGate {
         const { label, sourceTag } = this.getToolLabel(call.name, args, resultText);
         const resultLabelInfo = extractResultContentLabel(result);
         const effectiveLabel = resultLabelInfo
-          ? joinContentLabel(label, resultLabelInfo.label)
+          ? resultLabelInfo.authoritativeLabel
+            ? applyLabelOverrides(
+                resultLabelInfo.label,
+                { sourceTags: [call.name] },
+                this.labelOverrides,
+              )
+            : joinContentLabel(label, resultLabelInfo.label)
           : label;
-        if (
-          resultLabelInfo?.untrustedSource &&
-          effectiveLabel.integrity === "untrusted" &&
-          resultLabelInfo.confidentialitySource &&
-          effectiveLabel.confidentiality === "restricted" &&
-          resultLabelInfo.untrustedSource !== resultLabelInfo.confidentialitySource
-        ) {
-          this.recordContextLabel(
-            conversationId,
-            { integrity: "untrusted", confidentiality: "public" },
-            resultLabelInfo.untrustedSource,
-          );
-          this.recordContextLabel(
-            conversationId,
-            { integrity: "trusted", confidentiality: "restricted" },
-            resultLabelInfo.confidentialitySource,
-          );
+        const untrustedSources =
+          effectiveLabel.integrity === "untrusted"
+            ? resultLabelInfo?.untrustedSources && resultLabelInfo.untrustedSources.length > 0
+              ? resultLabelInfo.untrustedSources
+              : [resultLabelInfo?.untrustedSource ?? sourceTag]
+            : [];
+        const restrictedSources =
+          effectiveLabel.confidentiality === "restricted"
+            ? resultLabelInfo?.restrictedSources && resultLabelInfo.restrictedSources.length > 0
+              ? resultLabelInfo.restrictedSources
+              : [resultLabelInfo?.confidentialitySource ?? sourceTag]
+            : [];
+        if (untrustedSources.length > 0 || restrictedSources.length > 0) {
+          this.recordContextLabel(conversationId, {
+            integrity: "trusted",
+            confidentiality:
+              effectiveLabel.confidentiality === "restricted"
+                ? "private"
+                : effectiveLabel.confidentiality,
+          });
+          for (const src of untrustedSources) {
+            this.recordContextLabel(
+              conversationId,
+              { integrity: "untrusted", confidentiality: "public" },
+              src,
+            );
+          }
+          for (const src of restrictedSources) {
+            this.recordContextLabel(
+              conversationId,
+              { integrity: "trusted", confidentiality: "restricted" },
+              src,
+            );
+          }
         } else {
-          const effectiveSource =
-            resultLabelInfo?.confidentialitySource &&
-            effectiveLabel.confidentiality === "restricted"
-              ? resultLabelInfo.confidentialitySource
-              : resultLabelInfo?.untrustedSource && effectiveLabel.integrity === "untrusted"
-                ? resultLabelInfo.untrustedSource
-                : sourceTag;
-          this.recordContextLabel(conversationId, effectiveLabel, effectiveSource);
+          this.recordContextLabel(conversationId, effectiveLabel);
         }
         return undefined;
       },

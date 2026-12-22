@@ -90,7 +90,7 @@ import {
   PolicyGate,
   resolveApprovalRisk,
 } from "./policy/gate.ts";
-import { type ContentLabel, joinContentLabel } from "./policy/labels.ts";
+import { buildPolicyLabelOverrides, type ContentLabel, joinContentLabel } from "./policy/labels.ts";
 import type { ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import type { QuestionRequestHandler } from "./questions/store.ts";
 import { type BoundExtractHelper, createReaderExtractHelper } from "./reader/extension.ts";
@@ -287,6 +287,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     {
       authStore: mcpAuth,
       hostTrustProfiles,
+      labelOverrides: buildPolicyLabelOverrides(config.policy),
       artifacts: stores.artifacts,
       resolveSessionId: stores.resolveSessionIdForConversation,
       onArtifactCreated: (record, targetSessionId) => {
