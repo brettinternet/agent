@@ -274,9 +274,7 @@ describe("HerdrClient security boundaries and supervision flows", () => {
         if (joined.includes("pane read") || joined.includes("agent read")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: { read: { pane_id: "w1:p1", text: "ok", truncated: false } },
-            }),
+            stdout: "ok",
             stderr: "",
           };
         }
@@ -372,12 +370,7 @@ describe("HerdrWatcher socket supervision", () => {
         if (joined.includes("pane read")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "pane_read",
-                read: { pane_id: "w1:p2", text: "Tests passed (12/12).", truncated: false },
-              },
-            }),
+            stdout: "Tests passed (12/12).",
             stderr: "",
           };
         }
@@ -506,12 +499,7 @@ describe("HerdrWatcher socket supervision", () => {
         if (joined.includes("--machine home-server pane read w3:p1")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "pane_read",
-                read: { pane_id: "w3:p1", text: "Waiting on approval", truncated: false },
-              },
-            }),
+            stdout: "Waiting on approval",
             stderr: "",
           };
         }
@@ -598,18 +586,14 @@ describe("HerdrWatcher socket supervision", () => {
         if (joined.includes("pane read wZP:p2P")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: { read: { pane_id: "wZP:p2P", text: "pane tail", truncated: false } },
-            }),
+            stdout: "All checks passed\npane tail",
             stderr: "",
           };
         }
         if (joined.includes("agent read worker1")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: { read: { pane_id: "wZP:p2P", text: "agent tail", truncated: false } },
-            }),
+            stdout: "agent tail",
             stderr: "",
           };
         }
@@ -619,9 +603,17 @@ describe("HerdrWatcher socket supervision", () => {
 
     const client = new HerdrClient(baseHerdrConfig([]), runner);
     const paneRead = await client.readTarget("wZP:p2P");
-    expect(paneRead.text).toBe("pane tail");
+    expect(paneRead).toEqual({
+      pane_id: "wZP:p2P",
+      text: "All checks passed\npane tail",
+      truncated: false,
+    });
     const agentRead = await client.readTarget("worker1");
-    expect(agentRead.text).toBe("agent tail");
+    expect(agentRead).toEqual({
+      pane_id: "worker1",
+      text: "agent tail",
+      truncated: false,
+    });
     expect(calls[0]).toContain("pane");
     expect(calls[1]).toContain("agent");
   });
@@ -720,16 +712,7 @@ describe("HerdrWatcher socket supervision", () => {
         if (argv.includes("read")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "pane_read",
-                read: {
-                  pane_id: "w1:p2",
-                  text: "Waiting on user confirmation\n",
-                  truncated: false,
-                },
-              },
-            }),
+            stdout: "Waiting on user confirmation\n",
             stderr: "",
           };
         }
@@ -830,16 +813,7 @@ describe("HerdrWatcher socket supervision", () => {
         if (argv.includes("read")) {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "pane_read",
-                read: {
-                  pane_id: "w1:p3",
-                  text: "All 42 tests passed.\n",
-                  truncated: false,
-                },
-              },
-            }),
+            stdout: "All 42 tests passed.\n",
             stderr: "",
           };
         }

@@ -1995,16 +1995,7 @@ describe("UnharnessChannel (USP v0)", () => {
           if (cmd === "herdr" && argv.includes("read")) {
             return {
               exitCode: 0,
-              stdout: JSON.stringify({
-                result: {
-                  type: "pane_read",
-                  read: {
-                    pane_id: "w1:p1",
-                    text: "Waiting on user confirmation",
-                    truncated: false,
-                  },
-                },
-              }),
+              stdout: "Waiting on user confirmation",
               stderr: "",
             };
           }
@@ -2317,13 +2308,7 @@ describe("UnharnessChannel (USP v0)", () => {
           return {
             exitCode: 0,
             stderr: "",
-            stdout: JSON.stringify({
-              read: {
-                pane_id: "w1:p2",
-                text: hugeLines,
-                truncated: false,
-              },
-            }),
+            stdout: hugeLines,
           };
         }
         return { exitCode: 1, stdout: "", stderr: `unexpected args: ${args.join(" ")}` };

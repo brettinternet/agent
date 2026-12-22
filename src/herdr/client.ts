@@ -297,10 +297,10 @@ export class HerdrClient {
     return ["herdr", "--session", this.config.session];
   }
 
-  private async callJson<T>(
+  private async callRaw(
     args: readonly string[],
     options: { machine?: string; timeoutMs?: number } = {},
-  ): Promise<T> {
+  ): Promise<string> {
     const argv = [...this.baseArgv(options.machine), ...args];
     const result = await this.runner.exec(argv, { timeoutMs: options.timeoutMs ?? 20_000 });
     if (result.exitCode !== 0) {
@@ -316,7 +316,15 @@ export class HerdrClient {
       }
       throw new Error(`Herdr ${args.slice(0, 2).join(" ")} failed: ${detail}`);
     }
-    const parsed = JSON.parse(result.stdout) as { error?: { message?: string }; result?: T };
+    return result.stdout;
+  }
+
+  private async callJson<T>(
+    args: readonly string[],
+    options: { machine?: string; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const stdout = await this.callRaw(args, options);
+    const parsed = JSON.parse(stdout) as { error?: { message?: string }; result?: T };
     if (parsed.error) {
       throw new Error(`Herdr error: ${parsed.error.message ?? "unknown"}`);
     }
@@ -382,6 +390,7 @@ export class HerdrClient {
     const safeTarget = isPaneId ? assertValidHerdrId(trimmed) : assertValidAgentName(trimmed);
     const allowedMachine = this.assertAllowedMachine(options.machine);
 
+    let resolvedPaneId = isPaneId ? safeTarget : undefined;
     if (allowedMachine && this.isRestrictedMachine(allowedMachine)) {
       const readRoots = this.getRestrictedReadRoots(allowedMachine);
       if (readRoots.length === 0) {
@@ -397,6 +406,7 @@ export class HerdrClient {
         targetCwd = pane.foreground_cwd ?? pane.cwd;
       } else {
         const agent = await this.getAgent(safeTarget, allowedMachine);
+        resolvedPaneId = agent.pane_id;
         targetCwd = agent.foreground_cwd ?? agent.cwd;
       }
       if (!isRemoteCwdAllowed(targetCwd, readRoots)) {
@@ -409,19 +419,18 @@ export class HerdrClient {
     const lines = Math.min(Math.max(options.lines ?? 80, 1), 200);
     const source = options.source ?? "recent-unwrapped";
     const subcommand = isPaneId ? ["pane", "read"] : ["agent", "read"];
-    const res = await this.callJson<{
-      read?: { pane_id: string; text: string; truncated?: boolean };
-    }>([...subcommand, safeTarget, "--source", source, "--lines", String(lines)], {
-      machine: allowedMachine || undefined,
-    });
-    const read = res.read;
-    if (!read) throw new Error(`Unable to read target: ${safeTarget}`);
-    const overLimit = read.text.length > MAX_READ_CHARS;
-    const text = overLimit ? read.text.slice(read.text.length - MAX_READ_CHARS) : read.text;
+    const rawText = await this.callRaw(
+      [...subcommand, safeTarget, "--source", source, "--lines", String(lines)],
+      {
+        machine: allowedMachine || undefined,
+      },
+    );
+    const overLimit = rawText.length > MAX_READ_CHARS;
+    const text = overLimit ? rawText.slice(rawText.length - MAX_READ_CHARS) : rawText;
     return {
-      pane_id: read.pane_id,
+      pane_id: resolvedPaneId ?? safeTarget,
       text,
-      truncated: Boolean(read.truncated || overLimit),
+      truncated: overLimit,
     };
   }
 
