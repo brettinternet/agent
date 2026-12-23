@@ -25,7 +25,9 @@ import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
+import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
+import { PiBrokerQuestionRequestSchema, PiQuestionBroker } from "./herdr/question-broker.ts";
 import {
   createHerdrInboxRouterHandler,
   withdrawCorrelatedHerdrAttention,
@@ -162,6 +164,8 @@ async function main() {
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
   let inboxPresence: DeskPresenceTracker | null = null;
+  let questionBroker: PiQuestionBroker | null = null;
+  let brokerDocSub: HerdrSubscriptionHandle | null = null;
   let followupRouter: FollowupRouter | null = null;
   const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
     ? async (alert: {
@@ -399,6 +403,18 @@ async function main() {
         })
       : null;
     inboxPresence = new DeskPresenceTracker();
+    const herdrClient = service.herdr?.client;
+    const defaultBrokerDwellSeconds = config.inbox.sources["herdr:*"]?.desk_dwell_seconds ?? 60;
+    questionBroker = new PiQuestionBroker({
+      db: service.store.appDb,
+      questions: service.questions,
+      presence: inboxPresence,
+      events: service.events,
+      defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
+      writeDoc: herdrClient?.isCoreEnabled()
+        ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
+        : undefined,
+    });
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
@@ -457,6 +473,7 @@ async function main() {
       },
       emitToEventBus: emitProactiveEventBusAlert,
       onHerdrResolved: ({ groupKey, event }) => {
+        void questionBroker?.cancelByHerdrGroupKey(groupKey, "resolved_at_desk").catch(() => {});
         withdrawCorrelatedHerdrAttention({
           groupKey,
           questions: service.questions,
@@ -470,6 +487,7 @@ async function main() {
     inboxPresence.setTransitionHandler((from, to) => {
       if (from === "active" && to === "away") {
         void inboxRouter?.promoteDeskDwellForAway().catch(() => {});
+        questionBroker?.promoteForAway();
       }
     });
     inboxRouter.start();
@@ -481,6 +499,7 @@ async function main() {
         credentials,
         store: inboxStore,
         presence: inboxPresence,
+        questionBroker,
         rateLimitPerMinute: config.inbox.rate_limit_per_minute,
         adapters: config.inbox.adapters,
         allowQueryToken: config.inbox.allow_query_token,
@@ -604,6 +623,7 @@ async function main() {
           },
           DEFAULT_SESSION_ID,
         );
+        const isBrokerOwned = questionBroker?.ownsQuestion(event.questionId) === true;
         service.events.emitDurable(
           {
             type: "question.resolved",
@@ -615,6 +635,14 @@ async function main() {
           },
           DEFAULT_SESSION_ID,
         );
+        if (isBrokerOwned && questionBroker) {
+          await questionBroker.handleQuestionAnswered(event.questionId, {
+            optionId: option.id,
+            text: answerResult.answerText,
+            resolvedBy: `telegram:${event.actorId}`,
+          });
+          return `Answered: ${answerResult.answerText}`;
+        }
 
         const llmText = `[Answer to question ${event.questionId} (option: ${option.id})]: ${answerResult.answerText}`;
         const submission = await service.submit(
@@ -679,6 +707,15 @@ async function main() {
       feedbackStore,
       resolutionStore,
       inboxStore: inboxStore ?? undefined,
+      ownsBrokerQuestion: questionBroker
+        ? (questionId) => questionBroker?.ownsQuestion(questionId) === true
+        : undefined,
+      onQuestionAnswered: questionBroker
+        ? async (questionId, answer) => {
+            const res = await questionBroker?.handleQuestionAnswered(questionId, answer);
+            return res?.handled === true;
+          }
+        : undefined,
       liveVoiceConfig: uhCfg.live_voice,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice
@@ -695,6 +732,45 @@ async function main() {
       }),
     );
     await service.herdr.watcher.start();
+    if (questionBroker && service.herdr.client.isCoreEnabled()) {
+      const reqPrefix = "agent.broker.question.req.";
+      brokerDocSub = service.herdr.client.subscribeDocs([reqPrefix], {
+        onDoc: (doc) => {
+          if (!doc.name.startsWith(reqPrefix)) return;
+          const requestId = doc.name.slice(reqPrefix.length).trim();
+          if (!requestId || !/^[A-Za-z0-9._:-]{1,64}$/.test(requestId)) return;
+          if (doc.value === null) {
+            void questionBroker?.cancel(requestId, "cancelled_via_doc").catch(() => {});
+            return;
+          }
+          if (typeof doc.value !== "object" || Array.isArray(doc.value)) return;
+          const rec = doc.value as Record<string, unknown>;
+          if (rec.action === "cancel") {
+            const reason =
+              typeof rec.reason === "string" && rec.reason.trim()
+                ? rec.reason.trim().slice(0, 120)
+                : "cancelled_via_doc";
+            void questionBroker?.cancel(requestId, reason).catch(() => {});
+            return;
+          }
+          const parsed = PiBrokerQuestionRequestSchema.safeParse({
+            ...rec,
+            request_id: requestId,
+            ...(doc.machine && !rec.machine ? { machine: doc.machine } : {}),
+          });
+          if (!parsed.success) return;
+          const clientName = doc.machine?.trim() || "herdr-doc";
+          try {
+            questionBroker?.submit(clientName, parsed.data);
+          } catch {
+            // Ignore duplicate/conflict from malformed federated doc writes.
+          }
+        },
+        onError: () => {
+          // Best-effort federated doc transport; HTTP broker remains active.
+        },
+      });
+    }
   }
 
   const rawDrainMs = Number(process.env.AGENT_SHUTDOWN_DRAIN_MS);
@@ -715,6 +791,8 @@ async function main() {
       if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
       service.herdr?.watcher.stop();
+      brokerDocSub?.close();
+      questionBroker?.stop();
       inboxPresence?.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();

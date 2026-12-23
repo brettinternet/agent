@@ -209,6 +209,19 @@ export interface HerdrSubscriptionHandle {
   close(): void;
 }
 
+export interface HerdrDocEvent {
+  readonly name: string;
+  readonly machine?: string;
+  readonly value: unknown;
+  readonly version?: number;
+}
+
+export interface HerdrDocSubscriptionHandlers {
+  onDoc: (event: HerdrDocEvent) => void;
+  onError?: (error: Error) => void;
+  onClose?: () => void;
+}
+
 export interface HerdrSubscriptionHandlers {
   readonly onEvent: (event: HerdrSubscriptionEvent) => void;
   readonly onClose: (error?: Error) => void;
@@ -233,6 +246,11 @@ export interface HerdrBackend {
   promptAgent(options: HerdrPromptAgentOptions): Promise<HerdrPromptAgentResult>;
   unblockAgent?(options: HerdrUnblockAgentOptions): Promise<HerdrUnblockAgentResult>;
   closePane(options: HerdrClosePaneOptions): Promise<HerdrClosePaneResult>;
+  setDoc?(name: string, value: unknown, machine?: string): Promise<void>;
+  subscribeDocs?(
+    prefixes: readonly string[],
+    handlers: HerdrDocSubscriptionHandlers,
+  ): HerdrSubscriptionHandle;
 }
 
 export const LIVE_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;

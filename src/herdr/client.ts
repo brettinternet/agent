@@ -14,6 +14,7 @@ import {
   type HerdrBackend,
   type HerdrClosePaneOptions,
   type HerdrClosePaneResult,
+  type HerdrDocSubscriptionHandlers,
   type HerdrOpenLayoutOptions,
   type HerdrOpenLayoutResult,
   type HerdrPaneInfo,
@@ -58,6 +59,8 @@ export {
   type HerdrClosePaneOptions,
   type HerdrClosePaneResult,
   type HerdrCoreAddress,
+  type HerdrDocEvent,
+  type HerdrDocSubscriptionHandlers,
   type HerdrOpenLayoutOptions,
   type HerdrOpenLayoutResult,
   type HerdrPaneInfo,
@@ -887,5 +890,29 @@ export class HerdrClient {
       ...options,
       machine: effectiveMachine || undefined,
     });
+  }
+
+  isCoreEnabled(): boolean {
+    return this.coreBackend !== null;
+  }
+
+  async setDoc(name: string, value: unknown, machine?: string): Promise<void> {
+    const effectiveMachine = machine ? this.assertAllowedMachine(machine) : "";
+    const core = this.getBackend("herdr-core");
+    if (!core.setDoc) {
+      throw new Error("Configured herdr-core backend does not support setDoc");
+    }
+    return core.setDoc(name, value, effectiveMachine || undefined);
+  }
+
+  subscribeDocs(
+    prefixes: readonly string[],
+    handlers: HerdrDocSubscriptionHandlers,
+  ): HerdrSubscriptionHandle {
+    const core = this.getBackend("herdr-core");
+    if (!core.subscribeDocs) {
+      throw new Error("Configured herdr-core backend does not support subscribeDocs");
+    }
+    return core.subscribeDocs(prefixes, handlers);
   }
 }

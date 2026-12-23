@@ -579,6 +579,12 @@ export interface UnharnessChannelOptions {
   resolutionStore?: ProactiveResolutionStore;
   /** Optional InboxStore so marking a proactive card Done acknowledges correlated inbox events. */
   inboxStore?: InboxStore;
+  /** Optional broker hook: if `ownsQuestion` returns true, the answer is delivered to the broker without starting a main LLM turn. */
+  ownsBrokerQuestion?: (questionId: string) => boolean;
+  onQuestionAnswered?: (
+    questionId: string,
+    answer: { optionId?: string | null; text?: string | null; resolvedBy?: string | null },
+  ) => Promise<boolean> | boolean;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
   now?: () => number;
@@ -674,6 +680,8 @@ export class UnharnessChannel {
   private server: ReturnType<typeof Bun.serve<LiveAudioSocketData>> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeSessionChanges: (() => void) | null = null;
+  private readonly ownsBrokerQuestion?: UnharnessChannelOptions["ownsBrokerQuestion"];
+  private readonly onQuestionAnswered?: UnharnessChannelOptions["onQuestionAnswered"];
   private hydrated = false;
 
   constructor(options: UnharnessChannelOptions) {
@@ -713,6 +721,8 @@ export class UnharnessChannel {
     this.resolutionStore =
       options.resolutionStore ?? new ProactiveResolutionStore(db, { now: this.now });
     this.inboxStore = options.inboxStore;
+    this.ownsBrokerQuestion = options.ownsBrokerQuestion;
+    this.onQuestionAnswered = options.onQuestionAnswered;
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
     this.pairingStore = new SqlitePairingCodeStore(db);
@@ -2477,6 +2487,46 @@ export class UnharnessChannel {
               llmText,
               decodedAttachments.map((item) => item.prepared),
             );
+            const emitAnswerEvents = (): void => {
+              this.service.events.emitDurable(
+                {
+                  type: "message.created",
+                  messageId,
+                  role: "user",
+                  origin: "user",
+                  idempotencyKey: req.idempotency_key,
+                  disposition: "started",
+                  replyTo: questionId,
+                  ...(matchedOption ? { optionId: matchedOption.id } : {}),
+                  parts: busUserParts,
+                },
+                sessionId,
+              );
+
+              this.service.events.emitDurable(
+                {
+                  type: "question.resolved",
+                  sessionId,
+                  questionId,
+                  status: "answered",
+                  answerMessageId: messageId,
+                  resolvedBy: deviceId,
+                },
+                sessionId,
+              );
+            };
+
+            const isBrokerOwned = this.ownsBrokerQuestion?.(questionId) === true;
+            if (isBrokerOwned) {
+              emitAnswerEvents();
+              await this.onQuestionAnswered?.(questionId, {
+                optionId: matchedOption?.id ?? null,
+                text: answerText || null,
+                resolvedBy: deviceId,
+              });
+              return { message_id: messageId, disposition: "started" };
+            }
+
             const busy = this.isSessionBusy(runtime);
             const disposition = busy ? "queued" : "started";
 
@@ -2492,7 +2542,7 @@ export class UnharnessChannel {
             }
             this.streams.emittedUspRequestIds.add(requestId);
 
-            const emitAnswerEvents = (): void => {
+            const emitTurnAnswerEvents = (): void => {
               this.service.events.emitDurable(
                 {
                   type: "message.created",
@@ -2522,13 +2572,13 @@ export class UnharnessChannel {
             };
 
             if (busy) {
-              emitAnswerEvents();
+              emitTurnAnswerEvents();
             } else {
               const submission = await this.service.submit(requestId, content, "followUp", {
                 sessionId,
                 conversational: true,
                 ...(clientContext ? { clientContext } : {}),
-                beforeSubmit: emitAnswerEvents,
+                beforeSubmit: emitTurnAnswerEvents,
               });
               void this.service.waitForReply(submission).catch(() => {
                 runtime.pendingRunStart = false;

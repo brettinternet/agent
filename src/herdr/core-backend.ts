@@ -19,6 +19,8 @@ import {
   type HerdrBackend,
   type HerdrClosePaneOptions,
   type HerdrClosePaneResult,
+  type HerdrDocEvent,
+  type HerdrDocSubscriptionHandlers,
   type HerdrOpenLayoutOptions,
   type HerdrOpenLayoutResult,
   type HerdrPaneInfo,
@@ -987,5 +989,173 @@ export class HerdrCoreBackend implements HerdrBackend {
         }
       });
     });
+  }
+
+  async setDoc(name: string, value: unknown, machine?: string): Promise<void> {
+    const trimmedName = name.trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(trimmedName)) {
+      throw new Error(`Invalid herdr-core document name: "${name}"`);
+    }
+    const targetMachine =
+      machine?.trim() && machine.trim() !== "local" ? machine.trim() : undefined;
+    const onParam = targetMachine ? { on: targetMachine } : {};
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let version = 0;
+      try {
+        const existing = await this.request("doc.get", { name: trimmedName, ...onParam }, 5_000);
+        if (isRecord(existing) && typeof existing.version === "number" && existing.version >= 0) {
+          version = existing.version;
+        }
+      } catch {
+        version = 0;
+      }
+
+      try {
+        await this.request(
+          "doc.set",
+          {
+            name: trimmedName,
+            value,
+            version,
+            ...onParam,
+          },
+          5_000,
+        );
+        return;
+      } catch (err) {
+        if (attempt === 0 && err instanceof Error && /version|conflict/i.test(err.message)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  subscribeDocs(
+    prefixes: readonly string[],
+    handlers: HerdrDocSubscriptionHandlers,
+  ): HerdrSubscriptionHandle {
+    let closedByCaller = false;
+    let socket: net.Socket | null = null;
+    let acked = false;
+    let reportedClose = false;
+    let buffer = "";
+    const id = nextRequestId("doc");
+
+    const handle: HerdrSubscriptionHandle = {
+      close: () => {
+        closedByCaller = true;
+        if (socket) {
+          socket.destroy();
+          socket = null;
+        }
+      },
+    };
+
+    const reportClose = (err?: Error) => {
+      if (reportedClose) return;
+      reportedClose = true;
+      if (socket) {
+        socket.destroy();
+        socket = null;
+      }
+      if (!closedByCaller) {
+        if (err) handlers.onError?.(err);
+        handlers.onClose?.();
+      }
+    };
+
+    const emitDoc = (raw: Record<string, unknown>) => {
+      const name = typeof raw.name === "string" ? raw.name.trim() : "";
+      if (!name) return;
+      const machine =
+        typeof raw.machine === "string" && raw.machine.trim()
+          ? raw.machine.trim()
+          : typeof raw.on === "string" && raw.on.trim()
+            ? raw.on.trim()
+            : undefined;
+      const version = typeof raw.version === "number" ? raw.version : undefined;
+      const docEvent: HerdrDocEvent = {
+        name,
+        ...(machine ? { machine } : {}),
+        value: raw.value,
+        ...(version !== undefined ? { version } : {}),
+      };
+      handlers.onDoc(docEvent);
+    };
+
+    const socketPath = this.socketPath;
+    socket = net.createConnection(socketPath);
+    socket.unref?.();
+    const ackTimer = setTimeout(() => {
+      if (!acked) reportClose(new Error("herdr-core doc events.subscribe timed out"));
+    }, SUBSCRIBE_TIMEOUT_MS);
+    ackTimer.unref?.();
+
+    socket.on("error", (err) => {
+      clearTimeout(ackTimer);
+      reportClose(err);
+    });
+    socket.on("end", () => {
+      clearTimeout(ackTimer);
+      reportClose();
+    });
+    socket.on("close", () => {
+      clearTimeout(ackTimer);
+      reportClose();
+    });
+
+    socket.on("connect", () => {
+      if (closedByCaller || !socket) {
+        socket?.destroy();
+        return;
+      }
+      socket.write(
+        `${JSON.stringify({
+          id,
+          jsonrpc: "2.0",
+          method: "events.subscribe",
+          params: { docs: [...prefixes] },
+        })}\n`,
+      );
+    });
+
+    socket.on("data", (chunk) => {
+      if (closedByCaller) return;
+      buffer += chunk.toString("utf8");
+      for (;;) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        const parsed = parseJsonLine(line);
+        if (!parsed) continue;
+
+        if (!acked) {
+          if (parsed.id !== id) continue;
+          clearTimeout(ackTimer);
+          if ("error" in parsed && parsed.error !== undefined) {
+            reportClose(formatRpcError("events.subscribe", parsed.error));
+            return;
+          }
+          acked = true;
+          if (isRecord(parsed.result) && Array.isArray(parsed.result.docs)) {
+            for (const entry of parsed.result.docs) {
+              if (isRecord(entry)) emitDoc(entry);
+            }
+          }
+          continue;
+        }
+
+        if (parsed.method === "event" && isRecord(parsed.params)) {
+          if (parsed.params.type === "doc") {
+            emitDoc(parsed.params);
+          }
+        }
+      }
+    });
+
+    return handle;
   }
 }

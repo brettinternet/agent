@@ -17,6 +17,7 @@ import {
   type RelayFollowupSyncEventInput,
   RelayFollowupSyncEventInputSchema,
 } from "../followups/store.ts";
+import { PiBrokerQuestionRequestSchema, type PiQuestionBroker } from "../herdr/question-broker.ts";
 import {
   buildGotifyReceipt,
   buildNtfyReceipt,
@@ -352,6 +353,7 @@ export interface InboxServerOptions {
   credentials: readonly InboxClientCredential[];
   store: InboxStore;
   presence?: DeskPresenceTracker;
+  questionBroker?: PiQuestionBroker;
   rateLimitPerMinute?: number;
   allowedOrigins?: readonly string[];
   adapters?: InboxServerAdapters;
@@ -669,6 +671,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
   const server = Bun.serve({
     hostname: options.bind,
     port: options.port,
+    idleTimeout: 65,
     async fetch(request) {
       const url = new URL(request.url);
 
@@ -1072,6 +1075,123 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           },
           202,
         );
+      }
+
+      if (url.pathname === "/v1/broker/questions") {
+        if (!options.questionBroker) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (request.method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+        }
+        if (!limiter.allow(client)) {
+          return jsonResponse(
+            { error: "rate_limited", message: "Rate limit exceeded for this client; retry later." },
+            429,
+          );
+        }
+        const body = await readBoundedJson(request);
+        if (!body.ok) {
+          return jsonResponse({ error: body.error }, body.status);
+        }
+        const parsed = PiBrokerQuestionRequestSchema.safeParse(body.value);
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+          return jsonResponse(
+            {
+              error: "invalid_request",
+              message: `${field}${issue?.message ?? "Invalid broker question payload"}`,
+            },
+            400,
+          );
+        }
+        let submitted: ReturnType<PiQuestionBroker["submit"]>;
+        try {
+          submitted = options.questionBroker.submit(client, parsed.data);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = /another client|different client/i.test(msg) ? 409 : 400;
+          return jsonResponse(
+            { error: status === 409 ? "conflict" : "invalid_request", message: msg },
+            status,
+          );
+        }
+        const rawWaitMs = Number(url.searchParams.get("wait_ms") ?? "0");
+        if (Number.isFinite(rawWaitMs) && rawWaitMs > 0) {
+          const clampedWaitMs = Math.min(Math.max(Math.trunc(rawWaitMs), 1), 55_000);
+          const waited = await options.questionBroker.waitForResult(
+            submitted.requestId,
+            clampedWaitMs,
+            request.signal,
+          );
+          if (waited) {
+            return jsonResponse({ ok: true, ...waited }, 200);
+          }
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            request_id: submitted.requestId,
+            status: submitted.status,
+            active_question_id: submitted.activeQuestionId,
+            herdr_group_key: submitted.herdrGroupKey,
+            due_at: submitted.dueAt,
+            expires_at: submitted.expiresAt,
+            deduplicated: submitted.deduplicated,
+          },
+          submitted.deduplicated ? 200 : 201,
+        );
+      }
+
+      if (url.pathname.startsWith("/v1/broker/questions/")) {
+        if (!options.questionBroker) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        const rawId = url.pathname.slice("/v1/broker/questions/".length);
+        if (!rawId || rawId.includes("/") || !/^[A-Za-z0-9._:-]{1,64}$/.test(rawId)) {
+          return jsonResponse({ error: "invalid_request", message: "Invalid request_id" }, 400);
+        }
+        const existing = options.questionBroker.get(rawId);
+        if (!existing) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (existing.client !== client) {
+          return jsonResponse({ error: "forbidden" }, 403);
+        }
+
+        if (request.method === "GET") {
+          const rawWaitMs = Number(url.searchParams.get("wait_ms") ?? "0");
+          const waitMs =
+            Number.isFinite(rawWaitMs) && rawWaitMs > 0
+              ? Math.min(Math.trunc(rawWaitMs), 55_000)
+              : 0;
+          const result = await options.questionBroker.waitForResult(rawId, waitMs, request.signal);
+          if (!result) {
+            return jsonResponse({ error: "not_found" }, 404);
+          }
+          return jsonResponse({ ok: true, ...result }, 200);
+        }
+
+        if (request.method === "DELETE") {
+          let reason = url.searchParams.get("reason")?.trim() || undefined;
+          if (!reason && (request.headers.get("content-type") ?? "").includes("application/json")) {
+            const body = await readBoundedJson(request);
+            if (body.ok && typeof body.value === "object" && body.value !== null) {
+              const rawReason = (body.value as Record<string, unknown>).reason;
+              if (typeof rawReason === "string" && rawReason.trim()) {
+                reason = rawReason.trim().slice(0, 120);
+              }
+            }
+          }
+          const cancelled = await options.questionBroker.cancel(rawId, reason);
+          if (!cancelled) {
+            return jsonResponse({ error: "not_found" }, 404);
+          }
+          return jsonResponse({ ok: true, ...cancelled }, 200);
+        }
+
+        return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, DELETE" });
       }
 
       return jsonResponse({ error: "not_found" }, 404);

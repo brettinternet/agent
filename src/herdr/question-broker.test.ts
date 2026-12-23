@@ -1,0 +1,555 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { SessionEventBus } from "../events/bus.ts";
+import type { DurableSessionEvent } from "../events/types.ts";
+import { DeskPresenceTracker } from "../inbox/presence.ts";
+import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
+import { InboxStore } from "../inbox/store.ts";
+import { QuestionStore } from "../questions/store.ts";
+import {
+  PiBrokerQuestionRequestSchema,
+  PiQuestionBroker,
+  type PiQuestionBrokerOptions,
+} from "./question-broker.ts";
+
+function createTestHarness(
+  options: {
+    initialNow?: number;
+    defaultDeskDwellSeconds?: number;
+    autoScheduleTimers?: boolean;
+    writeDoc?: PiQuestionBrokerOptions["writeDoc"];
+  } = {},
+) {
+  let currentNow = options.initialNow ?? 1_700_000_000_000;
+  const now = () => currentNow;
+  const advance = (ms: number) => {
+    currentNow += ms;
+    return currentNow;
+  };
+
+  const db = new Database(":memory:");
+  const questions = new QuestionStore(db, { now });
+  const events = new SessionEventBus(db, { now });
+  const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+
+  const emitted: DurableSessionEvent[] = [];
+  events.subscribe((ev) => {
+    if (ev.kind === "durable") emitted.push(ev);
+  });
+
+  const broker = new PiQuestionBroker({
+    db,
+    questions,
+    presence,
+    events,
+    defaultDeskDwellSeconds: options.defaultDeskDwellSeconds ?? 60,
+    writeDoc: options.writeDoc,
+    now,
+    autoScheduleTimers: options.autoScheduleTimers ?? false,
+  });
+
+  return { db, questions, events, presence, broker, emitted, now, advance };
+}
+
+describe("PiBrokerQuestionRequestSchema", () => {
+  test("rejects allowText=false with no options and enforces bounds", () => {
+    expect(() =>
+      PiBrokerQuestionRequestSchema.parse({
+        questions: [{ header: "Deploy", question: "Proceed?", options: [], allowText: false }],
+      }),
+    ).toThrow();
+
+    expect(() =>
+      PiBrokerQuestionRequestSchema.parse({
+        request_id: "bad id with spaces",
+        questions: [{ header: "Q", question: "What?" }],
+      }),
+    ).toThrow();
+
+    expect(() =>
+      PiBrokerQuestionRequestSchema.parse({
+        questions: [],
+      }),
+    ).toThrow();
+
+    const valid = PiBrokerQuestionRequestSchema.parse({
+      request_id: "req_1:abc-2",
+      machine: "work-a",
+      agent: "pi-dev",
+      pane_id: "work-a/t7",
+      questions: [
+        {
+          header: "Runtime",
+          question: "Which target?",
+          options: [{ label: "Bun", description: "Fast JS runtime" }],
+        },
+      ],
+    });
+    expect(valid.expires_in_seconds).toBe(900);
+    expect(valid.questions[0]?.multiSelect).toBe(false);
+    expect(valid.questions[0]?.allowText).toBe(true);
+  });
+});
+
+describe("PiQuestionBroker", () => {
+  test("immediately surfaces question #0 when away or dwell is 0 and redacts secrets", () => {
+    const { broker, questions, emitted } = createTestHarness();
+
+    const syntheticApiKey = `sk_live_${"x".repeat(16)}`;
+    const syntheticPassword = `pass_${"y".repeat(14)}`;
+    const syntheticPat = `ghp_${"a".repeat(36)}`;
+    const submitted = broker.submit("pi-client", {
+      request_id: "req-away-1",
+      machine: "work-a",
+      agent: "pi",
+      pane_id: "t7",
+      questions: [
+        {
+          header: "Auth",
+          question: `Use api_key=${syntheticApiKey} for staging?`,
+          options: [
+            {
+              label: "Yes",
+              description: `Uses password=${syntheticPassword}`,
+              preview: `export TOKEN=${syntheticPat}`,
+            },
+            { label: "No" },
+          ],
+        },
+      ],
+    });
+
+    expect(submitted.status).toBe("open");
+    expect(submitted.deduplicated).toBe(false);
+    expect(submitted.herdrGroupKey).toBe("herdr:work-a:t7");
+    expect(submitted.activeQuestionId).not.toBeNull();
+
+    const openQuestion = submitted.activeQuestionId
+      ? questions.get(submitted.activeQuestionId)
+      : null;
+    expect(openQuestion).not.toBeNull();
+    expect(openQuestion?.herdrGroupKey).toBe("herdr:work-a:t7");
+    expect(openQuestion?.prompt).not.toContain(syntheticApiKey);
+    expect(openQuestion?.prompt).not.toContain(syntheticPassword);
+    expect(openQuestion?.prompt).toContain("[REDACTED]");
+
+    const stored = broker.get("req-away-1");
+    expect(stored?.questions[0]?.question).not.toContain(syntheticApiKey);
+    expect(stored?.questions[0]?.options[0]?.description).not.toContain(syntheticPassword);
+    expect(stored?.questions[0]?.options[0]?.preview).not.toContain(syntheticPat);
+
+    const requestedEvents = emitted.filter((ev) => ev.type === "question.requested");
+    expect(requestedEvents).toHaveLength(1);
+
+    // Idempotent duplicate submit from same client returns existing record; different client throws.
+    const dup = broker.submit("pi-client", {
+      request_id: "req-away-1",
+      questions: [{ header: "Other", question: "Ignored" }],
+    });
+    expect(dup.deduplicated).toBe(true);
+    expect(dup.activeQuestionId).toBe(submitted.activeQuestionId);
+
+    expect(() =>
+      broker.submit("other-client", {
+        request_id: "req-away-1",
+        questions: [{ header: "Other", question: "Conflict" }],
+      }),
+    ).toThrow();
+  });
+
+  test("defers while desk is active with dwell > 0, promotes on dwell due or away transition", () => {
+    const { broker, presence, questions, emitted, now, advance } = createTestHarness({
+      defaultDeskDwellSeconds: 120,
+    });
+    presence.report("desk-host", { state: "active", ttl_seconds: 300 });
+
+    const deferred = broker.submit("pi-client", {
+      request_id: "req-dwell-1",
+      machine: "work-a",
+      pane_id: "t1",
+      questions: [{ header: "Lint", question: "Auto-fix warnings?" }],
+    });
+    expect(deferred.status).toBe("deferred");
+    expect(deferred.activeQuestionId).toBeNull();
+    expect(deferred.dueAt).toBe(now() + 120_000);
+    expect(questions.listOpen()).toHaveLength(0);
+
+    // Effective dwell = 0 overrides desk active deferral.
+    const immediate = broker.submit("pi-client", {
+      request_id: "req-immediate-1",
+      desk_dwell_seconds: 0,
+      questions: [{ header: "Urgent", question: "Approve rollback?" }],
+    });
+    expect(immediate.status).toBe("open");
+    expect(questions.listOpen()).toHaveLength(1);
+
+    // Second deferred item with longer dwell to test promoteForAway vs flushDeferredDue.
+    broker.submit("pi-client", {
+      request_id: "req-dwell-2",
+      desk_dwell_seconds: 300,
+      questions: [{ header: "Tests", question: "Run slow suite?" }],
+    });
+
+    // Advance past 120s -> only req-dwell-1 becomes due.
+    advance(120_000);
+    const flushed = broker.flushDeferredDue();
+    expect(flushed.map((r) => r.requestId)).toEqual(["req-dwell-1"]);
+    expect(broker.get("req-dwell-1")?.state).toBe("open");
+    expect(broker.get("req-dwell-2")?.state).toBe("deferred");
+
+    // Transition to away -> promoteForAway surfaces req-dwell-2 immediately.
+    const promoted = broker.promoteForAway();
+    expect(promoted.map((r) => r.requestId)).toEqual(["req-dwell-2"]);
+    expect(broker.get("req-dwell-2")?.state).toBe("open");
+
+    const requestedEvents = emitted.filter((ev) => ev.type === "question.requested");
+    expect(requestedEvents).toHaveLength(3);
+  });
+
+  test("steps multi-question flow, parses single/multi-select + custom text, resolves waiter, and writes doc best-effort", async () => {
+    const docWrites: Array<{ key: string; value: unknown; machine?: string }> = [];
+    const { broker, questions, emitted } = createTestHarness({
+      writeDoc: async (key, value, machine) => {
+        docWrites.push({ key, value, machine });
+      },
+    });
+
+    const submitted = broker.submit("pi-client", {
+      request_id: "req-multi-1",
+      machine: "work-a",
+      agent: "pi-coder",
+      questions: [
+        {
+          header: "Strategy",
+          question: "Choose rollout strategy",
+          options: [{ label: "Canary" }, { label: "Blue/Green" }],
+          multiSelect: false,
+          allowText: false,
+        },
+        {
+          header: "Checks",
+          question: "Which checks should run?",
+          options: [{ label: "Lint" }, { label: "Unit" }, { label: "E2E" }],
+          multiSelect: true,
+          allowText: true,
+        },
+      ],
+    });
+
+    expect(submitted.activeQuestionId).not.toBeNull();
+    const q1Id = submitted.activeQuestionId ?? "";
+
+    // Unrelated questionId is ignored.
+    const unrelated = await broker.handleQuestionAnswered("q_unrelated", { text: "hi" });
+    expect(unrelated).toEqual({ handled: false });
+
+    const waiterPromise = broker.waitForResult("req-multi-1", 5_000);
+
+    // Answer question #0 by optionId.
+    const step1 = await broker.handleQuestionAnswered(q1Id, {
+      optionId: "opt_2",
+      text: "Blue/Green",
+      resolvedBy: "user:mobile",
+    });
+    expect(step1.handled).toBe(true);
+    if (!step1.handled || step1.completed) {
+      throw new Error("Expected step1 to advance to question #1");
+    }
+    expect(step1.nextQuestionId).toBeTruthy();
+
+    const q2 = questions.get(step1.nextQuestionId);
+    expect(q2?.prompt).toContain("[2/2] Checks");
+    expect(q2?.prompt).toContain("Multi-select");
+
+    // Answer question #1 with comma-separated index + label + custom text.
+    const step2 = await broker.handleQuestionAnswered(step1.nextQuestionId, {
+      text: "1, E2E, smoke-test",
+      resolvedBy: "user:mobile",
+    });
+    expect(step2.handled).toBe(true);
+    if (!step2.handled || !step2.completed) {
+      throw new Error("Expected step2 to complete broker request");
+    }
+
+    expect(step2.result.status).toBe("answered");
+    expect(step2.result.cancelled).toBe(false);
+    expect(step2.result.answers).toHaveLength(2);
+    expect(step2.result.answers[0]?.selectedOptions).toEqual(["Blue/Green"]);
+    expect(step2.result.answers[0]?.customText).toBeNull();
+    expect(step2.result.answers[1]?.selectedOptions).toEqual(["Lint", "E2E"]);
+    expect(step2.result.answers[1]?.customText).toBe("smoke-test");
+
+    const waited = await waiterPromise;
+    expect(waited).toEqual(step2.result);
+
+    expect(docWrites).toHaveLength(1);
+    expect(docWrites[0]?.key).toBe("agent.broker.question.req-multi-1");
+    expect(docWrites[0]?.machine).toBe("work-a");
+    expect(docWrites[0]?.value).toEqual(step2.result);
+
+    expect(emitted.filter((ev) => ev.type === "question.requested")).toHaveLength(2);
+  });
+
+  test("cancels open and deferred requests by id and herdr_group_key and tolerates writeDoc errors", async () => {
+    const { broker, presence, questions, emitted } = createTestHarness({
+      writeDoc: async () => {
+        throw new Error("federated doc offline");
+      },
+    });
+
+    const openSub = broker.submit("pi-client", {
+      request_id: "req-cancel-open",
+      machine: "work-a",
+      pane_id: "t9",
+      questions: [{ header: "Deploy", question: "Ship now?" }],
+    });
+    const waiter = broker.waitForResult("req-cancel-open", 5_000);
+
+    const cancelled = await broker.cancel("req-cancel-open", "answered_at_desk");
+    expect(cancelled?.status).toBe("cancelled");
+    expect(cancelled?.reason).toBe("answered_at_desk");
+    expect(await waiter).toEqual(cancelled);
+
+    const qId = openSub.activeQuestionId ?? "";
+    expect(questions.get(qId)?.state).toBe("withdrawn");
+    expect(
+      emitted.some(
+        (ev) =>
+          ev.type === "question.resolved" &&
+          ev.data.questionId === qId &&
+          ev.data.status === "withdrawn",
+      ),
+    ).toBe(true);
+
+    // Group cancellation across deferred and open requests.
+    presence.report("desk-host", { state: "active", ttl_seconds: 300 });
+    broker.submit("pi-client", {
+      request_id: "req-group-deferred",
+      machine: "work-b",
+      pane_id: "t3",
+      desk_dwell_seconds: 120,
+      questions: [{ header: "Q1", question: "First?" }],
+    });
+    broker.submit("pi-client", {
+      request_id: "req-group-open",
+      machine: "work-b",
+      pane_id: "t3",
+      desk_dwell_seconds: 0,
+      questions: [{ header: "Q2", question: "Second?" }],
+    });
+    broker.submit("pi-client", {
+      request_id: "req-other-group",
+      machine: "work-b",
+      pane_id: "t4",
+      desk_dwell_seconds: 0,
+      questions: [{ header: "Q3", question: "Other?" }],
+    });
+
+    const groupCancelled = await broker.cancelByHerdrGroupKey("herdr:work-b:t3", "herdr_resolved");
+    expect(groupCancelled.map((r) => r.requestId)).toEqual([
+      "req-group-deferred",
+      "req-group-open",
+    ]);
+    expect(broker.get("req-group-deferred")?.state).toBe("cancelled");
+    expect(broker.get("req-group-open")?.state).toBe("cancelled");
+    expect(broker.get("req-other-group")?.state).toBe("open");
+  });
+
+  test("expires overdue requests fail-closed and waitForResult returns pending/deferred on timeout", async () => {
+    const { broker, presence, questions, emitted, advance } = createTestHarness();
+
+    presence.report("desk-host", { state: "active", ttl_seconds: 600 });
+    broker.submit("pi-client", {
+      request_id: "req-deferred-timeout",
+      desk_dwell_seconds: 120,
+      expires_in_seconds: 600,
+      questions: [{ header: "D", question: "Deferred?" }],
+    });
+    const deferredWait = await broker.waitForResult("req-deferred-timeout", 10);
+    expect(deferredWait?.status).toBe("deferred");
+
+    const openSub = broker.submit("pi-client", {
+      request_id: "req-exp-1",
+      desk_dwell_seconds: 0,
+      expires_in_seconds: 60,
+      questions: [{ header: "E", question: "Expire me?" }],
+    });
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const abortedWait = await broker.waitForResult("req-exp-1", 5_000, abortController.signal);
+    expect(abortedWait?.status).toBe("pending");
+
+    const waiter = broker.waitForResult("req-exp-1", 5_000);
+    advance(60_000);
+    const expired = broker.expireDue();
+    expect(expired.map((r) => r.requestId)).toEqual(["req-exp-1"]);
+
+    const waited = await waiter;
+    expect(waited?.status).toBe("expired");
+    if (waited?.status === "expired") {
+      expect(waited.cancelled).toBe(true);
+    }
+
+    const qId = openSub.activeQuestionId ?? "";
+    expect(questions.get(qId)?.state).toBe("withdrawn");
+    expect(
+      emitted.some(
+        (ev) =>
+          ev.type === "question.resolved" &&
+          ev.data.questionId === qId &&
+          ev.data.status === "expired",
+      ),
+    ).toBe(true);
+
+    // Unknown request returns null.
+    expect(await broker.waitForResult("does-not-exist", 10)).toBeNull();
+  });
+
+  test("autoScheduleTimers promotes deferred requests and stop() clears pending timers", async () => {
+    const db = new Database(":memory:");
+    const questions = new QuestionStore(db);
+    const presence = new DeskPresenceTracker({ autoScheduleTimers: false });
+    presence.report("desk-host", { state: "active", ttl_seconds: 300 });
+
+    const broker = new PiQuestionBroker({
+      db,
+      questions,
+      presence,
+      defaultDeskDwellSeconds: 60,
+      autoScheduleTimers: true,
+    });
+
+    const submitted = broker.submit("pi-client", {
+      request_id: "req-timer-stop",
+      desk_dwell_seconds: 60,
+      questions: [{ header: "T", question: "Timer test?" }],
+    });
+    expect(submitted.status).toBe("deferred");
+    broker.stop();
+    expect(broker.get("req-timer-stop")?.state).toBe("deferred");
+  });
+
+  test("authenticated Inbox HTTP /v1/broker/questions enforces bearer auth, client isolation, long-poll answers, and cancel", async () => {
+    const db = new Database(":memory:");
+    const questions = new QuestionStore(db);
+    const events = new SessionEventBus(db);
+    const presence = new DeskPresenceTracker({ autoScheduleTimers: false });
+    const inboxStore = new InboxStore(db);
+    const broker = new PiQuestionBroker({
+      db,
+      questions,
+      presence,
+      events,
+      autoScheduleTimers: false,
+    });
+    const tokenA = `alpha-${"a".repeat(20)}`;
+    const tokenB = `bravo-${"b".repeat(20)}`;
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`pi-a:${tokenA},pi-b:${tokenB}`),
+      store: inboxStore,
+      presence,
+      questionBroker: broker,
+    });
+
+    try {
+      const unauth = await fetch(`${server.url}/v1/broker/questions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ questions: [{ header: "H", question: "Q?" }] }),
+      });
+      expect(unauth.status).toBe(401);
+
+      const submitRes = await fetch(`${server.url}/v1/broker/questions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          request_id: "http-piq-1",
+          machine: "work-a",
+          pane_id: "work-a/t7",
+          questions: [
+            {
+              header: "Deploy",
+              question: "Proceed with canary?",
+              options: [{ label: "Yes" }, { label: "No" }],
+            },
+          ],
+        }),
+      });
+      expect(submitRes.status).toBe(201);
+      const submitJson = (await submitRes.json()) as {
+        request_id: string;
+        status: string;
+        active_question_id: string;
+      };
+      expect(submitJson.request_id).toBe("http-piq-1");
+      expect(submitJson.status).toBe("open");
+      expect(submitJson.active_question_id).toBeTruthy();
+
+      const crossGet = await fetch(`${server.url}/v1/broker/questions/http-piq-1`, {
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      expect(crossGet.status).toBe(403);
+
+      const pollPromise = fetch(`${server.url}/v1/broker/questions/http-piq-1?wait_ms=5000`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      await Bun.sleep(20);
+      expect(broker.ownsQuestion(submitJson.active_question_id)).toBe(true);
+      await broker.handleQuestionAnswered(submitJson.active_question_id, {
+        optionId: "opt_1",
+        text: "Yes",
+        resolvedBy: "dev_mobile",
+      });
+
+      const pollRes = await pollPromise;
+      expect(pollRes.status).toBe(200);
+      const pollJson = (await pollRes.json()) as {
+        status: string;
+        cancelled: boolean;
+        answers: Array<{ selectedOptions: string[] }>;
+      };
+      expect(pollJson.status).toBe("answered");
+      expect(pollJson.cancelled).toBe(false);
+      expect(pollJson.answers[0]?.selectedOptions).toEqual(["Yes"]);
+
+      const submit2 = await fetch(`${server.url}/v1/broker/questions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          request_id: "http-piq-2",
+          questions: [{ header: "Race", question: "Answered at desk?" }],
+        }),
+      });
+      expect(submit2.status).toBe(201);
+      const delRes = await fetch(
+        `${server.url}/v1/broker/questions/http-piq-2?reason=answered_at_desk`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${tokenA}` },
+        },
+      );
+      expect(delRes.status).toBe(200);
+      const delJson = (await delRes.json()) as {
+        status: string;
+        cancelled: boolean;
+        reason: string;
+      };
+      expect(delJson.status).toBe("cancelled");
+      expect(delJson.cancelled).toBe(true);
+      expect(delJson.reason).toBe("answered_at_desk");
+    } finally {
+      broker.stop();
+      await server.stop();
+      db.close();
+    }
+  });
+});

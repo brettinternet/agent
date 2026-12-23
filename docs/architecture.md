@@ -548,6 +548,12 @@ extensions:
     exact `status=blocked`, `expected_status_ms`, `expected_turn`, non-focused,
     and non-`auth` preconditions while `herdr_agent_prompt` continues to refuse
     `blocked` targets.
+  - `PiQuestionBroker` (`src/herdr/question-broker.ts`, exposed via Inbox
+    `/v1/broker/questions` and federated `herdr-core` `agent.broker.question.*`
+    documents; see `docs/agent-brokers.md`) races local Pi `ask_user_question`
+    TUI input against Unharness `QuestionRequest` prompts using desk presence
+    dwell, delivering structured answers directly without starting a main
+    assistant LLM turn.
   - Auto-watch suppresses noisy blocked escalation for child `herdr-core`
     terminals whose live `parent` terminal is actively `working` (unless
     explicitly watched), treats `status_kind: "auth"` blockers fail-closed as
