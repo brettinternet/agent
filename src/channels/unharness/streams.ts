@@ -234,6 +234,13 @@ export interface UnharnessStreamDeps {
   readonly previewText: (parts: readonly MessagePart[]) => string;
   readonly dispatchApprovalPush: (request: ApprovalRequest) => void;
   readonly dispatchQuestionPush: (request: QuestionRequest) => void;
+  readonly dispatchAttentionSupersedePush?: (input: {
+    readonly sessionId: string;
+    readonly kind: "approval" | "question";
+    readonly targetId: string;
+    readonly tag: string;
+    readonly status: "withdrawn" | "expired" | "resolved";
+  }) => void;
   readonly dispatchMessagePush: (
     sessionId: string,
     messageId: string,
@@ -750,6 +757,15 @@ export class UnharnessStreamBridge {
           },
           durableOpts,
         ) as KnownDurableEventEnvelope;
+        if (status === "withdrawn") {
+          this.deps.dispatchAttentionSupersedePush?.({
+            sessionId: event.data.sessionId,
+            kind: "approval",
+            targetId: event.data.approvalId,
+            tag: `approval:${event.data.approvalId}`,
+            status: "withdrawn",
+          });
+        }
         break;
       }
       case "question.requested": {
@@ -788,6 +804,15 @@ export class UnharnessStreamBridge {
           },
           durableOpts,
         );
+        if (event.data.status === "withdrawn") {
+          this.deps.dispatchAttentionSupersedePush?.({
+            sessionId: event.data.sessionId,
+            kind: "question",
+            targetId: event.data.questionId,
+            tag: `question:${event.data.questionId}`,
+            status: "withdrawn",
+          });
+        }
         break;
       }
       case "marker.created": {

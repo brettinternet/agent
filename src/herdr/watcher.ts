@@ -1,15 +1,19 @@
 import type { Database } from "bun:sqlite";
 import net from "node:net";
-import type { InboxRouter } from "../inbox/router.ts";
+import type { SessionEventBus } from "../events/bus.ts";
+import { formatHerdrBlockedNotificationTag, type InboxRouter } from "../inbox/router.ts";
 import {
   type InboxEventInput,
   type InboxHerdrContext,
   InboxHerdrContextSchema,
   type InboxStore,
 } from "../inbox/store.ts";
+import type { PolicyGate } from "../policy/gate.ts";
+import type { QuestionStore } from "../questions/store.ts";
 import {
   assertValidWatchName,
   type HerdrAgentInfo,
+  type HerdrBlockedKind,
   type HerdrClient,
   type HerdrSubscriptionHandle,
   type HerdrWatchState,
@@ -38,6 +42,11 @@ export interface WatchAlertEvent {
   machine: string;
   name: string;
   status: WatchAlertStatus;
+  statusKind?: HerdrBlockedKind;
+  statusMs?: number;
+  turn?: number;
+  labels?: Record<string, string>;
+  parent?: string;
   paneId?: string;
   workspaceId?: string;
   cwd?: string;
@@ -68,22 +77,67 @@ function buildHerdrContext(event: WatchAlertEvent): InboxHerdrContext | undefine
   const agent = event.name.trim();
   const paneId = event.paneId?.trim();
   const workspaceId = event.workspaceId?.trim();
+  const parent = event.parent?.trim();
 
-  const fullCandidate: Record<string, string> = {};
+  const fullCandidate: Record<string, unknown> = {};
   if (machine) fullCandidate.machine = machine;
   if (agent) fullCandidate.agent = agent;
   if (paneId) fullCandidate.pane_id = paneId;
   if (workspaceId) fullCandidate.workspace_id = workspaceId;
+  if (event.statusKind) fullCandidate.status_kind = event.statusKind;
+  if (event.statusMs !== undefined && Number.isFinite(event.statusMs) && event.statusMs >= 0) {
+    fullCandidate.status_ms = Math.floor(event.statusMs);
+  }
+  if (event.turn !== undefined && Number.isFinite(event.turn) && event.turn >= 0) {
+    fullCandidate.turn = Math.floor(event.turn);
+  }
+  if (parent) fullCandidate.parent = parent;
+  if (event.labels && Object.keys(event.labels).length > 0) {
+    fullCandidate.labels = event.labels;
+  }
 
   const full = InboxHerdrContextSchema.safeParse(fullCandidate);
   if (full.success) return full.data;
 
-  // Fall back to validated core fields if a non-standard pane/workspace ID was reported.
-  const minimalCandidate: Record<string, string> = {};
+  // Fall back to validated core fields if a non-standard pane/workspace/parent ID was reported.
+  const minimalCandidate: Record<string, unknown> = {};
   if (machine) minimalCandidate.machine = machine;
   if (agent) minimalCandidate.agent = agent;
+  if (event.statusKind) minimalCandidate.status_kind = event.statusKind;
+  if (event.statusMs !== undefined && Number.isFinite(event.statusMs) && event.statusMs >= 0) {
+    minimalCandidate.status_ms = Math.floor(event.statusMs);
+  }
+  if (event.turn !== undefined && Number.isFinite(event.turn) && event.turn >= 0) {
+    minimalCandidate.turn = Math.floor(event.turn);
+  }
   const minimal = InboxHerdrContextSchema.safeParse(minimalCandidate);
   return minimal.success ? minimal.data : undefined;
+}
+
+function extractAgentAlertMetadata(
+  live: HerdrAgentInfo,
+): Pick<WatchAlertEvent, "statusKind" | "statusMs" | "turn" | "labels" | "parent"> {
+  return {
+    ...(live.status_kind ? { statusKind: live.status_kind } : {}),
+    ...(typeof live.status_ms === "number" && Number.isFinite(live.status_ms) && live.status_ms >= 0
+      ? { statusMs: Math.floor(live.status_ms) }
+      : {}),
+    ...(typeof live.turn === "number" && Number.isFinite(live.turn) && live.turn >= 0
+      ? { turn: Math.floor(live.turn) }
+      : {}),
+    ...(live.labels && Object.keys(live.labels).length > 0 ? { labels: { ...live.labels } } : {}),
+    ...(live.parent?.trim() ? { parent: live.parent.trim() } : {}),
+  };
+}
+
+function hasWorkingLiveParent(
+  agent: HerdrAgentInfo,
+  liveByPane: ReadonlyMap<string, HerdrAgentInfo>,
+): boolean {
+  const parentAddr = agent.parent?.trim();
+  if (!parentAddr) return false;
+  const parent = liveByPane.get(parentAddr);
+  return parent?.agent_status === "working";
 }
 
 /**
@@ -120,6 +174,10 @@ export function mapHerdrWatchAlertToInboxEvent(
   const project = client.slice(0, 120);
 
   const metaLines = [`machine: ${machineLabel || "local"}`, `status: ${event.status}`];
+  if (event.statusKind) metaLines.push(`status_kind: ${event.statusKind}`);
+  if (event.statusMs !== undefined) metaLines.push(`status_ms: ${Math.floor(event.statusMs)}`);
+  if (event.turn !== undefined) metaLines.push(`turn: ${Math.floor(event.turn)}`);
+  if (event.parent?.trim()) metaLines.push(`parent: ${event.parent.trim()}`);
   if (event.workspaceId) metaLines.push(`workspace_id: ${event.workspaceId}`);
   if (event.paneId) metaLines.push(`pane_id: ${event.paneId}`);
   if (event.cwd?.trim()) metaLines.push(`cwd: ${event.cwd.trim()}`);
@@ -180,6 +238,69 @@ export function createHerdrInboxRouterHandler(
         `Failed to route Herdr alert through InboxRouter: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  };
+}
+
+export interface WithdrawCorrelatedHerdrAttentionOptions {
+  readonly groupKey: string;
+  readonly questions: Pick<QuestionStore, "withdrawByHerdrGroupKey">;
+  readonly policy: Pick<PolicyGate, "withdrawPendingByHerdrGroupKey">;
+  readonly events: Pick<SessionEventBus, "emitDurable">;
+  readonly supersedePushTag?: (tag: string, previewBody?: string) => void;
+  readonly summary?: string;
+  readonly now?: () => number;
+}
+
+export interface WithdrawCorrelatedHerdrAttentionResult {
+  readonly withdrawnQuestions: number;
+  readonly withdrawnApprovals: number;
+  readonly pushTagSuperseded: string;
+}
+
+/**
+ * Atomically withdraws any open Unharness questions and pending PolicyGate approvals
+ * correlated to a resolved Herdr target, emits durable `withdrawn` resolution events,
+ * and supersedes the blocked-agent push notification tag.
+ */
+export function withdrawCorrelatedHerdrAttention(
+  options: WithdrawCorrelatedHerdrAttentionOptions,
+): WithdrawCorrelatedHerdrAttentionResult {
+  const nowMs = (options.now ?? Date.now)();
+  const withdrawnQuestions = options.questions.withdrawByHerdrGroupKey(options.groupKey, nowMs);
+  for (const question of withdrawnQuestions) {
+    options.events.emitDurable(
+      {
+        type: "question.resolved",
+        sessionId: question.sessionId,
+        questionId: question.id,
+        status: "withdrawn",
+        resolvedBy: "herdr:resolved",
+      },
+      question.sessionId,
+    );
+  }
+
+  const withdrawnApprovals = options.policy.withdrawPendingByHerdrGroupKey(options.groupKey, nowMs);
+  for (const approval of withdrawnApprovals) {
+    options.events.emitDurable(
+      {
+        type: "approval.resolved",
+        sessionId: approval.sessionId,
+        approvalId: approval.id,
+        decision: "withdrawn",
+        resolvedAt: approval.resolvedAt ?? nowMs,
+      },
+      approval.sessionId,
+    );
+  }
+
+  const tag = formatHerdrBlockedNotificationTag(options.groupKey);
+  options.supersedePushTag?.(tag, options.summary ?? "Blocked Herdr agent resolved at desk");
+
+  return {
+    withdrawnQuestions: withdrawnQuestions.length,
+    withdrawnApprovals: withdrawnApprovals.length,
+    pushTagSuperseded: tag,
   };
 }
 
@@ -274,6 +395,7 @@ export class HerdrWatcher {
   private readonly workingSinceByPane = new Map<string, number>();
   private readonly pendingAutoDoneDwell = new Map<string, PendingAutoDoneDwell>();
   private readonly emittedAutoDone = new Map<string, EmittedAutoState>();
+  private readonly emittedExplicitBlocked = new Map<string, HerdrAgentInfo>();
   private stopped = true;
   private reconnectAttempt = 0;
 
@@ -501,6 +623,7 @@ export class HerdrWatcher {
     }
     this.pendingAutoDoneDwell.clear();
     this.emittedAutoDone.clear();
+    this.emittedExplicitBlocked.clear();
     this.workingSinceByPane.clear();
   }
 
@@ -529,6 +652,7 @@ export class HerdrWatcher {
       machine: "",
       name,
       status: "blocked",
+      ...extractAgentAlertMetadata(live),
       paneId: live.pane_id,
       workspaceId: live.workspace_id,
       ...(cwd ? { cwd } : {}),
@@ -563,6 +687,7 @@ export class HerdrWatcher {
       machine: "",
       name,
       status: "done",
+      ...extractAgentAlertMetadata(live),
       paneId: live.pane_id,
       workspaceId: live.workspace_id,
       ...(cwd ? { cwd } : {}),
@@ -615,7 +740,9 @@ export class HerdrWatcher {
       if (explicitNames.has(name) || explicitNames.has(paneId)) continue;
 
       const isBlockedUnfocused =
-        live.agent_status === "blocked" && (!this.ignoreFocused || !live.focused);
+        live.agent_status === "blocked" &&
+        (!this.ignoreFocused || !live.focused) &&
+        !hasWorkingLiveParent(live, liveByPane);
       const seq = live.state_change_seq ?? 0;
 
       if (isBlockedUnfocused) {
@@ -845,10 +972,24 @@ export class HerdrWatcher {
 
     const emitted: WatchAlertEvent[] = [];
     for (const entry of watches) {
+      const explicitKey = `${normalizedMachine}:${entry.name}`;
       const live =
         byKey.get(entry.name) ??
         (normalizedMachine ? byKey.get(`${normalizedMachine}/${entry.name}`) : undefined);
       if (!live) {
+        const prevBlocked = this.emittedExplicitBlocked.get(explicitKey);
+        if (prevBlocked) {
+          this.emittedExplicitBlocked.delete(explicitKey);
+          const resolvedEvent: WatchAlertEvent = {
+            machine: normalizedMachine,
+            name: entry.name,
+            status: "resolved",
+            paneId: prevBlocked.pane_id,
+            workspaceId: prevBlocked.workspace_id,
+          };
+          emitted.push(resolvedEvent);
+          await this.deliver(resolvedEvent);
+        }
         if (!entry.until.includes("absent")) continue;
         // Remove absent watch so we alert once on disappearance.
         this.unwatch([entry.name], normalizedMachine);
@@ -860,6 +1001,24 @@ export class HerdrWatcher {
         emitted.push(event);
         await this.deliver(event);
         continue;
+      }
+
+      const isExplicitBlockedUnfocused =
+        live.agent_status === "blocked" && (!this.ignoreFocused || !live.focused);
+      if (!isExplicitBlockedUnfocused) {
+        const prevBlocked = this.emittedExplicitBlocked.get(explicitKey);
+        if (prevBlocked) {
+          this.emittedExplicitBlocked.delete(explicitKey);
+          const resolvedEvent: WatchAlertEvent = {
+            machine: normalizedMachine,
+            name: entry.name,
+            status: "resolved",
+            paneId: live.pane_id,
+            workspaceId: live.workspace_id,
+          };
+          emitted.push(resolvedEvent);
+          await this.deliver(resolvedEvent);
+        }
       }
 
       if (this.ignoreFocused && live.focused) continue;
@@ -886,6 +1045,9 @@ export class HerdrWatcher {
         this.db
           .prepare("UPDATE herdr_watches SET last_notified_seq = ? WHERE machine = ? AND name = ?")
           .run(seq, normalizedMachine, entry.name);
+        if (live.agent_status === "blocked") {
+          this.emittedExplicitBlocked.set(explicitKey, live);
+        }
       }
 
       const cwd = resolveAgentCwd(live);
@@ -893,6 +1055,7 @@ export class HerdrWatcher {
         machine: normalizedMachine,
         name: entry.name,
         status: live.agent_status,
+        ...extractAgentAlertMetadata(live),
         paneId: live.pane_id,
         workspaceId: live.workspace_id,
         ...(cwd ? { cwd } : {}),

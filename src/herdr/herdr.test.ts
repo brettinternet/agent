@@ -5,11 +5,20 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { SessionEventBus } from "../events/bus.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
-import { InboxRouter } from "../inbox/router.ts";
-import { buildHerdrFocusUrl, InboxHerdrContextSchema, InboxStore } from "../inbox/store.ts";
+import { formatHerdrBlockedNotificationTag, InboxRouter } from "../inbox/router.ts";
+import {
+  buildHerdrFocusUrl,
+  computeHerdrGroupKey,
+  formatEventXml,
+  InboxHerdrContextSchema,
+  InboxStore,
+} from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
+import { PolicyGate } from "../policy/gate.ts";
 import { resolveToolLabel } from "../policy/labels.ts";
+import { QuestionStore } from "../questions/store.ts";
 import {
   assertAllowedCwd,
   assertSafePositional,
@@ -23,6 +32,7 @@ import {
   HerdrWatcher,
   mapHerdrWatchAlertToInboxEvent,
   type WatchAlertEvent,
+  withdrawCorrelatedHerdrAttention,
 } from "./watcher.ts";
 
 function baseHerdrConfig(allowedRoots: string[]) {
@@ -1116,8 +1126,9 @@ interface MockCoreTerminal {
   cwd: string;
   foreground?: { pid: number; name: string; argv: string[]; cwd: string } | null;
   labels: Record<string, string>;
+  parent?: string | null;
   state: "live" | "finished";
-  status: { state: string; app?: string } | null;
+  status: { state: string; app?: string; kind?: string | null } | null;
   status_ms?: number | null;
   turn?: number;
   reported?: boolean;
@@ -1624,6 +1635,284 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
       db.close();
       await mock.close();
       await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates herdr-core blocked metadata (status_kind, status_ms, turn, labels, parent) and suppresses auto-watch for working parents", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-meta-"));
+    const leadTerminal: MockCoreTerminal = {
+      address: "t1",
+      name: "lead",
+      argv: ["pi"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "working", app: "pi" },
+      status_ms: 1000,
+      turn: 1,
+      labels: { role: "lead", bl: "BL-102" },
+    };
+    const childTerminal: MockCoreTerminal = {
+      address: "t2",
+      name: "child-worker",
+      argv: ["claude"],
+      cwd: allowedDir,
+      parent: "t1",
+      state: "live",
+      reported: true,
+      status: { state: "blocked", kind: "permission", app: "claude" },
+      status_ms: 2500,
+      turn: 4,
+      labels: { role: "worker", bl: "BL-102" },
+    };
+    const terminals: MockCoreTerminal[] = [leadTerminal, childTerminal];
+    const mock = await startMockHerdrCoreServer({
+      terminals,
+      readTextByAddress: { t2: "Allow bash? [y/n]" },
+    });
+
+    const db = new Database(":memory:");
+    const alerts: WatchAlertEvent[] = [];
+    const noopRunner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const config = {
+      ...baseHerdrConfig([allowedDir]),
+      runtime: "herdr-core" as const,
+      default_runtime: "herdr-core" as const,
+      core_session: "default",
+    };
+    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+    const watcher = new HerdrWatcher(db, client, {
+      autoWatchBlocked: true,
+      autoWatchDwellMs: 0,
+      onAlert: (ev) => {
+        alerts.push(ev);
+      },
+    });
+
+    try {
+      await watcher.start();
+      // Child blocked while parent t1 is working: auto-watch suppresses noisy escalation.
+      const suppressed = await watcher.reconcile();
+      expect(suppressed).toHaveLength(0);
+
+      // Once parent t1 leaves working (idle), auto-watch escalates child with full metadata.
+      leadTerminal.status = { state: "idle", app: "pi" };
+      const escalated = await watcher.reconcile();
+      expect(escalated).toHaveLength(1);
+      const alert = escalated[0];
+      if (!alert) throw new Error("expected blocked alert");
+      expect(alert.status).toBe("blocked");
+      expect(alert.statusKind).toBe("permission");
+      expect(alert.statusMs).toBe(2500);
+      expect(alert.turn).toBe(4);
+      expect(alert.parent).toBe("t1");
+      expect(alert.labels).toEqual({ role: "worker", bl: "BL-102" });
+
+      const mapped = mapHerdrWatchAlertToInboxEvent(alert, 1_700_000_000_000);
+      expect(mapped.input.herdr?.status_kind).toBe("permission");
+      expect(mapped.input.herdr?.status_ms).toBe(2500);
+      expect(mapped.input.herdr?.turn).toBe(4);
+      expect(mapped.input.herdr?.parent).toBe("t1");
+      expect(mapped.input.herdr?.labels).toEqual({ role: "worker", bl: "BL-102" });
+
+      const inboxStore = new InboxStore(db);
+      const { event } = inboxStore.record(mapped.client, mapped.input);
+      const xml = formatEventXml(event);
+      expect(xml).toContain('herdr_status_kind="permission"');
+      expect(xml).toContain('herdr_status_ms="2500"');
+      expect(xml).toContain('herdr_turn="4"');
+      expect(xml).toContain('herdr_parent="t1"');
+
+      // Explicit watch still alerts even while parent t1 is working.
+      leadTerminal.status = { state: "working", app: "pi" };
+      childTerminal.status_ms = 3500;
+      watcher.watch(["child-worker"], ["blocked"]);
+      const explicitEmitted = await watcher.reconcile();
+      expect(
+        explicitEmitted.some((ev) => ev.name === "child-worker" && ev.status === "blocked"),
+      ).toBe(true);
+      expect(explicitEmitted.find((ev) => ev.status === "blocked")?.statusKind).toBe("permission");
+
+      // When explicitly watched child resumes working, watcher emits resolved.
+      childTerminal.status = { state: "working", app: "claude" };
+      childTerminal.status_ms = 4500;
+      const resolvedEmitted = await watcher.reconcile();
+      expect(
+        resolvedEmitted.some((ev) => ev.name === "child-worker" && ev.status === "resolved"),
+      ).toBe(true);
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("withdraws correlated open Unharness questions and pending approvals on herdr resolved and handles auth blockers notify-only", async () => {
+    const db = new Database(":memory:");
+    try {
+      const inboxStore = new InboxStore(db);
+      const questions = new QuestionStore(db);
+      const policy = new PolicyGate(db, {
+        approve: ["herdr_agent_prompt"],
+        deny: [],
+      });
+      const events = new SessionEventBus(db);
+      const presence = new DeskPresenceTracker({ autoScheduleTimers: false });
+
+      const emittedBusAlerts: Array<{
+        messageId: string;
+        source: string;
+        text: string;
+        notificationTag: string;
+      }> = [];
+      const supersededTags: Array<{ tag: string; body?: string }> = [];
+      let triageCalled = 0;
+      let mainCalled = 0;
+
+      const router = new InboxRouter({
+        store: inboxStore,
+        config: {
+          herdr_focus_base_url: "https://inbox.example.com",
+          sources: {
+            "herdr:local": {
+              mode: "immediate",
+              min_urgency: "low",
+              cooldown_seconds: 0,
+              flap_debounce_seconds: 0,
+              desk_dwell_seconds: 60,
+              batch_window_seconds: 60,
+            },
+          },
+          budget: {
+            max_per_source_per_hour: 10,
+            max_total_per_day: 50,
+            fail_open_high_urgency: true,
+          },
+          digest: {
+            enabled: false,
+            schedule: "0 8 * * *",
+            max_events_per_digest: 50,
+            include_self_resolved: false,
+          },
+        },
+        presence,
+        triageEvent: async () => {
+          triageCalled += 1;
+          return { ok: true, decision: { action: "escalate_to_main", reason: "test" } };
+        },
+        submitAndWait: async () => {
+          mainCalled += 1;
+          return { text: "main reply" };
+        },
+        emitToEventBus: (alert) => {
+          emittedBusAlerts.push({
+            messageId: alert.messageId,
+            source: alert.source,
+            text: alert.text,
+            notificationTag: alert.notificationTag,
+          });
+        },
+        onHerdrResolved: ({ groupKey, event }) => {
+          withdrawCorrelatedHerdrAttention({
+            groupKey,
+            questions,
+            policy,
+            events,
+            supersedePushTag: (tag, body) => supersededTags.push({ tag, body }),
+            summary: event.summary,
+          });
+        },
+        autoScheduleTimers: false,
+      });
+
+      // 1. status_kind=auth while away -> notify-only, zero triage/main LLM wakes, focus link included.
+      const { event: authEvent } = inboxStore.record("herdr:local", {
+        kind: "blocked",
+        urgency: "high",
+        summary: 'Herdr agent "oauth-worker" is blocked',
+        details: "machine: local\nstatus: blocked\nstatus_kind: auth\npane_id: t9",
+        herdr: {
+          machine: "local",
+          agent: "oauth-worker",
+          pane_id: "t9",
+          status_kind: "auth",
+          status_ms: 5000,
+          turn: 2,
+        },
+      });
+      const authOutcome = await router.handleEvent(authEvent);
+      expect(authOutcome.action).toBe("triaged");
+      expect(triageCalled).toBe(0);
+      expect(mainCalled).toBe(0);
+      expect(emittedBusAlerts).toHaveLength(1);
+      expect(emittedBusAlerts[0]?.source).toBe("inbox:auth:herdr_local");
+      expect(emittedBusAlerts[0]?.text).toContain(
+        "never enter passwords, OTPs, or secrets via chat",
+      );
+      expect(emittedBusAlerts[0]?.text).toContain(
+        "https://inbox.example.com/focus/herdr?terminal=t9",
+      );
+      const authGroupKey = computeHerdrGroupKey(authEvent.herdr);
+      if (!authGroupKey) throw new Error("expected auth group key");
+      expect(emittedBusAlerts[0]?.notificationTag).toBe(
+        formatHerdrBlockedNotificationTag(authGroupKey),
+      );
+
+      // 2. Correlated open Question + pending PolicyGate approval auto-withdraw on herdr resolved.
+      const targetGroupKey = "herdr:local:t7";
+      const q = questions.create({
+        prompt: "Pick deployment target",
+        options: [{ id: "staging", label: "Staging" }],
+        herdrGroupKey: targetGroupKey,
+      });
+      const appr = policy.requestApproval(
+        "herdr_agent_prompt",
+        { target: "t7", prompt: "continue" },
+        'Prompt Herdr agent "t7"',
+      );
+      expect(appr.herdrGroupKey).toBe(targetGroupKey);
+
+      const durableEvents: Array<{ type: string; data: Record<string, unknown> }> = [];
+      events.subscribe((ev) => {
+        if (ev.kind === "durable") {
+          durableEvents.push({ type: ev.type, data: ev.data as Record<string, unknown> });
+        }
+      });
+
+      const { event: resolvedEvent } = inboxStore.record("herdr:local", {
+        kind: "resolved",
+        urgency: "low",
+        summary: 'Herdr agent "worker" resumed or focused',
+        herdr: { machine: "local", agent: "worker", pane_id: "t7" },
+      });
+      await router.handleEvent(resolvedEvent);
+
+      expect(questions.get(q.id)?.state).toBe("withdrawn");
+      expect(policy.get(appr.id)?.status).toBe("withdrawn");
+      expect(
+        durableEvents.some(
+          (e) =>
+            e.type === "question.resolved" &&
+            e.data.questionId === q.id &&
+            e.data.status === "withdrawn",
+        ),
+      ).toBe(true);
+      expect(
+        durableEvents.some(
+          (e) =>
+            e.type === "approval.resolved" &&
+            e.data.approvalId === appr.id &&
+            e.data.decision === "withdrawn",
+        ),
+      ).toBe(true);
+      expect(
+        supersededTags.some((t) => t.tag === formatHerdrBlockedNotificationTag(targetGroupKey)),
+      ).toBe(true);
+    } finally {
+      db.close();
     }
   });
 });

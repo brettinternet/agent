@@ -37,6 +37,15 @@ export const InboxEventStatusSchema = z.enum([
 ]);
 export type InboxEventStatus = z.infer<typeof InboxEventStatusSchema>;
 
+export const HerdrBlockedKindSchema = z.enum(["permission", "question", "auth"]);
+export type HerdrBlockedKind = z.infer<typeof HerdrBlockedKindSchema>;
+
+const HerdrTerminalLabelsSchema = z
+  .record(z.string().trim().min(1).max(64), z.string().max(256))
+  .refine((val) => Object.keys(val).length <= 32, {
+    message: "herdr.labels supports at most 32 entries",
+  });
+
 export const InboxHerdrContextSchema = z
   .object({
     machine: z
@@ -78,6 +87,20 @@ export const InboxHerdrContextSchema = z
       .regex(/^w[a-zA-Z0-9]{1,16}$/, "herdr.workspace_id must match w<id>")
       .optional(),
     worked_seconds: z.number().int().min(0).max(31_536_000).optional(),
+    status_kind: HerdrBlockedKindSchema.optional(),
+    status_ms: z.number().int().min(0).optional(),
+    turn: z.number().int().min(0).optional(),
+    parent: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .regex(
+        /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\/)?t[a-zA-Z0-9]{1,16}$/,
+        "herdr.parent must match [machine/]t<id>",
+      )
+      .optional(),
+    labels: HerdrTerminalLabelsSchema.optional(),
   })
   .strict()
   .refine(
@@ -468,6 +491,14 @@ export function formatEventXml(
     ...(event.herdr?.workspace_id
       ? [`herdr_workspace_id="${escapeXmlAttr(event.herdr.workspace_id)}"`]
       : []),
+    ...(event.herdr?.status_kind
+      ? [`herdr_status_kind="${escapeXmlAttr(event.herdr.status_kind)}"`]
+      : []),
+    ...(event.herdr?.status_ms !== undefined
+      ? [`herdr_status_ms="${String(event.herdr.status_ms)}"`]
+      : []),
+    ...(event.herdr?.turn !== undefined ? [`herdr_turn="${String(event.herdr.turn)}"`] : []),
+    ...(event.herdr?.parent ? [`herdr_parent="${escapeXmlAttr(event.herdr.parent)}"`] : []),
     ...(herdrFocusUrl ? [`herdr_focus_url="${escapeXmlAttr(herdrFocusUrl)}"`] : []),
     ...(options.includeDecisionNote && event.decisionNote
       ? [`decision_note="${escapeXmlAttr(event.decisionNote)}"`]
@@ -604,6 +635,11 @@ export function formatInboxEventPrompt(
   const herdrGuidance = event.herdr
     ? [
         "- This event includes Herdr coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`). When useful to verify progress or diagnose a blocker, inspect the pane with `herdr_read` (omit `machine` for `local`, pass `machine` for remote hosts) before reporting. If follow-up steering is appropriate for an `idle`/`done` agent, propose it or invoke `herdr_agent_prompt` (Tier-2 approval gated).",
+        ...(event.herdr.status_kind === "auth"
+          ? [
+              '- SECURITY: `herdr_status_kind="auth"` indicates an interactive authentication prompt. Notify the user with the Herdr focus link only; NEVER ask the user to enter passwords, OTPs, or secrets via chat or `ask_user`.',
+            ]
+          : []),
         ...(focusUrl
           ? [
               `- When notifying the user, include the Herdr focus link \`[Focus in Herdr](${focusUrl})\` so they can jump straight to the pane.`,
@@ -802,7 +838,7 @@ export function formatFailOpenAlert(
 const KEY_VALUE_LINE_RE =
   /^(?:\*\*|__)?([A-Z][A-Za-z0-9 _-]{0,28})(?:\*\*|__)?:(?:\*\*|__)?\s+(.+)$/;
 const HERDR_META_LINE_RE =
-  /^(machine|status|workspace_id|tab_id|pane_id|cwd|working_seconds):\s+(.+)$/;
+  /^(machine|status|status_kind|status_ms|turn|parent|workspace_id|tab_id|pane_id|cwd|working_seconds):\s+(.+)$/;
 const FENCE_OPEN_RE = /^```([A-Za-z0-9_+-]*)\s*$/;
 const FENCE_CLOSE_RE = /^```\s*$/;
 const CODE_SECTION_HEADING_RE =
@@ -1133,6 +1169,9 @@ export function buildInboxAlertCard(
     if (event.herdr.pane_id) parts.push(redactInboxText(event.herdr.pane_id).slice(0, 32));
     if (parts.length > 0) {
       fields.unshift({ label: "Herdr", value: parts.join(" · "), mono: true });
+    }
+    if (event.herdr.status_kind) {
+      fields.push({ label: "Blocker", value: event.herdr.status_kind });
     }
   }
 

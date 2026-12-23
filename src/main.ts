@@ -26,7 +26,10 @@ import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
 import { herdrExtension } from "./herdr/extension.ts";
-import { createHerdrInboxRouterHandler } from "./herdr/watcher.ts";
+import {
+  createHerdrInboxRouterHandler,
+  withdrawCorrelatedHerdrAttention,
+} from "./herdr/watcher.ts";
 import { DeskPresenceTracker } from "./inbox/presence.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
@@ -75,6 +78,7 @@ async function main() {
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
   let telegram: TelegramChannel | null = null;
+  let unharness: UnharnessChannel | null = null;
   const service = await openService({
     directory: stateDir,
     buildModels: (credentials) =>
@@ -452,6 +456,16 @@ async function main() {
         return true;
       },
       emitToEventBus: emitProactiveEventBusAlert,
+      onHerdrResolved: ({ groupKey, event }) => {
+        withdrawCorrelatedHerdrAttention({
+          groupKey,
+          questions: service.questions,
+          policy: service.policy,
+          events: service.events,
+          supersedePushTag: (tag, body) => unharness?.supersedePushTag(tag, body),
+          summary: event.summary,
+        });
+      },
     });
     inboxPresence.setTransitionHandler((from, to) => {
       if (from === "active" && to === "away") {
@@ -644,7 +658,6 @@ async function main() {
     });
   }
 
-  let unharness: UnharnessChannel | null = null;
   if (config.channels.unharness.enabled) {
     const uhCfg = config.channels.unharness;
     const staticDir = uhCfg.static_dir ? resolveLocalPath(process.cwd(), uhCfg.static_dir) : null;

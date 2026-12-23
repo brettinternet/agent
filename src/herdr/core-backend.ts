@@ -31,6 +31,8 @@ import {
   isRemoteCwdAllowed,
   MAX_READ_CHARS,
   normalizeAgentStatus,
+  normalizeBlockedKind,
+  normalizeTerminalLabels,
   parseHerdrCoreAddress,
   resolveTargetMachine,
 } from "./backend.ts";
@@ -57,6 +59,7 @@ interface RawCoreTerminal {
   cwd?: unknown;
   foreground?: RawCoreForeground | null;
   labels?: Record<string, unknown>;
+  parent?: unknown;
   state?: unknown;
   status?: RawCoreStatus | null;
   status_ms?: unknown;
@@ -168,10 +171,25 @@ function extractStatusSeq(raw: RawCoreTerminal): number {
   return 0;
 }
 
+function normalizeNonNegativeInt(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  return null;
+}
+
+function normalizeParentAddress(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return parseHerdrCoreAddress(trimmed)?.address ?? null;
+}
+
 function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
   if (typeof raw.address !== "string" || !raw.address.trim()) return null;
   const address = raw.address.trim();
   const labels = isRecord(raw.labels) ? raw.labels : undefined;
+  const normalizedLabels = normalizeTerminalLabels(labels);
   const statusObj = isRecord(raw.status) ? raw.status : undefined;
   const hasStatus = typeof statusObj?.state === "string";
   const agentStatus: HerdrAgentStatus | null = hasStatus
@@ -179,6 +197,10 @@ function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
     : isAgentTerminal(raw)
       ? "unknown"
       : null;
+  const statusKind = agentStatus === "blocked" ? normalizeBlockedKind(statusObj?.kind) : undefined;
+  const statusMs = normalizeNonNegativeInt(raw.status_ms);
+  const turn = normalizeNonNegativeInt(raw.turn);
+  const parent = normalizeParentAddress(raw.parent);
   const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
   return {
     pane_id: address,
@@ -191,6 +213,11 @@ function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
     focused: false,
     agent: extractAgentKindFromTerminal(raw),
     agent_status: agentStatus,
+    ...(statusKind ? { status_kind: statusKind } : {}),
+    ...(statusMs !== null ? { status_ms: statusMs } : {}),
+    ...(turn !== null ? { turn } : {}),
+    ...(normalizedLabels ? { labels: normalizedLabels } : {}),
+    ...(parent ? { parent } : {}),
     runtime: "herdr-core",
   };
 }
@@ -200,12 +227,23 @@ function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
   if (typeof raw.address !== "string" || !raw.address.trim()) return null;
   const address = raw.address.trim();
   const labels = isRecord(raw.labels) ? raw.labels : undefined;
+  const normalizedLabels = normalizeTerminalLabels(labels);
   const statusObj = isRecord(raw.status) ? raw.status : undefined;
+  const agentStatus = normalizeAgentStatus(statusObj?.state);
+  const statusKind = agentStatus === "blocked" ? normalizeBlockedKind(statusObj?.kind) : undefined;
+  const statusMs = normalizeNonNegativeInt(raw.status_ms);
+  const turn = normalizeNonNegativeInt(raw.turn);
+  const parent = normalizeParentAddress(raw.parent);
   const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
   return {
     name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
     agent: extractAgentKindFromTerminal(raw),
-    agent_status: normalizeAgentStatus(statusObj?.state),
+    agent_status: agentStatus,
+    ...(statusKind ? { status_kind: statusKind } : {}),
+    ...(statusMs !== null ? { status_ms: statusMs } : {}),
+    ...(turn !== null ? { turn } : {}),
+    ...(normalizedLabels ? { labels: normalizedLabels } : {}),
+    ...(parent ? { parent } : {}),
     pane_id: address,
     tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
     workspace_id: typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",

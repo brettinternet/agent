@@ -535,10 +535,18 @@ extensions:
   - Herdr watch transitions map through the canonical
     `mapHerdrWatchAlertToInboxEvent` / `createHerdrInboxRouterHandler` pipeline
     (shared with `host-mcp-bridge`) into `InboxStore` + `InboxRouter` with
-    `herdr:<machine|local>` client provenance and structured `herdr`
-    coordinates, so watched agents receive Layer-0 source rules, Layer-1 triage,
+    `herdr:<machine|local>` client provenance and structured `herdr` coordinates
+    (including `herdr-core` `status_kind`, `status_ms`, `turn`, `labels`, and
+    `parent`), so watched agents receive Layer-0 source rules, Layer-1 triage,
     wake budgets, Unharness/Telegram delivery, and main-session assistant
     supervision (`herdr_read`, Tier-2 `herdr_agent_prompt`).
+  - Auto-watch suppresses noisy blocked escalation for child `herdr-core`
+    terminals whose live `parent` terminal is actively `working` (unless
+    explicitly watched), treats `status_kind: "auth"` blockers fail-closed as
+    notify-only alerts with Focus-in-Herdr links (never inviting credential
+    entry via chat), and withdraws correlated open Unharness questions and
+    pending PolicyGate approvals automatically on `resolved` events while
+    superseding blocked push notification tags.
 
 ## `AgentExtension` Registry vs. External MCP Servers
 

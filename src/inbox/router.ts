@@ -17,6 +17,7 @@ import {
 import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
+  buildHerdrFocusUrl,
   buildInboxAlertCard,
   classifyFlapTransition,
   computeFlapGroupKey,
@@ -31,6 +32,7 @@ import {
   type InboxStore,
   isNoReply,
   MAX_DIGEST_FEEDBACK_ITEMS,
+  redactInboxText,
 } from "./store.ts";
 import {
   formatTriageDecisionNote,
@@ -139,6 +141,12 @@ function sanitizeSegment(raw: string, maxLen = 48): string {
   return cleaned || "source";
 }
 
+/** Deterministic push notification tag for a blocked Herdr target so `resolved` can supersede it. */
+export function formatHerdrBlockedNotificationTag(groupKey: string): string {
+  const safe = groupKey.replace(/[^A-Za-z0-9._:/-]+/g, "_").slice(0, 96) || "unknown";
+  return `herdr:blocked:${safe}`;
+}
+
 export interface InboxSubmitReply {
   readonly text?: string | null;
   readonly answerId?: number;
@@ -231,6 +239,10 @@ export interface InboxRouterOptions {
   }) => Promise<SkillScriptRunOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
   readonly emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
+  readonly onHerdrResolved?: (input: {
+    readonly groupKey: string;
+    readonly event: InboxEventRecord;
+  }) => void | Promise<void>;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -251,6 +263,7 @@ export class InboxRouter {
   private readonly runSkillScript?: InboxRouterOptions["runSkillScript"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
+  private readonly onHerdrResolved?: InboxRouterOptions["onHerdrResolved"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
@@ -275,6 +288,7 @@ export class InboxRouter {
     this.runSkillScript = options.runSkillScript;
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
+    this.onHerdrResolved = options.onHerdrResolved;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
@@ -405,9 +419,17 @@ export class InboxRouter {
       return { action: "suppressed", reason: "mode_drop" };
     }
 
-    // 1b. Lightweight Herdr cancellation (`kind: "resolved"`) cancels pending desk-dwell events at $0.
+    // 1b. Lightweight Herdr cancellation (`kind: "resolved"`) cancels pending desk-dwell events at $0
+    // and withdraws any open Unharness questions/approvals correlated to that Herdr target.
     if (event.kind === "resolved") {
       const herdrKey = computeHerdrGroupKey(event.herdr);
+      if (herdrKey && this.onHerdrResolved) {
+        try {
+          await this.onHerdrResolved({ groupKey: herdrKey, event });
+        } catch {
+          // Resolution hooks must never prevent Herdr cancellation bookkeeping.
+        }
+      }
       if (herdrKey) {
         const pending = this.store.findActiveDebouncedEvent(event.client, herdrKey, 0, event.id);
         if (pending) {
@@ -540,6 +562,12 @@ export class InboxRouter {
       return { action: "batched", client: event.client };
     }
 
+    // 7a. Fail-closed notify-only handling for Herdr authentication prompts:
+    // never wake triage/main LLM or invite credential entry through chat/question forwarding.
+    if (event.kind === "blocked" && event.herdr?.status_kind === "auth") {
+      return this.deliverAuthBlockedNotifyOnly(event);
+    }
+
     // 7b. Run mode -> execute an approved skill script under the same wake budget.
     if (src.mode === "run" && src.run) {
       return this.dispatchSkillScript(event, src.run);
@@ -547,6 +575,64 @@ export class InboxRouter {
 
     // 8. Immediate mode -> enforce persistent proactive LLM wake budget.
     return this.dispatchImmediate(event);
+  }
+
+  private async deliverAuthBlockedNotifyOnly(event: InboxEventRecord): Promise<RouteOutcome> {
+    const safeClient = sanitizeSegment(event.client);
+    const focusBaseUrl = this.config.herdr_focus_base_url;
+    const focusUrl = buildHerdrFocusUrl(event.herdr, focusBaseUrl);
+    const targetLabel =
+      event.herdr?.agent || event.herdr?.pane_id || redactInboxText(event.summary);
+    const safeTarget = redactInboxText(targetLabel).slice(0, 120);
+    const note =
+      "Authentication required in terminal — handle directly in Herdr; never enter passwords, OTPs, or secrets via chat.";
+    const lines = [
+      `**[${redactInboxText(event.client)}]** (auth required)`,
+      `Agent \`${safeTarget}\` is waiting for interactive authentication.`,
+      note,
+      ...(focusUrl ? [`[Focus in Herdr](${focusUrl})`] : []),
+    ];
+    const alertText = lines.join("\n");
+    const card = buildInboxAlertCard(event, {
+      mode: "triage",
+      titleOverride: `Auth required: ${safeTarget}`,
+      bodyOverride: note,
+      urgencyOverride: "high",
+      herdrFocusBaseUrl: focusBaseUrl,
+    });
+    const herdrKey = computeHerdrGroupKey(event.herdr);
+    const tag = herdrKey
+      ? formatHerdrBlockedNotificationTag(herdrKey)
+      : `inbox:${safeClient}:${event.id}`;
+
+    if (this.emitToEventBus) {
+      await this.emitToEventBus({
+        messageId: `msg_inbox_auth_${event.id}`,
+        source: `inbox:auth:${safeClient}`,
+        text: alertText,
+        pushUrgency: "high",
+        notificationTag: tag,
+        card: {
+          title: card.title ?? `Auth required: ${safeTarget}`,
+          json: JSON.stringify(card),
+        },
+        correlation: {
+          inboxClient: event.client,
+          inboxEventId: event.id,
+          ...(focusUrl ? { url: focusUrl } : {}),
+        },
+      });
+    }
+    if (this.deliverToTelegram) {
+      await this.deliverToTelegram(alertText).catch(() => false);
+    }
+    this.store.markTriaged(event.id, "triaged", "auth_notify_only");
+    return {
+      action: "triaged",
+      delivered: true,
+      noReply: false,
+      triageAction: "notify_now",
+    };
   }
 
   private async dispatchSkillScript(
@@ -740,7 +826,10 @@ export class InboxRouter {
           urgencyOverride: urgency,
           herdrFocusBaseUrl: focusBaseUrl,
         });
-        const tag = `inbox:${safeClient}:${event.id}`;
+        const herdrKey = event.kind === "blocked" ? computeHerdrGroupKey(event.herdr) : null;
+        const tag = herdrKey
+          ? formatHerdrBlockedNotificationTag(herdrKey)
+          : `inbox:${safeClient}:${event.id}`;
         if (this.emitToEventBus) {
           const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;
           await this.emitToEventBus({
@@ -816,7 +905,10 @@ export class InboxRouter {
     const alertText = formatFailOpenAlert(event, reason, focusBaseUrl);
     const card = buildInboxAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
     const safeClient = sanitizeSegment(event.client);
-    const tag = `inbox:${safeClient}:${event.id}`;
+    const herdrKey = event.kind === "blocked" ? computeHerdrGroupKey(event.herdr) : null;
+    const tag = herdrKey
+      ? formatHerdrBlockedNotificationTag(herdrKey)
+      : `inbox:${safeClient}:${event.id}`;
 
     if (this.emitToEventBus) {
       const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;

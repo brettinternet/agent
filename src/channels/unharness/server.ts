@@ -783,6 +783,7 @@ export class UnharnessChannel {
       previewText: (parts) => this.previewText(parts),
       dispatchApprovalPush: (req) => this.dispatchApprovalPush(req),
       dispatchQuestionPush: (req) => this.dispatchQuestionPush(req),
+      dispatchAttentionSupersedePush: (input) => this.dispatchAttentionSupersedePush(input),
       dispatchMessagePush: (sessionId, messageId, origin, parts, opts) =>
         this.dispatchMessagePush(sessionId, messageId, origin, parts, opts),
       submitQueuedFollowUp: async (sessionId, next) => {
@@ -978,6 +979,7 @@ export class UnharnessChannel {
         kind: "approval",
         session_id: request.session_id,
         target_id: request.approval_id,
+        tag: `approval:${request.approval_id}`,
         urgency: "high",
         expires_at: request.expires_at,
         badge,
@@ -997,8 +999,9 @@ export class UnharnessChannel {
     void this.pushDispatcher
       .sendDoorbell({
         kind: "question",
-        session_id: DEFAULT_SESSION_ID,
+        session_id: request.session_id,
         target_id: request.question_id,
+        tag: `question:${request.question_id}`,
         urgency: "high",
         ...(request.expires_at !== undefined ? { expires_at: request.expires_at } : {}),
         badge,
@@ -1009,6 +1012,58 @@ export class UnharnessChannel {
       })
       .catch((error) => {
         console.error("[unharness] question push dispatch failed:", error);
+      });
+  }
+
+  private dispatchAttentionSupersedePush(input: {
+    readonly sessionId: string;
+    readonly kind: "approval" | "question";
+    readonly targetId: string;
+    readonly tag: string;
+    readonly status: "withdrawn" | "expired" | "resolved";
+  }): void {
+    if (!this.hydrated || !this.pushDispatcher) return;
+    const badge = this.getAttentionBadgeCount();
+    const label = input.kind === "approval" ? "Approval" : "Question";
+    void this.pushDispatcher
+      .sendDoorbell({
+        kind: "message",
+        session_id: input.sessionId,
+        target_id: input.targetId,
+        tag: input.tag,
+        urgency: "low",
+        badge,
+        preview: {
+          title: `${label} resolved · ${this.displayName}`,
+          body: `${label} ${input.status} — no action needed`,
+        },
+      })
+      .catch((error) => {
+        console.error("[unharness] attention supersede push dispatch failed:", error);
+      });
+  }
+
+  /** Supersedes an earlier push notification by tag with a low-urgency resolved update and fresh badge count. */
+  supersedePushTag(tag: string, previewBody = "Resolved — no action needed"): void {
+    if (!this.hydrated || !this.pushDispatcher) return;
+    const rawTag = tag.trim();
+    if (!rawTag || rawTag.length > 128 || !/^[A-Za-z0-9._:/-]+$/.test(rawTag)) return;
+    const badge = this.getAttentionBadgeCount();
+    void this.pushDispatcher
+      .sendDoorbell({
+        kind: "message",
+        session_id: DEFAULT_SESSION_ID,
+        target_id: rawTag,
+        tag: rawTag,
+        urgency: "low",
+        badge,
+        preview: {
+          title: `Resolved · ${this.displayName}`,
+          body: previewBody.slice(0, 200),
+        },
+      })
+      .catch((error) => {
+        console.error("[unharness] push tag supersede failed:", error);
       });
   }
 

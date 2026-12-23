@@ -131,6 +131,7 @@ export interface ApprovalRecord {
   warnings: string[];
   provenance?: ApprovalProvenance;
   previewJson: string;
+  herdrGroupKey?: string | null;
   status: "pending" | "approved" | "denied" | "consumed" | "expired" | "withdrawn";
   createdAt: number;
   expiresAt: number;
@@ -615,6 +616,7 @@ interface ApprovalRow {
   warnings_json: string;
   provenance_json?: string | null;
   preview_json: string;
+  herdr_group_key?: string | null;
   status: ApprovalRecord["status"];
   created_at: number;
   expires_at: number;
@@ -657,6 +659,23 @@ function parseProvenanceJson(raw: string | null | undefined): ApprovalProvenance
   }
 }
 
+function deriveHerdrGroupKeyFromArgs(
+  toolName: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (!toolName.startsWith("herdr_")) return null;
+  const rawTarget = typeof args.target === "string" ? args.target.trim() : "";
+  if (!rawTarget) return null;
+  const slashIdx = rawTarget.indexOf("/");
+  const explicitMachine = typeof args.machine === "string" ? args.machine.trim() : "";
+  const machine =
+    explicitMachine ||
+    (slashIdx > 0 && /^t[a-zA-Z0-9]{1,16}$/.test(rawTarget.slice(slashIdx + 1))
+      ? rawTarget.slice(0, slashIdx)
+      : "local");
+  return `herdr:${machine.toLowerCase()}:${rawTarget.toLowerCase()}`;
+}
+
 function rowToApproval(row: ApprovalRow): ApprovalRecord {
   const provenance = parseProvenanceJson(row.provenance_json);
   return {
@@ -672,6 +691,7 @@ function rowToApproval(row: ApprovalRow): ApprovalRecord {
     warnings: parseWarningsJson(row.warnings_json),
     ...(provenance ? { provenance } : {}),
     previewJson: row.preview_json || "{}",
+    herdrGroupKey: row.herdr_group_key ?? null,
     status: row.status,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
@@ -925,8 +945,14 @@ export class PolicyGate {
     if (!columns.has("preview_json")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'");
     }
+    if (!columns.has("herdr_group_key")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN herdr_group_key TEXT");
+    }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS approvals_session_status_idx ON approvals (session_id, status)",
+    );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS approvals_herdr_group_status_idx ON approvals (herdr_group_key, status)",
     );
   }
 
@@ -1444,10 +1470,15 @@ export class PolicyGate {
       evalContext?: PolicyEvalContext;
       presentation?: Partial<ApprovalPresentation>;
       provenance?: ApprovalProvenance;
+      herdrGroupKey?: string | null;
     } = {},
   ): ApprovalRecord {
     this.expireStale(now);
     const sessionId = options.sessionId?.trim() || "main";
+    const herdrGroupKey =
+      options.herdrGroupKey !== undefined
+        ? options.herdrGroupKey?.trim().toLowerCase() || null
+        : deriveHerdrGroupKeyFromArgs(toolName, args);
     const argsHash = hashToolInvocation(toolName, args);
     const mcpMeta = this.mcpToolPolicies.get(toolName);
     const provenance =
@@ -1525,6 +1556,7 @@ export class PolicyGate {
       warnings: presentation.warnings,
       ...(provenance ? { provenance } : {}),
       previewJson: presentation.previewJson,
+      herdrGroupKey,
       status: "pending",
       createdAt: now,
       expiresAt: now + this.ttlMs,
@@ -1535,9 +1567,9 @@ export class PolicyGate {
         `INSERT INTO approvals (
            id, session_id, tool_name, args_json, args_hash, summary,
            title, host_badge, warnings_json, provenance_json, preview_json,
-           status, created_at, expires_at, resolved_at
+           herdr_group_key, status, created_at, expires_at, resolved_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.id,
@@ -1551,6 +1583,7 @@ export class PolicyGate {
         JSON.stringify(record.warnings),
         record.provenance ? JSON.stringify(record.provenance) : null,
         record.previewJson,
+        record.herdrGroupKey ?? null,
         record.status,
         record.createdAt,
         record.expiresAt,
@@ -1664,6 +1697,54 @@ export class PolicyGate {
           "UPDATE approvals SET status = 'withdrawn', resolved_at = ? WHERE session_id = ? AND status = 'pending'",
         )
         .run(now, sessionId);
+      return rows.map((row) => ({ ...rowToApproval(row), status: "withdrawn", resolvedAt: now }));
+    });
+    return run();
+  }
+
+  /** Atomically withdraws a single pending approval by ID and returns it (or null if not pending). */
+  withdrawById(id: string, now = Date.now()): ApprovalRecord | null {
+    const run = this.db.transaction((): ApprovalRecord | null => {
+      this.expireStale(now);
+      const row = this.db
+        .prepare("SELECT * FROM approvals WHERE id = ? AND status = 'pending'")
+        .get(id) as ApprovalRow | null;
+      if (!row) return null;
+      const res = this.db
+        .prepare(
+          "UPDATE approvals SET status = 'withdrawn', resolved_at = ? WHERE id = ? AND status = 'pending'",
+        )
+        .run(now, id);
+      if (res.changes !== 1) return null;
+      return { ...rowToApproval(row), status: "withdrawn", resolvedAt: now };
+    });
+    return run();
+  }
+
+  /**
+   * Atomically withdraws all pending approvals correlated to a Herdr target group key
+   * (e.g. `herdr:local:t7`) and returns the withdrawn records.
+   */
+  withdrawPendingByHerdrGroupKey(groupKey: string, now = Date.now()): ApprovalRecord[] {
+    const normalized = groupKey.trim().toLowerCase();
+    if (!normalized) return [];
+    const run = this.db.transaction((): ApprovalRecord[] => {
+      this.expireStale(now);
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM approvals
+           WHERE herdr_group_key = ? AND status = 'pending'
+           ORDER BY created_at ASC`,
+        )
+        .all(normalized) as ApprovalRow[];
+      if (rows.length === 0) return [];
+      this.db
+        .prepare(
+          `UPDATE approvals
+           SET status = 'withdrawn', resolved_at = ?
+           WHERE herdr_group_key = ? AND status = 'pending'`,
+        )
+        .run(now, normalized);
       return rows.map((row) => ({ ...rowToApproval(row), status: "withdrawn", resolvedAt: now }));
     });
     return run();

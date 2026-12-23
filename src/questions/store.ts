@@ -21,6 +21,7 @@ export interface QuestionRecord {
   readonly options: readonly QuestionOption[];
   readonly allowText: boolean;
   readonly runId: string | null;
+  readonly herdrGroupKey?: string | null;
   readonly state: QuestionState;
   readonly createdAt: number;
   readonly expiresAt: number | null;
@@ -39,6 +40,7 @@ export interface CreateQuestionInput {
   readonly allowText?: boolean;
   readonly expiresAt?: number | null;
   readonly runId?: string | null;
+  readonly herdrGroupKey?: string | null;
   readonly now?: number;
 }
 
@@ -79,6 +81,7 @@ interface QuestionRow {
   options_json: string;
   allow_text: number;
   run_id: string | null;
+  herdr_group_key?: string | null;
   state: QuestionState;
   created_at: number;
   expires_at: number | null;
@@ -112,6 +115,7 @@ function rowToRecord(row: QuestionRow): QuestionRecord {
     options,
     allowText: row.allow_text === 1,
     runId: row.run_id,
+    herdrGroupKey: row.herdr_group_key ?? null,
     state: row.state,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
@@ -199,6 +203,20 @@ export class QuestionStore {
       CREATE INDEX IF NOT EXISTS idx_questions_session_state
         ON questions (session_id, state);
     `);
+
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(questions)").all() as Array<{
+          name: string;
+        }>
+      ).map((col) => col.name),
+    );
+    if (!columns.has("herdr_group_key")) {
+      this.db.exec("ALTER TABLE questions ADD COLUMN herdr_group_key TEXT");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_questions_herdr_group_state ON questions (herdr_group_key, state)",
+    );
   }
 
   create(input: CreateQuestionInput): QuestionRecord {
@@ -211,13 +229,14 @@ export class QuestionStore {
         ? Math.floor(input.expiresAt)
         : null;
     const runId = input.runId?.trim() || null;
+    const herdrGroupKey = input.herdrGroupKey?.trim().toLowerCase() || null;
 
     this.db
       .prepare(
         `INSERT INTO questions (
            question_id, session_id, prompt, options_json, allow_text, run_id,
-           state, created_at, expires_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+           herdr_group_key, state, created_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
       )
       .run(
         id,
@@ -226,6 +245,7 @@ export class QuestionStore {
         JSON.stringify(validated.options),
         validated.allowText ? 1 : 0,
         runId,
+        herdrGroupKey,
         nowMs,
         expiresAt,
       );
@@ -237,6 +257,7 @@ export class QuestionStore {
       options: validated.options,
       allowText: validated.allowText,
       runId,
+      herdrGroupKey,
       state: "open",
       createdAt: nowMs,
       expiresAt,
@@ -423,6 +444,62 @@ export class QuestionStore {
            ORDER BY created_at ASC, question_id ASC`,
         )
         .all(sessionId) as QuestionRow[];
+
+      if (rows.length === 0) return [];
+
+      const update = this.db.prepare(
+        `UPDATE questions
+         SET state = 'withdrawn', resolved_at = ?
+         WHERE question_id = ? AND state = 'open'`,
+      );
+      const withdrawn: QuestionRecord[] = [];
+      for (const row of rows) {
+        const res = update.run(nowMs, row.question_id);
+        if (res.changes === 1) {
+          withdrawn.push({ ...rowToRecord(row), state: "withdrawn", resolvedAt: nowMs });
+        }
+      }
+      return withdrawn;
+    });
+
+    return tx();
+  }
+
+  /** Atomically withdraws a single open question by ID and returns it (or null if not open). */
+  withdrawById(questionId: string, nowMs = this.now()): QuestionRecord | null {
+    const tx = this.db.transaction((): QuestionRecord | null => {
+      const row = this.db
+        .prepare("SELECT * FROM questions WHERE question_id = ? AND state = 'open'")
+        .get(questionId) as QuestionRow | null;
+      if (!row) return null;
+      const res = this.db
+        .prepare(
+          `UPDATE questions
+           SET state = 'withdrawn', resolved_at = ?
+           WHERE question_id = ? AND state = 'open'`,
+        )
+        .run(nowMs, questionId);
+      if (res.changes !== 1) return null;
+      return { ...rowToRecord(row), state: "withdrawn", resolvedAt: nowMs };
+    });
+    return tx();
+  }
+
+  /**
+   * Atomically withdraws all open questions correlated to a Herdr target group key
+   * (e.g. `herdr:local:t7`) and returns the withdrawn records.
+   */
+  withdrawByHerdrGroupKey(groupKey: string, nowMs = this.now()): QuestionRecord[] {
+    const normalized = groupKey.trim().toLowerCase();
+    if (!normalized) return [];
+    const tx = this.db.transaction((): QuestionRecord[] => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM questions
+           WHERE herdr_group_key = ? AND state = 'open'
+           ORDER BY created_at ASC, question_id ASC`,
+        )
+        .all(normalized) as QuestionRow[];
 
       if (rows.length === 0) return [];
 

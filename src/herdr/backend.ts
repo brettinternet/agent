@@ -6,6 +6,7 @@ export type HerdrRuntime = "herdr" | "herdr-core";
 export type HerdrRuntimeMode = "herdr" | "herdr-core" | "both";
 export type HerdrAgentKind = "pi" | "claude" | "codex";
 export type HerdrAgentStatus = "idle" | "working" | "blocked" | "done" | "error" | "unknown";
+export type HerdrBlockedKind = "permission" | "question" | "auth";
 export type HerdrWatchState = HerdrAgentStatus | "absent";
 
 export interface HerdrWorkspaceInfo {
@@ -40,6 +41,11 @@ export interface HerdrPaneInfo {
   focused: boolean;
   agent?: string | null;
   agent_status?: HerdrAgentStatus | null;
+  status_kind?: HerdrBlockedKind | null;
+  status_ms?: number | null;
+  turn?: number | null;
+  labels?: Record<string, string>;
+  parent?: string | null;
   runtime?: HerdrRuntime;
 }
 
@@ -47,6 +53,11 @@ export interface HerdrAgentInfo {
   name?: string | null;
   agent?: string | null;
   agent_status: HerdrAgentStatus;
+  status_kind?: HerdrBlockedKind | null;
+  status_ms?: number | null;
+  turn?: number | null;
+  labels?: Record<string, string>;
+  parent?: string | null;
   pane_id: string;
   tab_id: string;
   workspace_id: string;
@@ -402,4 +413,25 @@ export function normalizeAgentStatus(raw: unknown): HerdrAgentStatus {
     return raw;
   }
   return "unknown";
+}
+
+export function normalizeBlockedKind(raw: unknown): HerdrBlockedKind | undefined {
+  if (raw === "permission" || raw === "question" || raw === "auth") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeTerminalLabels(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 32) break;
+    const trimmedKey = key.trim();
+    if (!trimmedKey || trimmedKey.length > 64 || typeof value !== "string") continue;
+    out[trimmedKey] = value.slice(0, 256);
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
 }
