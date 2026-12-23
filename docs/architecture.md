@@ -554,6 +554,13 @@ extensions:
     TUI input against Unharness `QuestionRequest` prompts using desk presence
     dwell, delivering structured answers directly without starting a main
     assistant LLM turn.
+  - `ClaudeApprovalBroker` (`src/herdr/approval-broker.ts`, exposed via Inbox
+    `/v1/broker/approvals/claude` and federated `herdr-core`
+    `agent.broker.approval.*` documents; see `docs/claude-permission-hook.md`)
+    bridges Claude Code `PermissionRequest` hooks to content-bound USP/1
+    approvals (`claude_permission_request`) when away while returning immediate
+    `{}` pass-through when active at the desk, failing closed on timeout,
+    disconnect, expiry, or cancellation.
   - Auto-watch suppresses noisy blocked escalation for child `herdr-core`
     terminals whose live `parent` terminal is actively `working` (unless
     explicitly watched), treats `status_kind: "auth"` blockers fail-closed as

@@ -17,6 +17,11 @@ import {
   type RelayFollowupSyncEventInput,
   RelayFollowupSyncEventInputSchema,
 } from "../followups/store.ts";
+import {
+  type ClaudeApprovalBroker,
+  ClaudePermissionRequestSchema,
+  formatClaudeHookOutput,
+} from "../herdr/approval-broker.ts";
 import { PiBrokerQuestionRequestSchema, type PiQuestionBroker } from "../herdr/question-broker.ts";
 import {
   buildGotifyReceipt,
@@ -354,6 +359,7 @@ export interface InboxServerOptions {
   store: InboxStore;
   presence?: DeskPresenceTracker;
   questionBroker?: PiQuestionBroker;
+  approvalBroker?: ClaudeApprovalBroker;
   rateLimitPerMinute?: number;
   allowedOrigins?: readonly string[];
   adapters?: InboxServerAdapters;
@@ -671,7 +677,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
   const server = Bun.serve({
     hostname: options.bind,
     port: options.port,
-    idleTimeout: 65,
+    idleTimeout: 255,
     async fetch(request) {
       const url = new URL(request.url);
 
@@ -1189,6 +1195,136 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
             return jsonResponse({ error: "not_found" }, 404);
           }
           return jsonResponse({ ok: true, ...cancelled }, 200);
+        }
+
+        return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, DELETE" });
+      }
+
+      if (url.pathname === "/v1/broker/approvals/claude") {
+        if (!options.approvalBroker) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (request.method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+        }
+        if (!limiter.allow(client)) {
+          return jsonResponse(
+            { error: "rate_limited", message: "Rate limit exceeded for this client; retry later." },
+            429,
+          );
+        }
+        const body = await readBoundedJson(request);
+        if (!body.ok) {
+          return jsonResponse({ error: body.error }, body.status);
+        }
+        const parsed = ClaudePermissionRequestSchema.safeParse(body.value);
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+          return jsonResponse(
+            {
+              error: "invalid_request",
+              message: `${field}${issue?.message ?? "Invalid Claude PermissionRequest payload"}`,
+            },
+            400,
+          );
+        }
+
+        const isAsync =
+          url.searchParams.get("async") === "true" || url.searchParams.get("wait_ms") === "0";
+        const submitted = await options.approvalBroker.submit(client, parsed.data);
+
+        if (submitted.status === "passthrough") {
+          if (isAsync) {
+            return jsonResponse({ ok: true, ...submitted }, 200);
+          }
+          return jsonResponse(formatClaudeHookOutput(submitted), 200);
+        }
+
+        if (isAsync) {
+          return jsonResponse(
+            {
+              ok: true,
+              status: submitted.status,
+              request_id: submitted.requestId,
+              approval_id: submitted.approvalId,
+              action_hash: submitted.actionHash,
+              expires_at: submitted.expiresAt,
+            },
+            201,
+          );
+        }
+
+        const rawWaitMs = Number(url.searchParams.get("wait_ms") ?? "");
+        const defaultWaitMs = Math.min(parsed.data.expires_in_seconds * 1000, 240_000);
+        const waitMs =
+          Number.isFinite(rawWaitMs) && rawWaitMs > 0
+            ? Math.min(Math.trunc(rawWaitMs), 240_000)
+            : defaultWaitMs;
+
+        const outcome = await options.approvalBroker.waitForDecision(
+          submitted.requestId,
+          waitMs,
+          request.signal,
+        );
+        if (outcome.status === "aborted") {
+          options.approvalBroker.cancel(submitted.requestId, "caller_disconnected");
+        }
+        return jsonResponse(formatClaudeHookOutput(outcome), 200);
+      }
+
+      if (url.pathname.startsWith("/v1/broker/approvals/claude/")) {
+        if (!options.approvalBroker) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        const rawId = url.pathname.slice("/v1/broker/approvals/claude/".length);
+        if (!rawId || rawId.includes("/") || !/^[A-Za-z0-9._:-]{1,64}$/.test(rawId)) {
+          return jsonResponse({ error: "invalid_request", message: "Invalid request_id" }, 400);
+        }
+        const existing = options.approvalBroker.get(rawId);
+        if (!existing) {
+          return jsonResponse({ error: "not_found" }, 404);
+        }
+        if (existing.client !== client) {
+          return jsonResponse({ error: "forbidden" }, 403);
+        }
+
+        if (request.method === "GET") {
+          const rawWaitMs = Number(url.searchParams.get("wait_ms") ?? "0");
+          if (Number.isFinite(rawWaitMs) && rawWaitMs > 0) {
+            const waitMs = Math.min(Math.trunc(rawWaitMs), 240_000);
+            const outcome = await options.approvalBroker.waitForDecision(
+              rawId,
+              waitMs,
+              request.signal,
+            );
+            return jsonResponse(
+              { ok: true, ...outcome, hook_output: formatClaudeHookOutput(outcome) },
+              200,
+            );
+          }
+          return jsonResponse({ ok: true, record: existing }, 200);
+        }
+
+        if (request.method === "DELETE") {
+          let reason = url.searchParams.get("reason")?.trim() || undefined;
+          if (!reason && (request.headers.get("content-type") ?? "").includes("application/json")) {
+            const body = await readBoundedJson(request);
+            if (body.ok && typeof body.value === "object" && body.value !== null) {
+              const rawReason = (body.value as Record<string, unknown>).reason;
+              if (typeof rawReason === "string" && rawReason.trim()) {
+                reason = rawReason.trim().slice(0, 120);
+              }
+            }
+          }
+          const cancelled = options.approvalBroker.cancel(rawId, reason);
+          if (!cancelled) {
+            return jsonResponse({ error: "not_found" }, 404);
+          }
+          return jsonResponse(
+            { ok: true, ...cancelled, hook_output: formatClaudeHookOutput(cancelled) },
+            200,
+          );
         }
 
         return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, DELETE" });

@@ -25,6 +25,7 @@ import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
+import { ClaudeApprovalBroker, ClaudePermissionRequestSchema } from "./herdr/approval-broker.ts";
 import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
 import { PiBrokerQuestionRequestSchema, PiQuestionBroker } from "./herdr/question-broker.ts";
@@ -165,6 +166,8 @@ async function main() {
   let inboxRouter: InboxRouter | null = null;
   let inboxPresence: DeskPresenceTracker | null = null;
   let questionBroker: PiQuestionBroker | null = null;
+  let approvalBroker: ClaudeApprovalBroker | null = null;
+  let approvalBrokerExpiryTimer: ReturnType<typeof setInterval> | null = null;
   let brokerDocSub: HerdrSubscriptionHandle | null = null;
   let followupRouter: FollowupRouter | null = null;
   const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
@@ -415,6 +418,21 @@ async function main() {
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
+    approvalBroker = new ClaudeApprovalBroker({
+      db: service.store.appDb,
+      policy: service.policy,
+      presence: inboxPresence,
+      events: service.events,
+      restrictedHosts: collectRestrictedHosts(config),
+      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+      writeDoc: herdrClient?.isCoreEnabled()
+        ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
+        : undefined,
+    });
+    approvalBrokerExpiryTimer = setInterval(() => {
+      approvalBroker?.expireDue();
+    }, 30_000);
+    approvalBrokerExpiryTimer.unref?.();
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
@@ -474,6 +492,7 @@ async function main() {
       emitToEventBus: emitProactiveEventBusAlert,
       onHerdrResolved: ({ groupKey, event }) => {
         void questionBroker?.cancelByHerdrGroupKey(groupKey, "resolved_at_desk").catch(() => {});
+        approvalBroker?.cancelByHerdrGroupKey(groupKey, "resolved_at_desk");
         withdrawCorrelatedHerdrAttention({
           groupKey,
           questions: service.questions,
@@ -500,6 +519,7 @@ async function main() {
         store: inboxStore,
         presence: inboxPresence,
         questionBroker,
+        approvalBroker,
         rateLimitPerMinute: config.inbox.rate_limit_per_minute,
         adapters: config.inbox.adapters,
         allowQueryToken: config.inbox.allow_query_token,
@@ -568,6 +588,30 @@ async function main() {
         };
       },
       onApprovalDecision: async (event) => {
+        if (event.approvalId !== "all" && approvalBroker?.getByApprovalId(event.approvalId)) {
+          const resolved = service.policy.resolveWithResult(event.approvalId, event.decision);
+          if (!resolved.ok) {
+            if (resolved.error === "expired") {
+              approvalBroker.handleApprovalResolved(event.approvalId, "expired");
+            }
+            return `Approval ${event.approvalId}: ${resolved.error}.`;
+          }
+          const sid = resolved.approval.sessionId || DEFAULT_SESSION_ID;
+          service.events.emitDurable(
+            {
+              type: "approval.resolved",
+              sessionId: sid,
+              approvalId: resolved.approval.id,
+              decision: event.decision,
+              resolvedAt: resolved.approval.resolvedAt ?? Date.now(),
+            },
+            sid,
+          );
+          approvalBroker.handleApprovalResolved(resolved.approval.id, event.decision);
+          return event.decision === "approved"
+            ? `Allowed Claude Code permission request (${resolved.approval.id}).`
+            : `Denied Claude Code permission request (${resolved.approval.id}).`;
+        }
         const res =
           event.approvalId === "all"
             ? await service.resolveAllApprovals(event.decision)
@@ -716,6 +760,11 @@ async function main() {
             return res?.handled === true;
           }
         : undefined,
+      onApprovalResolved: approvalBroker
+        ? (approval, decision) => {
+            return approvalBroker?.handleApprovalResolved(approval.id, decision) !== null;
+          }
+        : undefined,
       liveVoiceConfig: uhCfg.live_voice,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice
@@ -732,38 +781,87 @@ async function main() {
       }),
     );
     await service.herdr.watcher.start();
-    if (questionBroker && service.herdr.client.isCoreEnabled()) {
-      const reqPrefix = "agent.broker.question.req.";
-      brokerDocSub = service.herdr.client.subscribeDocs([reqPrefix], {
+    if ((questionBroker || approvalBroker) && service.herdr.client.isCoreEnabled()) {
+      const questionReqPrefix = "agent.broker.question.req.";
+      const approvalReqPrefix = "agent.broker.approval.req.";
+      const herdrClientRef = service.herdr.client;
+      brokerDocSub = herdrClientRef.subscribeDocs([questionReqPrefix, approvalReqPrefix], {
         onDoc: (doc) => {
-          if (!doc.name.startsWith(reqPrefix)) return;
-          const requestId = doc.name.slice(reqPrefix.length).trim();
-          if (!requestId || !/^[A-Za-z0-9._:-]{1,64}$/.test(requestId)) return;
-          if (doc.value === null) {
-            void questionBroker?.cancel(requestId, "cancelled_via_doc").catch(() => {});
+          if (doc.name.startsWith(questionReqPrefix) && questionBroker) {
+            const requestId = doc.name.slice(questionReqPrefix.length).trim();
+            if (!requestId || !/^[A-Za-z0-9._:-]{1,64}$/.test(requestId)) return;
+            if (doc.value === null) {
+              void questionBroker.cancel(requestId, "cancelled_via_doc").catch(() => {});
+              return;
+            }
+            if (typeof doc.value !== "object" || Array.isArray(doc.value)) return;
+            const rec = doc.value as Record<string, unknown>;
+            if (rec.action === "cancel") {
+              const reason =
+                typeof rec.reason === "string" && rec.reason.trim()
+                  ? rec.reason.trim().slice(0, 120)
+                  : "cancelled_via_doc";
+              void questionBroker.cancel(requestId, reason).catch(() => {});
+              return;
+            }
+            const parsed = PiBrokerQuestionRequestSchema.safeParse({
+              ...rec,
+              request_id: requestId,
+              ...(doc.machine && !rec.machine ? { machine: doc.machine } : {}),
+            });
+            if (!parsed.success) return;
+            const clientName = doc.machine?.trim() || "herdr-doc";
+            try {
+              questionBroker.submit(clientName, parsed.data);
+            } catch {
+              // Ignore duplicate/conflict from malformed federated doc writes.
+            }
             return;
           }
-          if (typeof doc.value !== "object" || Array.isArray(doc.value)) return;
-          const rec = doc.value as Record<string, unknown>;
-          if (rec.action === "cancel") {
-            const reason =
-              typeof rec.reason === "string" && rec.reason.trim()
-                ? rec.reason.trim().slice(0, 120)
-                : "cancelled_via_doc";
-            void questionBroker?.cancel(requestId, reason).catch(() => {});
-            return;
-          }
-          const parsed = PiBrokerQuestionRequestSchema.safeParse({
-            ...rec,
-            request_id: requestId,
-            ...(doc.machine && !rec.machine ? { machine: doc.machine } : {}),
-          });
-          if (!parsed.success) return;
-          const clientName = doc.machine?.trim() || "herdr-doc";
-          try {
-            questionBroker?.submit(clientName, parsed.data);
-          } catch {
-            // Ignore duplicate/conflict from malformed federated doc writes.
+
+          if (doc.name.startsWith(approvalReqPrefix) && approvalBroker) {
+            const requestId = doc.name.slice(approvalReqPrefix.length).trim();
+            if (!requestId || !/^[A-Za-z0-9._:-]{1,64}$/.test(requestId)) return;
+            if (doc.value === null) {
+              approvalBroker.cancel(requestId, "cancelled_via_doc");
+              return;
+            }
+            if (typeof doc.value !== "object" || Array.isArray(doc.value)) return;
+            const rec = doc.value as Record<string, unknown>;
+            if (rec.action === "cancel") {
+              const reason =
+                typeof rec.reason === "string" && rec.reason.trim()
+                  ? rec.reason.trim().slice(0, 120)
+                  : "cancelled_via_doc";
+              approvalBroker.cancel(requestId, reason);
+              return;
+            }
+            const parsed = ClaudePermissionRequestSchema.safeParse({
+              ...rec,
+              request_id: requestId,
+              ...(doc.machine && !rec.machine ? { machine: doc.machine } : {}),
+            });
+            if (!parsed.success) return;
+            const clientName = doc.machine?.trim() || "herdr-doc";
+            void approvalBroker
+              .submit(clientName, parsed.data)
+              .then((submitted) => {
+                if (submitted.status === "passthrough") {
+                  return herdrClientRef.setDoc(
+                    `agent.broker.approval.${submitted.requestId}`,
+                    {
+                      request_id: submitted.requestId,
+                      status: "passthrough",
+                      hook_output: {},
+                      resolved_at: Date.now(),
+                    },
+                    parsed.data.machine,
+                  );
+                }
+              })
+              .catch(() => {
+                // Best-effort federated approval doc transport.
+              });
           }
         },
         onError: () => {
@@ -792,6 +890,7 @@ async function main() {
       if (watchServer) await watchServer.stop();
       service.herdr?.watcher.stop();
       brokerDocSub?.close();
+      if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();
       inboxPresence?.stop();
       if (inboxServer) await inboxServer.stop();

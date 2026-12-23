@@ -585,6 +585,11 @@ export interface UnharnessChannelOptions {
     questionId: string,
     answer: { optionId?: string | null; text?: string | null; resolvedBy?: string | null },
   ) => Promise<boolean> | boolean;
+  /** Optional broker hook for externally brokered approvals (e.g. ClaudeApprovalBroker). Return true if handled externally to skip host tool execution. */
+  onApprovalResolved?: (
+    approval: ApprovalRecord,
+    decision: "approved" | "denied" | "expired",
+  ) => boolean | void;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
   now?: () => number;
@@ -682,6 +687,7 @@ export class UnharnessChannel {
   private unsubscribeSessionChanges: (() => void) | null = null;
   private readonly ownsBrokerQuestion?: UnharnessChannelOptions["ownsBrokerQuestion"];
   private readonly onQuestionAnswered?: UnharnessChannelOptions["onQuestionAnswered"];
+  private readonly onApprovalResolved?: UnharnessChannelOptions["onApprovalResolved"];
   private hydrated = false;
 
   constructor(options: UnharnessChannelOptions) {
@@ -723,6 +729,7 @@ export class UnharnessChannel {
     this.inboxStore = options.inboxStore;
     this.ownsBrokerQuestion = options.ownsBrokerQuestion;
     this.onQuestionAnswered = options.onQuestionAnswered;
+    this.onApprovalResolved = options.onApprovalResolved;
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
     this.pairingStore = new SqlitePairingCodeStore(db);
@@ -3115,6 +3122,8 @@ export class UnharnessChannel {
   ): {
     result: ApprovalResolutionResult;
     approvedRecord?: ApprovalRecord;
+    resolvedRecord?: ApprovalRecord;
+    resolvedDecision?: "approved" | "denied";
     resolvedSessionId?: string;
   } {
     const optionDecision =
@@ -3142,6 +3151,9 @@ export class UnharnessChannel {
     if (!res.ok) {
       if (res.error === "expired") {
         const existing = this.service.policy.get(item.approval_id);
+        if (existing) {
+          this.onApprovalResolved?.(existing, "expired");
+        }
         const targetSessionId = existing?.sessionId || DEFAULT_SESSION_ID;
         const runtime = this.getSessionRuntime(targetSessionId);
         const stillPending = runtime?.log
@@ -3185,6 +3197,8 @@ export class UnharnessChannel {
     return {
       result: { approval_id: item.approval_id, status: "resolved" },
       resolvedSessionId: targetSessionId,
+      resolvedRecord: res.approval,
+      resolvedDecision: optionDecision,
       ...(optionDecision === "approved" ? { approvedRecord: res.approval } : {}),
     };
   }
@@ -3222,7 +3236,11 @@ export class UnharnessChannel {
           if (outcome.result.status === "resolved" && outcome.resolvedSessionId) {
             resolvedSessions.add(outcome.resolvedSessionId);
           }
-          if (outcome.approvedRecord) {
+          const handledExternally =
+            outcome.resolvedRecord && outcome.resolvedDecision
+              ? this.onApprovalResolved?.(outcome.resolvedRecord, outcome.resolvedDecision) === true
+              : false;
+          if (!handledExternally && outcome.approvedRecord) {
             toExecute.push(outcome.approvedRecord);
           }
         }
