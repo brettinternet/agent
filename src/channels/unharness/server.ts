@@ -589,7 +589,7 @@ export interface UnharnessChannelOptions {
   onApprovalResolved?: (
     approval: ApprovalRecord,
     decision: "approved" | "denied" | "expired",
-  ) => boolean | void;
+  ) => boolean | undefined;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
   now?: () => number;

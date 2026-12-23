@@ -503,7 +503,9 @@ describe("ClaudeApprovalBroker", () => {
       await Bun.sleep(30);
       const pending = policy.listPending();
       expect(pending).toHaveLength(1);
-      const appr = pending[0]!;
+      const appr = pending[0];
+      expect(appr).toBeDefined();
+      if (!appr) return;
       expect(appr.hostBadge).toBe("work-a");
       expect(appr.warnings).toContain("RESTRICTED");
 
