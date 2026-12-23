@@ -116,6 +116,7 @@ export interface ApprovalPresentation {
   hostBadge: string | null;
   warnings: string[];
   previewJson: string;
+  provenance?: ApprovalProvenance;
 }
 
 export interface ApprovalRecord {
@@ -593,6 +594,7 @@ function buildApprovalPresentation(
       hostBadge: extApproval.hostBadge,
       warnings: dedupeWarnings(warnings),
       previewJson: buildBoundedPreview(extApproval.previewArgs ?? args),
+      ...(extApproval.provenance ? { provenance: extApproval.provenance } : {}),
     };
   }
 
@@ -1481,8 +1483,6 @@ export class PolicyGate {
         : deriveHerdrGroupKeyFromArgs(toolName, args);
     const argsHash = hashToolInvocation(toolName, args);
     const mcpMeta = this.mcpToolPolicies.get(toolName);
-    const provenance =
-      options.provenance ?? buildApprovalProvenance(options.evalContext?.contextLabels);
     const derived = buildApprovalPresentation(
       toolName,
       args,
@@ -1492,6 +1492,10 @@ export class PolicyGate {
       options.evalContext,
       this.mcpToolPolicies,
       this.extensions,
+    );
+    const provenance = mergeApprovalProvenance(
+      options.provenance ?? buildApprovalProvenance(options.evalContext?.contextLabels),
+      options.presentation?.provenance ?? derived.provenance,
     );
     const presentation: ApprovalPresentation = {
       title: options.presentation?.title ?? derived.title,

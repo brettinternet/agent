@@ -140,6 +140,7 @@ describe("AgentExtension contract and Pi Durable registry integration", () => {
       "notes_append",
       "herdr_agent_start",
       "herdr_agent_prompt",
+      "herdr_unblock",
       "herdr_pane_close",
       "system_action",
       "schedule_create",

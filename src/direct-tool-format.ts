@@ -608,6 +608,17 @@ function formatKnownToolJsonReply(
   ) {
     return `Sent prompt to Herdr agent **${String(parsed.target)}** (\`${String(parsed.paneId)}\`).`;
   }
+  if (
+    toolName === "herdr_unblock" &&
+    nonEmptyString(parsed.target) &&
+    nonEmptyString(parsed.paneId)
+  ) {
+    const stateNote =
+      parsed.unblocked === true
+        ? `unblocked (now \`${String(parsed.currentStatus ?? "working")}\`)`
+        : `sent, still \`${String(parsed.currentStatus ?? "blocked")}\``;
+    return `Unblock response delivered to Herdr agent **${String(parsed.target)}** (\`${String(parsed.paneId)}\`): ${stateNote}.`;
+  }
   if (toolName === "herdr_pane_close" && nonEmptyString(parsed.paneId)) {
     return `Closed Herdr pane \`${String(parsed.paneId)}\`.`;
   }

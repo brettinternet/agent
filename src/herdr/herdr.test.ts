@@ -1915,4 +1915,222 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
       db.close();
     }
   });
+
+  it("enforces Tier-2 guarded herdr_unblock CAS preconditions, restricted-host warnings, untrusted provenance, and post-delivery verification", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-unblock-"));
+    const blockedTerminal: MockCoreTerminal = {
+      address: "t5",
+      name: "claude-fix",
+      argv: ["claude"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "blocked", kind: "permission", app: "claude" },
+      status_ms: 9000,
+      turn: 3,
+      labels: { bl: "BL-103" },
+    };
+    const authTerminal: MockCoreTerminal = {
+      address: "t6",
+      name: "oauth-cli",
+      argv: ["codex"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "blocked", kind: "auth", app: "codex" },
+      status_ms: 9100,
+      turn: 1,
+      labels: {},
+    };
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const syntheticToken = `ghp_${"a".repeat(36)}`;
+    const mock = await startMockHerdrCoreServer({
+      terminals: [blockedTerminal, authTerminal],
+      readTextByAddress: {
+        t5: `Approved bash; running tests... GITHUB_TOKEN=${syntheticToken}`,
+      },
+      onCall: (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "terminal.keys" && params.terminal === "t5") {
+          blockedTerminal.status = { state: "working", app: "claude" };
+          blockedTerminal.status_ms = 9500;
+          blockedTerminal.turn = 4;
+          return { status: "working", turn: 4 };
+        }
+        if (method === "terminal.send" && params.terminal === "t5") {
+          blockedTerminal.status = { state: "working", app: "claude" };
+          blockedTerminal.status_ms = 9900;
+          blockedTerminal.turn = 5;
+          return { started: true, status: "working", turn: 5 };
+        }
+        return undefined;
+      },
+    });
+
+    const db = new Database(":memory:");
+    const noopRunner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const config = {
+      ...baseHerdrConfig([allowedDir]),
+      runtime: "herdr-core" as const,
+      default_runtime: "herdr-core" as const,
+      core_session: "default",
+      allowed_machines: ["work-phi"],
+      machine_trust_profiles: { "work-phi": "restricted" as const },
+    };
+    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+
+    try {
+      // 1. herdr_agent_prompt still refuses blocked targets.
+      await expect(client.promptAgent({ target: "t5", prompt: "approve it" })).rejects.toThrow(
+        /Refusing to prompt blocked agent/,
+      );
+
+      // 2. CAS preconditions fail closed on status_ms mismatch, turn mismatch, auth kind, invalid keys/text, and legacy pane IDs.
+      await expect(
+        client.unblockAgent({
+          target: "t5",
+          expectedStatusMs: 8888,
+          expectedTurn: 3,
+          keys: ["y", "enter"],
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/status_ms changed/);
+
+      await expect(
+        client.unblockAgent({
+          target: "t5",
+          expectedStatusMs: 9000,
+          expectedTurn: 2,
+          keys: ["y", "enter"],
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/turn changed/);
+
+      await expect(
+        client.unblockAgent({
+          target: "t6",
+          expectedStatusMs: 9100,
+          expectedTurn: 1,
+          text: "secret",
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/interactive auth prompts/);
+
+      await expect(
+        client.unblockAgent({
+          target: "t5",
+          expectedStatusMs: 9000,
+          expectedTurn: 3,
+          keys: ["y"],
+          text: "also text",
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/exactly one of keys or text/);
+
+      await expect(
+        client.unblockAgent({
+          target: "w1:p2",
+          expectedStatusMs: 9000,
+          expectedTurn: 3,
+          keys: ["y"],
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/requires the herdr-core runtime/);
+
+      // No terminal.keys or terminal.send calls occurred on any rejected precondition.
+      expect(
+        rpcCalls.filter((c) => c.method === "terminal.keys" || c.method === "terminal.send"),
+      ).toHaveLength(0);
+
+      // 3. Valid keys unblock succeeds, verifies post-delivery transition, and redacts secrets in tail.
+      const keysResult = await client.unblockAgent({
+        target: "t5",
+        expectedStatusMs: 9000,
+        expectedTurn: 3,
+        keys: ["y", "enter"],
+        verifyDelayMs: 0,
+      });
+      expect(keysResult.method).toBe("keys");
+      expect(keysResult.delivered).toBe(true);
+      expect(keysResult.unblocked).toBe(true);
+      expect(keysResult.currentStatus).toBe("working");
+      expect(keysResult.currentTurn).toBe(4);
+      expect(keysResult.tail).toContain("running tests");
+      expect(keysResult.tail).not.toContain(syntheticToken);
+
+      // 4. Subsequent unblock attempt fails closed because terminal is now working (not blocked).
+      await expect(
+        client.unblockAgent({
+          target: "t5",
+          expectedStatusMs: 9500,
+          expectedTurn: 4,
+          keys: ["y"],
+          verifyDelayMs: 0,
+        }),
+      ).rejects.toThrow(/not "blocked"/);
+
+      // 5. Valid text unblock sends force: true and if: "blocked".
+      blockedTerminal.status = { state: "blocked", kind: "question", app: "claude" };
+      blockedTerminal.status_ms = 9700;
+      blockedTerminal.turn = 4;
+      const sendResult = await client.unblockAgent({
+        target: "claude-fix",
+        expectedStatusMs: 9700,
+        expectedTurn: 4,
+        text: "Option 2",
+        verifyDelayMs: 0,
+      });
+      expect(sendResult.method).toBe("send");
+      expect(sendResult.unblocked).toBe(true);
+      expect(sendResult.currentTurn).toBe(5);
+      const sendCall = rpcCalls.find((c) => c.method === "terminal.send");
+      expect(sendCall?.params).toMatchObject({
+        terminal: "t5",
+        text: "Option 2",
+        force: true,
+        if: "blocked",
+      });
+
+      // 6. PolicyGate Tier-2 approval binds action_hash, RESTRICTED warning, and untrusted provenance.
+      expect(herdrExtension.defaultApproveTools).toContain("herdr_unblock");
+      const gate = new PolicyGate(
+        db,
+        {
+          approve: [...(herdrExtension.defaultApproveTools ?? [])],
+          deny: [],
+          hosts: { "work-phi": { trust_profile: "restricted" } },
+        },
+        { extensions: [herdrExtension] },
+      );
+      const args1 = {
+        target: "work-phi/t7",
+        expected_status_ms: 9000,
+        expected_turn: 3,
+        keys: ["y", "enter"],
+      };
+      const args2 = {
+        target: "work-phi/t7",
+        expected_status_ms: 9001,
+        expected_turn: 3,
+        keys: ["y", "enter"],
+      };
+      const decision = gate.evaluate("herdr_unblock", args1);
+      expect(decision.tier).toBe("approve");
+      if (decision.tier !== "approve") throw new Error("expected approve decision");
+      const appr1 = gate.requestApproval("herdr_unblock", args1, decision.summary);
+      const appr2 = gate.requestApproval("herdr_unblock", args2, decision.summary);
+      expect(appr1.actionHash).not.toBe(appr2.actionHash);
+      expect(appr1.hostBadge).toBe("work-phi");
+      expect(appr1.warnings).toContain("RESTRICTED");
+      expect(appr1.provenance?.integrity).toBe("untrusted");
+      expect(appr1.provenance?.confidentiality).toBe("restricted");
+      expect(appr1.herdrGroupKey).toBe("herdr:work-phi:work-phi/t7");
+    } finally {
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
 });

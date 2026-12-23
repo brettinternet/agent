@@ -539,7 +539,15 @@ extensions:
     (including `herdr-core` `status_kind`, `status_ms`, `turn`, `labels`, and
     `parent`), so watched agents receive Layer-0 source rules, Layer-1 triage,
     wake budgets, Unharness/Telegram delivery, and main-session assistant
-    supervision (`herdr_read`, Tier-2 `herdr_agent_prompt`).
+    supervision (`herdr_read`, Tier-2 `herdr_agent_prompt`, Tier-2 CAS-guarded
+    `herdr_unblock`).
+  - `herdr_unblock` delivers named keys (`terminal.keys`) or forced text
+    (`terminal.send` with `force: true, if: "blocked"`) to blocked `herdr-core`
+    `pi`, `claude`, and `codex` terminals behind Tier-2 content-bound approvals
+    (`action_hash`, `RESTRICTED` warnings, `untrusted` provenance), enforcing
+    exact `status=blocked`, `expected_status_ms`, `expected_turn`, non-focused,
+    and non-`auth` preconditions while `herdr_agent_prompt` continues to refuse
+    `blocked` targets.
   - Auto-watch suppresses noisy blocked escalation for child `herdr-core`
     terminals whose live `parent` terminal is actively `working` (unless
     explicitly watched), treats `status_kind: "auth"` blockers fail-closed as

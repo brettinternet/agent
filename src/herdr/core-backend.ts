@@ -2,12 +2,15 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { redactInboxText } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import {
   assertAllowedCwd,
   assertSafePositional,
   assertValidAgentName,
   assertValidBranchName,
+  assertValidUnblockKeys,
+  assertValidUnblockText,
   expandHome,
   HERDR_CORE_NAME_RE,
   type HerdrAgentInfo,
@@ -28,6 +31,8 @@ import {
   type HerdrStartAgentResult,
   type HerdrSubscriptionHandle,
   type HerdrSubscriptionHandlers,
+  type HerdrUnblockAgentOptions,
+  type HerdrUnblockAgentResult,
   isRemoteCwdAllowed,
   MAX_READ_CHARS,
   normalizeAgentStatus,
@@ -737,6 +742,124 @@ export class HerdrCoreBackend implements HerdrBackend {
       target: info.name ?? info.pane_id,
       paneId: info.pane_id,
       status: info.agent_status,
+      runtime: "herdr-core",
+    };
+  }
+
+  async unblockAgent(options: HerdrUnblockAgentOptions): Promise<HerdrUnblockAgentResult> {
+    const hasKeys = options.keys !== undefined && options.keys.length > 0;
+    const hasText = options.text !== undefined && options.text.trim().length > 0;
+    if (hasKeys === hasText) {
+      throw new Error("herdr_unblock requires exactly one of keys or text");
+    }
+    if (
+      !Number.isInteger(options.expectedStatusMs) ||
+      options.expectedStatusMs < 0 ||
+      !Number.isInteger(options.expectedTurn) ||
+      options.expectedTurn < 0
+    ) {
+      throw new Error(
+        "herdr_unblock requires non-negative integer expected_status_ms and expected_turn preconditions",
+      );
+    }
+
+    const validatedKeys = hasKeys ? assertValidUnblockKeys(options.keys ?? []) : undefined;
+    const validatedText = hasText ? assertValidUnblockText(options.text ?? "") : undefined;
+
+    const info = await this.getAgent(options.target, options.machine);
+    if (info.agent_status !== "blocked") {
+      throw new Error(
+        `Refusing to unblock "${options.target}": terminal is currently "${info.agent_status}", not "blocked".`,
+      );
+    }
+    if (info.status_kind === "auth") {
+      throw new Error(
+        `Refusing to unblock "${options.target}": interactive auth prompts must be handled directly in Herdr, never via chat/key forwarding.`,
+      );
+    }
+    if (info.focused) {
+      throw new Error(
+        `Refusing to unblock focused terminal "${options.target}" while the user is actively viewing it.`,
+      );
+    }
+    if (info.status_ms === undefined || info.status_ms === null) {
+      throw new Error(
+        `Refusing to unblock "${options.target}": terminal does not report status_ms for CAS verification.`,
+      );
+    }
+    if (info.status_ms !== options.expectedStatusMs) {
+      throw new Error(
+        `Refusing to unblock "${options.target}": terminal status_ms changed (expected ${options.expectedStatusMs}, current ${info.status_ms}).`,
+      );
+    }
+    if (info.turn === undefined || info.turn === null) {
+      throw new Error(
+        `Refusing to unblock "${options.target}": terminal does not report turn for CAS verification.`,
+      );
+    }
+    if (info.turn !== options.expectedTurn) {
+      throw new Error(
+        `Refusing to unblock "${options.target}": terminal turn changed (expected ${options.expectedTurn}, current ${info.turn}).`,
+      );
+    }
+
+    let method: "keys" | "send";
+    if (validatedKeys) {
+      method = "keys";
+      await this.request("terminal.keys", { terminal: info.pane_id, keys: validatedKeys }, 15_000);
+    } else {
+      method = "send";
+      await this.request(
+        "terminal.send",
+        {
+          terminal: info.pane_id,
+          text: validatedText,
+          force: true,
+          if: "blocked",
+        },
+        15_000,
+      );
+    }
+
+    const verifyDelayMs = Math.min(Math.max(options.verifyDelayMs ?? 250, 0), 2_000);
+    if (verifyDelayMs > 0) {
+      await Bun.sleep(verifyDelayMs);
+    }
+
+    const after = await this.getAgent(info.pane_id, options.machine).catch(() => null);
+    const currentStatus: HerdrAgentStatus = after?.agent_status ?? "unknown";
+    const currentTurn = typeof after?.turn === "number" ? after.turn : null;
+    const currentStatusMs = typeof after?.status_ms === "number" ? after.status_ms : null;
+    const unblocked =
+      currentStatus !== "blocked" || (currentTurn !== null && currentTurn > options.expectedTurn);
+
+    let tail: string | undefined;
+    try {
+      const read = await this.readTarget(info.pane_id, {
+        lines: 20,
+        machine: options.machine,
+      });
+      const redacted = redactInboxText(read.text).trim();
+      if (redacted) {
+        tail = redacted.slice(-600);
+      }
+    } catch {
+      // Omit tail cleanly when restricted_read_roots forbids reads or terminal exited.
+    }
+
+    return {
+      target: info.name ?? info.pane_id,
+      paneId: info.pane_id,
+      method,
+      delivered: true,
+      unblocked,
+      previousStatus: info.agent_status,
+      currentStatus,
+      previousTurn: options.expectedTurn,
+      currentTurn,
+      previousStatusMs: options.expectedStatusMs,
+      currentStatusMs,
+      ...(tail ? { tail } : {}),
       runtime: "herdr-core",
     };
   }

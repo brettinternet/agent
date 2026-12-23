@@ -635,6 +635,11 @@ export function formatInboxEventPrompt(
   const herdrGuidance = event.herdr
     ? [
         "- This event includes Herdr coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`). When useful to verify progress or diagnose a blocker, inspect the pane with `herdr_read` (omit `machine` for `local`, pass `machine` for remote hosts) before reporting. If follow-up steering is appropriate for an `idle`/`done` agent, propose it or invoke `herdr_agent_prompt` (Tier-2 approval gated).",
+        ...(event.kind === "blocked" && event.herdr.status_kind !== "auth"
+          ? [
+              "- For a non-auth blocked `herdr-core` agent (`herdr_status_ms`, `herdr_turn`), you may propose a guarded `herdr_unblock` tool call (Tier-2 approval gated with CAS preconditions) or ask the operator via `ask_user` before forwarding their exact response.",
+            ]
+          : []),
         ...(event.herdr.status_kind === "auth"
           ? [
               '- SECURITY: `herdr_status_kind="auth"` indicates an interactive authentication prompt. Notify the user with the Herdr focus link only; NEVER ask the user to enter passwords, OTPs, or secrets via chat or `ask_user`.',

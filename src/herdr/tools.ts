@@ -210,6 +210,61 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
     },
   });
 
+  const herdrUnblock = defineTool({
+    name: "herdr_unblock",
+    description:
+      "Safely unblock a blocked herdr-core pi, claude, or codex terminal by sending named keys or text after verifying exact CAS preconditions (status=blocked, expected_status_ms, expected_turn, unfocused, non-auth). Always requires Tier-2 operator approval.",
+    parameters: Type.Object(
+      {
+        target: Type.String({
+          minLength: 1,
+          maxLength: 96,
+          description: "herdr-core terminal address (t7, machine/t7) or live agent name",
+        }),
+        expected_status_ms: Type.Integer({
+          minimum: 0,
+          description: "Exact status_ms from the blocked event/snapshot for TOCTOU CAS check",
+        }),
+        expected_turn: Type.Integer({
+          minimum: 0,
+          description: "Exact turn counter from the blocked event/snapshot for TOCTOU CAS check",
+        }),
+        keys: Type.Optional(
+          Type.Array(Type.String({ minLength: 1, maxLength: 24 }), {
+            minItems: 1,
+            maxItems: 16,
+            description:
+              "Named keys to press (e.g. ['y', 'enter'] or ['1', 'enter']). Mutually exclusive with text.",
+          }),
+        ),
+        text: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: 4000,
+            description:
+              "Text to paste and submit with Enter via terminal.send(force: true). Mutually exclusive with keys.",
+          }),
+        ),
+        machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr-core"] as const)),
+      },
+      { additionalProperties: false },
+    ),
+    replay: "unsafe",
+    async execute(args) {
+      const res = await client.unblockAgent({
+        target: args.target,
+        expectedStatusMs: args.expected_status_ms,
+        expectedTurn: args.expected_turn,
+        keys: args.keys,
+        text: args.text,
+        machine: args.machine,
+        runtime: args.runtime,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+    },
+  });
+
   const herdrPaneClose = defineTool({
     name: "herdr_pane_close",
     description:
@@ -303,6 +358,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
     herdrOpen,
     herdrAgentStart,
     herdrAgentPrompt,
+    herdrUnblock,
     herdrPaneClose,
     herdrWatch,
   ];

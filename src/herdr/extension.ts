@@ -10,6 +10,7 @@ import type {
   FormatApprovalOptions,
   MutationValidation,
 } from "../extensions/types.ts";
+import { redactInboxText } from "../inbox/store.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
@@ -160,7 +161,7 @@ function formatHerdrApproval(
     }
     case "herdr_agent_prompt":
       return {
-        summary: `Prompt Herdr agent "${String(args.target ?? "?")}": "${String(args.prompt ?? "").slice(0, 160)}"`,
+        summary: `Prompt Herdr agent "${String(args.target ?? "?")}"${args.prompt ? `: "${String(args.prompt).slice(0, 160)}"` : ""}`,
         title: `Prompt Herdr agent "${trimApprovalText(String(args.target ?? "?"), 48)}"`,
         hostBadge: machine,
         ...(warnings ? { warnings } : {}),
@@ -170,6 +171,41 @@ function formatHerdrApproval(
           prompt: args.prompt,
         },
       };
+    case "herdr_unblock": {
+      const targetStr = String(args.target ?? "?");
+      const keysArr = Array.isArray(args.keys)
+        ? args.keys.filter((k): k is string => typeof k === "string")
+        : [];
+      const rawText = typeof args.text === "string" ? args.text : "";
+      const redactedText = rawText ? redactInboxText(rawText) : "";
+      const responseDesc =
+        keysArr.length > 0
+          ? `keys [${keysArr.join(", ")}]`
+          : redactedText
+            ? `text "${redactedText.slice(0, 140)}"`
+            : "response";
+      const isRestricted = Boolean(warnings?.includes("RESTRICTED"));
+      const sourceTag = `herdr:${machine}`;
+      return {
+        summary: `Unblock Herdr agent "${targetStr}" with ${responseDesc} (turn=${String(args.expected_turn ?? "?")}, status_ms=${String(args.expected_status_ms ?? "?")})`,
+        title: `Unblock Herdr agent "${trimApprovalText(targetStr, 48)}"`,
+        hostBadge: machine,
+        ...(warnings ? { warnings } : {}),
+        provenance: {
+          integrity: "untrusted",
+          confidentiality: isRestricted ? "restricted" : "private",
+          sources: [sourceTag],
+        },
+        previewArgs: {
+          target: args.target,
+          machine: machine === "local" ? undefined : machine,
+          expected_status_ms: args.expected_status_ms,
+          expected_turn: args.expected_turn,
+          ...(keysArr.length > 0 ? { keys: keysArr } : {}),
+          ...(redactedText ? { text: redactedText.slice(0, 200) } : {}),
+        },
+      };
+    }
     case "herdr_pane_close":
       return {
         summary: `Close Herdr pane/agent "${String(args.target ?? "?")}"`,
@@ -191,7 +227,12 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
   kind: "builtin",
   configKey: "herdr",
   configSchema: HerdrConfigSchema,
-  defaultApproveTools: ["herdr_agent_start", "herdr_agent_prompt", "herdr_pane_close"],
+  defaultApproveTools: [
+    "herdr_agent_start",
+    "herdr_agent_prompt",
+    "herdr_unblock",
+    "herdr_pane_close",
+  ],
   hostTrustEntries(config) {
     const entries = [];
     for (const machine of config.allowed_machines) {
@@ -225,6 +266,7 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
     herdr_open: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_agent_start: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_agent_prompt: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    herdr_unblock: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_pane_close: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_watch: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   },
@@ -238,6 +280,7 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
         "herdr_open",
         "herdr_agent_start",
         "herdr_agent_prompt",
+        "herdr_unblock",
         "herdr_pane_close",
         "herdr_watch",
       ],

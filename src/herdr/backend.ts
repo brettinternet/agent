@@ -154,6 +154,33 @@ export interface HerdrPromptAgentResult {
   runtime?: HerdrRuntime;
 }
 
+export interface HerdrUnblockAgentOptions {
+  target: string;
+  expectedStatusMs: number;
+  expectedTurn: number;
+  keys?: readonly string[];
+  text?: string;
+  machine?: string;
+  runtime?: HerdrRuntime;
+  verifyDelayMs?: number;
+}
+
+export interface HerdrUnblockAgentResult {
+  target: string;
+  paneId: string;
+  method: "keys" | "send";
+  delivered: boolean;
+  unblocked: boolean;
+  previousStatus: HerdrAgentStatus;
+  currentStatus: HerdrAgentStatus;
+  previousTurn: number;
+  currentTurn: number | null;
+  previousStatusMs: number;
+  currentStatusMs: number | null;
+  tail?: string;
+  runtime?: HerdrRuntime;
+}
+
 export interface HerdrClosePaneOptions {
   target: string;
   machine?: string;
@@ -204,6 +231,7 @@ export interface HerdrBackend {
   openLayout(options: HerdrOpenLayoutOptions): Promise<HerdrOpenLayoutResult>;
   startAgent(options: HerdrStartAgentOptions): Promise<HerdrStartAgentResult>;
   promptAgent(options: HerdrPromptAgentOptions): Promise<HerdrPromptAgentResult>;
+  unblockAgent?(options: HerdrUnblockAgentOptions): Promise<HerdrUnblockAgentResult>;
   closePane(options: HerdrClosePaneOptions): Promise<HerdrClosePaneResult>;
 }
 
@@ -434,4 +462,31 @@ export function normalizeTerminalLabels(raw: unknown): Record<string, string> | 
     count += 1;
   }
   return count > 0 ? out : undefined;
+}
+
+const UNBLOCK_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9+_-]{0,23}$/;
+export const MAX_UNBLOCK_KEYS = 16;
+export const MAX_UNBLOCK_TEXT_CHARS = 4_000;
+
+export function assertValidUnblockKeys(keys: readonly string[]): string[] {
+  if (keys.length === 0 || keys.length > MAX_UNBLOCK_KEYS) {
+    throw new Error(`herdr_unblock keys must contain 1..${MAX_UNBLOCK_KEYS} key names`);
+  }
+  const normalized: string[] = [];
+  for (const raw of keys) {
+    const key = raw.trim();
+    if (!UNBLOCK_KEY_RE.test(key)) {
+      throw new Error(`Invalid herdr_unblock key name: ${raw}`);
+    }
+    normalized.push(key);
+  }
+  return normalized;
+}
+
+export function assertValidUnblockText(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.length > MAX_UNBLOCK_TEXT_CHARS) {
+    throw new Error(`herdr_unblock text must be 1..${MAX_UNBLOCK_TEXT_CHARS} valid characters`);
+  }
+  return trimmed;
 }

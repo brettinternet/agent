@@ -20,6 +20,7 @@ import type { McpAuthSummary } from "../mcp/auth.ts";
 import type { McpBridgeHandle } from "../mcp/bridge.ts";
 import type { MemoryStore } from "../memory/store.ts";
 import type { TranscriptIndex } from "../memory/transcript-index.ts";
+import type { ApprovalProvenance } from "../policy/gate.ts";
 import type { ToolLabel } from "../policy/labels.ts";
 import type { createReminderTask } from "../reminders.ts";
 import type { createScheduleTask } from "../schedules/schedules.ts";
@@ -58,6 +59,7 @@ export interface ApprovalFormatting {
   readonly title?: string;
   readonly warnings?: readonly string[];
   readonly previewArgs?: Record<string, unknown>;
+  readonly provenance?: ApprovalProvenance;
 }
 
 export interface FormatApprovalOptions {

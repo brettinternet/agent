@@ -81,6 +81,7 @@ policy:
     - reminders_complete
     - herdr_agent_start
     - herdr_agent_prompt
+    - herdr_unblock
     - herdr_pane_close
     - system_action
     - ha_call_service

@@ -28,6 +28,8 @@ import {
   type HerdrStartAgentResult,
   type HerdrSubscriptionHandle,
   type HerdrSubscriptionHandlers,
+  type HerdrUnblockAgentOptions,
+  type HerdrUnblockAgentResult,
   isHerdrCoreAddress,
   isRemoteCwdAllowed,
   MAX_READ_CHARS,
@@ -72,6 +74,8 @@ export {
   type HerdrSubscriptionHandle,
   type HerdrSubscriptionHandlers,
   type HerdrTabInfo,
+  type HerdrUnblockAgentOptions,
+  type HerdrUnblockAgentResult,
   type HerdrWatchState,
   type HerdrWorkspaceInfo,
   isHerdrCoreAddress,
@@ -848,6 +852,25 @@ export class HerdrClient {
     const backend =
       direct ?? (await this.disambiguateNameBackend(options.target, effectiveMachine || undefined));
     return backend.promptAgent({
+      ...options,
+      machine: effectiveMachine || undefined,
+    });
+  }
+
+  async unblockAgent(options: HerdrUnblockAgentOptions): Promise<HerdrUnblockAgentResult> {
+    const effectiveMachine = this.assertAllowedMachine(
+      resolveTargetMachine(options.machine, options.target),
+    );
+    if (options.runtime === "herdr" || HERDR_SCOPED_ID_RE.test(options.target.trim())) {
+      throw new Error(
+        "herdr_unblock requires the herdr-core runtime for CAS-guarded (status_ms/turn) unblock delivery",
+      );
+    }
+    const core = this.getBackend("herdr-core");
+    if (!core.unblockAgent) {
+      throw new Error("Configured herdr-core backend does not support guarded unblockAgent");
+    }
+    return core.unblockAgent({
       ...options,
       machine: effectiveMachine || undefined,
     });
