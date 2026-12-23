@@ -407,10 +407,12 @@ extensions:
       - /
 
   repos:
-    # Opt-in read-only brokered Git repository inspection (`git_inspect`).
+    # Opt-in read-only brokered Git repository (`git_inspect`) and `bl` backlog (`backlog_inspect`) inspection.
     # Inherits `extensions.herdr.allowed_roots` when `allowed_roots` is empty; fail-closed if no roots exist.
     enabled: false
     allowed_roots: []
+    # Optional explicit path to the `bl` binary (auto-resolves from PATH or ~/.local/share/mise/shims/bl when empty).
+    backlog_bin: ""
 
   skills:
     # Fail-closed read-only `SKILL.md` loader exposed via `skill_read`.

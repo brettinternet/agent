@@ -27,6 +27,7 @@ import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { buildPolicyLabelOverrides } from "../policy/labels.ts";
 import { remindersExtension } from "../reminders-extension.ts";
+import { createBacklogInspectTools } from "../repos/backlog-inspect.ts";
 import { reposExtension } from "../repos/extension.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
 import { createCalendarAgendaTool } from "../watch/calendar.ts";
@@ -541,7 +542,12 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   if (selectedGroups.has("repos") && reposConfig.enabled) {
     const repoAllowedRoots =
       reposConfig.allowed_roots.length > 0 ? reposConfig.allowed_roots : herdrConfig.allowed_roots;
-    candidateTools.push(...createGitInspectTools(repoAllowedRoots, runner));
+    candidateTools.push(
+      ...createGitInspectTools(repoAllowedRoots, runner),
+      ...createBacklogInspectTools(repoAllowedRoots, runner, {
+        blBin: reposConfig.backlog_bin,
+      }),
+    );
   }
 
   const toolMap = new Map<string, AnyHostTool>();

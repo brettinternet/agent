@@ -26,7 +26,7 @@ const MAX_BLAME_LINES = 200;
 const MAX_DISCOVERED_REPOS = 50;
 const DISCOVER_MAX_DEPTH = 2;
 
-const SKIP_DISCOVER_DIRS = new Set([
+export const SKIP_DISCOVER_DIRS = new Set([
   "node_modules",
   ".worktrees",
   "dist",
@@ -103,14 +103,14 @@ const BASE_GIT_ARGS = [
   "mailmap.blob=",
 ] as const;
 
-function expandHome(raw: string): string {
+export function expandHome(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === "~") return homedir();
   if (trimmed.startsWith("~/")) return resolve(homedir(), trimmed.slice(2));
   return resolve(trimmed);
 }
 
-function canonicalAllowedRoots(allowedRoots: readonly string[]): string[] {
+export function canonicalAllowedRoots(allowedRoots: readonly string[]): string[] {
   const out: string[] = [];
   for (const raw of allowedRoots) {
     const expanded = expandHome(raw);
@@ -417,7 +417,7 @@ function formatHotspots(
     : `No visible file changes in the last ${days} days.`;
 }
 
-function formatRepoDisplayPath(repoPath: string): string {
+export function formatRepoDisplayPath(repoPath: string): string {
   const home = homedir();
   if (repoPath === home) return "~";
   if (repoPath.startsWith(`${home}/`)) return `~/${repoPath.slice(home.length + 1)}`;

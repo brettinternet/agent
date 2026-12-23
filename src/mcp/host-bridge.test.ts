@@ -559,7 +559,7 @@ describe("Host MCP Bridge", () => {
         }),
       });
       try {
-        expect(bridge.toolNames).toEqual(["git_inspect"]);
+        expect(bridge.toolNames).toEqual(["git_inspect", "backlog_inspect"]);
 
         // Safe tracked file succeeds.
         const safeRes = await bridge.handleMessage({
@@ -989,6 +989,7 @@ describe("Host MCP Bridge", () => {
     expect(classifyMcpTool("herdr_snapshot")).toBe("read");
     expect(classifyMcpTool("herdr_read")).toBe("read");
     expect(classifyMcpTool("git_inspect")).toBe("read");
+    expect(classifyMcpTool("backlog_inspect")).toBe("read");
     expect(classifyMcpTool("herdr_agent_start")).toBe("write");
     expect(classifyMcpTool("herdr_agent_prompt")).not.toBe("read");
     expect(classifyMcpTool("herdr_pane_close")).toBe("write");
