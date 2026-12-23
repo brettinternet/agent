@@ -84,6 +84,8 @@ function herdrStatusTone(status: string | null): CardTone {
       return "ok";
     case "blocked":
       return "warn";
+    case "error":
+      return "error";
     default:
       return "neutral";
   }
@@ -295,13 +297,15 @@ export function formatHerdrSnapshotCard(
     ...panes.map((p) => p.status),
     ...workspaces.map((w) => w.status),
   ];
-  const overallTone: CardTone = allStatuses.includes("blocked")
-    ? "warn"
-    : allStatuses.includes("working")
-      ? "accent"
-      : allStatuses.includes("done")
-        ? "ok"
-        : "neutral";
+  const overallTone: CardTone = allStatuses.includes("error")
+    ? "error"
+    : allStatuses.includes("blocked")
+      ? "warn"
+      : allStatuses.includes("working")
+        ? "accent"
+        : allStatuses.includes("done")
+          ? "ok"
+          : "neutral";
 
   const focusedWsLabel = focusedWorkspaceId
     ? (workspaceLabelById.get(focusedWorkspaceId) ?? focusedWorkspaceId)

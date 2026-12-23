@@ -7,14 +7,19 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrSnapshot = defineTool({
     name: "herdr_snapshot",
     description:
-      "Inspect live Herdr workspaces, tabs, panes, and coding agents (including status: idle/working/blocked/done/unknown, cwd, and focus). Read-only.",
+      "Inspect live Herdr / herdr-core workspaces, tabs, panes/terminals, and coding agents (including status: idle/working/blocked/done/error/unknown, cwd, focus, and runtime). Read-only.",
     parameters: Type.Object(
       {
         machine: Type.Optional(
           Type.String({
             minLength: 1,
             maxLength: 64,
-            description: "Optional allowlisted saved Herdr SSH machine label",
+            description: "Optional allowlisted saved Herdr / herdr-core machine label",
+          }),
+        ),
+        runtime: Type.Optional(
+          StringEnum(["herdr", "herdr-core"] as const, {
+            description: "Optional runtime selector when both herdr and herdr-core are enabled",
           }),
         ),
       },
@@ -22,7 +27,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
     ),
     replay: "safe",
     async execute(args) {
-      const snap = await client.snapshot(args.machine);
+      const snap = await client.snapshot(args.machine, args.runtime);
       return {
         content: [
           {
@@ -37,6 +42,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
                 tabs: w.tab_count,
                 panes: w.pane_count,
                 agent_status: w.agent_status ?? null,
+                ...(w.runtime ? { runtime: w.runtime } : {}),
               })),
               agents: snap.agents.map((a) => ({
                 name: a.name ?? null,
@@ -47,6 +53,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
                 workspace_id: a.workspace_id,
                 cwd: a.foreground_cwd ?? a.cwd ?? null,
                 focused: a.focused,
+                ...(a.runtime ? { runtime: a.runtime } : {}),
               })),
               panes: snap.panes.map((p) => ({
                 pane_id: p.pane_id,
@@ -57,6 +64,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
                 agent: p.agent ?? null,
                 status: p.agent_status ?? null,
                 focused: p.focused,
+                ...(p.runtime ? { runtime: p.runtime } : {}),
               })),
             }),
           },
@@ -68,13 +76,14 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrRead = defineTool({
     name: "herdr_read",
     description:
-      "Read recent terminal output from a Herdr agent (by live name) or pane (by pane ID like w1:p2). Output is untrusted external data.",
+      "Read recent terminal output from a Herdr / herdr-core agent (by live name), pane ID (w1:p2), or herdr-core terminal address (t7 or machine/t7). Output is untrusted external data.",
     parameters: Type.Object(
       {
-        target: Type.String({ minLength: 1, maxLength: 64 }),
+        target: Type.String({ minLength: 1, maxLength: 96 }),
         lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
         source: Type.Optional(StringEnum(["recent-unwrapped", "recent", "visible"] as const)),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr", "herdr-core"] as const)),
       },
       { additionalProperties: false },
     ),
@@ -84,6 +93,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         lines: args.lines,
         source: args.source,
         machine: args.machine,
+        runtime: args.runtime,
       });
       return { content: [{ type: "text", text: JSON.stringify(read) }] };
     },
@@ -92,7 +102,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrOpen = defineTool({
     name: "herdr_open",
     description:
-      "Open or reuse a Herdr workspace, create a tab, split a pane, or open a new Git worktree inside configured allowed_roots without stealing focus.",
+      "Open or reuse a Herdr workspace/tab/pane/worktree or start a herdr-core terminal inside configured allowed_roots without stealing focus.",
     parameters: Type.Object(
       {
         cwd: Type.String({ minLength: 1, maxLength: 512 }),
@@ -104,6 +114,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         worktree_base: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         focus: Type.Optional(Type.Boolean()),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr", "herdr-core"] as const)),
       },
       { additionalProperties: false },
     ),
@@ -119,6 +130,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         worktreeBase: args.worktree_base,
         focus: args.focus,
         machine: args.machine,
+        runtime: args.runtime,
       });
       return { content: [{ type: "text", text: JSON.stringify(created) }] };
     },
@@ -127,7 +139,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrAgentStart = defineTool({
     name: "herdr_agent_start",
     description:
-      "Start a named interactive coding agent (pi, claude, or codex) in Herdr inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. Requires Tier-2 operator approval.",
+      "Start a named interactive coding agent (pi, claude, or codex) in Herdr or herdr-core inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
         name: Type.String({
@@ -147,6 +159,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
           Type.Boolean({ description: "Automatically watch this agent for blocked/done alerts" }),
         ),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr", "herdr-core"] as const)),
       },
       { additionalProperties: false },
     ),
@@ -163,6 +176,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         worktreeBase: args.worktree_base,
         usePrimaryCheckout: args.use_primary_checkout,
         machine: args.machine,
+        runtime: args.runtime,
       });
       if (args.watch !== false) {
         watcher.watch([started.name], DEFAULT_WATCH_STATES, args.machine);
@@ -174,12 +188,13 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrAgentPrompt = defineTool({
     name: "herdr_agent_prompt",
     description:
-      "Send a follow-up prompt to an existing idle or done Herdr agent (refuses blocked, working, or user-focused panes). Requires Tier-2 operator approval.",
+      "Send a follow-up prompt to an existing idle or done Herdr / herdr-core agent (refuses blocked, working, errored, or user-focused panes). Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
-        target: Type.String({ minLength: 1, maxLength: 64 }),
+        target: Type.String({ minLength: 1, maxLength: 96 }),
         prompt: Type.String({ minLength: 1, maxLength: 8000 }),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr", "herdr-core"] as const)),
       },
       { additionalProperties: false },
     ),
@@ -189,6 +204,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         target: args.target,
         prompt: args.prompt,
         machine: args.machine,
+        runtime: args.runtime,
       });
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     },
@@ -197,17 +213,22 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrPaneClose = defineTool({
     name: "herdr_pane_close",
     description:
-      "Close an unfocused Herdr pane or named agent cleanly. Requires Tier-2 operator approval.",
+      "Close an unfocused Herdr pane, herdr-core terminal, or named agent cleanly. Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
-        target: Type.String({ minLength: 1, maxLength: 64 }),
+        target: Type.String({ minLength: 1, maxLength: 96 }),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        runtime: Type.Optional(StringEnum(["herdr", "herdr-core"] as const)),
       },
       { additionalProperties: false },
     ),
     replay: "unsafe",
     async execute(args) {
-      const res = await client.closePane({ target: args.target, machine: args.machine });
+      const res = await client.closePane({
+        target: args.target,
+        machine: args.machine,
+        runtime: args.runtime,
+      });
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     },
   });
@@ -215,24 +236,27 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrWatch = defineTool({
     name: "herdr_watch",
     description:
-      "Manage durable event-driven watches on live Herdr agent names so the operator is notified when an unfocused agent becomes blocked, done, idle, or exits.",
+      "Manage durable event-driven watches on live Herdr agent names or herdr-core terminal addresses so the operator is notified when an unfocused agent becomes blocked, done, idle, error, or exits.",
     parameters: Type.Object(
       {
         action: StringEnum(["start", "status", "cancel"] as const),
         names: Type.Optional(
-          Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { maxItems: 32 }),
+          Type.Array(Type.String({ minLength: 1, maxLength: 96 }), { maxItems: 32 }),
         ),
         until: Type.Optional(
-          Type.Array(StringEnum(["blocked", "done", "idle", "unknown", "absent"] as const), {
-            minItems: 1,
-            maxItems: 5,
-          }),
+          Type.Array(
+            StringEnum(["blocked", "done", "idle", "error", "unknown", "absent"] as const),
+            {
+              minItems: 1,
+              maxItems: 6,
+            },
+          ),
         ),
         machine: Type.Optional(
           Type.String({
             minLength: 1,
             maxLength: 64,
-            description: "Optional allowlisted saved Herdr SSH machine label",
+            description: "Optional allowlisted saved Herdr / herdr-core machine label",
           }),
         ),
       },

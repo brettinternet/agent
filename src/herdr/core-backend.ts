@@ -1,0 +1,830 @@
+import { existsSync } from "node:fs";
+import net from "node:net";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import type { CommandRunner } from "../macos/runner.ts";
+import {
+  assertAllowedCwd,
+  assertSafePositional,
+  assertValidAgentName,
+  assertValidBranchName,
+  expandHome,
+  HERDR_CORE_NAME_RE,
+  type HerdrAgentInfo,
+  type HerdrAgentKind,
+  type HerdrAgentStatus,
+  type HerdrBackend,
+  type HerdrClosePaneOptions,
+  type HerdrClosePaneResult,
+  type HerdrOpenLayoutOptions,
+  type HerdrOpenLayoutResult,
+  type HerdrPaneInfo,
+  type HerdrPromptAgentOptions,
+  type HerdrPromptAgentResult,
+  type HerdrReadResult,
+  type HerdrServerStatus,
+  type HerdrSessionSnapshot,
+  type HerdrStartAgentOptions,
+  type HerdrStartAgentResult,
+  type HerdrSubscriptionHandle,
+  type HerdrSubscriptionHandlers,
+  isRemoteCwdAllowed,
+  MAX_READ_CHARS,
+  normalizeAgentStatus,
+  parseHerdrCoreAddress,
+  resolveTargetMachine,
+} from "./backend.ts";
+
+interface RawCoreStatus {
+  state?: unknown;
+  app?: unknown;
+  kind?: unknown;
+  msg?: unknown;
+  title?: unknown;
+}
+
+interface RawCoreForeground {
+  pid?: unknown;
+  name?: unknown;
+  argv?: unknown;
+  cwd?: unknown;
+}
+
+interface RawCoreTerminal {
+  address?: unknown;
+  name?: unknown;
+  argv?: unknown;
+  cwd?: unknown;
+  foreground?: RawCoreForeground | null;
+  labels?: Record<string, unknown>;
+  state?: unknown;
+  status?: RawCoreStatus | null;
+  status_ms?: unknown;
+  turn?: unknown;
+  reported?: unknown;
+  template?: unknown;
+  title?: unknown;
+}
+
+interface CorePolicyHelpers {
+  assertAllowedMachine(machine?: string): string;
+  isRestrictedMachine(machine?: string): boolean;
+  getRestrictedReadRoots(machine: string): readonly string[];
+  readonly allowedRoots: readonly string[];
+  readonly allowedKinds: ReadonlySet<HerdrAgentKind>;
+  readonly defaultKind: HerdrAgentKind;
+  readonly defaultWorktree: boolean;
+}
+
+export interface HerdrCoreBackendOptions {
+  readonly session: string;
+  readonly socketPath?: string;
+  readonly env?: Record<string, string | undefined>;
+  readonly runner: CommandRunner;
+  readonly policy: CorePolicyHelpers;
+}
+
+const KNOWN_AGENT_BINS = new Set(["pi", "claude", "codex"]);
+const REQUEST_TIMEOUT_MS = 15_000;
+const SUBSCRIBE_TIMEOUT_MS = 5_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function resolveHerdrCoreSocketPath(
+  session: string,
+  options: {
+    socketOverride?: string;
+    env?: Record<string, string | undefined>;
+    platform?: NodeJS.Platform;
+  } = {},
+): string {
+  const override = options.socketOverride?.trim();
+  if (override) return expandHome(override);
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    return `\\\\.\\pipe\\herdr-core-${session}`;
+  }
+  const env = options.env ?? process.env;
+  const stateHome = env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+  return join(stateHome, "herdr-core", session, `${session}.sock`);
+}
+
+function nextRequestId(prefix: string): string {
+  return `agent-hc:${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function parseJsonLine(line: string): Record<string, unknown> | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatRpcError(method: string, errorObj: unknown): Error {
+  if (isRecord(errorObj)) {
+    const data = isRecord(errorObj.data) ? errorObj.data : undefined;
+    const kind = typeof data?.kind === "string" ? data.kind : undefined;
+    const message = typeof errorObj.message === "string" ? errorObj.message : "unknown error";
+    const detail = kind && kind !== message ? `${kind}: ${message}` : message;
+    return new Error(`herdr-core ${method} failed: ${detail}`);
+  }
+  return new Error(`herdr-core ${method} failed`);
+}
+
+function extractAgentKindFromTerminal(raw: RawCoreTerminal): string | null {
+  const status = isRecord(raw.status) ? raw.status : undefined;
+  if (typeof status?.app === "string" && status.app.trim()) return status.app.trim();
+  if (typeof raw.template === "string" && raw.template.trim()) return raw.template.trim();
+  if (Array.isArray(raw.argv) && typeof raw.argv[0] === "string" && raw.argv[0].trim()) {
+    const bin = basename(raw.argv[0].trim());
+    if (KNOWN_AGENT_BINS.has(bin)) return bin;
+  }
+  return null;
+}
+
+function isAgentTerminal(raw: RawCoreTerminal): boolean {
+  if (isRecord(raw.status) && typeof raw.status.state === "string") return true;
+  if (raw.reported === true) return true;
+  if (typeof raw.template === "string" && raw.template.trim().length > 0) return true;
+  if (Array.isArray(raw.argv) && typeof raw.argv[0] === "string") {
+    return KNOWN_AGENT_BINS.has(basename(raw.argv[0].trim()));
+  }
+  return false;
+}
+
+function extractStatusSeq(raw: RawCoreTerminal): number {
+  if (typeof raw.status_ms === "number" && Number.isFinite(raw.status_ms) && raw.status_ms > 0) {
+    return raw.status_ms;
+  }
+  if (typeof raw.turn === "number" && Number.isFinite(raw.turn)) {
+    return raw.turn;
+  }
+  return 0;
+}
+
+function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
+  if (typeof raw.address !== "string" || !raw.address.trim()) return null;
+  const address = raw.address.trim();
+  const labels = isRecord(raw.labels) ? raw.labels : undefined;
+  const statusObj = isRecord(raw.status) ? raw.status : undefined;
+  const hasStatus = typeof statusObj?.state === "string";
+  const agentStatus: HerdrAgentStatus | null = hasStatus
+    ? normalizeAgentStatus(statusObj.state)
+    : isAgentTerminal(raw)
+      ? "unknown"
+      : null;
+  const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
+  return {
+    pane_id: address,
+    tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
+    workspace_id: typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null,
+    label: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
+    foreground_cwd: typeof fg?.cwd === "string" && fg.cwd.trim() ? fg.cwd.trim() : null,
+    focused: false,
+    agent: extractAgentKindFromTerminal(raw),
+    agent_status: agentStatus,
+    runtime: "herdr-core",
+  };
+}
+
+function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
+  if (!isAgentTerminal(raw)) return null;
+  if (typeof raw.address !== "string" || !raw.address.trim()) return null;
+  const address = raw.address.trim();
+  const labels = isRecord(raw.labels) ? raw.labels : undefined;
+  const statusObj = isRecord(raw.status) ? raw.status : undefined;
+  const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
+  return {
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
+    agent: extractAgentKindFromTerminal(raw),
+    agent_status: normalizeAgentStatus(statusObj?.state),
+    pane_id: address,
+    tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
+    workspace_id: typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
+    foreground_cwd: typeof fg?.cwd === "string" && fg.cwd.trim() ? fg.cwd.trim() : null,
+    focused: false,
+    state_change_seq: extractStatusSeq(raw),
+    runtime: "herdr-core",
+  };
+}
+
+function sanitizeWorktreeDirName(branch: string): string {
+  return (
+    branch
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "worktree"
+  );
+}
+
+/**
+ * Direct JSON-RPC 2.0 Unix domain socket backend for `herdr-core` (`hc`).
+ *
+ * Strictly enforces local vs federated `<machine>/t<id>` scoping so connected
+ * remote peers on the local core never leak across `allowed_machines` or
+ * `restricted_read_roots` boundaries.
+ */
+export class HerdrCoreBackend implements HerdrBackend {
+  readonly runtime = "herdr-core" as const;
+  private readonly socketPath: string;
+  private readonly runner: CommandRunner;
+  private readonly policy: CorePolicyHelpers;
+
+  constructor(options: HerdrCoreBackendOptions) {
+    this.socketPath = resolveHerdrCoreSocketPath(options.session, {
+      socketOverride: options.socketPath,
+      env: options.env,
+    });
+    this.runner = options.runner;
+    this.policy = options.policy;
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
+  }
+
+  private request<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    const id = nextRequestId(method);
+    const payload = `${JSON.stringify({ id, jsonrpc: "2.0", method, params })}\n`;
+
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let buffer = "";
+      const socket = net.createConnection(this.socketPath);
+      socket.unref?.();
+
+      const finish = (
+        outcome:
+          | { readonly ok: true; readonly value: T }
+          | { readonly ok: false; readonly error: Error },
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (outcome.ok) resolvePromise(outcome.value);
+        else rejectPromise(outcome.error);
+      };
+
+      const timer = setTimeout(() => {
+        finish({ ok: false, error: new Error(`herdr-core ${method} timed out`) });
+      }, timeoutMs);
+      timer.unref?.();
+
+      socket.on("error", (err) => {
+        finish({
+          ok: false,
+          error: new Error(`herdr-core socket error (${method}): ${err.message}`),
+        });
+      });
+
+      socket.on("connect", () => {
+        socket.write(payload);
+      });
+
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        for (;;) {
+          const nl = buffer.indexOf("\n");
+          if (nl === -1) break;
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          const parsed = parseJsonLine(line);
+          if (!parsed || parsed.id !== id) continue;
+          if ("error" in parsed && parsed.error !== undefined) {
+            finish({ ok: false, error: formatRpcError(method, parsed.error) });
+            return;
+          }
+          finish({ ok: true, value: parsed.result as T });
+          return;
+        }
+      });
+
+      socket.on("end", () => {
+        finish({
+          ok: false,
+          error: new Error(`herdr-core socket closed before responding (${method})`),
+        });
+      });
+    });
+  }
+
+  async serverStatus(): Promise<HerdrServerStatus> {
+    try {
+      const res = await this.request<{ version?: string }>("server.status", {}, 3_000);
+      return {
+        running: true,
+        runtime: "herdr-core",
+        socket: this.socketPath,
+        version: typeof res.version === "string" ? res.version : null,
+        protocol: 1,
+      };
+    } catch {
+      return {
+        running: false,
+        runtime: "herdr-core",
+        socket: this.socketPath,
+      };
+    }
+  }
+
+  private async listScopedTerminals(machine?: string): Promise<RawCoreTerminal[]> {
+    const allowedMachine = this.policy.assertAllowedMachine(machine);
+    const res = await this.request<{ terminals?: RawCoreTerminal[] }>("terminal.list", {
+      all: false,
+    });
+    const all = Array.isArray(res.terminals) ? res.terminals : [];
+    const targetMachineLower = allowedMachine.toLowerCase();
+
+    return all.filter((item) => {
+      if (typeof item.address !== "string") return false;
+      const parsed = parseHerdrCoreAddress(item.address);
+      if (!parsed) return false;
+      if (!targetMachineLower) {
+        // Local call: never leak federated remote machines' terminals.
+        return parsed.machine === "";
+      }
+      return parsed.machine.toLowerCase() === targetMachineLower;
+    });
+  }
+
+  async snapshot(machine?: string): Promise<HerdrSessionSnapshot> {
+    const terminals = await this.listScopedTerminals(machine);
+    const panes: HerdrPaneInfo[] = [];
+    const agents: HerdrAgentInfo[] = [];
+    for (const term of terminals) {
+      const pane = normalizeTerminalPane(term);
+      if (pane) panes.push(pane);
+      const agent = normalizeTerminalAgent(term);
+      if (agent) agents.push(agent);
+    }
+    return {
+      workspaces: [],
+      tabs: [],
+      panes,
+      agents,
+      focused_workspace_id: null,
+      focused_tab_id: null,
+      focused_pane_id: null,
+    };
+  }
+
+  async listAgents(machine?: string): Promise<HerdrAgentInfo[]> {
+    const terminals = await this.listScopedTerminals(machine);
+    const agents: HerdrAgentInfo[] = [];
+    for (const term of terminals) {
+      const agent = normalizeTerminalAgent(term);
+      if (agent) agents.push(agent);
+    }
+    return agents;
+  }
+
+  private async resolveScopedTerminal(
+    target: string,
+    machine?: string,
+  ): Promise<{ terminal: RawCoreTerminal; address: string; machine: string }> {
+    const trimmed = target.trim();
+    if (!trimmed) throw new Error("Invalid herdr-core target");
+    const effectiveMachine = this.policy.assertAllowedMachine(
+      resolveTargetMachine(machine, trimmed),
+    );
+    const parsedAddr = parseHerdrCoreAddress(trimmed);
+    const lookupAddr = parsedAddr
+      ? effectiveMachine
+        ? `${effectiveMachine}/${parsedAddr.terminal}`
+        : parsedAddr.terminal
+      : null;
+
+    if (!lookupAddr && !HERDR_CORE_NAME_RE.test(trimmed)) {
+      throw new Error(`Invalid herdr-core target "${target}"`);
+    }
+
+    const terminals = await this.listScopedTerminals(effectiveMachine || undefined);
+    let found: RawCoreTerminal | undefined;
+    if (lookupAddr) {
+      found = terminals.find(
+        (t) => typeof t.address === "string" && t.address.trim() === lookupAddr,
+      );
+    } else {
+      found = terminals.find((t) => typeof t.name === "string" && t.name.trim() === trimmed);
+    }
+
+    if (!found || typeof found.address !== "string") {
+      throw new Error(
+        effectiveMachine
+          ? `herdr-core terminal not found on ${effectiveMachine}: ${trimmed}`
+          : `herdr-core terminal not found: ${trimmed}`,
+      );
+    }
+
+    // Re-fetch via terminal.get to populate live `foreground.cwd`.
+    let detailed = found;
+    try {
+      const fetched = await this.request<RawCoreTerminal>("terminal.get", {
+        terminal: found.address,
+      });
+      if (isRecord(fetched) && typeof fetched.address === "string") {
+        detailed = fetched;
+      }
+    } catch {
+      // Fall back to list record if terminal.get fails transiently.
+    }
+
+    return {
+      terminal: detailed,
+      address: found.address,
+      machine: effectiveMachine,
+    };
+  }
+
+  async getAgent(target: string, machine?: string): Promise<HerdrAgentInfo> {
+    const { terminal, address } = await this.resolveScopedTerminal(target, machine);
+    const normalized = normalizeTerminalAgent(terminal);
+    if (!normalized) {
+      // Also allow targeting a live terminal that hasn't emitted 7501 yet if explicitly addressed.
+      const pane = normalizeTerminalPane(terminal);
+      if (!pane) throw new Error(`herdr-core agent not found: ${address}`);
+      return {
+        name: pane.label ?? null,
+        agent: pane.agent ?? null,
+        agent_status: pane.agent_status ?? "unknown",
+        pane_id: pane.pane_id,
+        tab_id: pane.tab_id,
+        workspace_id: pane.workspace_id,
+        title: pane.title ?? null,
+        cwd: pane.cwd ?? null,
+        foreground_cwd: pane.foreground_cwd ?? null,
+        focused: false,
+        state_change_seq: extractStatusSeq(terminal),
+        runtime: "herdr-core",
+      };
+    }
+    return normalized;
+  }
+
+  async readTarget(
+    target: string,
+    options: {
+      lines?: number;
+      source?: "visible" | "recent" | "recent-unwrapped";
+      machine?: string;
+    } = {},
+  ): Promise<HerdrReadResult> {
+    const { terminal, address, machine } = await this.resolveScopedTerminal(
+      target,
+      options.machine,
+    );
+
+    if (machine && this.policy.isRestrictedMachine(machine)) {
+      const readRoots = this.policy.getRestrictedReadRoots(machine);
+      if (readRoots.length === 0) {
+        throw new Error(
+          `herdr_read is hard-denied on restricted machine "${machine}" (no herdr.restricted_read_roots allowlist configured)`,
+        );
+      }
+      const fg = isRecord(terminal.foreground) ? terminal.foreground : undefined;
+      const targetCwd =
+        (typeof fg?.cwd === "string" && fg.cwd.trim()) ||
+        (typeof terminal.cwd === "string" && terminal.cwd.trim()) ||
+        null;
+      if (!isRemoteCwdAllowed(targetCwd, readRoots)) {
+        throw new Error(
+          `herdr_read denied on restricted machine "${machine}": pane cwd "${targetCwd ?? "(unknown)"}" is outside herdr.restricted_read_roots`,
+        );
+      }
+    }
+
+    const lines =
+      options.source === "visible" ? 0 : Math.min(Math.max(options.lines ?? 80, 1), 200);
+    const readRes = await this.request<{ text?: string }>("terminal.read", {
+      terminal: address,
+      lines,
+    });
+    const rawText = typeof readRes.text === "string" ? readRes.text : "";
+    const overLimit = rawText.length > MAX_READ_CHARS;
+    const text = overLimit ? rawText.slice(rawText.length - MAX_READ_CHARS) : rawText;
+    return {
+      pane_id: address,
+      text,
+      truncated: overLimit,
+      runtime: "herdr-core",
+    };
+  }
+
+  private async createLocalWorktree(
+    canonicalRepoCwd: string,
+    branch: string,
+    base?: string,
+  ): Promise<string> {
+    const safeBranch = assertValidBranchName(branch);
+    const dirName = sanitizeWorktreeDirName(safeBranch);
+    const wtPath = resolve(canonicalRepoCwd, ".worktrees", dirName);
+    const argv = ["git", "-C", canonicalRepoCwd, "worktree", "add", "-b", safeBranch, wtPath];
+    if (base) {
+      argv.push(assertValidBranchName(base));
+    }
+    const result = await this.runner.exec(argv, { timeoutMs: 30_000 });
+    if (result.exitCode !== 0) {
+      const detail = result.stderr.trim().slice(0, 200) || `exit ${result.exitCode}`;
+      throw new Error(`git worktree add failed: ${detail}`);
+    }
+    return wtPath;
+  }
+
+  async openLayout(options: HerdrOpenLayoutOptions): Promise<HerdrOpenLayoutResult> {
+    const allowedMachine = this.policy.assertAllowedMachine(options.machine);
+    const canonicalCwd = allowedMachine
+      ? assertSafePositional(options.cwd, "cwd")
+      : await assertAllowedCwd(options.cwd, this.policy.allowedRoots);
+
+    let effectiveCwd = canonicalCwd;
+    let worktreePath: string | undefined;
+    if (options.worktreeBranch) {
+      if (allowedMachine) {
+        throw new Error(
+          "herdr-core worktree creation is only supported on the local machine; pass an explicit remote cwd instead",
+        );
+      }
+      worktreePath = await this.createLocalWorktree(
+        canonicalCwd,
+        options.worktreeBranch,
+        options.worktreeBase,
+      );
+      effectiveCwd = worktreePath;
+    }
+
+    const labels: Record<string, string> = {};
+    if (options.workspaceLabel) {
+      labels["herdr.space"] = assertSafePositional(options.workspaceLabel, "workspaceLabel");
+    }
+    if (options.tabLabel) {
+      labels["herdr.tab"] = assertSafePositional(options.tabLabel, "tabLabel");
+    }
+
+    const runRes = await this.request<{ address?: string }>(
+      "terminal.run",
+      {
+        cwd: effectiveCwd,
+        no_parent: true,
+        no_notify: true,
+        outlive_parent: true,
+        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+        ...(allowedMachine ? { on: allowedMachine } : {}),
+      },
+      30_000,
+    );
+    if (!runRes.address) {
+      throw new Error("herdr-core terminal.run returned no terminal address");
+    }
+    return {
+      paneId: runRes.address,
+      ...(worktreePath ? { worktreePath } : {}),
+      runtime: "herdr-core",
+    };
+  }
+
+  async startAgent(options: HerdrStartAgentOptions): Promise<HerdrStartAgentResult> {
+    const name = assertValidAgentName(options.name);
+    const kind = options.kind ?? this.policy.defaultKind;
+    if (!this.policy.allowedKinds.has(kind)) {
+      throw new Error(`Herdr agent kind not allowlisted: ${kind}`);
+    }
+
+    const allowedMachine = this.policy.assertAllowedMachine(options.machine);
+    const canonicalCwd = allowedMachine
+      ? assertSafePositional(options.cwd, "cwd")
+      : await assertAllowedCwd(options.cwd, this.policy.allowedRoots);
+
+    const isGitRepo = !allowedMachine && existsSync(resolve(canonicalCwd, ".git"));
+    const shouldCreateWorktree =
+      !options.usePrimaryCheckout &&
+      !allowedMachine &&
+      (Boolean(options.worktreeBranch) || (this.policy.defaultWorktree && isGitRepo));
+
+    let effectiveCwd = canonicalCwd;
+    let worktreePath: string | undefined;
+    if (shouldCreateWorktree) {
+      const branch = assertValidBranchName(options.worktreeBranch ?? `agent/${name}`);
+      worktreePath = await this.createLocalWorktree(canonicalCwd, branch, options.worktreeBase);
+      effectiveCwd = worktreePath;
+    }
+
+    const argv = kind === "codex" ? ["codex", "--no-daemon"] : [kind];
+    const labels: Record<string, string> = {};
+    if (options.workspaceLabel) {
+      labels["herdr.space"] = assertSafePositional(options.workspaceLabel, "workspaceLabel");
+    }
+    if (options.tabLabel) {
+      labels["herdr.tab"] = assertSafePositional(options.tabLabel, "tabLabel");
+    }
+
+    const runRes = await this.request<{ address?: string }>(
+      "terminal.run",
+      {
+        argv,
+        cwd: effectiveCwd,
+        name,
+        no_parent: true,
+        no_notify: true,
+        outlive_parent: true,
+        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+        ...(allowedMachine ? { on: allowedMachine } : {}),
+      },
+      35_000,
+    );
+    const address = runRes.address;
+    if (!address) {
+      throw new Error("herdr-core terminal.run returned no terminal address");
+    }
+
+    let prompted = false;
+    const promptText = options.prompt?.trim();
+    if (promptText) {
+      if (promptText.includes("\0")) throw new Error("Invalid prompt");
+      // Wait briefly for the interactive agent to become ready before sending the first prompt.
+      await this.request("terminal.wait", { terminal: address, timeout: 15 }, 20_000).catch(
+        () => {},
+      );
+      await this.request("terminal.send", { terminal: address, text: promptText }, 15_000);
+      prompted = true;
+    }
+
+    return {
+      name,
+      kind,
+      paneId: address,
+      ...(worktreePath ? { worktreePath } : {}),
+      prompted,
+      runtime: "herdr-core",
+    };
+  }
+
+  async promptAgent(options: HerdrPromptAgentOptions): Promise<HerdrPromptAgentResult> {
+    const info = await this.getAgent(options.target, options.machine);
+    if (info.agent_status === "blocked") {
+      throw new Error(
+        `Refusing to prompt blocked agent "${options.target}": read its pane and ask the operator instead of auto-unblocking.`,
+      );
+    }
+    if (info.agent_status === "working") {
+      throw new Error(
+        `Agent "${options.target}" is currently working; wait until it reaches idle or done.`,
+      );
+    }
+    if (info.agent_status === "error") {
+      throw new Error(
+        `Refusing to prompt errored agent "${options.target}": read its terminal output first.`,
+      );
+    }
+    const promptText = options.prompt.trim();
+    if (!promptText || promptText.includes("\0")) {
+      throw new Error("Invalid prompt");
+    }
+    await this.request("terminal.send", { terminal: info.pane_id, text: promptText }, 15_000);
+    return {
+      target: info.name ?? info.pane_id,
+      paneId: info.pane_id,
+      status: info.agent_status,
+      runtime: "herdr-core",
+    };
+  }
+
+  async closePane(options: HerdrClosePaneOptions): Promise<HerdrClosePaneResult> {
+    const { address } = await this.resolveScopedTerminal(options.target, options.machine);
+    await this.request("terminal.kill", { terminal: address }, 15_000);
+    await this.request("terminal.rm", { terminal: address }, 5_000).catch(() => {});
+    return {
+      paneId: address,
+      runtime: "herdr-core",
+    };
+  }
+
+  subscribe(handlers: HerdrSubscriptionHandlers): Promise<HerdrSubscriptionHandle> {
+    const id = nextRequestId("sub");
+    return new Promise((resolvePromise, rejectPromise) => {
+      let acked = false;
+      let closedByCaller = false;
+      let closeReported = false;
+      let buffer = "";
+
+      const socket = net.createConnection(this.socketPath);
+      socket.unref?.();
+
+      const handle: HerdrSubscriptionHandle = {
+        close() {
+          if (closedByCaller) return;
+          closedByCaller = true;
+          clearTimeout(ackTimer);
+          socket.destroy();
+        },
+      };
+
+      const reportClose = (err?: Error) => {
+        if (closedByCaller || closeReported) return;
+        closeReported = true;
+        clearTimeout(ackTimer);
+        socket.destroy();
+        if (!acked) {
+          rejectPromise(err ?? new Error("herdr-core subscription closed before starting"));
+          return;
+        }
+        handlers.onClose(err);
+      };
+
+      const ackTimer = setTimeout(() => {
+        reportClose(new Error("herdr-core events.subscribe timed out"));
+      }, SUBSCRIBE_TIMEOUT_MS);
+      ackTimer.unref?.();
+
+      socket.on("error", (err) => reportClose(err));
+      socket.on("end", () => reportClose());
+      socket.on("close", () => reportClose());
+
+      socket.on("connect", () => {
+        if (closedByCaller) {
+          socket.destroy();
+          return;
+        }
+        socket.write(
+          `${JSON.stringify({
+            id,
+            jsonrpc: "2.0",
+            method: "events.subscribe",
+            params: {},
+          })}\n`,
+        );
+      });
+
+      socket.on("data", (chunk) => {
+        if (closedByCaller) return;
+        buffer += chunk.toString("utf8");
+        for (;;) {
+          const nl = buffer.indexOf("\n");
+          if (nl === -1) break;
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          const parsed = parseJsonLine(line);
+          if (!parsed) continue;
+
+          if (!acked) {
+            if (parsed.id !== id) continue;
+            if ("error" in parsed && parsed.error !== undefined) {
+              reportClose(formatRpcError("events.subscribe", parsed.error));
+              return;
+            }
+            const result = parsed.result;
+            if (isRecord(result) && Array.isArray(result.terminals)) {
+              acked = true;
+              clearTimeout(ackTimer);
+              resolvePromise(handle);
+              continue;
+            }
+            reportClose(new Error("Unexpected events.subscribe response from herdr-core"));
+            return;
+          }
+
+          if (parsed.method === "event" && isRecord(parsed.params)) {
+            const type = typeof parsed.params.type === "string" ? parsed.params.type : "";
+            const terminal =
+              typeof parsed.params.terminal === "string" ? parsed.params.terminal : undefined;
+            if (type === "missed") {
+              handlers.onEvent({ runtime: "herdr-core", machine: "", type: "missed" });
+              continue;
+            }
+            if (
+              type === "status" ||
+              type === "turn" ||
+              type === "finished" ||
+              type === "removed" ||
+              type === "lost" ||
+              type === "created" ||
+              type === "restarted"
+            ) {
+              const parsedAddr = terminal ? parseHerdrCoreAddress(terminal) : null;
+              handlers.onEvent({
+                runtime: "herdr-core",
+                machine: parsedAddr?.machine ?? "",
+                type,
+                terminal,
+              });
+            }
+          }
+        }
+      });
+    });
+  }
+}

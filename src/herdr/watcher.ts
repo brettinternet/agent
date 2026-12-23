@@ -8,9 +8,10 @@ import {
   type InboxStore,
 } from "../inbox/store.ts";
 import {
-  assertValidAgentName,
+  assertValidWatchName,
   type HerdrAgentInfo,
   type HerdrClient,
+  type HerdrSubscriptionHandle,
   type HerdrWatchState,
 } from "./client.ts";
 
@@ -18,6 +19,7 @@ export const DEFAULT_WATCH_STATES: readonly HerdrWatchState[] = [
   "blocked",
   "done",
   "idle",
+  "error",
   "unknown",
   "absent",
 ];
@@ -101,11 +103,15 @@ export function mapHerdrWatchAlertToInboxEvent(
         ? "blocked"
         : event.status === "done"
           ? "completed"
-          : event.status === "absent"
+          : event.status === "absent" || event.status === "error"
             ? "alert"
             : "update";
   const urgency =
-    event.status === "blocked" ? "high" : event.status === "resolved" ? "low" : "normal";
+    event.status === "blocked" || event.status === "error"
+      ? "high"
+      : event.status === "resolved"
+        ? "low"
+        : "normal";
   const machinePrefix = machineLabel ? `[${machineLabel}] ` : "";
   const summary =
     event.status === "resolved"
@@ -207,6 +213,7 @@ export interface HerdrWatcherOptions {
   now?: () => number;
   onAlert?: WatchAlertHandler;
   socketPath?: string;
+  coreSocketPath?: string;
   remotePollIntervalMs?: number;
   remoteBackoffMs?: readonly number[];
 }
@@ -231,6 +238,12 @@ function resolveAgentCwd(agent: HerdrAgentInfo): string | undefined {
   return cwd || undefined;
 }
 
+function resolveAutoWatchName(agent: HerdrAgentInfo): string {
+  const named = agent.name?.trim();
+  if (named) return named;
+  return agent.runtime === "herdr-core" ? agent.pane_id.trim() : "";
+}
+
 /**
  * Durable event-driven Herdr agent supervisor over Herdr's local Unix domain socket
  * (`events.subscribe`) plus bounded SSH polling with exponential offline backoff for
@@ -252,6 +265,9 @@ export class HerdrWatcher {
   private socketOverride?: string;
   private socket: net.Socket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private coreSub: HerdrSubscriptionHandle | null = null;
+  private coreReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private coreReconnectAttempt = 0;
   private readonly remotePolls = new Map<string, RemotePollState>();
   private readonly pendingAutoDwell = new Map<string, PendingAutoDwell>();
   private readonly emittedAutoBlocked = new Map<string, EmittedAutoState>();
@@ -353,7 +369,7 @@ export class HerdrWatcher {
          last_notified_seq = NULL`,
     );
     for (const raw of names) {
-      const name = assertValidAgentName(raw);
+      const name = assertValidWatchName(raw);
       stmt.run(normalizedMachine, name, JSON.stringify(uniqueStates), now);
     }
     if (!this.stopped) {
@@ -373,7 +389,12 @@ export class HerdrWatcher {
       prev.removeAllListeners();
       prev.destroy();
     }
-    void this.connect();
+    if (this.client.hasLegacyRuntime()) {
+      void this.connect();
+    }
+    if (this.client.hasCoreRuntime() && !this.coreSub) {
+      void this.connectCore();
+    }
   }
 
   unwatch(names?: readonly string[], machine?: string): number {
@@ -387,7 +408,7 @@ export class HerdrWatcher {
       } else {
         const stmt = this.db.prepare("DELETE FROM herdr_watches WHERE machine = ? AND name = ?");
         for (const raw of names) {
-          removed += stmt.run(normalizedMachine, assertValidAgentName(raw)).changes;
+          removed += stmt.run(normalizedMachine, assertValidWatchName(raw)).changes;
         }
       }
     } else if (!names || names.length === 0) {
@@ -395,7 +416,7 @@ export class HerdrWatcher {
     } else {
       const stmt = this.db.prepare("DELETE FROM herdr_watches WHERE machine = '' AND name = ?");
       for (const raw of names) {
-        removed += stmt.run(assertValidAgentName(raw)).changes;
+        removed += stmt.run(assertValidWatchName(raw)).changes;
       }
     }
     this.pruneRemotePollers();
@@ -430,7 +451,14 @@ export class HerdrWatcher {
   async start(): Promise<void> {
     if (!this.stopped) return;
     this.stopped = false;
-    await this.connect();
+    const connects: Promise<void>[] = [];
+    if (this.client.hasLegacyRuntime()) {
+      connects.push(this.connect());
+    }
+    if (this.client.hasCoreRuntime()) {
+      connects.push(this.connectCore());
+    }
+    await Promise.all(connects);
     for (const remoteMachine of this.activeRemoteMachines()) {
       try {
         this.client.assertAllowedMachine(remoteMachine);
@@ -450,6 +478,14 @@ export class HerdrWatcher {
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;
+    }
+    if (this.coreReconnectTimer) {
+      clearTimeout(this.coreReconnectTimer);
+      this.coreReconnectTimer = null;
+    }
+    if (this.coreSub) {
+      this.coreSub.close();
+      this.coreSub = null;
     }
     for (const state of this.remotePolls.values()) {
       if (state.timer) clearTimeout(state.timer);
@@ -475,7 +511,7 @@ export class HerdrWatcher {
     if (this.stopped) return null;
 
     const live = pending.agent;
-    const name = live.name?.trim();
+    const name = resolveAutoWatchName(live);
     if (!name) return null;
 
     let tail = "";
@@ -509,7 +545,7 @@ export class HerdrWatcher {
     if (this.stopped) return null;
 
     const live = pending.agent;
-    const name = live.name?.trim();
+    const name = resolveAutoWatchName(live);
     if (!name) return null;
 
     let tail = "";
@@ -557,7 +593,7 @@ export class HerdrWatcher {
     for (const [paneId, prev] of this.emittedAutoBlocked) {
       if (!liveByPane.has(paneId)) {
         this.emittedAutoBlocked.delete(paneId);
-        const name = prev.agent.name?.trim();
+        const name = resolveAutoWatchName(prev.agent);
         if (name) {
           const event: WatchAlertEvent = {
             machine: "",
@@ -573,10 +609,10 @@ export class HerdrWatcher {
     }
 
     for (const live of agents) {
-      const name = live.name?.trim();
+      const name = resolveAutoWatchName(live);
       const paneId = live.pane_id;
       if (!name || !paneId) continue;
-      if (explicitNames.has(name)) continue;
+      if (explicitNames.has(name) || explicitNames.has(paneId)) continue;
 
       const isBlockedUnfocused =
         live.agent_status === "blocked" && (!this.ignoreFocused || !live.focused);
@@ -666,11 +702,11 @@ export class HerdrWatcher {
 
     const nowMs = this.now();
     for (const live of agents) {
-      const name = live.name?.trim();
+      const name = resolveAutoWatchName(live);
       const paneId = live.pane_id;
       if (!name || !paneId) continue;
 
-      if (explicitNames.has(name)) {
+      if (explicitNames.has(name) || explicitNames.has(paneId)) {
         this.workingSinceByPane.delete(paneId);
         const pending = this.pendingAutoDoneDwell.get(paneId);
         if (pending) {
@@ -801,14 +837,17 @@ export class HerdrWatcher {
       return [];
     }
 
-    const byName = new Map<string, HerdrAgentInfo>();
+    const byKey = new Map<string, HerdrAgentInfo>();
     for (const a of agents) {
-      if (a.name) byName.set(a.name, a);
+      if (a.name) byKey.set(a.name, a);
+      if (a.pane_id) byKey.set(a.pane_id, a);
     }
 
     const emitted: WatchAlertEvent[] = [];
     for (const entry of watches) {
-      const live = byName.get(entry.name);
+      const live =
+        byKey.get(entry.name) ??
+        (normalizedMachine ? byKey.get(`${normalizedMachine}/${entry.name}`) : undefined);
       if (!live) {
         if (!entry.until.includes("absent")) continue;
         // Remove absent watch so we alert once on disappearance.
@@ -975,8 +1014,59 @@ export class HerdrWatcher {
 
   private async resolveSocketPath(): Promise<string | null> {
     if (this.socketOverride) return this.socketOverride;
-    const status = await this.client.serverStatus();
+    const status = await this.client.serverStatus("herdr");
     return status.running && status.socket ? status.socket : null;
+  }
+
+  private scheduleCoreReconnect(): void {
+    if (this.stopped || this.coreReconnectTimer || !this.client.hasCoreRuntime()) return;
+    const delay =
+      RECONNECT_DELAYS_MS[Math.min(this.coreReconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ??
+      5_000;
+    this.coreReconnectAttempt++;
+    this.coreReconnectTimer = setTimeout(() => {
+      this.coreReconnectTimer = null;
+      void this.connectCore();
+    }, delay);
+    this.coreReconnectTimer.unref?.();
+  }
+
+  private async connectCore(): Promise<void> {
+    if (this.stopped || this.coreSub || !this.client.hasCoreRuntime()) return;
+    try {
+      const sub = await this.client.subscribeCore({
+        onEvent: (event) => {
+          if (this.stopped) return;
+          if (event.type === "missed") {
+            void this.reconcile(undefined, "");
+            for (const remoteMachine of this.activeRemoteMachines()) {
+              void this.reconcile(undefined, remoteMachine);
+            }
+            return;
+          }
+          if (!event.machine) {
+            void this.reconcile(undefined, "");
+          } else if (this.hasWatchesForMachine(event.machine)) {
+            void this.reconcile(undefined, event.machine);
+          }
+        },
+        onClose: () => {
+          if (this.coreSub === sub) {
+            this.coreSub = null;
+          }
+          this.scheduleCoreReconnect();
+        },
+      });
+      if (this.stopped) {
+        sub.close();
+        return;
+      }
+      this.coreSub = sub;
+      this.coreReconnectAttempt = 0;
+      void this.reconcile(undefined, "");
+    } catch {
+      this.scheduleCoreReconnect();
+    }
   }
 
   private scheduleReconnect(): void {
@@ -1004,7 +1094,7 @@ export class HerdrWatcher {
     let paneIds: string[] = [];
     if (watchedNames.size > 0 || this.autoWatchEnabled) {
       try {
-        const live = await this.client.listAgents();
+        const live = await this.client.listAgents(undefined, "herdr");
         paneIds = this.autoWatchEnabled
           ? live.filter((a) => Boolean(a.pane_id)).map((a) => a.pane_id)
           : live.filter((a) => a.name && watchedNames.has(a.name)).map((a) => a.pane_id);

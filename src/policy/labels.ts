@@ -584,7 +584,12 @@ export function resolveToolLabel(
 
   // Dynamic restricted-host & remote-egress elevation for Herdr tools.
   if (toolName.startsWith("herdr_")) {
-    const machine = typeof args.machine === "string" ? args.machine.trim() : "";
+    const explicitMachine = typeof args.machine === "string" ? args.machine.trim() : "";
+    const targetRaw = typeof args.target === "string" ? args.target.trim() : "";
+    const targetMachineMatch = /^([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\/t[a-zA-Z0-9]{1,16}$/.exec(
+      targetRaw,
+    );
+    const machine = explicitMachine || targetMachineMatch?.[1] || "";
     const isRemote = Boolean(machine) && machine.toLowerCase() !== "local";
     const isRestricted = Boolean(machine && restrictedHosts?.has(machine.toLowerCase()));
     const sourceTag = machine ? `herdr:${machine}` : toolName;

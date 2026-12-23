@@ -57,8 +57,11 @@ export const InboxHerdrContextSchema = z
       .string()
       .trim()
       .min(1)
-      .max(32)
-      .regex(/^w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}$/, "herdr.pane_id must match w<id>:p<id>")
+      .max(80)
+      .regex(
+        /^(?:w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}|(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\/)?t[a-zA-Z0-9]{1,16})$/,
+        "herdr.pane_id must match w<id>:p<id> or [machine/]t<id>",
+      )
       .optional(),
     tab_id: z
       .string()
@@ -334,10 +337,13 @@ function hydrateHerdrContext(row: {
   };
 }
 
+const HERDR_CORE_PANE_RE = /^(?:([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\/)?(t[a-zA-Z0-9]{1,16})$/;
+
 /**
  * Builds an HTTPS Herdr focus URL (`<baseUrl>/focus/herdr?...`) when both a base URL
  * and at least one Herdr navigation coordinate (`workspace_id`, `tab_id`, or `pane_id`)
- * are present. Returns null otherwise.
+ * are present. Supports legacy Herdr (`workspace`/`tab`/`pane`) and herdr-core (`terminal`).
+ * Returns null otherwise.
  */
 export function buildHerdrFocusUrl(
   herdr: InboxHerdrContext | null | undefined,
@@ -349,12 +355,21 @@ export function buildHerdrFocusUrl(
   if (!herdr.workspace_id && !herdr.tab_id && !herdr.pane_id) return null;
 
   const params = new URLSearchParams();
-  if (herdr.machine && herdr.machine !== "local") {
-    params.set("machine", herdr.machine);
+  const coreMatch = herdr.pane_id ? HERDR_CORE_PANE_RE.exec(herdr.pane_id) : null;
+  if (coreMatch?.[2] && !herdr.workspace_id && !herdr.tab_id) {
+    const machine = coreMatch[1] || herdr.machine || "";
+    if (machine && machine !== "local") {
+      params.set("machine", machine);
+    }
+    params.set("terminal", coreMatch[2]);
+  } else {
+    if (herdr.machine && herdr.machine !== "local") {
+      params.set("machine", herdr.machine);
+    }
+    if (herdr.workspace_id) params.set("workspace", herdr.workspace_id);
+    if (herdr.tab_id) params.set("tab", herdr.tab_id);
+    if (herdr.pane_id) params.set("pane", herdr.pane_id);
   }
-  if (herdr.workspace_id) params.set("workspace", herdr.workspace_id);
-  if (herdr.tab_id) params.set("tab", herdr.tab_id);
-  if (herdr.pane_id) params.set("pane", herdr.pane_id);
 
   const candidate = `${trimmedBase}/focus/herdr?${params.toString()}`;
   const safe = parseSafeCardUrl(candidate);

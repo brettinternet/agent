@@ -7,8 +7,9 @@ import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
 import { InboxRouter } from "../inbox/router.ts";
-import { InboxStore } from "../inbox/store.ts";
+import { buildHerdrFocusUrl, InboxHerdrContextSchema, InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
+import { resolveToolLabel } from "../policy/labels.ts";
 import {
   assertAllowedCwd,
   assertSafePositional,
@@ -16,6 +17,7 @@ import {
   assertValidHerdrId,
   HerdrClient,
 } from "./client.ts";
+import { HerdrConfigSchema, herdrExtension } from "./extension.ts";
 import {
   createHerdrInboxRouterHandler,
   HerdrWatcher,
@@ -1103,6 +1105,525 @@ describe("HerdrWatcher socket supervision", () => {
     } finally {
       watcher.stop();
       db.close();
+    }
+  });
+});
+
+interface MockCoreTerminal {
+  address: string;
+  name?: string | null;
+  argv: string[];
+  cwd: string;
+  foreground?: { pid: number; name: string; argv: string[]; cwd: string } | null;
+  labels: Record<string, string>;
+  state: "live" | "finished";
+  status: { state: string; app?: string } | null;
+  status_ms?: number | null;
+  turn?: number;
+  reported?: boolean;
+  template?: string | null;
+  title?: string;
+}
+
+async function startMockHerdrCoreServer(options: {
+  terminals: MockCoreTerminal[];
+  readTextByAddress?: Record<string, string>;
+  onCall?: (method: string, params: Record<string, unknown>) => unknown;
+}) {
+  const dir = await mkdtemp(join(tmpdir(), "agent-hc-mock-"));
+  const socketPath = join(dir, "default.sock");
+  const subscriberSockets = new Set<net.Socket>();
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+  const server = net.createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl === -1) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line) as {
+          id?: string;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        const params = req.params ?? {};
+        calls.push({ method: req.method, params });
+
+        const reply = (result: unknown) => {
+          conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+        };
+        const fail = (kind: string, message: string) => {
+          conn.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message, data: { kind } } })}\n`,
+          );
+        };
+
+        if (options.onCall) {
+          const custom = options.onCall(req.method, params);
+          if (custom !== undefined) {
+            reply(custom);
+            continue;
+          }
+        }
+
+        switch (req.method) {
+          case "server.status":
+            reply({ version: "0.1.23", live: options.terminals.length, finished: 0 });
+            break;
+          case "terminal.list":
+            reply({ terminals: options.terminals, hidden_finished: 0, machines: [] });
+            break;
+          case "terminal.get": {
+            const found = options.terminals.find((t) => t.address === params.terminal);
+            if (!found) fail("not_found", "not found");
+            else reply(found);
+            break;
+          }
+          case "terminal.read": {
+            const addr = String(params.terminal ?? "");
+            const text = options.readTextByAddress?.[addr] ?? "terminal output";
+            reply({ text, complete: true, how: "history" });
+            break;
+          }
+          case "terminal.run": {
+            const on = typeof params.on === "string" && params.on ? `${params.on}/` : "";
+            const addr = `${on}t${options.terminals.length + 1}`;
+            const created: MockCoreTerminal = {
+              address: addr,
+              name: typeof params.name === "string" ? params.name : null,
+              argv: Array.isArray(params.argv) ? (params.argv as string[]) : ["zsh"],
+              cwd: typeof params.cwd === "string" ? params.cwd : "/",
+              labels: (params.labels as Record<string, string>) ?? {},
+              state: "live",
+              status: {
+                state: "idle",
+                app: Array.isArray(params.argv) ? String(params.argv[0]) : undefined,
+              },
+              status_ms: Date.now(),
+              turn: 0,
+              reported: true,
+            };
+            options.terminals.push(created);
+            reply(created);
+            break;
+          }
+          case "terminal.wait":
+            reply({
+              terminal: String(params.terminal ?? ""),
+              ended: true,
+              reason: "status",
+              turn: 0,
+              children: [],
+            });
+            break;
+          case "terminal.send":
+            reply({ ok: true });
+            break;
+          case "terminal.kill": {
+            const idx = options.terminals.findIndex((t) => t.address === params.terminal);
+            if (idx === -1) fail("not_found", "not found");
+            else {
+              const [removed] = options.terminals.splice(idx, 1);
+              reply({ ...removed, state: "finished" });
+            }
+            break;
+          }
+          case "terminal.rm":
+            reply({ ok: true });
+            break;
+          case "events.subscribe":
+            subscriberSockets.add(conn);
+            conn.on("close", () => subscriberSockets.delete(conn));
+            reply({ seq: 1, terminals: options.terminals });
+            break;
+          default:
+            fail("method_not_found", `unknown ${req.method}`);
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(socketPath, resolveListen));
+
+  return {
+    socketPath,
+    calls,
+    emitEvent(params: {
+      seq: number;
+      type: string;
+      terminal?: string;
+      data?: Record<string, unknown>;
+    }) {
+      const frame = `${JSON.stringify({ jsonrpc: "2.0", method: "event", params })}\n`;
+      for (const sock of subscriberSockets) {
+        sock.write(frame);
+      }
+    },
+    async close() {
+      for (const sock of subscriberSockets) sock.destroy();
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("herdr-core backend, dual-runtime routing, and security boundaries", () => {
+  it("enforces local-vs-federated scoping, restricted_read_roots, Codex --no-daemon, and status guards over Unix socket", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-root-"));
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t7",
+          name: "local-worker",
+          argv: ["pi"],
+          cwd: allowedDir,
+          foreground: { pid: 100, name: "pi", argv: ["pi"], cwd: allowedDir },
+          labels: {},
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+        {
+          address: "work-phi/t9",
+          name: "restricted-worker",
+          argv: ["claude"],
+          cwd: "/srv/private",
+          foreground: { pid: 200, name: "claude", argv: ["claude"], cwd: "/srv/private" },
+          labels: {},
+          state: "live",
+          status: { state: "done", app: "claude" },
+          status_ms: 1001,
+          turn: 2,
+          reported: true,
+        },
+        {
+          address: "work-phi/t10",
+          name: "public-worker",
+          argv: ["claude"],
+          cwd: "/srv/public/app",
+          foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/srv/public/app" },
+          labels: {},
+          state: "live",
+          status: { state: "error", app: "claude" },
+          status_ms: 1002,
+          turn: 3,
+          reported: true,
+        },
+        {
+          address: "unlisted-box/t1",
+          name: "secret-box",
+          argv: ["pi"],
+          cwd: "/root",
+          labels: {},
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 1003,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: {
+        t7: "local output",
+        "work-phi/t10": "allowed public output",
+      },
+    });
+
+    try {
+      const config = HerdrConfigSchema.parse({
+        enabled: true,
+        runtime: "herdr-core",
+        allowed_roots: [allowedDir],
+        allowed_machines: ["work-phi"],
+        machine_trust_profiles: { "work-phi": "restricted" },
+        restricted_read_roots: { "work-phi": ["/srv/public"] },
+      });
+      const noopRunner: CommandRunner = {
+        async exec() {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      };
+      const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+
+      // Local snapshot MUST hide all federated peers (both allowlisted and unlisted).
+      const localSnap = await client.snapshot();
+      expect(localSnap.panes.map((p) => p.pane_id)).toEqual(["t7"]);
+      expect(localSnap.agents.map((a) => a.pane_id)).toEqual(["t7"]);
+
+      // Explicit allowlisted machine returns only that machine's terminals.
+      const remoteSnap = await client.snapshot("work-phi");
+      expect(remoteSnap.panes.map((p) => p.pane_id)).toEqual(["work-phi/t9", "work-phi/t10"]);
+
+      // Unallowlisted machine fails closed even via target address prefix.
+      await expect(client.readTarget("unlisted-box/t1")).rejects.toThrow("not allowlisted");
+
+      // Restricted machine hard-denies read outside restricted_read_roots and allows inside.
+      await expect(client.readTarget("work-phi/t9")).rejects.toThrow(
+        "outside herdr.restricted_read_roots",
+      );
+      const allowedRead = await client.readTarget("work-phi/t10");
+      expect(allowedRead.text).toBe("allowed public output");
+
+      // Prompt refuses errored terminal on herdr-core.
+      await expect(
+        client.promptAgent({ target: "work-phi/t10", prompt: "continue" }),
+      ).rejects.toThrow("errored agent");
+
+      // startAgent launches Codex with --no-daemon + outlive_parent and sends initial prompt.
+      const started = await client.startAgent({
+        name: "codex-job",
+        kind: "codex",
+        cwd: allowedDir,
+        prompt: "run tests",
+        usePrimaryCheckout: true,
+      });
+      expect(started.runtime).toBe("herdr-core");
+      expect(started.prompted).toBe(true);
+      const runCall = mock.calls.find((c) => c.method === "terminal.run");
+      expect(runCall?.params.argv).toEqual(["codex", "--no-daemon"]);
+      expect(runCall?.params.no_parent).toBe(true);
+      expect(runCall?.params.outlive_parent).toBe(true);
+
+      // closePane kills and removes terminal cleanly.
+      const closed = await client.closePane({ target: "t7" });
+      expect(closed.paneId).toBe("t7");
+    } finally {
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports dual-runtime (both) merging, graceful offline degradation, and name collision disambiguation", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-both-root-"));
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t5",
+          name: "shared-name",
+          argv: ["pi"],
+          cwd: allowedDir,
+          labels: {},
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 500,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t5: "from herdr-core" },
+    });
+
+    try {
+      let legacyDown = false;
+      const legacyRunner: CommandRunner = {
+        async exec(argv) {
+          if (legacyDown) {
+            return { exitCode: 1, stdout: "", stderr: "server not running" };
+          }
+          if (argv.includes("snapshot")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    workspaces: [
+                      {
+                        workspace_id: "w1",
+                        label: "main",
+                        focused: true,
+                        tab_count: 1,
+                        pane_count: 1,
+                      },
+                    ],
+                    tabs: [
+                      {
+                        tab_id: "w1:t1",
+                        workspace_id: "w1",
+                        label: "dev",
+                        focused: true,
+                        pane_count: 1,
+                      },
+                    ],
+                    panes: [
+                      {
+                        pane_id: "w1:p1",
+                        tab_id: "w1:t1",
+                        workspace_id: "w1",
+                        focused: false,
+                        cwd: allowedDir,
+                      },
+                    ],
+                    agents: [
+                      {
+                        name: "shared-name",
+                        agent: "pi",
+                        agent_status: "idle",
+                        pane_id: "w1:p1",
+                        tab_id: "w1:t1",
+                        workspace_id: "w1",
+                        focused: false,
+                      },
+                    ],
+                  },
+                },
+              }),
+              stderr: "",
+            };
+          }
+          if (argv.includes("get")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                result: {
+                  agent: {
+                    name: "shared-name",
+                    agent: "pi",
+                    agent_status: "idle",
+                    pane_id: "w1:p1",
+                    tab_id: "w1:t1",
+                    workspace_id: "w1",
+                    focused: false,
+                  },
+                },
+              }),
+              stderr: "",
+            };
+          }
+          if (argv.includes("read")) {
+            return { exitCode: 0, stdout: "from legacy herdr", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "{}", stderr: "" };
+        },
+      };
+
+      const config = HerdrConfigSchema.parse({
+        enabled: true,
+        runtime: "both",
+        default_runtime: "herdr",
+        allowed_roots: [allowedDir],
+      });
+      const client = new HerdrClient(config, legacyRunner, { coreSocketPath: mock.socketPath });
+
+      // Merges both runtimes cleanly.
+      const snap = await client.snapshot();
+      expect(snap.panes.map((p) => p.pane_id).sort()).toEqual(["t5", "w1:p1"]);
+
+      // Routes unambiguously by ID.
+      expect((await client.readTarget("w1:p1")).text).toBe("from legacy herdr");
+      expect((await client.readTarget("t5")).text).toBe("from herdr-core");
+
+      // Fails closed on bare-name collision unless runtime is specified.
+      await expect(client.readTarget("shared-name")).rejects.toThrow("exists in both");
+      expect((await client.readTarget("shared-name", { runtime: "herdr-core" })).text).toBe(
+        "from herdr-core",
+      );
+
+      // Graceful degradation when one daemon is offline.
+      legacyDown = true;
+      const degradedSnap = await client.snapshot();
+      expect(degradedSnap.panes.map((p) => p.pane_id)).toEqual(["t5"]);
+    } finally {
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams herdr-core events in HerdrWatcher and enforces restricted-host policy & inbox focus URLs for terminal addresses", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-watch-"));
+    const terminals: MockCoreTerminal[] = [
+      {
+        address: "t3",
+        name: null,
+        argv: ["claude"],
+        cwd: allowedDir,
+        labels: {},
+        state: "live",
+        status: { state: "working", app: "claude" },
+        status_ms: 100,
+        turn: 1,
+        reported: true,
+      },
+    ];
+    const mock = await startMockHerdrCoreServer({
+      terminals,
+      readTextByAddress: { t3: "Permission required?" },
+    });
+    const db = new Database(":memory:");
+    const alerts: WatchAlertEvent[] = [];
+
+    const config = HerdrConfigSchema.parse({
+      enabled: true,
+      runtime: "herdr-core",
+      allowed_roots: [allowedDir],
+      auto_watch_blocked: true,
+      auto_watch_dwell_seconds: 0,
+    });
+    const noopRunner: CommandRunner = {
+      async exec() {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+    const watcher = new HerdrWatcher(db, client, {
+      autoWatchBlocked: true,
+      autoWatchDwellMs: 0,
+      onAlert: (ev) => {
+        alerts.push(ev);
+      },
+    });
+
+    try {
+      await watcher.start();
+      const first = terminals[0];
+      if (!first) throw new Error("expected mock terminal");
+      first.status = { state: "blocked", app: "claude" };
+      first.status_ms = 200;
+      mock.emitEvent({ seq: 2, type: "status", terminal: "t3" });
+
+      await Bun.sleep(60);
+      expect(alerts.some((a) => a.paneId === "t3" && a.status === "blocked")).toBe(true);
+
+      // Policy label + validateMutation extract machine from target="work-phi/t7" without explicit machine arg.
+      const restrictedHosts = new Set(["work-phi"]);
+      const resolved = resolveToolLabel(
+        "herdr_read",
+        { target: "work-phi/t7" },
+        {
+          restrictedHosts,
+          extensionLabels: {
+            herdr_read: { integrity: "untrusted", confidentiality: "private" },
+          },
+        },
+      );
+      expect(resolved.label.confidentiality).toBe("restricted");
+      expect(resolved.sourceTag).toBe("herdr:work-phi");
+
+      const validation = herdrExtension.validateMutation?.(
+        "herdr_read",
+        { target: "work-phi/t7" },
+        { restrictedHosts, config: HerdrConfigSchema.parse({ enabled: true }) },
+      );
+      expect(validation?.ok).toBe(false);
+
+      // Inbox context + focus URL support herdr-core terminal addresses.
+      const localCtx = InboxHerdrContextSchema.parse({ machine: "local", pane_id: "t7" });
+      expect(buildHerdrFocusUrl(localCtx, "https://inbox.example.com")).toBe(
+        "https://inbox.example.com/focus/herdr?terminal=t7",
+      );
+      const remoteCtx = InboxHerdrContextSchema.parse({ machine: "work-a", pane_id: "work-a/t7" });
+      expect(buildHerdrFocusUrl(remoteCtx, "https://inbox.example.com")).toBe(
+        "https://inbox.example.com/focus/herdr?machine=work-a&terminal=t7",
+      );
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
     }
   });
 });

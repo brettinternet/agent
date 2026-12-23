@@ -88,9 +88,11 @@ const NOTIFY_ASSISTANT_INPUT_SCHEMA = {
       pane_id: z
         .string()
         .min(1)
-        .max(32)
+        .max(80)
         .optional()
-        .describe("Herdr pane ID (for example `w1:p2` or `wZP:p2P`)."),
+        .describe(
+          "Herdr pane ID (for example `w1:p2`) or herdr-core terminal address (`t7`, `host/t7`).",
+        ),
       tab_id: z
         .string()
         .min(1)
@@ -152,6 +154,7 @@ const HERDR_MACHINE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const HERDR_WORKSPACE_RE = /^w[a-zA-Z0-9]{1,16}$/;
 const HERDR_TAB_RE = /^w[a-zA-Z0-9]{1,16}:t[a-zA-Z0-9]{1,16}$/;
 const HERDR_PANE_RE = /^w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}$/;
+const HERDR_TERMINAL_RE = /^t[a-zA-Z0-9]{1,16}$/;
 
 function escapeHtml(value: string): string {
   return value
@@ -167,25 +170,35 @@ function renderHerdrFocusFallbackPage(url: URL): Response {
   const workspaceRaw = url.searchParams.get("workspace")?.trim() ?? "";
   const tabRaw = url.searchParams.get("tab")?.trim() ?? "";
   const paneRaw = url.searchParams.get("pane")?.trim() ?? "";
+  const terminalRaw = url.searchParams.get("terminal")?.trim() ?? "";
 
   const machine = machineRaw && HERDR_MACHINE_RE.test(machineRaw) ? machineRaw : "";
   const workspace = workspaceRaw && HERDR_WORKSPACE_RE.test(workspaceRaw) ? workspaceRaw : "";
   const tab = tabRaw && HERDR_TAB_RE.test(tabRaw) ? tabRaw : "";
   const pane = paneRaw && HERDR_PANE_RE.test(paneRaw) ? paneRaw : "";
+  const terminal = terminalRaw && HERDR_TERMINAL_RE.test(terminalRaw) ? terminalRaw : "";
 
-  if (!workspace && !tab && !pane) {
+  if (terminal && (workspace || tab || pane)) {
+    return jsonResponse({ error: "invalid_focus_target" }, 400);
+  }
+  if (!workspace && !tab && !pane && !terminal) {
     return jsonResponse({ error: "invalid_focus_target" }, 400);
   }
 
   const params = new URLSearchParams();
   if (machine && machine !== "local") params.set("machine", machine);
-  if (workspace) params.set("workspace", workspace);
-  if (tab) params.set("tab", tab);
-  if (pane) params.set("pane", pane);
+  if (terminal) {
+    params.set("terminal", terminal);
+  } else {
+    if (workspace) params.set("workspace", workspace);
+    if (tab) params.set("tab", tab);
+    if (pane) params.set("pane", pane);
+  }
   const tellHref = `tell://herdr?${params.toString()}`;
 
   const summaryParts = [
     machine ? `machine=${machine}` : null,
+    terminal ? `terminal=${terminal}` : null,
     workspace ? `workspace=${workspace}` : null,
     tab ? `tab=${tab}` : null,
     pane ? `pane=${pane}` : null,
