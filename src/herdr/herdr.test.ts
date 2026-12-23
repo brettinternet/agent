@@ -26,6 +26,7 @@ import {
 } from "./client.ts";
 import { HerdrConfigSchema, herdrExtension } from "./extension.ts";
 import { type MockCoreTerminal, startMockHerdrCoreServer } from "./test-mock.ts";
+import { createHerdrTools } from "./tools.ts";
 import {
   createHerdrInboxRouterHandler,
   HerdrWatcher,
@@ -1230,8 +1231,38 @@ describe("herdr-core backend and security boundaries", () => {
       machine_trust_profiles: { "work-phi": "restricted" as const },
     };
     const client = new HerdrClient(config, noopRunner, { socketPath: mock.socketPath });
+    const watcher = new HerdrWatcher(db, client);
+    const tools = createHerdrTools(client, watcher);
+    const snapshotTool = tools.find((tool) => tool.name === "herdr_snapshot");
 
     try {
+      // 0. herdr_snapshot exposes status_kind, status_ms, turn, and labels needed for herdr_unblock CAS.
+      if (!snapshotTool) throw new Error("expected herdr_snapshot tool");
+      const snapshotRaw = await snapshotTool.execute({}, {} as never, {} as never);
+      const snapshotText = (snapshotRaw.content ?? [])
+        .filter((part): part is { type: "text"; text: string } => part.type === "text")
+        .map((part) => part.text)
+        .join("");
+      const parsedSnapshot = JSON.parse(snapshotText) as {
+        agents: Array<Record<string, unknown>>;
+        panes: Array<Record<string, unknown>>;
+      };
+      const t5Agent = parsedSnapshot.agents.find((a) => a.pane_id === "t5");
+      expect(t5Agent).toMatchObject({
+        status: "blocked",
+        status_kind: "permission",
+        status_ms: 9000,
+        turn: 3,
+        labels: { bl: "BL-103" },
+      });
+      const t5Pane = parsedSnapshot.panes.find((p) => p.pane_id === "t5");
+      expect(t5Pane).toMatchObject({
+        status: "blocked",
+        status_kind: "permission",
+        status_ms: 9000,
+        turn: 3,
+      });
+
       // 1. herdr_agent_prompt still refuses blocked targets.
       await expect(client.promptAgent({ target: "t5", prompt: "approve it" })).rejects.toThrow(
         /Refusing to prompt blocked agent/,
