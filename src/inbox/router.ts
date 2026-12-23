@@ -621,13 +621,16 @@ export class InboxRouter {
       const urgency = outcome.notificationUrgency ?? event.urgency;
       const card = buildInboxAlertCard(event, {
         mode: "triage",
-        summaryOverride: outcome.notificationTitle ?? outcome.notificationText.slice(0, 180),
+        ...(outcome.notificationTitle ? { titleOverride: outcome.notificationTitle } : {}),
+        bodyOverride: outcome.notificationText,
         urgencyOverride: urgency,
         herdrFocusBaseUrl: focusBaseUrl,
       });
       const tag = `inbox:${safeClient}:${event.id}`;
       if (this.emitToEventBus) {
-        const alertUrl = event.details ? extractFirstSafeUrl(event.details) : null;
+        const alertUrl =
+          extractFirstSafeUrl(outcome.notificationText) ??
+          (event.details ? extractFirstSafeUrl(event.details) : null);
         await this.emitToEventBus({
           messageId: `msg_inbox_script_${event.id}`,
           source: `inbox:script:${safeClient}`,
