@@ -138,6 +138,25 @@ function findGitInspectTool() {
   return tools[macHost || bridgedNames[0]];
 }
 
+function truncateAtLineBoundary(text, maxChars) {
+  const normalized = String(text || "").trim();
+  if (normalized.length <= maxChars) return normalized;
+  const lines = normalized.split("\n");
+  const kept = [];
+  let length = 0;
+  for (const line of lines) {
+    const next = kept.length === 0 ? line.length : length + 1 + line.length;
+    if (next > maxChars - 24) break;
+    kept.push(line);
+    length = next;
+  }
+  const remaining = lines.length - kept.length;
+  if (kept.length > 0 && remaining > 0) {
+    return `${kept.join("\n")}\n… (+${remaining} more ${remaining === 1 ? "line" : "lines"})`;
+  }
+  return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
 // 2. Inspect repository diff, status, and branch divergence read-only.
 const gitInspect = findGitInspectTool();
 let hasDiff = false;
@@ -151,7 +170,7 @@ if (repository && gitInspect) {
     )
   ) {
     hasDiff = true;
-    diffSummary = textDiff.slice(0, 600);
+    diffSummary = truncateAtLineBoundary(textDiff, 1200);
   }
   if (!hasDiff) {
     const textStatus = unwrapToolText(await gitInspect({ action: "status", repository }));
@@ -165,10 +184,10 @@ if (repository && gitInspect) {
     );
     if (dirtyLines.length > 0) {
       hasDiff = true;
-      diffSummary = dirtyLines.join("\n").slice(0, 600);
+      diffSummary = truncateAtLineBoundary(dirtyLines.join("\n"), 1200);
     } else if (/\[ahead \d+/i.test(branchLine)) {
       hasDiff = true;
-      diffSummary = branchLine.slice(0, 600);
+      diffSummary = truncateAtLineBoundary(branchLine, 1200);
     } else {
       const branchName = branchLine.replace(/^##\s+/, "").split("...")[0].trim();
       if (
@@ -189,7 +208,7 @@ if (repository && gitInspect) {
           const aheadMatch = /\b(\d+)\s+ahead\b/i.exec(textDiv);
           if (aheadMatch && Number(aheadMatch[1]) > 0) {
             hasDiff = true;
-            diffSummary = textDiv.slice(0, 600);
+            diffSummary = truncateAtLineBoundary(textDiv, 1200);
           }
         } catch {
           // Repo may not have a local `main` ref; keep working-tree result.

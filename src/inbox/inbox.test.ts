@@ -2139,6 +2139,119 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
     });
   });
 
+  it("renders skill-script review body, Herdr metadata fields, native code blocks in Details, and excludes loopback URLs", () => {
+    const herdrDoneEvent: InboxEventRecord = {
+      id: "evt_herdr_done_card",
+      client: "mac-bridge",
+      kind: "completed",
+      urgency: "normal",
+      project: "herdr:local",
+      summary: 'Herdr agent "demo-1" is done',
+      details: [
+        "machine: local",
+        "status: done",
+        "workspace_id: w04",
+        "pane_id: w04:p2H",
+        "cwd: /Users/example/dev/demo-repo/.worktrees/feat-x",
+        "working_seconds: 519",
+        "",
+        '"matched_lines": [',
+        '"BRIDGE_READY http://[::1]:8799 -> demo:127.0.0.1:8799"',
+        "]",
+        "}",
+        "```",
+        "",
+        "Trailing pane output:",
+        "",
+        "```text",
+        "direnv: loading ~/.envrc",
+        "Listening on http://localhost:3000",
+        "done",
+      ].join("\n"),
+      herdr: {
+        machine: "local",
+        agent: "demo-1",
+        workspace_id: "w04",
+        pane_id: "w04:p2H",
+      },
+      idempotencyKey: null,
+      createdAt: 1_700_000_000_000,
+      status: "triaged",
+      triagedAt: 1_700_000_001_000,
+      decisionNote: "script:agent-review/away-finished:completed:notified",
+    };
+
+    const reviewText = [
+      "/Users/example/dev/demo-repo/.worktrees/feat-x finished with reviewable changes. No CI checks configured.",
+      "",
+      "HEAD vs main: 1 ahead, 0 behind",
+      "",
+      "Changed files:",
+      "M\tREADME.md",
+      "A\tsrc/feature.ts",
+    ].join("\n");
+
+    const card = buildInboxAlertCard(herdrDoneEvent, {
+      mode: "triage",
+      titleOverride: "Ready for review (/Users/example/dev/demo-repo/.worktrees/feat-x)",
+      bodyOverride: reviewText,
+      herdrFocusBaseUrl: "https://inbox.example.com",
+    });
+
+    expect(parseCardArtifact(JSON.stringify(card)).ok).toBe(true);
+    expect(card.title).toBe("Ready for review (/Users/example/dev/demo-repo/.worktrees/feat-x)");
+
+    // Herdr header metadata promoted to structured fields without duplicating machine/pane_id.
+    const fieldsBlock = card.blocks.find((b) => b.type === "fields");
+    expect(fieldsBlock).toEqual({
+      type: "fields",
+      items: [
+        { label: "Herdr", value: "local · demo-1 · w04:p2H", mono: true },
+        { label: "Path", value: "/Users/example/dev/demo-repo/.worktrees/feat-x", mono: true },
+        { label: "Duration", value: "8m 39s" },
+      ],
+    });
+
+    // Review body renders prominently above Details, with Changed files as a native code block.
+    const reviewCallout = card.blocks.find((b) => b.type === "callout");
+    expect(reviewCallout?.type === "callout" && reviewCallout.text).toContain("HEAD vs main");
+    const changedFilesCode = card.blocks.find((b) => b.type === "code");
+    expect(changedFilesCode).toEqual({
+      type: "code",
+      label: "Changed files",
+      language: "text",
+      code: "M\tREADME.md\nA\tsrc/feature.ts",
+    });
+
+    // Details section is collapsed, renders Trailing pane output as a native code block, and strips raw ``` fences.
+    const detailsSection = card.blocks.find((b) => b.type === "section" && b.title === "Details");
+    expect(detailsSection?.type).toBe("section");
+    if (detailsSection?.type === "section") {
+      expect(detailsSection.default_open).toBe(false);
+      const paneCode = detailsSection.blocks.find((b) => b.type === "code");
+      expect(paneCode).toEqual({
+        type: "code",
+        label: "Trailing pane output",
+        language: "text",
+        code: "direnv: loading ~/.envrc\nListening on http://localhost:3000\ndone",
+      });
+      const detailsCallout = detailsSection.blocks.find((b) => b.type === "callout");
+      if (detailsCallout?.type === "callout") {
+        expect(detailsCallout.text).not.toContain("```");
+        expect(detailsCallout.text).not.toContain("working_seconds:");
+      }
+    }
+
+    // Loopback URLs from terminal output must NOT become an Open action button.
+    const actionsBlock = card.blocks.find((b) => b.type === "actions");
+    expect(actionsBlock?.type).toBe("actions");
+    if (actionsBlock?.type === "actions") {
+      const openUrls = actionsBlock.items.filter((a) => a.action === "open_url");
+      expect(openUrls).toHaveLength(1);
+      expect(openUrls[0]?.label).toBe("Focus in Herdr");
+    }
+  });
+
   it("persists herdr.tab_id, attaches Focus in Herdr actions, and serves GET /focus/herdr fallback", async () => {
     const dir = await mkdtemp(join(tmpdir(), "inbox-herdr-focus-"));
     const db = new Database(join(dir, "inbox.sqlite"));

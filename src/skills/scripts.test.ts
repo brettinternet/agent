@@ -954,6 +954,28 @@ describe("BL-70: Skill scripts as codemode programs", () => {
     expect(String(branchOut.message)).toContain("HEAD vs main: 2 ahead");
     expect(String(branchOut.message)).toContain("src/feature.ts");
     expect(calls).toEqual(["diff", "status", "branch_divergence"]);
+
+    // 3. Long file lists truncate cleanly at line boundaries without cutting filenames in half.
+    const manyFiles = Array.from(
+      { length: 60 },
+      (_, i) => `M\tpackages/module-${String(i).padStart(2, "0")}/src/component-${i}.ts`,
+    ).join("\n");
+    divergenceText = `HEAD vs main: 2 ahead, 0 behind\n\nChanged files:\n${manyFiles}`;
+    const longOut = await runWithInput({
+      presence: "away",
+      event: {
+        client: "mac-bridge",
+        project: "herdr:local",
+        details: "machine: local\ncwd: /Users/example/dev/app\nworking_seconds: 410",
+      },
+    });
+    expect(longOut.notify).toBe(true);
+    const msgLines = String(longOut.message).split("\n");
+    const lastLine = msgLines[msgLines.length - 1] ?? "";
+    expect(lastLine).toMatch(/^… \(\+\d+ more lines?\)$/);
+    for (const line of msgLines.filter((l) => l.startsWith("M\t"))) {
+      expect(line.endsWith(".ts")).toBe(true);
+    }
   });
 
   test("BL-87: skill script tool calls run with the script's own session and refuse foreign-session artifact handles in both directions", async () => {

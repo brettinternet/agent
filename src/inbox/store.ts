@@ -704,7 +704,22 @@ export function stripInternalLlmHints(input: string): string {
     .trim();
 }
 
-/** Extracts the first valid `http:` or `https:` URL without credentials from arbitrary text. */
+function isLoopbackOrUnspecifiedHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return (
+    bare === "localhost" ||
+    bare.endsWith(".localhost") ||
+    bare === "0.0.0.0" ||
+    bare === "::1" ||
+    bare === "::" ||
+    bare.startsWith("127.")
+  );
+}
+
+/** Extracts the first valid non-loopback `http:` or `https:` URL without credentials from arbitrary text. */
 export function extractFirstSafeUrl(input: string): string | null {
   if (!/https?:\/\//i.test(input)) return null;
   INLINE_SAFE_URL_RE.lastIndex = 0;
@@ -718,7 +733,7 @@ export function extractFirstSafeUrl(input: string): string | null {
       candidate = candidate.slice(0, -1);
     }
     const safe = parseSafeCardUrl(candidate);
-    if (safe) return safe.href;
+    if (safe && !isLoopbackOrUnspecifiedHost(new URL(safe.href).hostname)) return safe.href;
     match = INLINE_SAFE_URL_RE.exec(input);
   }
   return null;
@@ -771,7 +786,125 @@ export function formatFailOpenAlert(
 
 const KEY_VALUE_LINE_RE =
   /^(?:\*\*|__)?([A-Z][A-Za-z0-9 _-]{0,28})(?:\*\*|__)?:(?:\*\*|__)?\s+(.+)$/;
+const HERDR_META_LINE_RE =
+  /^(machine|status|workspace_id|tab_id|pane_id|cwd|working_seconds):\s+(.+)$/;
+const FENCE_OPEN_RE = /^```([A-Za-z0-9_+-]*)\s*$/;
+const FENCE_CLOSE_RE = /^```\s*$/;
+const CODE_SECTION_HEADING_RE =
+  /^(?:Changed files|Unstaged changed files(?:\s*\([^)]*\))?|Staged changed files(?:\s*\([^)]*\))?|Diff|Files):$/i;
 const RECOVERY_SUMMARY_RE = /\b(?:is up|recovered|resolved)\b|\[up\]/i;
+
+function formatDurationSeconds(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  if (mins > 0) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  return `${secs}s`;
+}
+
+function truncateCardTextAtLine(input: string, maxChars: number): string {
+  if (input.length <= maxChars) return input;
+  const lines = input.split("\n");
+  const kept: string[] = [];
+  let length = 0;
+  for (const line of lines) {
+    const next = kept.length === 0 ? line.length : length + 1 + line.length;
+    if (next > maxChars - 24) break;
+    kept.push(line);
+    length = next;
+  }
+  const remaining = lines.length - kept.length;
+  if (kept.length > 0 && remaining > 0) {
+    return `${kept.join("\n")}\n… (+${remaining} more ${remaining === 1 ? "line" : "lines"})`;
+  }
+  return `${input.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function parseBodyOverrideBlocks(rawBody: string): CardBlock[] {
+  const safeBody = stripInternalLlmHints(redactInboxText(rawBody));
+  if (!safeBody) return [];
+  const lines = safeBody.split("\n");
+  const proseLines: string[] = [];
+  const blocks: CardBlock[] = [];
+
+  const flushProse = () => {
+    const text = proseLines.join("\n").trim();
+    proseLines.length = 0;
+    if (!text) return;
+    blocks.push({
+      type: "callout",
+      tone: "neutral",
+      text: truncateCardTextAtLine(text, 1_500),
+    });
+  };
+
+  let idx = 0;
+  while (idx < lines.length) {
+    const rawLine = lines[idx] ?? "";
+    const trimmed = rawLine.trim();
+    const fenceMatch = FENCE_OPEN_RE.exec(trimmed);
+    if (fenceMatch) {
+      let label: string | undefined;
+      while (proseLines.length > 0 && proseLines[proseLines.length - 1] === "") {
+        proseLines.pop();
+      }
+      const prev = proseLines[proseLines.length - 1];
+      if (prev?.endsWith(":") && prev.length <= 80) {
+        label = prev.slice(0, -1).trim();
+        proseLines.pop();
+      }
+      flushProse();
+      const lang = fenceMatch[1]?.trim() || undefined;
+      const codeLines: string[] = [];
+      idx += 1;
+      while (idx < lines.length && !FENCE_CLOSE_RE.test((lines[idx] ?? "").trim())) {
+        codeLines.push(lines[idx] ?? "");
+        idx += 1;
+      }
+      const code = truncateCardTextAtLine(codeLines.join("\n").trim(), 1_500);
+      if (code) {
+        blocks.push({
+          type: "code",
+          code,
+          ...(lang ? { language: lang } : {}),
+          ...(label ? { label } : {}),
+        });
+      }
+      idx += 1;
+      continue;
+    }
+
+    if (CODE_SECTION_HEADING_RE.test(trimmed)) {
+      const label = trimmed.slice(0, -1).trim();
+      const codeLines: string[] = [];
+      idx += 1;
+      while (idx < lines.length) {
+        const nextLine = lines[idx] ?? "";
+        if (!nextLine.trim() && codeLines.length > 0) break;
+        if (nextLine.trim()) codeLines.push(nextLine);
+        idx += 1;
+      }
+      if (codeLines.length > 0) {
+        flushProse();
+        blocks.push({
+          type: "code",
+          label,
+          language: "text",
+          code: truncateCardTextAtLine(codeLines.join("\n"), 1_500),
+        });
+        continue;
+      }
+    }
+
+    proseLines.push(stripInlineMarkdown(rawLine));
+    idx += 1;
+  }
+
+  flushProse();
+  return blocks;
+}
 
 function stripInlineMarkdown(input: string): string {
   return input
@@ -801,6 +934,8 @@ function resolveAlertCardTone(
 
 export interface BuildInboxAlertCardOptions {
   readonly mode: "direct" | "triage";
+  readonly titleOverride?: string;
+  readonly bodyOverride?: string;
   readonly summaryOverride?: string;
   readonly urgencyOverride?: InboxEventUrgency;
   readonly herdrFocusBaseUrl?: string;
@@ -810,7 +945,8 @@ export interface BuildInboxAlertCardOptions {
  * Builds a structured Unharness `CardArtifact` (`version: 1`) for direct/fail-open
  * and Layer-1 `notify_now` inbox alerts. Parses structured `Key: Value` lines into
  * native fields, promotes ntfy emoji shortcodes, extracts click/URL links into an
- * Open action, and avoids exposing internal triage error codes.
+ * Open action, renders fenced terminal/code blocks as native `code` blocks, and
+ * avoids exposing internal triage error codes.
  */
 export function buildInboxAlertCard(
   event: InboxEventRecord,
@@ -818,7 +954,12 @@ export function buildInboxAlertCard(
 ): CardArtifact {
   const safeClient = redactInboxText(event.client);
   const urgency = options.urgencyOverride ?? event.urgency;
-  let title = redactInboxText(event.summary).trim().slice(0, 300);
+  let title = options.titleOverride
+    ? redactInboxText(options.titleOverride).trim().slice(0, 300)
+    : redactInboxText(event.summary).trim().slice(0, 300);
+  if (!title) {
+    title = redactInboxText(event.summary).trim().slice(0, 300);
+  }
   if (!title && options.summaryOverride) {
     title = redactInboxText(options.summaryOverride).trim().slice(0, 300);
   }
@@ -826,18 +967,97 @@ export function buildInboxAlertCard(
 
   const fields: CardFieldItem[] = [];
   const proseLines: string[] = [];
+  const detailCodeBlocks: Array<{ code: string; language?: string; label?: string }> = [];
   let actionUrl: string | null = null;
   let hasProjectField = false;
 
   if (event.details) {
     const safeDetails = stripInternalLlmHints(redactInboxText(event.details));
-    for (const rawLine of safeDetails.split("\n")) {
+    const lines = safeDetails.split("\n");
+    let inLeadingMeta = true;
+    let idx = 0;
+    while (idx < lines.length) {
+      const rawLine = lines[idx] ?? "";
       const line = rawLine.trim();
       if (!line) {
+        inLeadingMeta = false;
         if (proseLines.length > 0 && proseLines[proseLines.length - 1] !== "") {
           proseLines.push("");
         }
+        idx += 1;
         continue;
+      }
+
+      const fenceMatch = FENCE_OPEN_RE.exec(line);
+      if (fenceMatch) {
+        inLeadingMeta = false;
+        const lang = fenceMatch[1]?.trim() || undefined;
+        let hasClosingFence = false;
+        let scan = idx + 1;
+        while (scan < lines.length) {
+          if (FENCE_CLOSE_RE.test((lines[scan] ?? "").trim())) {
+            hasClosingFence = true;
+            break;
+          }
+          scan += 1;
+        }
+
+        // A bare ``` with no language tag and no following closing fence is an orphaned
+        // closing fence from a truncated terminal snippet; drop it cleanly.
+        if (!lang && !hasClosingFence) {
+          idx += 1;
+          continue;
+        }
+
+        let label: string | undefined;
+        while (proseLines.length > 0 && proseLines[proseLines.length - 1] === "") {
+          proseLines.pop();
+        }
+        const prev = proseLines[proseLines.length - 1];
+        if (prev?.endsWith(":") && prev.length <= 80) {
+          label = prev.slice(0, -1).trim();
+          proseLines.pop();
+        }
+
+        const codeLines: string[] = [];
+        idx += 1;
+        while (idx < lines.length && !FENCE_CLOSE_RE.test((lines[idx] ?? "").trim())) {
+          codeLines.push(lines[idx] ?? "");
+          idx += 1;
+        }
+        const code = truncateCardTextAtLine(codeLines.join("\n").trim(), 1_200);
+        if (code) {
+          detailCodeBlocks.push({
+            code,
+            ...(lang ? { language: lang } : {}),
+            ...(label ? { label } : {}),
+          });
+        }
+        idx += 1;
+        continue;
+      }
+
+      if (inLeadingMeta) {
+        const herdrMeta = HERDR_META_LINE_RE.exec(line);
+        if (herdrMeta?.[1] && herdrMeta[2]) {
+          const key = herdrMeta[1];
+          const val = stripInlineMarkdown(herdrMeta[2]);
+          if (key === "cwd") {
+            fields.push({ label: "Path", value: val.slice(0, 300), mono: true });
+          } else if (key === "working_seconds") {
+            const parsedSeconds = Number(val);
+            if (Number.isFinite(parsedSeconds) && parsedSeconds > 0) {
+              fields.push({ label: "Duration", value: formatDurationSeconds(parsedSeconds) });
+            }
+          } else if (
+            !event.herdr &&
+            (key === "machine" || key === "workspace_id" || key === "pane_id")
+          ) {
+            fields.push({ label: key, value: val.slice(0, 300), mono: true });
+          }
+          idx += 1;
+          continue;
+        }
       }
 
       const kv = KEY_VALUE_LINE_RE.exec(line);
@@ -850,6 +1070,7 @@ export function buildInboxAlertCard(
           const safeUrl = parseSafeCardUrl(val);
           if (safeUrl && !actionUrl) {
             actionUrl = safeUrl.href;
+            idx += 1;
             continue;
           }
         }
@@ -863,6 +1084,7 @@ export function buildInboxAlertCard(
           if (labels.length > 0) {
             fields.push({ label: "Tags", value: labels.join(", ") });
           }
+          idx += 1;
           continue;
         }
 
@@ -875,14 +1097,17 @@ export function buildInboxAlertCard(
           value: val.slice(0, 300),
           ...(lowerKey === "path" || lowerKey === "host" ? { mono: true } : {}),
         });
+        idx += 1;
         continue;
       }
 
+      inLeadingMeta = false;
       proseLines.push(stripInlineMarkdown(line));
+      idx += 1;
     }
 
-    if (!actionUrl) {
-      actionUrl = extractFirstSafeUrl(safeDetails);
+    if (!actionUrl && proseLines.length > 0) {
+      actionUrl = extractFirstSafeUrl(proseLines.join("\n"));
     }
   }
 
@@ -892,7 +1117,7 @@ export function buildInboxAlertCard(
     if (event.herdr.agent) parts.push(redactInboxText(event.herdr.agent).slice(0, 64));
     if (event.herdr.pane_id) parts.push(redactInboxText(event.herdr.pane_id).slice(0, 32));
     if (parts.length > 0) {
-      fields.push({ label: "Herdr", value: parts.join(" · "), mono: true });
+      fields.unshift({ label: "Herdr", value: parts.join(" · "), mono: true });
     }
   }
 
@@ -921,24 +1146,51 @@ export function buildInboxAlertCard(
     blocks.push({ type: "fields", items: fields.slice(0, 16) });
   }
 
+  const bodyBlocks = options.bodyOverride ? parseBodyOverrideBlocks(options.bodyOverride) : [];
+  if (bodyBlocks.length > 0) {
+    blocks.push(...bodyBlocks);
+    if (!actionUrl && options.bodyOverride) {
+      actionUrl = extractFirstSafeUrl(options.bodyOverride);
+    }
+  }
+
   let prose = proseLines.join("\n").trim();
-  if (!prose && fields.length === 0 && options.summaryOverride) {
+  if (!prose && bodyBlocks.length === 0 && fields.length === 0 && options.summaryOverride) {
     const triageSummary = stripInlineMarkdown(redactInboxText(options.summaryOverride));
     if (triageSummary && triageSummary.toLowerCase() !== title.toLowerCase()) {
       prose = triageSummary;
     }
   }
+
+  const detailsBlocks: CardBlock[] = [];
   if (prose) {
-    const boundedProse = prose.length > 800 ? `${prose.slice(0, 799).trimEnd()}…` : prose;
-    if (boundedProse.length > 400) {
+    detailsBlocks.push({
+      type: "callout",
+      tone: "neutral",
+      text: truncateCardTextAtLine(prose, 800),
+    });
+  }
+  for (const codeBlock of detailCodeBlocks) {
+    detailsBlocks.push({
+      type: "code",
+      code: codeBlock.code,
+      ...(codeBlock.language ? { language: codeBlock.language } : {}),
+      ...(codeBlock.label ? { label: codeBlock.label } : {}),
+    });
+  }
+
+  if (detailsBlocks.length > 0) {
+    const shouldCollapseDetails =
+      bodyBlocks.length > 0 || detailCodeBlocks.length > 0 || prose.length > 400;
+    if (shouldCollapseDetails) {
       blocks.push({
         type: "section",
         title: "Details",
         default_open: false,
-        blocks: [{ type: "callout", tone: "neutral", text: boundedProse }],
+        blocks: detailsBlocks,
       });
     } else {
-      blocks.push({ type: "callout", tone: "neutral", text: boundedProse });
+      blocks.push(...detailsBlocks);
     }
   }
 
