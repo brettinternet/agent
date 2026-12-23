@@ -628,7 +628,8 @@ export function formatInboxEventPrompt(
         "- This event includes Herdr coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`). When useful to verify progress or diagnose a blocker, inspect the pane with `herdr_read` (omit `machine` for `local`, pass `machine` for remote hosts) before reporting. If follow-up steering is appropriate for an `idle`/`done` agent, propose it or invoke `herdr_agent_prompt` (Tier-2 approval gated).",
         ...(event.kind === "blocked" && event.herdr.status_kind !== "auth"
           ? [
-              "- For a non-auth blocked `herdr-core` agent (`herdr_status_ms`, `herdr_turn`), you may propose a guarded `herdr_unblock` tool call (Tier-2 approval gated with CAS preconditions) or ask the operator via `ask_user` before forwarding their exact response.",
+              "- Delegation hierarchy: if this terminal has a live supervisor `parent` agent in `herdr_snapshot` (`working`, `idle`, `done`, or `blocked`), do NOT answer the child behind the parent's back — inspect the parent first and surface/unblock the parent if it is waiting on the operator.",
+              "- Interactive single-click Unharness UI: when escalating a non-auth blocked `herdr-core` prompt, NEVER reply in prose asking the user to type back an option. For multi-choice prompts (2–4 discrete options like `Deny` / `Allow once` / `Allow for this session`), call `ask_user` with those exact options so Unharness renders 1-tap buttons (then apply the chosen option via `herdr_unblock`). For a clear binary approval with one obvious safe action, invoke `herdr_unblock` directly (with exact `expected_status_ms` and `expected_turn` from this event or `herdr_snapshot`) so Unharness renders a 1-click Tier-2 Approve/Deny card.",
             ]
           : []),
         ...(event.herdr.status_kind === "auth"
@@ -649,6 +650,7 @@ export function formatInboxEventPrompt(
     "",
     "Decide how to handle it:",
     "- If the user should know now (completed work, blockers, questions, alerts, or notable changes), write a concise message to the user (it will be delivered to active notification channels).",
+    "- If the event reports a blocked Herdr coding-agent pane (even without `herdr_*` XML attributes, e.g. from `noon` or another supervisor): check `herdr_snapshot` first; if the blocked pane has a live supervisor `parent` agent (`working`/`idle`/`done`/`blocked`), defer to or escalate the **parent** instead of answering the child directly; and whenever operator approval/choice is needed on a non-auth prompt, call `ask_user` (for multi-choice options) or invoke `herdr_unblock` directly (for binary approve/deny) so Unharness renders a single-click card rather than asking the user to type back.",
     ...herdrGuidance,
     "- For urgent blockers or alerts, you may also call `tell_notify`.",
     "- If it contains durable context worth remembering, record it with `memory_save` using provenance `external_observed`.",

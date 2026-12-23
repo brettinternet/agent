@@ -895,7 +895,7 @@ describe("herdr-core backend and security boundaries", () => {
     }
   });
 
-  it("propagates herdr-core blocked metadata (status_kind, status_ms, turn, labels, parent) and suppresses auto-watch for working parents", async () => {
+  it("propagates herdr-core blocked metadata (status_kind, status_ms, turn, labels, parent) and defers child alerts to live supervisor parents", async () => {
     const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-meta-"));
     const leadTerminal: MockCoreTerminal = {
       address: "t1",
@@ -947,16 +947,23 @@ describe("herdr-core backend and security boundaries", () => {
 
     try {
       await watcher.start();
-      // Child blocked while parent t1 is working: auto-watch suppresses noisy escalation.
-      const suppressed = await watcher.reconcile();
-      expect(suppressed).toHaveLength(0);
+      // Child blocked while live supervisor parent t1 is working, idle, or done: suppress child escalation.
+      for (const parentState of ["working", "idle", "done"] as const) {
+        leadTerminal.status = { state: parentState, app: "pi" };
+        const suppressed = await watcher.reconcile();
+        expect(suppressed).toHaveLength(0);
+      }
 
-      // Once parent t1 leaves working (idle), auto-watch escalates child with full metadata.
-      leadTerminal.status = { state: "idle", app: "pi" };
+      // When supervisor parent t1 itself blocks (asking the user), ONLY parent t1 escalates — never child t2.
+      leadTerminal.status = { state: "blocked", kind: "question", app: "pi" };
+      const parentOnly = await watcher.reconcile();
+      expect(parentOnly.map((ev) => ev.paneId)).toEqual(["t1"]);
+
+      // Once supervisor parent t1 enters error (or disappears), auto-watch escalates orphaned child with full metadata.
+      leadTerminal.status = { state: "error", app: "pi" };
       const escalated = await watcher.reconcile();
-      expect(escalated).toHaveLength(1);
-      const alert = escalated[0];
-      if (!alert) throw new Error("expected blocked alert");
+      const alert = escalated.find((ev) => ev.paneId === "t2");
+      if (!alert) throw new Error("expected blocked alert for orphaned child t2");
       expect(alert.status).toBe("blocked");
       expect(alert.statusKind).toBe("permission");
       expect(alert.statusMs).toBe(2500);

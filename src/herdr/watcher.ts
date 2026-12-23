@@ -127,14 +127,16 @@ function extractAgentAlertMetadata(
   };
 }
 
-function hasWorkingLiveParent(
+const LIVE_SUPERVISOR_STATES: ReadonlySet<string> = new Set(["working", "idle", "done", "blocked"]);
+
+function hasLiveSupervisorParent(
   agent: HerdrAgentInfo,
   liveByPane: ReadonlyMap<string, HerdrAgentInfo>,
 ): boolean {
   const parentAddr = agent.parent?.trim();
   if (!parentAddr) return false;
   const parent = liveByPane.get(parentAddr);
-  return parent?.agent_status === "working";
+  return parent !== undefined && LIVE_SUPERVISOR_STATES.has(parent.agent_status);
 }
 
 /**
@@ -706,7 +708,7 @@ export class HerdrWatcher {
       const isBlockedUnfocused =
         live.agent_status === "blocked" &&
         (!this.ignoreFocused || !live.focused) &&
-        !hasWorkingLiveParent(live, liveByPane);
+        !hasLiveSupervisorParent(live, liveByPane);
       const seq = live.state_change_seq ?? 0;
 
       if (isBlockedUnfocused) {
