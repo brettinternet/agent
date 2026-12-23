@@ -73,8 +73,8 @@ export const PiBrokerQuestionRequestSchema = z
       .min(1)
       .max(80)
       .regex(
-        /^(?:w[a-zA-Z0-9]{1,16}:p[a-zA-Z0-9]{1,16}|(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\/)?t[a-zA-Z0-9]{1,16})$/,
-        "pane_id must match w<id>:p<id> or [machine/]t<id>",
+        /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\/)?t[a-zA-Z0-9]{1,16}$/,
+        "pane_id must match [machine/]t<id>",
       )
       .optional(),
     questions: z.array(PiBrokerQuestionItemSchema).min(1).max(4),

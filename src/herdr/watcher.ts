@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import net from "node:net";
 import type { SessionEventBus } from "../events/bus.ts";
 import { formatHerdrBlockedNotificationTag, type InboxRouter } from "../inbox/router.ts";
 import {
@@ -76,14 +75,12 @@ function buildHerdrContext(event: WatchAlertEvent): InboxHerdrContext | undefine
   const machine = event.machine.trim() || "local";
   const agent = event.name.trim();
   const paneId = event.paneId?.trim();
-  const workspaceId = event.workspaceId?.trim();
   const parent = event.parent?.trim();
 
   const fullCandidate: Record<string, unknown> = {};
   if (machine) fullCandidate.machine = machine;
   if (agent) fullCandidate.agent = agent;
   if (paneId) fullCandidate.pane_id = paneId;
-  if (workspaceId) fullCandidate.workspace_id = workspaceId;
   if (event.statusKind) fullCandidate.status_kind = event.statusKind;
   if (event.statusMs !== undefined && Number.isFinite(event.statusMs) && event.statusMs >= 0) {
     fullCandidate.status_ms = Math.floor(event.statusMs);
@@ -99,7 +96,7 @@ function buildHerdrContext(event: WatchAlertEvent): InboxHerdrContext | undefine
   const full = InboxHerdrContextSchema.safeParse(fullCandidate);
   if (full.success) return full.data;
 
-  // Fall back to validated core fields if a non-standard pane/workspace/parent ID was reported.
+  // Fall back to validated core fields if a non-standard pane/parent ID was reported.
   const minimalCandidate: Record<string, unknown> = {};
   if (machine) minimalCandidate.machine = machine;
   if (agent) minimalCandidate.agent = agent;
@@ -333,8 +330,6 @@ export interface HerdrWatcherOptions {
   autoWatchDoneMinWorkingMs?: number;
   now?: () => number;
   onAlert?: WatchAlertHandler;
-  socketPath?: string;
-  coreSocketPath?: string;
   remotePollIntervalMs?: number;
   remoteBackoffMs?: readonly number[];
 }
@@ -360,9 +355,7 @@ function resolveAgentCwd(agent: HerdrAgentInfo): string | undefined {
 }
 
 function resolveAutoWatchName(agent: HerdrAgentInfo): string {
-  const named = agent.name?.trim();
-  if (named) return named;
-  return agent.runtime === "herdr-core" ? agent.pane_id.trim() : "";
+  return agent.name?.trim() || agent.pane_id.trim();
 }
 
 /**
@@ -383,9 +376,6 @@ export class HerdrWatcher {
   private readonly remoteBackoffMs: readonly number[];
   private onAlert?: WatchAlertHandler;
   private readonly alertListeners = new Set<WatchAlertHandler>();
-  private socketOverride?: string;
-  private socket: net.Socket | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private coreSub: HerdrSubscriptionHandle | null = null;
   private coreReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private coreReconnectAttempt = 0;
@@ -397,7 +387,6 @@ export class HerdrWatcher {
   private readonly emittedAutoDone = new Map<string, EmittedAutoState>();
   private readonly emittedExplicitBlocked = new Map<string, HerdrAgentInfo>();
   private stopped = true;
-  private reconnectAttempt = 0;
 
   constructor(db: Database, client: HerdrClient, options: HerdrWatcherOptions = {}) {
     this.db = db;
@@ -417,7 +406,6 @@ export class HerdrWatcher {
         ? options.remoteBackoffMs
         : DEFAULT_REMOTE_BACKOFF_MS;
     this.onAlert = options.onAlert;
-    this.socketOverride = options.socketPath;
     this.initSchema();
   }
 
@@ -505,16 +493,7 @@ export class HerdrWatcher {
   }
 
   private resubscribe(): void {
-    if (this.socket) {
-      const prev = this.socket;
-      this.socket = null;
-      prev.removeAllListeners();
-      prev.destroy();
-    }
-    if (this.client.hasLegacyRuntime()) {
-      void this.connect();
-    }
-    if (this.client.hasCoreRuntime() && !this.coreSub) {
+    if (!this.coreSub) {
       void this.connectCore();
     }
   }
@@ -573,14 +552,7 @@ export class HerdrWatcher {
   async start(): Promise<void> {
     if (!this.stopped) return;
     this.stopped = false;
-    const connects: Promise<void>[] = [];
-    if (this.client.hasLegacyRuntime()) {
-      connects.push(this.connect());
-    }
-    if (this.client.hasCoreRuntime()) {
-      connects.push(this.connectCore());
-    }
-    await Promise.all(connects);
+    await this.connectCore();
     for (const remoteMachine of this.activeRemoteMachines()) {
       try {
         this.client.assertAllowedMachine(remoteMachine);
@@ -593,14 +565,6 @@ export class HerdrWatcher {
 
   stop(): void {
     this.stopped = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
-    }
     if (this.coreReconnectTimer) {
       clearTimeout(this.coreReconnectTimer);
       this.coreReconnectTimer = null;
@@ -1175,14 +1139,8 @@ export class HerdrWatcher {
     }
   }
 
-  private async resolveSocketPath(): Promise<string | null> {
-    if (this.socketOverride) return this.socketOverride;
-    const status = await this.client.serverStatus("herdr");
-    return status.running && status.socket ? status.socket : null;
-  }
-
   private scheduleCoreReconnect(): void {
-    if (this.stopped || this.coreReconnectTimer || !this.client.hasCoreRuntime()) return;
+    if (this.stopped || this.coreReconnectTimer) return;
     const delay =
       RECONNECT_DELAYS_MS[Math.min(this.coreReconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ??
       5_000;
@@ -1195,9 +1153,9 @@ export class HerdrWatcher {
   }
 
   private async connectCore(): Promise<void> {
-    if (this.stopped || this.coreSub || !this.client.hasCoreRuntime()) return;
+    if (this.stopped || this.coreSub) return;
     try {
-      const sub = await this.client.subscribeCore({
+      const sub = await this.client.subscribe({
         onEvent: (event) => {
           if (this.stopped) return;
           if (event.type === "missed") {
@@ -1230,103 +1188,5 @@ export class HerdrWatcher {
     } catch {
       this.scheduleCoreReconnect();
     }
-  }
-
-  private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer) return;
-    const delay =
-      RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 5_000;
-    this.reconnectAttempt++;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.connect();
-    }, delay);
-    this.reconnectTimer.unref?.();
-  }
-
-  private async connect(): Promise<void> {
-    if (this.stopped || this.socket) return;
-    const socketPath = await this.resolveSocketPath();
-    if (!socketPath) {
-      this.scheduleReconnect();
-      return;
-    }
-
-    const id = `agent-herdr-sub:${Date.now()}`;
-    const watchedNames = new Set(this.list("").map((w) => w.name));
-    let paneIds: string[] = [];
-    if (watchedNames.size > 0 || this.autoWatchEnabled) {
-      try {
-        const live = await this.client.listAgents(undefined, "herdr");
-        paneIds = this.autoWatchEnabled
-          ? live.filter((a) => Boolean(a.pane_id)).map((a) => a.pane_id)
-          : live.filter((a) => a.name && watchedNames.has(a.name)).map((a) => a.pane_id);
-      } catch {
-        paneIds = [];
-      }
-    }
-
-    const socket = net.createConnection(socketPath);
-    socket.unref?.();
-    this.socket = socket;
-
-    let buffer = "";
-    socket.on("connect", () => {
-      this.reconnectAttempt = 0;
-      const subscriptions: Array<Record<string, string>> = [
-        ...paneIds.map((pane_id) => ({ type: "pane.agent_status_changed", pane_id })),
-        { type: "pane.agent_detected" },
-        ...(this.autoWatchEnabled
-          ? [{ type: "pane.focused" }, { type: "tab.focused" }, { type: "workspace.focused" }]
-          : []),
-        { type: "pane.closed" },
-        { type: "pane.exited" },
-      ];
-      socket.write(
-        `${JSON.stringify({
-          id,
-          method: "events.subscribe",
-          params: { subscriptions },
-        })}\n`,
-      );
-      void this.reconcile(undefined, "");
-    });
-
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      for (;;) {
-        const nl = buffer.indexOf("\n");
-        if (nl === -1) break;
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as { event?: string };
-          if (
-            msg.event === "pane.agent_detected" &&
-            (this.list("").length > 0 || this.autoWatchEnabled)
-          ) {
-            this.resubscribe();
-            return;
-          }
-          if (msg.event) {
-            void this.reconcile(undefined, "");
-          }
-        } catch {
-          // Ignore malformed socket frames.
-        }
-      }
-    });
-
-    const onDisconnect = () => {
-      if (this.socket === socket) {
-        this.socket = null;
-      }
-      socket.destroy();
-      this.scheduleReconnect();
-    };
-
-    socket.on("error", onDisconnect);
-    socket.on("close", onDisconnect);
   }
 }

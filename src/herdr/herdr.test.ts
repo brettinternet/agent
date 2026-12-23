@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
@@ -23,10 +22,10 @@ import {
   assertAllowedCwd,
   assertSafePositional,
   assertValidAgentName,
-  assertValidHerdrId,
   HerdrClient,
 } from "./client.ts";
 import { HerdrConfigSchema, herdrExtension } from "./extension.ts";
+import { type MockCoreTerminal, startMockHerdrCoreServer } from "./test-mock.ts";
 import {
   createHerdrInboxRouterHandler,
   HerdrWatcher,
@@ -73,393 +72,9 @@ describe("HerdrClient security boundaries and supervision flows", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-
-  it("defaults to an isolated git worktree on startAgent and enforces blocked/focused guards", async () => {
-    const root = await mkdtemp(join(tmpdir(), "agent-herdr-repo-"));
-    const repo = join(root, "watch");
-    await mkdir(join(repo, ".git"), { recursive: true });
-
-    const calls: string[][] = [];
-    const runner: CommandRunner = {
-      async exec(argv) {
-        calls.push([...argv]);
-        const joined = argv.join(" ");
-        if (joined.includes("worktree create")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "worktree_created",
-                workspace: { workspace_id: "w2" },
-                tab: { tab_id: "w2:t1" },
-                root_pane: { pane_id: "w2:p1" },
-                worktree: { path: `${repo}/.worktrees/agent-bl-29` },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent start")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({ result: { type: "agent_started", agent: { name: "bl-29" } } }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent prompt")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({ result: { type: "agent_prompted" } }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent get blocked-one")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "agent_info",
-                agent: {
-                  name: "blocked-one",
-                  agent_status: "blocked",
-                  pane_id: "w1:p2",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("api snapshot")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "session_snapshot",
-                snapshot: {
-                  workspaces: [],
-                  tabs: [],
-                  panes: [
-                    {
-                      pane_id: "w1:p1",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      focused: true,
-                    },
-                  ],
-                  agents: [],
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
-      },
-    };
-
-    try {
-      const client = new HerdrClient(baseHerdrConfig([root]), runner);
-
-      // Disallowed kind rejected.
-      await expect(client.startAgent({ name: "c1", kind: "codex", cwd: repo })).rejects.toThrow(
-        /not allowlisted/,
-      );
-
-      // Disallowed machine rejected.
-      await expect(client.snapshot("evil-host")).rejects.toThrow(/not allowlisted/);
-
-      // Start Pi agent on a git repo -> creates worktree branch agent/bl-29 with --no-focus.
-      const started = await client.startAgent({
-        name: "bl-29",
-        kind: "pi",
-        cwd: repo,
-        prompt: "Investigate flaky test",
-      });
-      expect(started.paneId).toBe("w2:p1");
-      expect(started.prompted).toBe(true);
-      expect(calls[0]).toContain("worktree");
-      expect(calls[0]).toContain("--branch");
-      expect(calls[0]).toContain("agent/bl-29");
-      expect(calls[0]).toContain("--no-focus");
-      expect(
-        calls.some((c) => c.includes("agent") && c.includes("start") && c.includes("bl-29")),
-      ).toBe(true);
-
-      // Refuses prompting a blocked agent.
-      await expect(client.promptAgent({ target: "blocked-one", prompt: "yes" })).rejects.toThrow(
-        /blocked/,
-      );
-
-      // Refuses closing a user-focused pane.
-      await expect(client.closePane({ target: "w1:p1" })).rejects.toThrow(/focused/);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("hard-denies herdr_read on restricted machines unless pane cwd resolves inside restricted_read_roots", async () => {
-    const calls: string[][] = [];
-    const runner: CommandRunner = {
-      async exec(argv) {
-        calls.push([...argv]);
-        const joined = argv.join(" ");
-        if (joined.includes("api snapshot")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                snapshot: {
-                  workspaces: [],
-                  tabs: [],
-                  panes: [
-                    {
-                      pane_id: "w1:p1",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      cwd: "/srv/public/docs",
-                      focused: false,
-                    },
-                    {
-                      pane_id: "w1:p2",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      cwd: "/srv/phi/records",
-                      focused: false,
-                    },
-                    {
-                      pane_id: "w1:p3",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      cwd: "/srv/public",
-                      foreground_cwd: "/srv/phi/secret",
-                      focused: false,
-                    },
-                  ],
-                  agents: [],
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent get safe-worker")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "safe-worker",
-                  agent_status: "idle",
-                  pane_id: "w1:p1",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  cwd: "/srv/public/app",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent get sensitive-worker")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "sensitive-worker",
-                  agent_status: "idle",
-                  pane_id: "w1:p2",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  cwd: "/srv/phi/intake",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("pane read") || joined.includes("agent read")) {
-          return {
-            exitCode: 0,
-            stdout: "ok",
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
-      },
-    };
-
-    // 1. Restricted machine with empty restricted_read_roots hard-denies without invoking Herdr CLI.
-    const denyAllClient = new HerdrClient(
-      {
-        ...baseHerdrConfig([]),
-        allowed_machines: ["work-phi"],
-        machine_trust_profiles: { "work-phi": "restricted" },
-      },
-      runner,
-    );
-    await expect(denyAllClient.readTarget("w1:p1", { machine: "work-phi" })).rejects.toThrow(
-      /hard-denied on restricted machine/,
-    );
-    expect(calls.length).toBe(0);
-
-    // 2. Restricted machine with explicit restricted_read_roots allows only panes inside the allowlist.
-    const scopedClient = new HerdrClient(
-      {
-        ...baseHerdrConfig([]),
-        allowed_machines: ["work-phi"],
-        restricted_read_roots: { "work-phi": ["/srv/public"] },
-      },
-      runner,
-      { hostTrustProfiles: new Map([["work-phi", "restricted"]]) },
-    );
-
-    const allowedPane = await scopedClient.readTarget("w1:p1", { machine: "work-phi" });
-    expect(allowedPane.text).toBe("ok");
-
-    const allowedAgent = await scopedClient.readTarget("safe-worker", { machine: "work-phi" });
-    expect(allowedAgent.text).toBe("ok");
-
-    // Outside allowlist -> denied before pane read.
-    await expect(scopedClient.readTarget("w1:p2", { machine: "work-phi" })).rejects.toThrow(
-      /outside herdr\.restricted_read_roots/,
-    );
-    // foreground_cwd outside allowlist -> denied even though initial cwd was inside.
-    await expect(scopedClient.readTarget("w1:p3", { machine: "work-phi" })).rejects.toThrow(
-      /outside herdr\.restricted_read_roots/,
-    );
-    // Agent outside allowlist -> denied before agent read.
-    await expect(
-      scopedClient.readTarget("sensitive-worker", { machine: "work-phi" }),
-    ).rejects.toThrow(/outside herdr\.restricted_read_roots/);
-  });
 });
 
 describe("HerdrWatcher socket supervision", () => {
-  it("subscribes over Unix socket, skips focused panes, alerts on blocked/done, and deduplicates", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "agent-herdr-sock-"));
-    const sockPath = join(dir, "herdr.sock");
-    const db = new Database(":memory:");
-
-    let currentAgents = [
-      {
-        name: "worker-a",
-        agent: "pi",
-        agent_status: "working" as const,
-        pane_id: "w1:p2",
-        tab_id: "w1:t1",
-        workspace_id: "w1",
-        focused: false,
-        state_change_seq: 1,
-      },
-      {
-        name: "worker-b",
-        agent: "claude",
-        agent_status: "blocked" as const,
-        pane_id: "w1:p3",
-        tab_id: "w1:t1",
-        workspace_id: "w1",
-        focused: true, // User is watching it -> must skip!
-        state_change_seq: 2,
-      },
-    ];
-
-    const runner: CommandRunner = {
-      async exec(argv) {
-        const joined = argv.join(" ");
-        if (joined.includes("agent list")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({ result: { type: "agent_list", agents: currentAgents } }),
-            stderr: "",
-          };
-        }
-        if (joined.includes("pane read")) {
-          return {
-            exitCode: 0,
-            stdout: "Tests passed (12/12).",
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
-      },
-    };
-
-    const clients: net.Socket[] = [];
-    const receivedSubscriptions: unknown[] = [];
-    const server = net.createServer((socket) => {
-      clients.push(socket);
-      socket.on("data", (buf) => {
-        const line = buf.toString("utf8").trim();
-        if (!line) return;
-        const req = JSON.parse(line) as {
-          id: string;
-          params?: { subscriptions?: unknown[] };
-        };
-        if (req.params?.subscriptions) {
-          receivedSubscriptions.push(...req.params.subscriptions);
-        }
-        socket.write(
-          `${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`,
-        );
-      });
-    });
-
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-    const alerts: WatchAlertEvent[] = [];
-    const client = new HerdrClient(baseHerdrConfig([dir]), runner);
-    const watcher = new HerdrWatcher(db, client, {
-      ignoreFocused: true,
-      socketPath: sockPath,
-      onAlert: (ev) => {
-        alerts.push(ev);
-      },
-    });
-
-    try {
-      watcher.watch(["worker-a", "worker-b"]);
-      await watcher.start();
-      await new Promise((r) => setTimeout(r, 80));
-      // Verify socket subscribed specifically to pane.agent_status_changed for watched panes.
-      expect(receivedSubscriptions).toContainEqual({
-        type: "pane.agent_status_changed",
-        pane_id: "w1:p2",
-      });
-      // worker-a is still working, worker-b is focused -> 0 alerts so far.
-      expect(alerts.length).toBe(0);
-
-      // Transition worker-a to done and push a socket event.
-      const first = currentAgents[0];
-      const second = currentAgents[1];
-      if (!first || !second) return;
-      currentAgents = [{ ...first, agent_status: "done", state_change_seq: 3 } as never, second];
-      for (const s of clients) {
-        s.write(
-          `${JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "w1:p2" } })}\n`,
-        );
-      }
-      await new Promise((r) => setTimeout(r, 120));
-
-      expect(alerts.length).toBe(1);
-      expect(alerts[0]?.name).toBe("worker-a");
-      expect(alerts[0]?.status).toBe("done");
-      expect(alerts[0]?.tail).toContain("Tests passed");
-      // One-shot watch for worker-a cleared after done; worker-b still watched.
-      expect(watcher.list().map((w) => w.name)).toEqual(["worker-b"]);
-    } finally {
-      watcher.stop();
-      for (const s of clients) s.destroy();
-      server.close();
-      db.close();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
   it("migrates legacy herdr_watches schema to (machine, name), validates allowed_machines, and supervises remote hosts with offline backoff", async () => {
     const db = new Database(":memory:");
     // Simulate a pre-BL-4 database with the legacy single-column primary key.
@@ -476,58 +91,40 @@ describe("HerdrWatcher socket supervision", () => {
 
     const pollTimestamps: number[] = [];
     let pollAttempt = 0;
-    const runner: CommandRunner = {
-      async exec(argv) {
-        const joined = argv.join(" ");
-        if (joined.includes("--machine home-server agent list")) {
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "home-server/t1",
+          name: "worker-a",
+          argv: ["pi"],
+          cwd: "/srv/app",
+          state: "live",
+          status: { state: "blocked", app: "pi" },
+          status_ms: 7000,
+          turn: 7,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { "home-server/t1": "Waiting on approval" },
+      onCall(method) {
+        if (method === "terminal.list") {
           pollAttempt += 1;
           pollTimestamps.push(Date.now());
-          // First 2 polls simulate host asleep / SSH unreachable -> must back off without alerts.
+          // First 2 polls simulate host asleep / unreachable -> must back off without alerts.
           if (pollAttempt <= 2) {
-            return { exitCode: 255, stdout: "", stderr: "ssh: connect to host timed out" };
+            throw new Error("ssh: connect to host timed out");
           }
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                type: "agent_list",
-                agents: [
-                  {
-                    name: "worker-a",
-                    agent: "pi",
-                    agent_status: "blocked",
-                    pane_id: "w3:p1",
-                    tab_id: "w3:t1",
-                    workspace_id: "w3",
-                    focused: false,
-                    state_change_seq: 7,
-                  },
-                ],
-              },
-            }),
-            stderr: "",
-          };
         }
-        if (joined.includes("--machine home-server pane read w3:p1")) {
-          return {
-            exitCode: 0,
-            stdout: "Waiting on approval",
-            stderr: "",
-          };
-        }
-        if (joined.includes("status server")) {
-          return { exitCode: 1, stdout: "", stderr: "" };
-        }
-        return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+        return undefined;
       },
-    };
+    });
 
     const alerts: WatchAlertEvent[] = [];
     const cfg = {
       ...baseHerdrConfig([]),
       allowed_machines: ["home-server"],
     };
-    const client = new HerdrClient(cfg, runner);
+    const client = new HerdrClient(cfg, undefined, { socketPath: mock.socketPath });
     const watcher = new HerdrWatcher(db, client, {
       ignoreFocused: true,
       remotePollIntervalMs: 30,
@@ -571,7 +168,7 @@ describe("HerdrWatcher socket supervision", () => {
         machine: "home-server",
         name: "worker-a",
         status: "blocked",
-        paneId: "w3:p1",
+        paneId: "home-server/t1",
         tail: "Waiting on approval",
       });
 
@@ -580,54 +177,9 @@ describe("HerdrWatcher socket supervision", () => {
       expect(watcher.list().map((w) => [w.machine, w.name])).toEqual([["", "worker-a"]]);
     } finally {
       watcher.stop();
+      await mock.close();
       db.close();
     }
-  });
-
-  it("supports alphanumeric Herdr IDs without colliding with live agent names", async () => {
-    expect(assertValidHerdrId("wZP")).toBe("wZP");
-    expect(assertValidHerdrId("wZP:t6")).toBe("wZP:t6");
-    expect(assertValidHerdrId("wZP:p2P")).toBe("wZP:p2P");
-    expect(() => assertValidHerdrId("bad:id")).toThrow(/Invalid Herdr ID/);
-
-    const calls: Array<readonly string[]> = [];
-    const runner: CommandRunner = {
-      async exec(argv) {
-        calls.push(argv);
-        const joined = argv.join(" ");
-        if (joined.includes("pane read wZP:p2P")) {
-          return {
-            exitCode: 0,
-            stdout: "All checks passed\npane tail",
-            stderr: "",
-          };
-        }
-        if (joined.includes("agent read worker1")) {
-          return {
-            exitCode: 0,
-            stdout: "agent tail",
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: "{}", stderr: "" };
-      },
-    };
-
-    const client = new HerdrClient(baseHerdrConfig([]), runner);
-    const paneRead = await client.readTarget("wZP:p2P");
-    expect(paneRead).toEqual({
-      pane_id: "wZP:p2P",
-      text: "All checks passed\npane tail",
-      truncated: false,
-    });
-    const agentRead = await client.readTarget("worker1");
-    expect(agentRead).toEqual({
-      pane_id: "worker1",
-      text: "agent tail",
-      truncated: false,
-    });
-    expect(calls[0]).toContain("pane");
-    expect(calls[1]).toContain("agent");
   });
 
   it("routes Herdr watch alerts through the unified InboxStore + InboxRouter pipeline with Herdr coordinates", async () => {
@@ -658,8 +210,7 @@ describe("HerdrWatcher socket supervision", () => {
           machine: "work-a",
           name: "worker-a",
           status: "blocked",
-          paneId: "wZP:p2P",
-          workspaceId: "wZP",
+          paneId: "work-a/t2P",
           tail: "Needs operator choice",
         },
         1_700_000_000_000,
@@ -672,8 +223,7 @@ describe("HerdrWatcher socket supervision", () => {
         herdr: {
           machine: "work-a",
           agent: "worker-a",
-          pane_id: "wZP:p2P",
-          workspace_id: "wZP",
+          pane_id: "work-a/t2P",
         },
       });
 
@@ -687,8 +237,7 @@ describe("HerdrWatcher socket supervision", () => {
         machine: "work-a",
         name: "worker-a",
         status: "blocked",
-        paneId: "wZP:p2P",
-        workspaceId: "wZP",
+        paneId: "work-a/t2P",
         tail: "Needs operator choice",
       });
 
@@ -697,8 +246,7 @@ describe("HerdrWatcher socket supervision", () => {
         machine: "work-a",
         name: "worker-a",
         status: "blocked",
-        paneId: "wZP:p2P",
-        workspaceId: "wZP",
+        paneId: "work-a/t2P",
         tail: "Needs operator choice",
       });
 
@@ -706,8 +254,7 @@ describe("HerdrWatcher socket supervision", () => {
       expect(submitted[0]?.sourceHost).toBe("work-a");
       expect(submitted[0]?.prompt).toContain('herdr_machine="work-a"');
       expect(submitted[0]?.prompt).toContain('herdr_agent="worker-a"');
-      expect(submitted[0]?.prompt).toContain('herdr_pane_id="wZP:p2P"');
-      expect(submitted[0]?.prompt).toContain('herdr_workspace_id="wZP"');
+      expect(submitted[0]?.prompt).toContain('herdr_pane_id="work-a/t2P"');
       expect(submitted[0]?.prompt).toContain("herdr_read");
       expect(telegramMessages).toEqual(["Checked pane and summarized blocker."]);
     } finally {
@@ -719,20 +266,24 @@ describe("HerdrWatcher socket supervision", () => {
   it("autoWatchBlocked applies local dwell, cancels before dwell on focus, and emits resolved after emit", async () => {
     const db = new Database(":memory:");
     const alerts: WatchAlertEvent[] = [];
-    const runner: CommandRunner = {
-      async exec(argv) {
-        if (argv.includes("read")) {
-          return {
-            exitCode: 0,
-            stdout: "Waiting on user confirmation\n",
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: "[]", stderr: "" };
-      },
-    };
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t2",
+          name: "stuck-pane",
+          argv: ["pi"],
+          cwd: "/tmp",
+          state: "live",
+          status: { state: "blocked", app: "pi" },
+          status_ms: 2000,
+          turn: 2,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t2: "Waiting on user confirmation\n" },
+    });
 
-    const client = new HerdrClient(baseHerdrConfig([]), runner);
+    const client = new HerdrClient(baseHerdrConfig([]), undefined, { socketPath: mock.socketPath });
     const watcher = new HerdrWatcher(db, client, {
       ignoreFocused: true,
       autoWatchBlocked: true,
@@ -749,9 +300,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "quick-pane",
-          pane_id: "w1:p1",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t1",
+          tab_id: "t1",
+          workspace_id: "local",
           agent_status: "blocked",
           focused: false,
           state_change_seq: 1,
@@ -761,9 +312,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "quick-pane",
-          pane_id: "w1:p1",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t1",
+          tab_id: "t1",
+          workspace_id: "local",
           agent_status: "blocked",
           focused: true,
           state_change_seq: 1,
@@ -776,9 +327,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "stuck-pane",
-          pane_id: "w1:p2",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t2",
+          tab_id: "t2",
+          workspace_id: "local",
           agent_status: "blocked",
           focused: false,
           state_change_seq: 2,
@@ -789,16 +340,16 @@ describe("HerdrWatcher socket supervision", () => {
       expect(alerts[0]).toMatchObject({
         name: "stuck-pane",
         status: "blocked",
-        paneId: "w1:p2",
+        paneId: "t2",
         tail: "Waiting on user confirmation",
       });
 
       await watcher.reconcile([
         {
           name: "stuck-pane",
-          pane_id: "w1:p2",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t2",
+          tab_id: "t2",
+          workspace_id: "local",
           agent_status: "working",
           focused: false,
           state_change_seq: 3,
@@ -808,10 +359,11 @@ describe("HerdrWatcher socket supervision", () => {
       expect(alerts[1]).toMatchObject({
         name: "stuck-pane",
         status: "resolved",
-        paneId: "w1:p2",
+        paneId: "t2",
       });
     } finally {
       watcher.stop();
+      await mock.close();
       db.close();
     }
   });
@@ -820,20 +372,24 @@ describe("HerdrWatcher socket supervision", () => {
     const db = new Database(":memory:");
     const alerts: WatchAlertEvent[] = [];
     let currentTime = 1_000_000;
-    const runner: CommandRunner = {
-      async exec(argv) {
-        if (argv.includes("read")) {
-          return {
-            exitCode: 0,
-            stdout: "All 42 tests passed.\n",
-            stderr: "",
-          };
-        }
-        return { exitCode: 0, stdout: "[]", stderr: "" };
-      },
-    };
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t3",
+          name: "long-worker",
+          argv: ["pi"],
+          cwd: "/Users/example/dev/acme-app",
+          state: "live",
+          status: { state: "done", app: "pi" },
+          status_ms: 2000,
+          turn: 2,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t3: "All 42 tests passed.\n" },
+    });
 
-    const client = new HerdrClient(baseHerdrConfig([]), runner);
+    const client = new HerdrClient(baseHerdrConfig([]), undefined, { socketPath: mock.socketPath });
     const watcher = new HerdrWatcher(db, client, {
       ignoreFocused: true,
       autoWatchDone: true,
@@ -995,9 +551,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "long-worker",
-          pane_id: "w1:p3",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t3",
+          tab_id: "t3",
+          workspace_id: "local",
           cwd: "/Users/example/dev/acme-app",
           agent_status: "working",
           focused: false,
@@ -1009,9 +565,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "long-worker",
-          pane_id: "w1:p3",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t3",
+          tab_id: "t3",
+          workspace_id: "local",
           cwd: "/Users/example/dev/acme-app",
           agent_status: "working",
           focused: false,
@@ -1022,9 +578,9 @@ describe("HerdrWatcher socket supervision", () => {
       await watcher.reconcile([
         {
           name: "long-worker",
-          pane_id: "w1:p3",
-          tab_id: "w1:t1",
-          workspace_id: "w1",
+          pane_id: "t3",
+          tab_id: "t3",
+          workspace_id: "local",
           cwd: "/Users/example/dev/acme-app",
           agent_status: "done",
           focused: false,
@@ -1038,7 +594,7 @@ describe("HerdrWatcher socket supervision", () => {
       expect(completedAlert).toMatchObject({
         name: "long-worker",
         status: "done",
-        paneId: "w1:p3",
+        paneId: "t3",
         cwd: "/Users/example/dev/acme-app",
         workingDurationSeconds: 315,
         tail: "All 42 tests passed.",
@@ -1114,175 +670,13 @@ describe("HerdrWatcher socket supervision", () => {
       await router.stop();
     } finally {
       watcher.stop();
+      await mock.close();
       db.close();
     }
   });
 });
 
-interface MockCoreTerminal {
-  address: string;
-  name?: string | null;
-  argv: string[];
-  cwd: string;
-  foreground?: { pid: number; name: string; argv: string[]; cwd: string } | null;
-  labels: Record<string, string>;
-  parent?: string | null;
-  state: "live" | "finished";
-  status: { state: string; app?: string; kind?: string | null } | null;
-  status_ms?: number | null;
-  turn?: number;
-  reported?: boolean;
-  template?: string | null;
-  title?: string;
-}
-
-async function startMockHerdrCoreServer(options: {
-  terminals: MockCoreTerminal[];
-  readTextByAddress?: Record<string, string>;
-  onCall?: (method: string, params: Record<string, unknown>) => unknown;
-}) {
-  const dir = await mkdtemp(join(tmpdir(), "agent-hc-mock-"));
-  const socketPath = join(dir, "default.sock");
-  const subscriberSockets = new Set<net.Socket>();
-  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-
-  const server = net.createServer((conn) => {
-    let buf = "";
-    conn.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      for (;;) {
-        const nl = buf.indexOf("\n");
-        if (nl === -1) break;
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        const req = JSON.parse(line) as {
-          id?: string;
-          method: string;
-          params?: Record<string, unknown>;
-        };
-        const params = req.params ?? {};
-        calls.push({ method: req.method, params });
-
-        const reply = (result: unknown) => {
-          conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
-        };
-        const fail = (kind: string, message: string) => {
-          conn.write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message, data: { kind } } })}\n`,
-          );
-        };
-
-        if (options.onCall) {
-          const custom = options.onCall(req.method, params);
-          if (custom !== undefined) {
-            reply(custom);
-            continue;
-          }
-        }
-
-        switch (req.method) {
-          case "server.status":
-            reply({ version: "0.1.23", live: options.terminals.length, finished: 0 });
-            break;
-          case "terminal.list":
-            reply({ terminals: options.terminals, hidden_finished: 0, machines: [] });
-            break;
-          case "terminal.get": {
-            const found = options.terminals.find((t) => t.address === params.terminal);
-            if (!found) fail("not_found", "not found");
-            else reply(found);
-            break;
-          }
-          case "terminal.read": {
-            const addr = String(params.terminal ?? "");
-            const text = options.readTextByAddress?.[addr] ?? "terminal output";
-            reply({ text, complete: true, how: "history" });
-            break;
-          }
-          case "terminal.run": {
-            const on = typeof params.on === "string" && params.on ? `${params.on}/` : "";
-            const addr = `${on}t${options.terminals.length + 1}`;
-            const created: MockCoreTerminal = {
-              address: addr,
-              name: typeof params.name === "string" ? params.name : null,
-              argv: Array.isArray(params.argv) ? (params.argv as string[]) : ["zsh"],
-              cwd: typeof params.cwd === "string" ? params.cwd : "/",
-              labels: (params.labels as Record<string, string>) ?? {},
-              state: "live",
-              status: {
-                state: "idle",
-                app: Array.isArray(params.argv) ? String(params.argv[0]) : undefined,
-              },
-              status_ms: Date.now(),
-              turn: 0,
-              reported: true,
-            };
-            options.terminals.push(created);
-            reply(created);
-            break;
-          }
-          case "terminal.wait":
-            reply({
-              terminal: String(params.terminal ?? ""),
-              ended: true,
-              reason: "status",
-              turn: 0,
-              children: [],
-            });
-            break;
-          case "terminal.send":
-            reply({ ok: true });
-            break;
-          case "terminal.kill": {
-            const idx = options.terminals.findIndex((t) => t.address === params.terminal);
-            if (idx === -1) fail("not_found", "not found");
-            else {
-              const [removed] = options.terminals.splice(idx, 1);
-              reply({ ...removed, state: "finished" });
-            }
-            break;
-          }
-          case "terminal.rm":
-            reply({ ok: true });
-            break;
-          case "events.subscribe":
-            subscriberSockets.add(conn);
-            conn.on("close", () => subscriberSockets.delete(conn));
-            reply({ seq: 1, terminals: options.terminals });
-            break;
-          default:
-            fail("method_not_found", `unknown ${req.method}`);
-        }
-      }
-    });
-  });
-
-  await new Promise<void>((resolveListen) => server.listen(socketPath, resolveListen));
-
-  return {
-    socketPath,
-    calls,
-    emitEvent(params: {
-      seq: number;
-      type: string;
-      terminal?: string;
-      data?: Record<string, unknown>;
-    }) {
-      const frame = `${JSON.stringify({ jsonrpc: "2.0", method: "event", params })}\n`;
-      for (const sock of subscriberSockets) {
-        sock.write(frame);
-      }
-    },
-    async close() {
-      for (const sock of subscriberSockets) sock.destroy();
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-      await rm(dir, { recursive: true, force: true });
-    },
-  };
-}
-
-describe("herdr-core backend, dual-runtime routing, and security boundaries", () => {
+describe("herdr-core backend and security boundaries", () => {
   it("enforces local-vs-federated scoping, restricted_read_roots, Codex --no-daemon, and status guards over Unix socket", async () => {
     const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-root-"));
     const mock = await startMockHerdrCoreServer({
@@ -1348,7 +742,6 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
     try {
       const config = HerdrConfigSchema.parse({
         enabled: true,
-        runtime: "herdr-core",
         allowed_roots: [allowedDir],
         allowed_machines: ["work-phi"],
         machine_trust_profiles: { "work-phi": "restricted" },
@@ -1359,7 +752,7 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       };
-      const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+      const client = new HerdrClient(config, noopRunner, { socketPath: mock.socketPath });
 
       // Local snapshot MUST hide all federated peers (both allowlisted and unlisted).
       const localSnap = await client.snapshot();
@@ -1393,7 +786,6 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
         prompt: "run tests",
         usePrimaryCheckout: true,
       });
-      expect(started.runtime).toBe("herdr-core");
       expect(started.prompted).toBe(true);
       const runCall = mock.calls.find((c) => c.method === "terminal.run");
       expect(runCall?.params.argv).toEqual(["codex", "--no-daemon"]);
@@ -1403,141 +795,6 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
       // closePane kills and removes terminal cleanly.
       const closed = await client.closePane({ target: "t7" });
       expect(closed.paneId).toBe("t7");
-    } finally {
-      await mock.close();
-      await rm(allowedDir, { recursive: true, force: true });
-    }
-  });
-
-  it("supports dual-runtime (both) merging, graceful offline degradation, and name collision disambiguation", async () => {
-    const allowedDir = await mkdtemp(join(tmpdir(), "agent-both-root-"));
-    const mock = await startMockHerdrCoreServer({
-      terminals: [
-        {
-          address: "t5",
-          name: "shared-name",
-          argv: ["pi"],
-          cwd: allowedDir,
-          labels: {},
-          state: "live",
-          status: { state: "idle", app: "pi" },
-          status_ms: 500,
-          turn: 1,
-          reported: true,
-        },
-      ],
-      readTextByAddress: { t5: "from herdr-core" },
-    });
-
-    try {
-      let legacyDown = false;
-      const legacyRunner: CommandRunner = {
-        async exec(argv) {
-          if (legacyDown) {
-            return { exitCode: 1, stdout: "", stderr: "server not running" };
-          }
-          if (argv.includes("snapshot")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    workspaces: [
-                      {
-                        workspace_id: "w1",
-                        label: "main",
-                        focused: true,
-                        tab_count: 1,
-                        pane_count: 1,
-                      },
-                    ],
-                    tabs: [
-                      {
-                        tab_id: "w1:t1",
-                        workspace_id: "w1",
-                        label: "dev",
-                        focused: true,
-                        pane_count: 1,
-                      },
-                    ],
-                    panes: [
-                      {
-                        pane_id: "w1:p1",
-                        tab_id: "w1:t1",
-                        workspace_id: "w1",
-                        focused: false,
-                        cwd: allowedDir,
-                      },
-                    ],
-                    agents: [
-                      {
-                        name: "shared-name",
-                        agent: "pi",
-                        agent_status: "idle",
-                        pane_id: "w1:p1",
-                        tab_id: "w1:t1",
-                        workspace_id: "w1",
-                        focused: false,
-                      },
-                    ],
-                  },
-                },
-              }),
-              stderr: "",
-            };
-          }
-          if (argv.includes("get")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({
-                result: {
-                  agent: {
-                    name: "shared-name",
-                    agent: "pi",
-                    agent_status: "idle",
-                    pane_id: "w1:p1",
-                    tab_id: "w1:t1",
-                    workspace_id: "w1",
-                    focused: false,
-                  },
-                },
-              }),
-              stderr: "",
-            };
-          }
-          if (argv.includes("read")) {
-            return { exitCode: 0, stdout: "from legacy herdr", stderr: "" };
-          }
-          return { exitCode: 0, stdout: "{}", stderr: "" };
-        },
-      };
-
-      const config = HerdrConfigSchema.parse({
-        enabled: true,
-        runtime: "both",
-        default_runtime: "herdr",
-        allowed_roots: [allowedDir],
-      });
-      const client = new HerdrClient(config, legacyRunner, { coreSocketPath: mock.socketPath });
-
-      // Merges both runtimes cleanly.
-      const snap = await client.snapshot();
-      expect(snap.panes.map((p) => p.pane_id).sort()).toEqual(["t5", "w1:p1"]);
-
-      // Routes unambiguously by ID.
-      expect((await client.readTarget("w1:p1")).text).toBe("from legacy herdr");
-      expect((await client.readTarget("t5")).text).toBe("from herdr-core");
-
-      // Fails closed on bare-name collision unless runtime is specified.
-      await expect(client.readTarget("shared-name")).rejects.toThrow("exists in both");
-      expect((await client.readTarget("shared-name", { runtime: "herdr-core" })).text).toBe(
-        "from herdr-core",
-      );
-
-      // Graceful degradation when one daemon is offline.
-      legacyDown = true;
-      const degradedSnap = await client.snapshot();
-      expect(degradedSnap.panes.map((p) => p.pane_id)).toEqual(["t5"]);
     } finally {
       await mock.close();
       await rm(allowedDir, { recursive: true, force: true });
@@ -1569,7 +826,6 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
 
     const config = HerdrConfigSchema.parse({
       enabled: true,
-      runtime: "herdr-core",
       allowed_roots: [allowedDir],
       auto_watch_blocked: true,
       auto_watch_dwell_seconds: 0,
@@ -1579,7 +835,7 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     };
-    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+    const client = new HerdrClient(config, noopRunner, { socketPath: mock.socketPath });
     const watcher = new HerdrWatcher(db, client, {
       autoWatchBlocked: true,
       autoWatchDwellMs: 0,
@@ -1678,11 +934,8 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
     };
     const config = {
       ...baseHerdrConfig([allowedDir]),
-      runtime: "herdr-core" as const,
-      default_runtime: "herdr-core" as const,
-      core_session: "default",
     };
-    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+    const client = new HerdrClient(config, noopRunner, { socketPath: mock.socketPath });
     const watcher = new HerdrWatcher(db, client, {
       autoWatchBlocked: true,
       autoWatchDwellMs: 0,
@@ -1973,13 +1226,10 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
     };
     const config = {
       ...baseHerdrConfig([allowedDir]),
-      runtime: "herdr-core" as const,
-      default_runtime: "herdr-core" as const,
-      core_session: "default",
       allowed_machines: ["work-phi"],
       machine_trust_profiles: { "work-phi": "restricted" as const },
     };
-    const client = new HerdrClient(config, noopRunner, { coreSocketPath: mock.socketPath });
+    const client = new HerdrClient(config, noopRunner, { socketPath: mock.socketPath });
 
     try {
       // 1. herdr_agent_prompt still refuses blocked targets.
@@ -2037,7 +1287,7 @@ describe("herdr-core backend, dual-runtime routing, and security boundaries", ()
           keys: ["y"],
           verifyDelayMs: 0,
         }),
-      ).rejects.toThrow(/requires the herdr-core runtime/);
+      ).rejects.toThrow(/Invalid|not found/i);
 
       // No terminal.keys or terminal.send calls occurred on any rejected precondition.
       expect(

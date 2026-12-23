@@ -225,7 +225,6 @@ function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
     ...(turn !== null ? { turn } : {}),
     ...(normalizedLabels ? { labels: normalizedLabels } : {}),
     ...(parent ? { parent } : {}),
-    runtime: "herdr-core",
   };
 }
 
@@ -259,7 +258,6 @@ function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
     foreground_cwd: typeof fg?.cwd === "string" && fg.cwd.trim() ? fg.cwd.trim() : null,
     focused: false,
     state_change_seq: extractStatusSeq(raw),
-    runtime: "herdr-core",
   };
 }
 
@@ -280,7 +278,6 @@ function sanitizeWorktreeDirName(branch: string): string {
  * `restricted_read_roots` boundaries.
  */
 export class HerdrCoreBackend implements HerdrBackend {
-  readonly runtime = "herdr-core" as const;
   private readonly socketPath: string;
   private readonly runner: CommandRunner;
   private readonly policy: CorePolicyHelpers;
@@ -373,7 +370,6 @@ export class HerdrCoreBackend implements HerdrBackend {
       const res = await this.request<{ version?: string }>("server.status", {}, 3_000);
       return {
         running: true,
-        runtime: "herdr-core",
         socket: this.socketPath,
         version: typeof res.version === "string" ? res.version : null,
         protocol: 1,
@@ -381,7 +377,6 @@ export class HerdrCoreBackend implements HerdrBackend {
     } catch {
       return {
         running: false,
-        runtime: "herdr-core",
         socket: this.socketPath,
       };
     }
@@ -515,7 +510,6 @@ export class HerdrCoreBackend implements HerdrBackend {
         foreground_cwd: pane.foreground_cwd ?? null,
         focused: false,
         state_change_seq: extractStatusSeq(terminal),
-        runtime: "herdr-core",
       };
     }
     return normalized;
@@ -566,7 +560,6 @@ export class HerdrCoreBackend implements HerdrBackend {
       pane_id: address,
       text,
       truncated: overLimit,
-      runtime: "herdr-core",
     };
   }
 
@@ -638,7 +631,6 @@ export class HerdrCoreBackend implements HerdrBackend {
     return {
       paneId: runRes.address,
       ...(worktreePath ? { worktreePath } : {}),
-      runtime: "herdr-core",
     };
   }
 
@@ -714,7 +706,6 @@ export class HerdrCoreBackend implements HerdrBackend {
       paneId: address,
       ...(worktreePath ? { worktreePath } : {}),
       prompted,
-      runtime: "herdr-core",
     };
   }
 
@@ -744,7 +735,6 @@ export class HerdrCoreBackend implements HerdrBackend {
       target: info.name ?? info.pane_id,
       paneId: info.pane_id,
       status: info.agent_status,
-      runtime: "herdr-core",
     };
   }
 
@@ -862,7 +852,6 @@ export class HerdrCoreBackend implements HerdrBackend {
       previousStatusMs: options.expectedStatusMs,
       currentStatusMs,
       ...(tail ? { tail } : {}),
-      runtime: "herdr-core",
     };
   }
 
@@ -872,7 +861,6 @@ export class HerdrCoreBackend implements HerdrBackend {
     await this.request("terminal.rm", { terminal: address }, 5_000).catch(() => {});
     return {
       paneId: address,
-      runtime: "herdr-core",
     };
   }
 
@@ -965,7 +953,7 @@ export class HerdrCoreBackend implements HerdrBackend {
             const terminal =
               typeof parsed.params.terminal === "string" ? parsed.params.terminal : undefined;
             if (type === "missed") {
-              handlers.onEvent({ runtime: "herdr-core", machine: "", type: "missed" });
+              handlers.onEvent({ machine: "", type: "missed" });
               continue;
             }
             if (
@@ -979,7 +967,6 @@ export class HerdrCoreBackend implements HerdrBackend {
             ) {
               const parsedAddr = terminal ? parseHerdrCoreAddress(terminal) : null;
               handlers.onEvent({
-                runtime: "herdr-core",
                 machine: parsedAddr?.machine ?? "",
                 type,
                 terminal,

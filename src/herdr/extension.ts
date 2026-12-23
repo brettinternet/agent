@@ -22,71 +22,50 @@ export type { HerdrClient, HerdrWatcher, WatchAlertHandler };
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);
 
-export const HerdrConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    runtime: z.enum(["herdr", "herdr-core", "both"]).default("herdr"),
-    default_runtime: z.enum(["herdr", "herdr-core"]).optional(),
-    session: z
-      .string()
-      .min(1)
-      .max(64)
-      .regex(/^[a-zA-Z0-9._-]+$/)
-      .default("default"),
-    core_session: z
-      .string()
-      .min(1)
-      .max(64)
-      .regex(/^[a-zA-Z0-9._-]+$/)
-      .default("default"),
-    core_socket: z.string().min(1).max(512).optional(),
-    allowed_machines: z.array(z.string().min(1).max(64)).default([]),
-    machine_trust_profiles: z
-      .record(
-        z.string().regex(HERDR_MACHINE_RE, "invalid Herdr machine label"),
-        HerdrTrustProfileSchema,
-      )
-      .default({}),
-    restricted_read_roots: z
-      .record(
-        z.string().regex(HERDR_MACHINE_RE, "invalid Herdr machine label"),
-        z
-          .array(
-            z
-              .string()
-              .min(1)
-              .max(256)
-              .regex(
-                /^(?:~\/|\/)[^\0]*$/,
-                "restricted_read_roots entry must be an absolute or ~/ path",
-              )
-              .refine(
-                (p) => !p.includes(".."),
-                "restricted_read_roots entry must not contain '..'",
-              ),
-          )
-          .max(32),
-      )
-      .default({}),
-    allowed_roots: z.array(z.string().min(1)).default([]),
-    allowed_kinds: z.array(z.enum(["pi", "claude", "codex"])).default(["pi", "claude", "codex"]),
-    default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
-    default_worktree: z.boolean().default(true),
-    ignore_focused: z.boolean().default(true),
-    auto_watch_blocked: z.boolean().default(false),
-    auto_watch_done: z.boolean().default(false),
-    auto_watch_dwell_seconds: z.number().int().min(0).max(3_600).default(60),
-    auto_watch_done_min_working_seconds: z.number().int().min(0).max(86_400).default(300),
-  })
-  .superRefine((cfg, ctx) => {
-    if (cfg.default_runtime && cfg.runtime !== "both" && cfg.default_runtime !== cfg.runtime) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["default_runtime"],
-        message: `default_runtime "${cfg.default_runtime}" is not enabled by runtime "${cfg.runtime}"`,
-      });
-    }
-  });
+export const HerdrConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  session: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/)
+    .default("default"),
+  socket: z.string().min(1).max(512).optional(),
+  allowed_machines: z.array(z.string().min(1).max(64)).default([]),
+  machine_trust_profiles: z
+    .record(
+      z.string().regex(HERDR_MACHINE_RE, "invalid Herdr machine label"),
+      HerdrTrustProfileSchema,
+    )
+    .default({}),
+  restricted_read_roots: z
+    .record(
+      z.string().regex(HERDR_MACHINE_RE, "invalid Herdr machine label"),
+      z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(256)
+            .regex(
+              /^(?:~\/|\/)[^\0]*$/,
+              "restricted_read_roots entry must be an absolute or ~/ path",
+            )
+            .refine((p) => !p.includes(".."), "restricted_read_roots entry must not contain '..'"),
+        )
+        .max(32),
+    )
+    .default({}),
+  allowed_roots: z.array(z.string().min(1)).default([]),
+  allowed_kinds: z.array(z.enum(["pi", "claude", "codex"])).default(["pi", "claude", "codex"]),
+  default_kind: z.enum(["pi", "claude", "codex"]).default("pi"),
+  default_worktree: z.boolean().default(true),
+  ignore_focused: z.boolean().default(true),
+  auto_watch_blocked: z.boolean().default(false),
+  auto_watch_done: z.boolean().default(false),
+  auto_watch_dwell_seconds: z.number().int().min(0).max(3_600).default(60),
+  auto_watch_done_min_working_seconds: z.number().int().min(0).max(86_400).default(300),
+});
 
 export type HerdrConfig = z.infer<typeof HerdrConfigSchema>;
 
@@ -313,10 +292,7 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
   },
   doctorChecks({ config, fullConfig }): DoctorCheck[] {
     if (!config.enabled) return [];
-    const wantLegacy = config.runtime === "herdr" || config.runtime === "both";
-    const wantCore = config.runtime === "herdr-core" || config.runtime === "both";
-    const herdrBin = wantLegacy ? Bun.which("herdr") : null;
-    const coreBin = wantCore ? (Bun.which("herdr-core") ?? Bun.which("hc")) : null;
+    const coreBin = Bun.which("herdr-core") ?? Bun.which("hc");
     const restrictedMachines = config.allowed_machines.filter((m) =>
       fullConfig
         ? resolveHostTrustProfile(fullConfig, m) === "restricted"
@@ -324,15 +300,12 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
     );
     const restrictedNote =
       restrictedMachines.length > 0 ? `, restricted=${restrictedMachines.join(",")}` : "";
-    const missing: string[] = [];
-    if (wantLegacy && !herdrBin) missing.push("herdr");
-    if (wantCore && !coreBin && !config.core_socket) missing.push("herdr-core/hc");
-    if (missing.length > 0) {
+    if (!coreBin && !config.socket) {
       return [
         {
           name: "herdr",
           status: "fail",
-          detail: `enabled (runtime=${config.runtime}) but missing on PATH: ${missing.join(", ")}`,
+          detail: "enabled but missing herdr-core/hc on PATH",
         },
       ];
     }
@@ -341,21 +314,15 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
         {
           name: "herdr",
           status: "warn",
-          detail: `enabled (runtime=${config.runtime}) with empty allowed_roots (write/open tools fail-closed${restrictedNote})`,
+          detail: `enabled with empty allowed_roots (write/open tools fail-closed${restrictedNote})`,
         },
       ];
     }
-    const sessions = [
-      wantLegacy ? `session=${config.session}` : null,
-      wantCore ? `core_session=${config.core_session}` : null,
-    ]
-      .filter(Boolean)
-      .join(", ");
     return [
       {
         name: "herdr",
         status: "pass",
-        detail: `ready (runtime=${config.runtime}, ${sessions}, ${config.allowed_roots.length} root(s)${restrictedNote})`,
+        detail: `ready (session=${config.session}, ${config.allowed_roots.length} root(s)${restrictedNote})`,
       },
     ];
   },
@@ -365,13 +332,6 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
   statusSummary(config) {
     return {
       enabled: config.enabled,
-      runtime: config.runtime,
-      defaultRuntime:
-        config.runtime === "herdr-core"
-          ? "herdr-core"
-          : config.runtime === "herdr"
-            ? "herdr"
-            : (config.default_runtime ?? "herdr"),
       defaultKind: config.default_kind,
       defaultWorktree: config.default_worktree,
       ignoreFocused: config.ignore_focused,

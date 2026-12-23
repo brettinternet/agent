@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
@@ -229,80 +230,43 @@ describe("Host MCP Bridge", () => {
     await mkdir(outsideDir, { recursive: true });
     await symlink(outsideDir, join(allowedDir, "escape-link"));
 
-    const runner = new StubRunner((argv) => {
-      if (argv.includes("agent") && argv.includes("get")) {
-        const target = argv[argv.length - 1];
-        if (target === "focused_worker") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "focused_worker",
-                  agent: "pi",
-                  agent_status: "idle",
-                  pane_id: "w1:p1",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  cwd: allowedDir,
-                  focused: true,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (target === "restricted_bad") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "restricted_bad",
-                  agent: "pi",
-                  agent_status: "idle",
-                  pane_id: "w2:p1",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/private/phi",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (target === "restricted_ok") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "restricted_ok",
-                  agent: "pi",
-                  agent_status: "idle",
-                  pane_id: "w2:p2",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/public/app",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-      }
-      if (argv.includes("agent") && argv.includes("read")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: { read: { pane_id: "w2:p2", text: "public output", truncated: false } },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "blocked_worker",
+          argv: ["pi"],
+          cwd: allowedDir,
+          state: "live",
+          status: { state: "blocked", app: "pi", kind: "permission" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+        {
+          address: "work-a/t1",
+          name: "restricted_bad",
+          argv: ["pi"],
+          cwd: "/srv/private/phi",
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+        {
+          address: "work-a/t2",
+          name: "restricted_ok",
+          argv: ["pi"],
+          cwd: "/srv/public/app",
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { "work-a/t2": "public output" },
     });
 
     const config = AgentConfigSchema.parse({
@@ -313,6 +277,7 @@ describe("Host MCP Bridge", () => {
         herdr: {
           enabled: true,
           session: "test-session",
+          socket: herdrMock.socketPath,
           allowed_roots: [allowedDir],
           allowed_machines: ["work-a"],
           restricted_read_roots: { "work-a": ["/srv/public"] },
@@ -324,7 +289,6 @@ describe("Host MCP Bridge", () => {
       groups: ["herdr"],
       config,
       rootDir: dir,
-      runner,
     });
 
     try {
@@ -372,24 +336,25 @@ describe("Host MCP Bridge", () => {
       expect(okReadRes.isError).toBeUndefined();
       expect(okReadRes.content[0]?.text).toContain("public output");
 
-      // 4. ignore_focused refuses prompting a user-focused pane.
-      const focusedPrompt = await bridge.handleMessage({
+      // 4. Status guard refuses prompting a blocked terminal.
+      const blockedPrompt = await bridge.handleMessage({
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
         params: {
           name: "herdr_agent_prompt",
-          arguments: { target: "focused_worker", prompt: "hello" },
+          arguments: { target: "blocked_worker", prompt: "hello" },
         },
       });
-      const focusedRes = focusedPrompt?.result as {
+      const blockedRes = blockedPrompt?.result as {
         isError?: boolean;
         content: Array<{ type: string; text: string }>;
       };
-      expect(focusedRes.isError).toBe(true);
-      expect(focusedRes.content[0]?.text).toContain("focused");
+      expect(blockedRes.isError).toBe(true);
+      expect(blockedRes.content[0]?.text).toContain("blocked");
     } finally {
       bridge.close();
+      await herdrMock.close();
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -695,21 +660,40 @@ describe("Host MCP Bridge", () => {
       },
     });
 
-    const runner = new StubRunner(() => ({
-      exitCode: 0,
-      stdout: JSON.stringify({
-        result: {
-          read: { pane_id: "w1:p1", text: "Waiting on user confirmation", truncated: false },
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "local-worker",
+          argv: ["pi"],
+          cwd: "/tmp",
+          state: "live",
+          status: { state: "blocked", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
         },
-      }),
-      stderr: "",
-    }));
+        {
+          address: "work-a/t2",
+          name: "remote-worker",
+          argv: ["pi"],
+          cwd: "/tmp",
+          state: "live",
+          status: { state: "done", app: "pi" },
+          status_ms: 2000,
+          turn: 2,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t1: "Waiting on user confirmation" },
+    });
 
     const config = AgentConfigSchema.parse({
       extensions: {
         herdr: {
           enabled: true,
           session: "test",
+          socket: herdrMock.socketPath,
           allowed_machines: ["work-a"],
           ignore_focused: true,
         },
@@ -719,7 +703,6 @@ describe("Host MCP Bridge", () => {
     const bridge = createHostMcpBridge({
       groups: ["herdr"],
       config,
-      runner,
       herdrInbox: {
         url: inboxServer.url,
         token,
@@ -737,9 +720,9 @@ describe("Host MCP Bridge", () => {
             name: "local-worker",
             agent: "pi",
             agent_status: "blocked",
-            pane_id: "w1:p1",
-            tab_id: "w1:t1",
-            workspace_id: "w1",
+            pane_id: "t1",
+            tab_id: "t1",
+            workspace_id: "local",
             cwd: "/tmp",
             focused: false,
             state_change_seq: 1,
@@ -754,9 +737,9 @@ describe("Host MCP Bridge", () => {
             name: "remote-worker",
             agent: "pi",
             agent_status: "done",
-            pane_id: "w2:p2",
-            tab_id: "w2:t1",
-            workspace_id: "w2",
+            pane_id: "work-a/t2",
+            tab_id: "work-a/t2",
+            workspace_id: "work-a",
             cwd: "/tmp",
             focused: false,
             state_change_seq: 2,
@@ -774,8 +757,7 @@ describe("Host MCP Bridge", () => {
         herdr: {
           machine: "local",
           agent: "local-worker",
-          pane_id: "w1:p1",
-          workspace_id: "w1",
+          pane_id: "t1",
         },
       });
       expect(received[0]?.summary).toContain('Herdr agent "local-worker" is blocked');
@@ -788,13 +770,13 @@ describe("Host MCP Bridge", () => {
         herdr: {
           machine: "work-a",
           agent: "remote-worker",
-          pane_id: "w2:p2",
-          workspace_id: "w2",
+          pane_id: "work-a/t2",
         },
       });
       expect(received[1]?.summary).toContain('[work-a] Herdr agent "remote-worker" is done');
     } finally {
       bridge.close();
+      await herdrMock.close();
       await inboxServer.stop();
       inboxDb.close();
     }
@@ -1048,223 +1030,46 @@ describe("Host MCP Bridge", () => {
       },
     });
 
-    const runner = new StubRunner((argv) => {
-      if (argv.includes("status") && argv.includes("server")) {
-        // Linux container host has no local Herdr GUI server; it supervises remote machines over SSH.
-        return { exitCode: 1, stdout: "", stderr: "no local server" };
-      }
-      const machineIdx = argv.indexOf("--machine");
-      const machine = machineIdx !== -1 ? argv[machineIdx + 1] : "";
-
-      if (argv.includes("api") && argv.includes("snapshot")) {
-        if (machine === "work-a") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                snapshot: {
-                  workspaces: [
-                    {
-                      workspace_id: "w1",
-                      label: "work-a",
-                      focused: false,
-                      tab_count: 1,
-                      pane_count: 1,
-                    },
-                  ],
-                  tabs: [
-                    {
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      label: "main",
-                      focused: false,
-                      pane_count: 1,
-                    },
-                  ],
-                  panes: [
-                    {
-                      pane_id: "w1:p1",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      cwd: "/srv/work-a/app",
-                      focused: true,
-                      agent: "pi",
-                      agent_status: "idle",
-                    },
-                  ],
-                  agents: [
-                    {
-                      name: "focused-remote",
-                      agent: "pi",
-                      agent_status: "idle",
-                      pane_id: "w1:p1",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      cwd: "/srv/work-a/app",
-                      focused: true,
-                    },
-                  ],
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (machine === "work-phi") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                snapshot: {
-                  workspaces: [],
-                  tabs: [],
-                  panes: [
-                    {
-                      pane_id: "w2:p1",
-                      tab_id: "w2:t1",
-                      workspace_id: "w2",
-                      cwd: "/srv/private/phi",
-                      focused: false,
-                    },
-                    {
-                      pane_id: "w2:p2",
-                      tab_id: "w2:t1",
-                      workspace_id: "w2",
-                      cwd: "/srv/public/docs",
-                      focused: false,
-                    },
-                  ],
-                  agents: [],
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-      }
-
-      if (argv.includes("agent") && argv.includes("get")) {
-        const target = argv[argv.length - 1];
-        if (machine === "work-a" && target === "focused-remote") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "focused-remote",
-                  agent: "pi",
-                  agent_status: "idle",
-                  pane_id: "w1:p1",
-                  tab_id: "w1:t1",
-                  workspace_id: "w1",
-                  cwd: "/srv/work-a/app",
-                  focused: true,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (machine === "work-phi" && target === "phi-secret") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "phi-secret",
-                  agent: "pi",
-                  agent_status: "blocked",
-                  pane_id: "w2:p1",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/private/phi",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (machine === "work-phi" && target === "phi-public") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                agent: {
-                  name: "phi-public",
-                  agent: "pi",
-                  agent_status: "idle",
-                  pane_id: "w2:p2",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/public/docs",
-                  focused: false,
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-      }
-
-      if (argv.includes("agent") && argv.includes("list") && machine === "work-phi") {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: {
-              agents: [
-                {
-                  name: "phi-secret",
-                  agent: "pi",
-                  agent_status: "blocked",
-                  pane_id: "w2:p1",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/private/phi",
-                  focused: false,
-                  state_change_seq: 1,
-                },
-                {
-                  name: "phi-focused",
-                  agent: "pi",
-                  agent_status: "blocked",
-                  pane_id: "w2:p3",
-                  tab_id: "w2:t1",
-                  workspace_id: "w2",
-                  cwd: "/srv/public/docs",
-                  focused: true,
-                  state_change_seq: 2,
-                },
-              ],
-            },
-          }),
-          stderr: "",
-        };
-      }
-
-      if (argv.includes("read")) {
-        const target = argv[argv.indexOf("read") + 1];
-        if (target === "phi-public" || target === "w2:p2") {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              result: {
-                read: { pane_id: "w2:p2", text: "public docs build ok", truncated: false },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            result: { read: { pane_id: "w2:p1", text: "PHI_SHOULD_NEVER_LEAK", truncated: false } },
-          }),
-          stderr: "",
-        };
-      }
-
-      return { exitCode: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "work-a/t1",
+          name: "blocked-remote",
+          argv: ["pi"],
+          cwd: "/srv/work-a/app",
+          state: "live",
+          status: { state: "blocked", app: "pi", kind: "permission" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+        {
+          address: "work-phi/t1",
+          name: "phi-secret",
+          argv: ["pi"],
+          cwd: "/srv/private/phi",
+          state: "live",
+          status: { state: "blocked", app: "pi", kind: "permission" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+        {
+          address: "work-phi/t2",
+          name: "phi-public",
+          argv: ["pi"],
+          cwd: "/srv/public/docs",
+          state: "live",
+          status: { state: "idle", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: {
+        "work-phi/t1": "PHI_SHOULD_NEVER_LEAK",
+        "work-phi/t2": "public docs build ok",
+      },
     });
 
     const config = AgentConfigSchema.parse({
@@ -1275,6 +1080,7 @@ describe("Host MCP Bridge", () => {
         herdr: {
           enabled: true,
           session: "default",
+          socket: herdrMock.socketPath,
           allowed_roots: [allowedRoot],
           allowed_machines: ["work-a", "work-phi"],
           restricted_read_roots: { "work-phi": ["/srv/public"] },
@@ -1292,7 +1098,6 @@ describe("Host MCP Bridge", () => {
       config,
       rootDir: dir,
       platform: "linux",
-      runner,
       herdrInbox: { url: inboxServer.url, token },
       herdrRemotePollIntervalMs: 60_000,
     });
@@ -1349,7 +1154,7 @@ describe("Host MCP Bridge", () => {
         const snapJson = JSON.parse(snapText.replace(/^\[[^\]]+\]\n/, "")) as {
           agents: Array<{ name: string }>;
         };
-        expect(snapJson.agents[0]?.name).toBe("focused-remote");
+        expect(snapJson.agents[0]?.name).toBe("blocked-remote");
 
         // 2. Rejects non-allowlisted machine.
         await expect(
@@ -1373,21 +1178,21 @@ describe("Host MCP Bridge", () => {
         const okReadText = okRead?.content?.[0]?.type === "text" ? okRead.content[0].text : "";
         expect(okReadText).toContain("public docs build ok");
 
-        // 4. Enforces ignore_focused on remote focused pane.
+        // 4. Enforces status guard on remote blocked terminal.
         await expect(
           tool("herdr_agent_prompt").execute(
-            { target: "focused-remote", prompt: "status?", machine: "work-a" },
+            { target: "blocked-remote", prompt: "status?", machine: "work-a" },
             {} as never,
             {} as never,
           ),
-        ).rejects.toThrow(/focused/);
+        ).rejects.toThrow(/blocked/);
 
         // 5. Starts remote HerdrWatcher via MCP tool and forwards blocked transition to Agent Inbox
-        // without leaking restricted pane tail and while skipping focused panes.
+        // without leaking restricted pane tail.
         await tool("herdr_watch").execute(
           {
             action: "start",
-            names: ["phi-secret", "phi-focused"],
+            names: ["phi-secret"],
             until: ["blocked"],
             machine: "work-phi",
           },
@@ -1413,6 +1218,7 @@ describe("Host MCP Bridge", () => {
       }
     } finally {
       await server.close();
+      await herdrMock.close();
       await inboxServer.stop();
       inboxDb.close();
       await rm(dir, { recursive: true, force: true });

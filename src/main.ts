@@ -414,7 +414,7 @@ async function main() {
       presence: inboxPresence,
       events: service.events,
       defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
-      writeDoc: herdrClient?.isCoreEnabled()
+      writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
@@ -425,7 +425,7 @@ async function main() {
       events: service.events,
       restrictedHosts: collectRestrictedHosts(config),
       resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
-      writeDoc: herdrClient?.isCoreEnabled()
+      writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
@@ -781,7 +781,7 @@ async function main() {
       }),
     );
     await service.herdr.watcher.start();
-    if ((questionBroker || approvalBroker) && service.herdr.client.isCoreEnabled()) {
+    if (questionBroker || approvalBroker) {
       const questionReqPrefix = "agent.broker.question.req.";
       const approvalReqPrefix = "agent.broker.approval.req.";
       const herdrClientRef = service.herdr.client;

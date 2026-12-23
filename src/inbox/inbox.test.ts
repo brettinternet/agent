@@ -1874,8 +1874,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
           Authorization: `Bearer ${TOKEN_A}`,
           "Content-Type": "application/json",
           "X-Herdr-Machine": "header-box",
-          "X-Herdr-Pane-Id": "wZP:p2P",
-          "X-Herdr-Workspace-Id": "wZP",
+          "X-Herdr-Pane-Id": "t2P",
         },
         body: JSON.stringify({
           kind: "blocked",
@@ -1888,8 +1887,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       expect(received[0]?.herdr).toEqual({
         machine: "work-a",
         agent: "worker-1",
-        pane_id: "wZP:p2P",
-        workspace_id: "wZP",
+        pane_id: "t2P",
       });
 
       // Reload from SQLite to confirm persistence of migrated columns.
@@ -1927,7 +1925,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
             arguments: {
               kind: "completed",
               summary: "PR checks green",
-              herdr: { machine: "local", agent: "dev-1", pane_id: "w1:p2" },
+              herdr: { machine: "local", agent: "dev-1", pane_id: "t2" },
             },
           },
         }),
@@ -1936,7 +1934,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       expect(received[1]?.herdr).toEqual({
         machine: "local",
         agent: "dev-1",
-        pane_id: "w1:p2",
+        pane_id: "t2",
       });
 
       // 4. Pushover / Gotify / ntfy adapters accept X-Herdr-* headers (and Gotify extras.herdr).
@@ -1946,7 +1944,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
           "Content-Type": "application/x-www-form-urlencoded",
           "X-Herdr-Machine": "dev-b",
           "X-Herdr-Agent": "build-agent",
-          "X-Herdr-Pane-Id": "w3:p4",
+          "X-Herdr-Pane-Id": "t4",
         },
         body: new URLSearchParams({
           token: TOKEN_A,
@@ -1960,7 +1958,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       expect(received[2]?.herdr).toEqual({
         machine: "dev-b",
         agent: "build-agent",
-        pane_id: "w3:p4",
+        pane_id: "t4",
       });
 
       const gotifyRes = await fetch(`${server.url}/gotify/message`, {
@@ -1972,13 +1970,13 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         body: JSON.stringify({
           title: "Gotify worker",
           message: "Waiting for review",
-          extras: { herdr: { machine: "dev-c", pane_id: "w9:p1" } },
+          extras: { herdr: { machine: "dev-c", pane_id: "t1" } },
         }),
       });
       expect(gotifyRes.status).toBe(200);
       expect(received[3]?.herdr).toEqual({
         machine: "dev-c",
-        pane_id: "w9:p1",
+        pane_id: "t1",
       });
 
       const ntfyRes = await fetch(`${server.url}/ntfy/builds`, {
@@ -1986,14 +1984,14 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         headers: {
           Authorization: `Bearer ${TOKEN_A}`,
           "X-Herdr-Machine": "local",
-          "X-Herdr-Workspace-Id": "wZP",
+          "X-Herdr-Pane-Id": "t9",
         },
         body: "Deploy finished",
       });
       expect(ntfyRes.status).toBe(200);
       expect(received[4]?.herdr).toEqual({
         machine: "local",
-        workspace_id: "wZP",
+        pane_id: "t9",
       });
 
       // 5. XML formatting, prompts, and fail-open alerts expose Herdr coordinates.
@@ -2002,8 +2000,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       const xml = formatEventXml(firstEvent);
       expect(xml).toContain('herdr_machine="work-a"');
       expect(xml).toContain('herdr_agent="worker-1"');
-      expect(xml).toContain('herdr_pane_id="wZP:p2P"');
-      expect(xml).toContain('herdr_workspace_id="wZP"');
+      expect(xml).toContain('herdr_pane_id="t2P"');
       expect(formatInboxEventPrompt(firstEvent)).toContain("herdr_read");
       expect(formatFailOpenAlert(firstEvent, "budget")).toContain("machine=`work-a`");
 
@@ -2150,8 +2147,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       details: [
         "machine: local",
         "status: done",
-        "workspace_id: w04",
-        "pane_id: w04:p2H",
+        "pane_id: t2H",
         "cwd: /Users/example/dev/demo-repo/.worktrees/feat-x",
         "working_seconds: 519",
         "",
@@ -2171,8 +2167,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       herdr: {
         machine: "local",
         agent: "demo-1",
-        workspace_id: "w04",
-        pane_id: "w04:p2H",
+        pane_id: "t2H",
       },
       idempotencyKey: null,
       createdAt: 1_700_000_000_000,
@@ -2206,7 +2201,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
     expect(fieldsBlock).toEqual({
       type: "fields",
       items: [
-        { label: "Herdr", value: "local · demo-1 · w04:p2H", mono: true },
+        { label: "Herdr", value: "local · demo-1 · t2H", mono: true },
         { label: "Path", value: "/Users/example/dev/demo-repo/.worktrees/feat-x", mono: true },
         { label: "Duration", value: "8m 39s" },
       ],
@@ -2271,7 +2266,6 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         headers: {
           Authorization: `Bearer ${TOKEN_A}`,
           "Content-Type": "application/json",
-          "X-Herdr-Tab-Id": "w1A:t3",
         },
         body: JSON.stringify({
           kind: "blocked",
@@ -2280,8 +2274,7 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
           herdr: {
             machine: "work-a",
             agent: "pi-1",
-            workspace_id: "w1A",
-            pane_id: "w1A:p7",
+            pane_id: "work-a/t7",
           },
         }),
       });
@@ -2289,12 +2282,10 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       const posted = (await postRes.json()) as { event_id: string };
       const stored = store.listRecent(1)[0];
       expect(stored?.id).toBe(posted.event_id);
-      expect(stored?.herdr?.tab_id).toBe("w1A:t3");
+      expect(stored?.herdr?.pane_id).toBe("work-a/t7");
 
       const focusUrl = buildHerdrFocusUrl(stored?.herdr, "https://inbox.example.com/");
-      expect(focusUrl).toBe(
-        "https://inbox.example.com/focus/herdr?machine=work-a&workspace=w1A&tab=w1A%3At3&pane=w1A%3Ap7",
-      );
+      expect(focusUrl).toBe("https://inbox.example.com/focus/herdr?machine=work-a&terminal=t7");
 
       if (!stored) throw new Error("expected stored event");
       const card = buildInboxAlertCard(stored, {
@@ -2315,24 +2306,22 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
         `[Focus in Herdr](${focusUrl})`,
       );
       expect(formatInboxEventPrompt(stored, "https://inbox.example.com")).toContain(
-        `herdr_tab_id="w1A:t3"`,
+        `herdr_pane_id="work-a/t7"`,
       );
 
-      const fallbackRes = await fetch(
-        `${server.url}/focus/herdr?machine=work-a&workspace=w1A&tab=w1A:t3&pane=w1A:p7`,
-      );
+      const fallbackRes = await fetch(`${server.url}/focus/herdr?machine=work-a&terminal=t7`);
       expect(fallbackRes.status).toBe(200);
       const csp = fallbackRes.headers.get("content-security-policy") ?? "";
       expect(csp).toContain("default-src 'none'");
       expect(csp).toContain("script-src 'nonce-");
       const html = await fallbackRes.text();
-      expect(html).toContain(
-        "tell://herdr?machine=work-a&amp;workspace=w1A&amp;tab=w1A%3At3&amp;pane=w1A%3Ap7",
-      );
+      expect(html).toContain("tell://herdr?machine=work-a&amp;terminal=t7");
       expect(html).toContain("window.location.replace(");
 
-      const badRes = await fetch(`${server.url}/focus/herdr?workspace=bad<script>`);
+      const badRes = await fetch(`${server.url}/focus/herdr?workspace=w1A`);
       expect(badRes.status).toBe(400);
+      const badScriptRes = await fetch(`${server.url}/focus/herdr?terminal=bad<script>`);
+      expect(badScriptRes.status).toBe(400);
     } finally {
       if (server) await server.stop();
       db.close();
@@ -2770,17 +2759,15 @@ describe("Relay node_id, tags, ../watch push contract, and tag-based router rule
         tags: ["agent_done", "herdr"],
         urgency: "normal",
         summary: '[work-mac] Herdr agent "worker-1" completed after 420s',
-        details: "machine: work-mac\nstatus: completed\nworked_seconds: 420\npane_id: w1:p3",
+        details: "machine: work-mac\nstatus: completed\nworked_seconds: 420\npane_id: t3",
         project: "herdr:work-mac",
         herdr: {
           machine: "work-mac",
           agent: "worker-1",
-          pane_id: "w1:p3",
-          tab_id: "w1:t2",
-          workspace_id: "w1",
+          pane_id: "t3",
           worked_seconds: 420,
         },
-        idempotency_key: "herdr:work-mac:w1:p3:completed:1",
+        idempotency_key: "herdr:work-mac:t3:completed:1",
       };
       const herdrRes = await fetch(`${server.url}/v1/events`, {
         method: "POST",
@@ -2794,7 +2781,7 @@ describe("Relay node_id, tags, ../watch push contract, and tag-based router rule
       const herdrJson = (await herdrRes.json()) as { event_id: string };
       const storedHerdr = store.get(herdrJson.event_id);
       expect(storedHerdr?.tags).toEqual(["agent_done", "herdr"]);
-      expect(storedHerdr?.herdr?.pane_id).toBe("w1:p3");
+      expect(storedHerdr?.herdr?.pane_id).toBe("t3");
 
       // 3. Recorded PresenceSpoolPayload push body from ../watch buildPresencePayload()
       const recordedPresencePush = {

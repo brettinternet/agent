@@ -215,10 +215,8 @@ extensions:
 
   herdr:
     enabled: false
-    # runtime: both # herdr | herdr-core | both
-    # default_runtime: herdr # herdr | herdr-core (used for creations when runtime: both)
-    session: default
-    # core_session: default # herdr-core session name (socket under ~/.local/state/herdr-core/<session>/)
+    session: default # herdr-core session name (socket under ~/.local/state/herdr-core/<session>/)
+    # socket: ~/.local/state/herdr-core/default/default.sock # optional explicit socket override
     # allowed_roots:
     #   - ~/dev
     # allowed_machines:

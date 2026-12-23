@@ -141,8 +141,6 @@ export interface ServiceConfigSummary {
     };
     herdr: {
       enabled: boolean;
-      runtime?: string;
-      defaultRuntime?: string;
       defaultKind: string;
       defaultWorktree: boolean;
       ignoreFocused: boolean;
@@ -967,7 +965,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Channels: ${channelsEnabled.length > 0 ? channelsEnabled.join(", ") : "none"}`,
     `macOS enabled: ${fmtList(macosEnabled)}`,
     `Watch: local=${summary.integrations.watch.localEnabled ? "on" : "off"}, ingest=${summary.integrations.watch.ingestEnabled ? "on" : "off"}, pull_sources=${summary.integrations.watch.pullSourceCount}, retention_days=${summary.integrations.watch.retentionDays}${summary.integrations.watch.restrictedRetentionDays !== undefined ? `, restricted_retention_days=${summary.integrations.watch.restrictedRetentionDays}` : ""}`,
-    `Herdr: ${summary.integrations.herdr.enabled ? `enabled (${summary.integrations.herdr.runtime ? `runtime=${summary.integrations.herdr.runtime}, ` : ""}default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount}${summary.integrations.herdr.restrictedReadRootCount !== undefined ? `, restricted_read_roots=${summary.integrations.herdr.restrictedReadRootCount}` : ""})` : "disabled"}`,
+    `Herdr: ${summary.integrations.herdr.enabled ? `enabled (default_kind=${summary.integrations.herdr.defaultKind}, default_worktree=${summary.integrations.herdr.defaultWorktree}, ignore_focused=${summary.integrations.herdr.ignoreFocused}, kinds=${fmtList(summary.integrations.herdr.allowedKinds)}, remote_machines=${summary.integrations.herdr.allowedMachineCount}${summary.integrations.herdr.restrictedReadRootCount !== undefined ? `, restricted_read_roots=${summary.integrations.herdr.restrictedReadRootCount}` : ""})` : "disabled"}`,
     `Repos: ${summary.integrations.repos.enabled ? `enabled (allowed_roots=${summary.integrations.repos.allowedRootCount}${summary.integrations.repos.selfRepoPath ? `, self_repo=${summary.integrations.repos.selfRepoPath}` : ""})` : "disabled"}`,
     `Web: search=${summary.integrations.web.searchEnabled ? "on" : "off"}, fetch=${summary.integrations.web.fetchEnabled ? "on" : "off"}`,
     ...(summary.integrations.mealie

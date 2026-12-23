@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import net from "node:net";
-import { tmpdir } from "node:os";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { FauxResponseStep, Message } from "@earendil-works/pi-ai";
@@ -53,6 +51,7 @@ import {
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import { ProactiveResolutionStore } from "../feedback/resolutions.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
@@ -1902,38 +1901,22 @@ describe("UnharnessChannel (USP v0)", () => {
 
   test("delivers full deep-worker output with create_draft artifacts and Herdr alert Web Push when Telegram is disabled", async () => {
     const dir = await testDirectory();
-    const socketDir = await mkdtemp(join(tmpdir(), "agent-uh-sock-"));
-    const herdrSocketPath = join(socketDir, "herdr.sock");
-    const socketServer = net.createServer((conn) => {
-      let buf = "";
-      conn.setEncoding("utf8");
-      conn.on("data", (chunk) => {
-        buf += chunk;
-        if (buf.includes("events.subscribe")) {
-          conn.write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { subscribed: true } })}\n`,
-          );
-          setTimeout(() => {
-            conn.write(
-              `${JSON.stringify({
-                jsonrpc: "2.0",
-                method: "agent.status",
-                params: {
-                  seq: 1,
-                  agent: {
-                    name: "worker-1",
-                    status: "blocked",
-                    focused: false,
-                    pane_id: "pane-1",
-                  },
-                },
-              })}\n`,
-            );
-          }, 25);
-        }
-      });
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "worker-1",
+          argv: ["pi"],
+          cwd: dir,
+          state: "live",
+          status: { state: "blocked", app: "pi", kind: "permission" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t1: "Waiting on user confirmation" },
     });
-    await new Promise<void>((resolve) => socketServer.listen(herdrSocketPath, resolve));
 
     const longBody = `${"A".repeat(700)} TAIL_MARKER_END`;
     const { models, model } = fake([
@@ -1957,52 +1940,14 @@ describe("UnharnessChannel (USP v0)", () => {
       config: AgentConfigSchema.parse({
         channels: { telegram: { enabled: false }, tell: { enabled: false } },
         extensions: {
-          herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
+          herdr: {
+            enabled: true,
+            session: "test-session",
+            socket: herdrMock.socketPath,
+            allowed_roots: [dir],
+          },
         },
       }),
-      runner: {
-        async exec(argv) {
-          const cmd = argv[0];
-          if (cmd === "herdr" && argv.includes("status")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({ running: true, socket: herdrSocketPath }),
-              stderr: "",
-            };
-          }
-          if (cmd === "herdr" && argv.includes("agent") && argv.includes("list")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({
-                result: {
-                  type: "agent_list",
-                  agents: [
-                    {
-                      name: "worker-1",
-                      agent: "pi",
-                      agent_status: "blocked",
-                      pane_id: "w1:p1",
-                      tab_id: "w1:t1",
-                      workspace_id: "w1",
-                      focused: false,
-                      state_change_seq: 1,
-                    },
-                  ],
-                },
-              }),
-              stderr: "",
-            };
-          }
-          if (cmd === "herdr" && argv.includes("read")) {
-            return {
-              exitCode: 0,
-              stdout: "Waiting on user confirmation",
-              stderr: "",
-            };
-          }
-          return { exitCode: 0, stdout: "{}", stderr: "" };
-        },
-      },
     });
 
     const dispatched: PushSendInput[] = [];
@@ -2217,8 +2162,7 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel.stop();
       await service.close();
-      socketServer.close();
-      await rm(socketDir, { recursive: true, force: true });
+      await herdrMock.close();
     }
   });
 
@@ -2240,87 +2184,39 @@ describe("UnharnessChannel (USP v0)", () => {
     const hugeLines = Array.from({ length: 120 }, (_, i) => `line-${i}: ${"x".repeat(45)}`).join(
       "\n",
     );
-    const runner: CommandRunner = {
-      exec: async (args) => {
-        if (args.includes("snapshot")) {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              snapshot: {
-                focused_workspace_id: "w1",
-                focused_pane_id: "w1:p2",
-                workspaces: [
-                  {
-                    workspace_id: "w1",
-                    label: "agent",
-                    focused: true,
-                    tab_count: 1,
-                    pane_count: 2,
-                    agent_status: "working",
-                  },
-                ],
-                tabs: [
-                  {
-                    tab_id: "w1:t1",
-                    workspace_id: "w1",
-                    label: "main",
-                    focused: true,
-                    pane_count: 2,
-                  },
-                ],
-                panes: [
-                  {
-                    pane_id: "w1:p1",
-                    tab_id: "w1:t1",
-                    workspace_id: "w1",
-                    title: "shell",
-                    cwd: "/Users/example/dev/agent",
-                    focused: false,
-                  },
-                  {
-                    pane_id: "w1:p2",
-                    tab_id: "w1:t1",
-                    workspace_id: "w1",
-                    title: "pi",
-                    cwd: "/Users/example/dev/agent",
-                    focused: true,
-                    agent: "pi",
-                    agent_status: "working",
-                  },
-                ],
-                agents: [
-                  {
-                    name: "worker-1",
-                    agent: "pi",
-                    agent_status: "working",
-                    pane_id: "w1:p2",
-                    tab_id: "w1:t1",
-                    workspace_id: "w1",
-                    cwd: "/Users/example/dev/agent",
-                    focused: true,
-                  },
-                ],
-              },
-            }),
-          };
-        }
-        if (args.includes("read")) {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: hugeLines,
-          };
-        }
-        return { exitCode: 1, stdout: "", stderr: `unexpected args: ${args.join(" ")}` };
-      },
-    };
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "shell",
+          argv: ["zsh"],
+          cwd: "/Users/example/dev/agent",
+          state: "live",
+          status: null,
+          status_ms: 1000,
+          turn: 0,
+          reported: false,
+        },
+        {
+          address: "t2",
+          name: "worker-1",
+          argv: ["pi"],
+          cwd: "/Users/example/dev/agent",
+          state: "live",
+          status: { state: "working", app: "pi" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t2: hugeLines },
+    });
 
     const config = AgentConfigSchema.parse({
       policy: { approve: ["herdr_snapshot", "herdr_read"] },
       channels: { telegram: { enabled: false }, tell: { enabled: false } },
       extensions: {
-        herdr: { enabled: true },
+        herdr: { enabled: true, socket: herdrMock.socketPath },
         macos: {
           calendar: false,
           reminders: false,
@@ -2341,7 +2237,6 @@ describe("UnharnessChannel (USP v0)", () => {
       buildModels: () => model.models,
       model: model.model,
       config,
-      runner,
     });
     const channel = new UnharnessChannel({
       service,
@@ -2363,7 +2258,7 @@ describe("UnharnessChannel (USP v0)", () => {
       const snapReq = service.policy.requestApproval("herdr_snapshot", {}, "Inspect Herdr");
       const snapRes = await service.resolveApproval(snapReq.id, "approved");
       expect(snapRes.ok).toBe(true);
-      expect(snapRes.reply).toContain("Herdr snapshot: 1 workspace · 2 panes · 1 agent");
+      expect(snapRes.reply).toContain("Herdr snapshot: 0 workspaces · 2 panes · 1 agent");
       expect(snapRes.reply).not.toContain("{");
 
       const histRes1 = await fetch(
@@ -2405,8 +2300,8 @@ describe("UnharnessChannel (USP v0)", () => {
       // 2. Direct-executed unrecognized JSON (>4 KiB) attaches untruncated kind: json artifact.
       const readReq = service.policy.requestApproval(
         "herdr_read",
-        { target: "w1:p2" },
-        "Read Herdr pane w1:p2",
+        { target: "t2" },
+        "Read Herdr terminal t2",
       );
       const readRes = await service.resolveApproval(readReq.id, "approved");
       expect(readRes.ok).toBe(true);
@@ -2452,11 +2347,12 @@ describe("UnharnessChannel (USP v0)", () => {
       });
       expect(jsonHttp.status).toBe(200);
       const fullJson = (await jsonHttp.json()) as { pane_id: string; text: string };
-      expect(fullJson.pane_id).toBe("w1:p2");
+      expect(fullJson.pane_id).toBe("t2");
       expect(fullJson.text).toBe(hugeLines);
     } finally {
       await channel.stop();
       await service.close();
+      await herdrMock.close();
     }
   });
 

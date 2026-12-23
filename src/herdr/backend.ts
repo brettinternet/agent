@@ -2,8 +2,6 @@ import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { relative, resolve } from "node:path";
 
-export type HerdrRuntime = "herdr" | "herdr-core";
-export type HerdrRuntimeMode = "herdr" | "herdr-core" | "both";
 export type HerdrAgentKind = "pi" | "claude" | "codex";
 export type HerdrAgentStatus = "idle" | "working" | "blocked" | "done" | "error" | "unknown";
 export type HerdrBlockedKind = "permission" | "question" | "auth";
@@ -17,7 +15,6 @@ export interface HerdrWorkspaceInfo {
   pane_count: number;
   agent_status?: HerdrAgentStatus | null;
   worktree?: unknown;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrTabInfo {
@@ -27,7 +24,6 @@ export interface HerdrTabInfo {
   focused: boolean;
   pane_count: number;
   agent_status?: HerdrAgentStatus | null;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrPaneInfo {
@@ -46,7 +42,6 @@ export interface HerdrPaneInfo {
   turn?: number | null;
   labels?: Record<string, string>;
   parent?: string | null;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrAgentInfo {
@@ -66,7 +61,6 @@ export interface HerdrAgentInfo {
   foreground_cwd?: string | null;
   focused: boolean;
   state_change_seq?: number;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrSessionSnapshot {
@@ -81,7 +75,6 @@ export interface HerdrSessionSnapshot {
 
 export interface HerdrServerStatus {
   running: boolean;
-  runtime?: HerdrRuntime;
   socket?: string | null;
   version?: string | null;
   protocol?: number | null;
@@ -91,7 +84,6 @@ export interface HerdrReadResult {
   pane_id: string;
   text: string;
   truncated: boolean;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrOpenLayoutOptions {
@@ -104,7 +96,6 @@ export interface HerdrOpenLayoutOptions {
   worktreeBase?: string;
   focus?: boolean;
   machine?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrOpenLayoutResult {
@@ -112,7 +103,6 @@ export interface HerdrOpenLayoutResult {
   tabId?: string;
   paneId: string;
   worktreePath?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrStartAgentOptions {
@@ -126,7 +116,6 @@ export interface HerdrStartAgentOptions {
   worktreeBase?: string;
   usePrimaryCheckout?: boolean;
   machine?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrStartAgentResult {
@@ -137,21 +126,18 @@ export interface HerdrStartAgentResult {
   tabId?: string;
   worktreePath?: string;
   prompted: boolean;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrPromptAgentOptions {
   target: string;
   prompt: string;
   machine?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrPromptAgentResult {
   target: string;
   paneId: string;
   status: HerdrAgentStatus;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrUnblockAgentOptions {
@@ -161,7 +147,6 @@ export interface HerdrUnblockAgentOptions {
   keys?: readonly string[];
   text?: string;
   machine?: string;
-  runtime?: HerdrRuntime;
   verifyDelayMs?: number;
 }
 
@@ -178,18 +163,15 @@ export interface HerdrUnblockAgentResult {
   previousStatusMs: number;
   currentStatusMs: number | null;
   tail?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrClosePaneOptions {
   target: string;
   machine?: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrClosePaneResult {
   paneId: string;
-  runtime?: HerdrRuntime;
 }
 
 export interface HerdrCoreAddress {
@@ -199,7 +181,6 @@ export interface HerdrCoreAddress {
 }
 
 export interface HerdrSubscriptionEvent {
-  readonly runtime: HerdrRuntime;
   readonly machine: string;
   readonly type: string;
   readonly terminal?: string;
@@ -228,7 +209,6 @@ export interface HerdrSubscriptionHandlers {
 }
 
 export interface HerdrBackend {
-  readonly runtime: HerdrRuntime;
   serverStatus(): Promise<HerdrServerStatus>;
   snapshot(machine?: string): Promise<HerdrSessionSnapshot>;
   listAgents(machine?: string): Promise<HerdrAgentInfo[]>;
@@ -255,8 +235,6 @@ export interface HerdrBackend {
 
 export const LIVE_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 export const HERDR_CORE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
-export const HERDR_ID_RE = /^w[a-zA-Z0-9]{1,16}(?::(?:t|p)[a-zA-Z0-9]{1,16})?$/;
-export const HERDR_SCOPED_ID_RE = /^w[a-zA-Z0-9]{1,16}:(?:t|p)[a-zA-Z0-9]{1,16}$/;
 export const HERDR_CORE_LOCAL_ADDR_RE = /^t[a-zA-Z0-9]{1,16}$/;
 export const HERDR_CORE_ADDR_RE = /^(?:([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\/)?(t[a-zA-Z0-9]{1,16})$/;
 export const BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
@@ -332,14 +310,6 @@ export function assertValidWatchName(name: string): string {
   throw new Error(
     `Invalid Herdr agent/terminal name "${name}": must match agent name or herdr-core terminal address`,
   );
-}
-
-export function assertValidHerdrId(id: string): string {
-  const trimmed = id.trim();
-  if (!HERDR_ID_RE.test(trimmed)) {
-    throw new Error(`Invalid Herdr ID: ${id}`);
-  }
-  return trimmed;
 }
 
 export function assertValidBranchName(branch: string): string {

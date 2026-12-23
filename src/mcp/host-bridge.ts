@@ -103,10 +103,8 @@ export interface HostBridgeOptions {
   chatDbPath?: string;
   /** Optional Agent Inbox forwarder for persistent HerdrWatcher transitions. */
   herdrInbox?: HerdrInboxForwarderOptions | null;
-  /** Optional Herdr Unix socket override for persistent HerdrWatcher. */
-  herdrSocketPath?: string;
   /** Optional herdr-core Unix socket override for HerdrClient / HerdrWatcher. */
-  herdrCoreSocketPath?: string;
+  herdrSocketPath?: string;
   /** Optional remote Herdr polling interval override in milliseconds. */
   herdrRemotePollIntervalMs?: number;
   /** Start persistent HerdrWatcher on `bridge.start()` (defaults to true when `herdrInbox` is set). */
@@ -519,7 +517,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   if (wantHerdrWatcher && db) {
     const client = new HerdrClient(herdrConfig, runner, {
       hostTrustProfiles,
-      coreSocketPath: options.herdrCoreSocketPath,
+      socketPath: options.herdrSocketPath,
     });
     herdrWatcher = new HerdrWatcher(db, client, {
       ignoreFocused: herdrConfig.ignore_focused,
@@ -528,8 +526,6 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
       autoWatchDwellMs: herdrConfig.auto_watch_dwell_seconds * 1000,
       autoWatchDoneMinWorkingMs: herdrConfig.auto_watch_done_min_working_seconds * 1000,
       onAlert: herdrInboxHandler,
-      socketPath: options.herdrSocketPath,
-      coreSocketPath: options.herdrCoreSocketPath,
       remotePollIntervalMs: options.herdrRemotePollIntervalMs,
     });
     if (selectedGroups.has("herdr")) {

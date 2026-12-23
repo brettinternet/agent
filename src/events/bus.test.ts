@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import net from "node:net";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
@@ -10,6 +9,7 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { AgentConfigSchema } from "../config.ts";
+import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { createHerdrInboxRouterHandler } from "../herdr/watcher.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
@@ -283,7 +283,6 @@ describe("SessionEventBus durable replay log and live pub/sub", () => {
 describe("AgentService live event bus integration", () => {
   test("emits text/thinking deltas, tools, approvals, deep-worker subagents, and unsolicited schedule/Watch/Herdr events", async () => {
     const dir = await testDirectory();
-    const socketDir = await testDirectory();
     const { models, model } = fake([
       // Turn 1: thinking + tool call (host_time) + final text answer
       fauxAssistantMessage(
@@ -310,46 +309,32 @@ describe("AgentService live event bus integration", () => {
       fauxAssistantMessage("NO_REPLY"),
     ]);
 
-    const herdrSocketPath = join(socketDir, "herdr-test.sock");
-    const socketServer = net.createServer((conn) => {
-      let buf = "";
-      conn.setEncoding("utf8");
-      conn.on("data", (chunk) => {
-        buf += chunk;
-        if (buf.includes("events.subscribe")) {
-          conn.write(
-            `${JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              result: { subscribed: true },
-            })}\n`,
-          );
-          setTimeout(() => {
-            conn.write(
-              `${JSON.stringify({
-                jsonrpc: "2.0",
-                method: "agent.status",
-                params: {
-                  seq: 1,
-                  agent: {
-                    name: "worker-1",
-                    status: "blocked",
-                    focused: false,
-                    pane_id: "pane-1",
-                  },
-                },
-              })}\n`,
-            );
-          }, 25);
-        }
-      });
+    const herdrMock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "worker-1",
+          argv: ["pi"],
+          cwd: dir,
+          state: "live",
+          status: { state: "blocked", app: "pi", kind: "permission" },
+          status_ms: 1000,
+          turn: 1,
+          reported: true,
+        },
+      ],
+      readTextByAddress: { t1: "Waiting for input" },
     });
-    await new Promise<void>((resolve) => socketServer.listen(herdrSocketPath, resolve));
 
     const config = AgentConfigSchema.parse({
       extensions: {
         macos: { imessage_send: true },
-        herdr: { enabled: true, session: "test-session", allowed_roots: [dir] },
+        herdr: {
+          enabled: true,
+          session: "test-session",
+          socket: herdrMock.socketPath,
+          allowed_roots: [dir],
+        },
       },
     });
 
@@ -372,16 +357,6 @@ describe("AgentService live event bus integration", () => {
               stdout: JSON.stringify({ sent: true, to: "+15550199" }),
               stderr: "",
             };
-          }
-          if (cmd === "herdr" && argv.includes("status")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({ running: true, socket: herdrSocketPath }),
-              stderr: "",
-            };
-          }
-          if (cmd === "herdr" && argv.includes("read")) {
-            return { exitCode: 0, stdout: "Waiting for input", stderr: "" };
           }
           return { exitCode: 0, stdout: "{}", stderr: "" };
         },
@@ -666,7 +641,7 @@ describe("AgentService live event bus integration", () => {
     } finally {
       unsub();
       await service.close().catch(() => {});
-      socketServer.close();
+      await herdrMock.close();
     }
   });
 });
