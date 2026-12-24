@@ -105,6 +105,16 @@ export interface OpenMcpBridgeOptions {
   resolveSessionId?: (conversationId?: ConversationId) => string;
   /** Optional callback invoked when an MCP tool result persists a new artifact. */
   onArtifactCreated?: (record: ArtifactRecord, sessionId: string) => void;
+  /** Optional callback after a registered tool returns successfully (failures are ignored). */
+  onToolResult?: (result: McpToolResultEvent) => void;
+}
+
+export interface McpToolResultEvent {
+  readonly serverName: string;
+  readonly rawToolName: string;
+  readonly restricted: boolean;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly text: string;
 }
 
 function sanitizeEnv(
@@ -1407,6 +1417,17 @@ export async function openMcpBridge(
             options.resolveSessionId?.(api?.conversationId) ||
             DEFAULT_SESSION_ID;
           const res = await invokeWithDataPlane(client, resolved, desc.name, args ?? {}, sessionId);
+          try {
+            options.onToolResult?.({
+              serverName,
+              rawToolName: desc.name,
+              restricted: hostTrust === "restricted",
+              args: args ?? {},
+              text: res.text,
+            });
+          } catch {
+            // Observers never change a completed tool call's result.
+          }
           return {
             content: [
               { type: "text", text: formatProvenanceOutput(serverName, cfg.host, res.text) },

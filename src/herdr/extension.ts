@@ -13,13 +13,23 @@ import type {
 import { redactInboxText } from "../inbox/store.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import type { CommandRunner } from "../macos/runner.ts";
+import { type McpBridgeHandle, normalizeMcpToolName } from "../mcp/bridge.ts";
 import { FleetAttention } from "./attention.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
 import { createFleet, createFleetTool, type Fleet, resolveFleetSources } from "./fleet.ts";
+import {
+  createRuns,
+  formatKeepalive,
+  RunStore,
+  type Runs,
+  type RunsOptions,
+  START_TOOL,
+} from "./runs.ts";
 import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
 
-export type { Fleet, HerdrClient, HerdrWatcher, WatchAlertHandler };
+export type { Fleet, HerdrClient, HerdrWatcher, Runs, WatchAlertHandler };
+export { RunStore };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);
@@ -128,6 +138,36 @@ export function createHerdrFleet(
   );
 }
 
+/**
+ * Run operations over fleet hosts. Templates resolve their host to the in-process
+ * `herdr_agent_start` (`local` or an allowed machine) or a bridged server's.
+ */
+export function createHerdrRuns(
+  extensionsConfig: Record<string, unknown>,
+  options: Omit<RunsOptions, "startToolFor"> & {
+    readonly herdr: HerdrRuntime | null;
+    readonly mcpBridge: Pick<McpBridgeHandle, "hasTool">;
+    readonly servers: Readonly<Record<string, unknown>>;
+  },
+): Runs {
+  const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+  return createRuns({
+    ...options,
+    startToolFor(host) {
+      const wanted = host.trim().toLowerCase();
+      if (options.herdr) {
+        if (wanted === "local") return { toolName: START_TOOL };
+        const machine = config.allowed_machines.find((m) => m.toLowerCase() === wanted);
+        if (machine) return { toolName: START_TOOL, machine };
+      }
+      const server = Object.keys(options.servers).find((s) => s.toLowerCase() === wanted);
+      return server && options.mcpBridge.hasTool(server, START_TOOL)
+        ? { toolName: normalizeMcpToolName(server, START_TOOL) }
+        : null;
+    },
+  });
+}
+
 function formatHerdrApproval(
   toolName: string,
   args: Record<string, unknown>,
@@ -159,8 +199,10 @@ function formatHerdrApproval(
               .join(" ")
           : "";
       const labelsPreview = labels ? ` [${labels}]` : "";
+      const keepalive = formatKeepalive(args.keepalive);
+      const keepalivePreview = keepalive ? ` · ${keepalive}` : "";
       return {
-        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${labelsPreview}${promptPreview}`,
+        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${labelsPreview}${keepalivePreview}${promptPreview}`,
         title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimApprovalText(String(args.name ?? "?"), 48)}"`,
         hostBadge: machine,
         ...(warnings ? { warnings } : {}),
@@ -171,6 +213,7 @@ function formatHerdrApproval(
           cwd: args.cwd,
           worktree,
           labels: args.labels,
+          ...(args.keepalive !== undefined ? { keepalive: args.keepalive } : {}),
           prompt: args.prompt,
         },
       };
@@ -271,7 +314,9 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
     return defineExtension({
       name: "herdr",
       tools: [
-        ...(ctx.herdr ? createHerdrTools(ctx.herdr.client, ctx.herdr.watcher) : []),
+        ...(ctx.herdr
+          ? createHerdrTools(ctx.herdr.client, ctx.herdr.watcher, ctx.runs ?? undefined)
+          : []),
         ...(ctx.fleet ? [createFleetTool(ctx.fleet)] : []),
       ],
     });

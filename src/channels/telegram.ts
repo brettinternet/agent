@@ -87,6 +87,8 @@ const TELEGRAM_COMMANDS = [
     description: "Put the assistant in charge for a bounded time (/autopilot 2h)",
   },
   { command: "fleet", description: "Tree of coding agents, their work, and what they wait on" },
+  { command: "dispatch", description: "Start an agent from a run template (approval-gated)" },
+  { command: "runs", description: "Open runs, their agents, and keepalive budget" },
   { command: "ack", description: "Acknowledge active escalation alerts (/ack [id|all])" },
   { command: "stop", description: "Abort active run (/stop all includes background tasks)" },
 ] as const;

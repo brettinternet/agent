@@ -45,10 +45,13 @@ import { FollowupStore } from "./followups/store.ts";
 // construction stay inside the owning extension modules.
 import {
   createHerdrFleet,
+  createHerdrRuns,
   createHerdrRuntime,
   type Fleet,
   type HerdrClient,
   type HerdrWatcher,
+  RunStore,
+  type Runs,
   type WatchAlertHandler,
 } from "./herdr/extension.ts";
 import { DeskPresenceTracker, SupervisionController } from "./inbox/presence.ts";
@@ -209,6 +212,8 @@ export interface AgentService extends KernelService {
   callReadOnlyTool(name: string, args: Record<string, unknown>): Promise<string>;
   /** Fleet hosts for `fleet_status` and `/fleet`; null when no host exists. */
   readonly fleet: Fleet | null;
+  /** Run records and `/dispatch`, `/run adopt`, `/runs`, `/run close`. */
+  readonly runs: Runs;
   listSkillScripts(): SkillScriptStatusEntry[];
   runSkillScript(
     scriptRef: string,
@@ -297,6 +302,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     autopilotMaxHours: config.supervision.autopilot_max_hours,
     now: nowFn,
   });
+  const runStore = new RunStore(stores.store.appDb, { now: nowFn });
   const mcpAuth = openMcpAuthStore(stores.store.path);
   const mcpBridge = await openMcpBridge(
     mcpServers,
@@ -327,6 +333,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           targetSessionId,
         );
       },
+      onToolResult: (result) => runStore.recordToolResult(result),
     },
   );
 
@@ -362,6 +369,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       telemetry: stores.telemetry,
       platform: options.platform,
       runner: options.runner ?? bunCommandRunner,
+      keepaliveLimits: {
+        maxActions: config.supervision.keepalive.max_actions,
+        maxHours: config.supervision.keepalive.max_hours,
+      },
       getParentSpan: (conversationId) => {
         const numeric = Number(conversationId);
         if (!Number.isSafeInteger(numeric)) return undefined;
@@ -436,6 +447,23 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     hostTrustProfiles,
     mcpBridge,
     attention: { db: stores.store.appDb, config: config.supervision.attention },
+  });
+  const runs = createHerdrRuns(config.extensions, {
+    store: runStore,
+    fleet,
+    herdr,
+    servers: mcpServers,
+    mcpBridge,
+    templates: config.supervision.run_templates,
+    limits: {
+      maxActions: config.supervision.keepalive.max_actions,
+      maxHours: config.supervision.keepalive.max_hours,
+    },
+    propose: async (toolName, args, sessionId) => {
+      const res = await policy.proposeApproval(toolName, args, sessionId);
+      if ("denied" in res) throw new Error(res.denied);
+      return `Approval required (\`${res.approval.id}\`): ${res.approval.summary}`;
+    },
   });
   fleet?.addPendingSource(() =>
     policy
@@ -951,6 +979,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       localWatchPath,
       herdr,
       fleet,
+      runs: runStore,
       skills,
       skillScripts: {
         store: skillScripts,
@@ -1255,6 +1284,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return typeof result === "string" ? result : JSON.stringify(result ?? "");
     },
     fleet,
+    runs,
     listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
     runSkillScript: (scriptRef, opts = {}) => {
       const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;

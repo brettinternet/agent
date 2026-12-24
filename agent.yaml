@@ -159,6 +159,14 @@ supervision:
     done_unreviewed_seconds: 1800
     stalled_seconds: 1800
     renudge_seconds: 3600
+  # Upper bounds for a run's keepalive budget (`herdr_agent_start` `keepalive`, `/run adopt` duration).
+  keepalive:
+    max_actions: 20
+    max_hours: 12
+  # `/dispatch <template> <cwd> [args]` templates; `{args}` is replaced in the prompt. See docs/fleet.md.
+  # Example (put real templates in agent.local.yaml):
+  #   implement: { host: local, kind: pi, role: worker, prompt: "/skill:backlog-implement {args}" }
+  run_templates: {}
 
 channels:
   telegram:

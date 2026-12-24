@@ -216,3 +216,102 @@ In `away` and `autopilot`, Herdr events relay exactly as before and no attention
 notices are sent; the queue stays available through `fleet_status` and `/fleet`.
 Notice state is stored in `app.sqlite`, so a restart never re-sends a notice
 already delivered.
+
+## Runs
+
+A run is a root agent and its descendants sharing one `run` label: a supervisor
+that spawns workers, or a single worker. The daemon keeps a durable record of
+each run in `app.sqlite` so later supervision can account for the work the
+operator asked for.
+
+### Records
+
+When an approved `herdr_agent_start` carrying `labels.run` returns, the daemon
+stores the run, whether the call ran on the in-process Herdr client or through a
+host MCP bridge. A bridged run's host is the MCP server name, matching
+`fleet_status`.
+
+| Field                 | Value                                                        |
+| --------------------- | ------------------------------------------------------------ |
+| `id`                  | The `run` label                                              |
+| `host`, `root`        | Fleet host and root terminal                                 |
+| `kind`, `role`, `cwd` | Agent kind, `role` label, and working directory              |
+| Launch arguments      | The full `herdr_agent_start` arguments, including the prompt |
+| Start time            | When the call returned                                       |
+| Keepalive budget      | `max_actions` and `expires_at`, or none                      |
+
+A start whose run ID is already recorded, such as a worker joining its
+supervisor's run, adds no record.
+
+### Keepalive budget
+
+`herdr_agent_start` accepts an optional `keepalive` such as
+`{ "max_actions": 10, "hours": 2 }`. It requires `labels.run`, is part of the
+hashed approval arguments, and appears in the approval summary as
+`keepalive 10 actions/2h`. A budget above `supervision.keepalive.max_actions`
+(default `20`) or `supervision.keepalive.max_hours` (default `12`) is refused
+before any approval is requested. A run on a restricted-trust host is recorded
+without a budget.
+
+### Dispatch templates
+
+`supervision.run_templates.<name>` fixes the harness-specific wording for one
+kind of dispatch:
+
+| Key                    | Value                                                         |
+| ---------------------- | ------------------------------------------------------------- |
+| `host`                 | `local`, an `allowed_machines` entry, or a bridged MCP server |
+| `kind`                 | Optional `pi`, `claude`, or `codex`                           |
+| `role`                 | `supervisor`, `worker`, `verifier`, or `reviewer`             |
+| `prompt`               | Prompt text containing `{args}`                               |
+| `use_primary_checkout` | Optional; start in the checkout instead of a new worktree     |
+
+Template names match `^[a-z][a-z0-9-]{0,22}$`. Keep real templates in
+`agent.local.yaml`, for example one that implements a single backlog item and
+one that supervises several:
+
+```yaml
+supervision:
+  run_templates:
+    implement:
+      host: local
+      kind: pi
+      role: worker
+      prompt: "/skill:backlog-implement {args}"
+    supervise:
+      host: work-a
+      kind: pi
+      role: supervisor
+      prompt: "/skill:backlog-supervise {args}"
+      use_primary_checkout: true
+```
+
+`/dispatch <template> <cwd> [args]` proposes `herdr_agent_start` on the
+template's host with `{args}` replaced by `args`, `labels.role` from the
+template, a generated `labels.run` (`run-` and 8 hex digits), and an agent name
+made of the template name and the run suffix. The call still needs Tier-2
+approval, and the host enforces its own `allowed_roots` on `cwd`. An unknown
+template, or a host without `herdr_agent_start`, is refused. The model may make
+the same call directly for a free-form task.
+
+### Adoption
+
+`/run adopt <host/terminal> [duration]` records a run for an agent the operator
+launched directly, for example `/run adopt local/t7 2h`. The terminal (address
+or live agent name) must be a live agent on a reachable fleet host and not
+already a run's root. The run reuses the agent's `run` label when it has one. An
+adopted run has no launch arguments. With a duration of at most
+`supervision.keepalive.max_hours`, it gets a budget of
+`supervision.keepalive.max_actions` actions, except on restricted-trust hosts.
+
+### Inspect and close
+
+`/runs` lists each open run without a model call: the root's state (`gone` when
+absent, `unknown` when its host is unreachable), descendant counts by status,
+`bl` labels, and remaining budget. Descendants come from the `fleet_status`
+tree: the root's subtree, agents labelled with the run ID, and any agent seen as
+a descendant before.
+
+A run closes when its root and every descendant are absent from a reachable
+host, checked whenever `/runs` runs, or on `/run close <id>`. Open runs survive
+restarts.

@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
@@ -363,6 +365,92 @@ describe("/fleet", () => {
       await service.close();
       await mock.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("/dispatch, /run, and /runs", () => {
+  it("proposes a template start for Tier-2 approval, records the approved run, and lists and adopts runs without a model call", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-dispatch-"));
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        {
+          address: "t1",
+          name: "manual",
+          argv: ["claude"],
+          cwd: allowedDir,
+          state: "live",
+          reported: true,
+          status: { state: "working", app: "claude" },
+          labels: { bl: "BL-9" },
+        },
+      ],
+    });
+    const dir = await testDirectory();
+    const f = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({
+        extensions: {
+          herdr: { enabled: true, socket: mock.socketPath, allowed_roots: [allowedDir] },
+        },
+        supervision: {
+          run_templates: {
+            implement: {
+              host: "local",
+              role: "worker",
+              prompt: "/skill:backlog-implement {args}",
+              use_primary_checkout: true,
+            },
+          },
+        },
+      }),
+    });
+    const run = (command: string, args: string) => handleSlashCommand(service, command, args);
+    try {
+      expect(await run("dispatch", `nope ${allowedDir} BL-42`)).toContain(
+        'Unknown run template "nope"',
+      );
+      expect(service.policy.listPending()).toHaveLength(0);
+
+      const reply = await run("dispatch", `implement ${allowedDir} BL-42`);
+      expect(reply).toContain("Approval required");
+      const [pending] = service.policy.listPending();
+      expect(pending?.toolName).toBe("herdr_agent_start");
+      const proposed = JSON.parse(pending?.argsJson ?? "{}") as {
+        prompt: string;
+        labels: { role: string; run: string };
+        use_primary_checkout: boolean;
+      };
+      expect(proposed.prompt).toBe("/skill:backlog-implement BL-42");
+      expect(proposed.use_primary_checkout).toBe(true);
+      expect(proposed.labels.role).toBe("worker");
+      expect(proposed.labels.run).toMatch(/^run-[0-9a-f]{8}$/);
+      expect(service.runs.store.listOpen()).toHaveLength(0);
+
+      await run("approve", pending?.id ?? "");
+      expect(service.runs.store.get(proposed.labels.run)?.launchArgs).toMatchObject({
+        prompt: "/skill:backlog-implement BL-42",
+      });
+
+      expect(await run("run", "adopt local/t404")).toBe("`local/t404` is not a live agent.");
+      expect(await run("run", "adopt local/t1 1h")).toMatch(
+        /^Adopted `local\/t1` as run `run-[0-9a-f]{8}` with 20 keepalive actions\.$/,
+      );
+
+      const list = await run("runs", "");
+      expect(list).toContain(
+        `\`${proposed.labels.run}\` · \`local/t2\` worker working · no budget`,
+      );
+      expect(list).toMatch(/`local\/t1` working · BL-9 · budget 20\/20 actions, 1h left · adopted/);
+      expect(f.provider.state.callCount).toBe(0);
+    } finally {
+      await service.close();
+      await mock.close();
+      await rm(dir, { recursive: true, force: true });
+      await rm(allowedDir, { recursive: true, force: true });
     }
   });
 });

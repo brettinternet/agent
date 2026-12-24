@@ -18,6 +18,7 @@ import {
 } from "../extensions/registry.ts";
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
+import { checkKeepalive, type KeepaliveLimits, START_TOOL } from "../herdr/runs.ts";
 import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
 import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
@@ -301,12 +302,14 @@ function readStringField(args: Record<string, unknown>, keys: readonly string[])
 
 export { findRestrictedHostInMemoryArgs };
 
+function mcpHostBadge(meta: McpResolvedToolPolicy): string {
+  return meta.trustProfile === "restricted"
+    ? `[host: ${meta.host} | restricted]`
+    : `[host: ${meta.host}]`;
+}
+
 function summarizeMcpCall(meta: McpResolvedToolPolicy, args: Record<string, unknown>): string {
-  const hostBadge =
-    meta.trustProfile === "restricted"
-      ? `[host: ${meta.host} | restricted]`
-      : `[host: ${meta.host}]`;
-  const parts: string[] = [`${hostBadge} ${meta.rawToolName}`];
+  const parts: string[] = [`${mcpHostBadge(meta)} ${meta.rawToolName}`];
 
   const itemKey = readStringField(args, ["item_key"]);
   const draftId = readStringField(args, ["draft_id"]);
@@ -346,7 +349,14 @@ function summarizeCall(
   extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
 ): string {
   if (mcpMeta) {
-    return summarizeMcpCall(mcpMeta, args);
+    // A bridged herdr_agent_start shares the in-process summary, including labels and keepalive.
+    const bridged =
+      mcpMeta.rawToolName === START_TOOL
+        ? formatExtensionApproval(START_TOOL, args, extensions)
+        : null;
+    return bridged
+      ? `${mcpHostBadge(mcpMeta)} ${bridged.summary}`
+      : summarizeMcpCall(mcpMeta, args);
   }
   const formatted = formatExtensionApproval(toolName, args, extensions);
   if (formatted) return formatted.summary;
@@ -746,6 +756,7 @@ export class PolicyGate {
   private readonly platform?: NodeJS.Platform;
   private readonly runner?: CommandRunner;
   private readonly ttlMs: number;
+  private readonly keepaliveLimits?: KeepaliveLimits;
   private readonly tools = new Map<string, PolicyToolValidator>();
   private onRequest?: ApprovalRequestHandler;
   private readonly approvalListeners = new Set<ApprovalRequestHandler>();
@@ -772,9 +783,12 @@ export class PolicyGate {
       getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
       platform?: NodeJS.Platform;
       runner?: CommandRunner;
+      /** `supervision.keepalive` maximums; a larger `herdr_agent_start` keepalive is refused. */
+      keepaliveLimits?: KeepaliveLimits;
     } = {},
   ) {
     this.db = db;
+    this.keepaliveLimits = options.keepaliveLimits;
     this.denySet = new Set(policy.deny);
     this.labelMode = policy.labels?.mode ?? "shadow";
     this.labelOverrides = buildPolicyLabelOverrides(policy);
@@ -1156,6 +1170,16 @@ export class PolicyGate {
   ): PolicyDecision {
     if (this.denySet.has(toolName)) {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
+    }
+
+    if (
+      rawArgs.keepalive !== undefined &&
+      (toolName === START_TOOL || this.mcpToolPolicies.get(toolName)?.rawToolName === START_TOOL)
+    ) {
+      const reason = this.keepaliveLimits
+        ? checkKeepalive(rawArgs, this.keepaliveLimits)
+        : "keepalive is not configured on this host (supervision.keepalive).";
+      if (reason) return { tier: "deny", reason };
     }
 
     if (toolName === PROPOSE_PLAN_TOOL_NAME) {
@@ -1901,6 +1925,26 @@ export class PolicyGate {
     return {
       block: `Approval required (${pending.id}): ${pending.summary}. Tell the user an approval request was sent and wait for their confirmation before retrying with the exact same arguments.`,
     };
+  }
+
+  /**
+   * Requests Tier-2 approval for a host-proposed call (for example `/dispatch`) even when the
+   * tool would otherwise be allowed, after the same deny checks as a model call.
+   */
+  async proposeApproval(
+    toolName: string,
+    args: Record<string, unknown>,
+    sessionId = "main",
+  ): Promise<{ readonly denied: string } | { readonly approval: ApprovalRecord }> {
+    const decision = this.evaluate(toolName, args, { runMode: "interactive" }, { sessionId });
+    if (decision.tier === "deny") return { denied: decision.reason };
+    const summary =
+      decision.tier === "approve"
+        ? decision.summary
+        : summarizeCall(toolName, args, this.mcpToolPolicies.get(toolName), this.extensions);
+    const approval = this.requestApproval(toolName, args, summary, Date.now(), { sessionId });
+    await this.notifyApprovalRequested(approval);
+    return { approval };
   }
 
   /** Dispatches an already-created pending approval to registered listeners (event bus, push, Telegram). */
