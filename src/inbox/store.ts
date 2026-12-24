@@ -865,6 +865,26 @@ const KEY_VALUE_LINE_RE =
   /^(?:\*\*|__)?([A-Z][A-Za-z0-9 _-]{0,28})(?:\*\*|__)?:(?:\*\*|__)?\s+(.+)$/;
 const HERDR_META_LINE_RE =
   /^(machine|status|status_kind|status_ms|turn|parent|workspace_id|tab_id|pane_id|cwd|working_seconds):\s+(.+)$/;
+
+/**
+ * Reads the leading Herdr metadata block that `mapHerdrWatchAlertToInboxEvent` writes before the
+ * first blank line of `details`. The terminal tail after that blank line is never parsed.
+ */
+export function readHerdrDetailsMeta(details: string | null | undefined): {
+  readonly status?: string;
+  readonly cwd?: string;
+} {
+  const meta: { status?: string; cwd?: string } = {};
+  for (const rawLine of (details ?? "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) break;
+    const match = HERDR_META_LINE_RE.exec(line);
+    if (!match?.[1] || !match[2]) break;
+    if (match[1] === "status") meta.status = match[2].trim();
+    else if (match[1] === "cwd") meta.cwd = match[2].trim();
+  }
+  return meta;
+}
 const FENCE_OPEN_RE = /^```([A-Za-z0-9_+-]*)\s*$/;
 const FENCE_CLOSE_RE = /^```\s*$/;
 const CODE_SECTION_HEADING_RE =

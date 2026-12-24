@@ -17,6 +17,8 @@ import { LiveVoiceUsageStore } from "./channels/live-voice.ts";
 import { validateUserInput } from "./channels/media.ts";
 import { TellNotifier } from "./channels/tell.ts";
 import type { VisualSender } from "./channels/visuals.ts";
+import { adaptToolRegistrationsForCodemode } from "./codemode/query-tools.ts";
+import { bindReadOnlyCodemodeTools } from "./codemode/runner.ts";
 import {
   type AgentConfig,
   AgentConfigSchema,
@@ -199,6 +201,10 @@ export interface AgentService extends KernelService {
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
   /** Effective supervision mode (desk/away/autopilot) shared by every presence consumer. */
   readonly supervision: SupervisionController;
+  /** True when `name` is a registered tool that PolicyGate allows at Tier-1 as read-only. */
+  hasReadOnlyTool(name: string): boolean;
+  /** Calls a registered Tier-1 read-only tool host-side, re-checking PolicyGate for `args`. */
+  callReadOnlyTool(name: string, args: Record<string, unknown>): Promise<string>;
   listSkillScripts(): SkillScriptStatusEntry[];
   runSkillScript(
     scriptRef: string,
@@ -1160,6 +1166,17 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   });
   runtimeRef = runtime;
 
+  const bindReadOnlyTool = (name: string) => {
+    const registration = runtime.allTools.find((tool) => tool.name === name);
+    if (!registration) return null;
+    const { boundTools } = bindReadOnlyCodemodeTools({
+      tools: adaptToolRegistrationsForCodemode([registration]),
+      policy,
+      maxToolCalls: 1,
+    });
+    return boundTools[0] ?? null;
+  };
+
   const memoryHygiene = memoryRuntime.startHygieneScheduler({
     isClosing: () => runtime.isClosing(),
     getSessionConversation: (sessionId) => runtime.sessionManager.getSessionConversation(sessionId),
@@ -1208,6 +1225,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     tell,
     herdr,
     supervision,
+    hasReadOnlyTool: (name) => bindReadOnlyTool(name) !== null,
+    callReadOnlyTool: async (name, args) => {
+      const tool = bindReadOnlyTool(name);
+      if (!tool) throw new Error(`"${name}" is not an available Tier-1 read-only tool`);
+      const result = await tool.execute(args, { signal: AbortSignal.timeout(30_000) });
+      return typeof result === "string" ? result : JSON.stringify(result ?? "");
+    },
     listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
     runSkillScript: (scriptRef, opts = {}) => {
       const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;

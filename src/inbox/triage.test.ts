@@ -6,11 +6,19 @@ import { join } from "node:path";
 import type { Context, Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { parseCardArtifact } from "@unharness/protocol";
+import { AGENT_EXTENSIONS } from "../extensions/registry.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { mapHerdrWatchAlertToInboxEvent } from "../herdr/watcher.ts";
 import { MemoryStore } from "../memory/store.ts";
-import { type DirectEventBusAlert, InboxRouter } from "./router.ts";
+import { PolicyGate } from "../policy/gate.ts";
+import { buildHerdrUnblockProposal, type DirectEventBusAlert, InboxRouter } from "./router.ts";
 import { type InboxEventRecord, InboxStore } from "./store.ts";
 import {
+  BLOCKER_ADVISOR_SYSTEM_PROMPT,
+  type BlockerAdviceOutcome,
+  BlockerAdvisor,
+  type BlockerInspectionHost,
   buildTriageUserPrompt,
   InboxTriageRunner,
   MAX_TRIAGE_EVENT_DETAILS_CHARS,
@@ -636,5 +644,272 @@ describe("Layer-1 stateless inbox triage", () => {
       [{ rating: "down", updatedAt: 1_700_000_000_000, summary: "Excerpt only", note: "meh" }],
     );
     expect(prompt).toContain('rating="down" summary="Excerpt only" user_note="meh"');
+  });
+});
+
+describe("Advisory recommendations for screen-level Herdr blockers", () => {
+  const TAIL_MARKER = "PANE_TAIL_MARKER_7f3a";
+  const REASON = "The agent asks to run the test suite inside its own worktree, which fits BL-42.";
+
+  function parseCard(json: string | undefined) {
+    const parsed = parseCardArtifact(json ?? "");
+    if (!parsed.ok) throw new Error(`invalid card: ${parsed.error}`);
+    return parsed.card;
+  }
+
+  function blockedEvent(
+    store: InboxStore,
+    overrides: Partial<Parameters<typeof mapHerdrWatchAlertToInboxEvent>[0]> = {},
+  ): InboxEventRecord {
+    const { client, input } = mapHerdrWatchAlertToInboxEvent({
+      machine: "work-a",
+      name: "worker-1",
+      status: "blocked",
+      statusKind: "permission",
+      statusMs: 9000,
+      turn: 3,
+      paneId: "t7",
+      cwd: "/Users/example/dev/acme",
+      labels: { bl: "BL-42", repo: "acme" },
+      tail: "Allow bun test? [y/n]",
+      ...overrides,
+    });
+    return store.record(client, input).event;
+  }
+
+  function createHarness(options: {
+    responses: string[];
+    budget?: { max_per_source_per_hour: number; max_total_per_day: number };
+    hasActiveBroker?: boolean;
+    adviseOverride?: (event: InboxEventRecord) => Promise<BlockerAdviceOutcome>;
+  }) {
+    const db = new Database(":memory:");
+    const store = new InboxStore(db);
+    const { models, modelRef, capturedContexts } = createFauxTriageModels(options.responses);
+    const toolCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const host: BlockerInspectionHost = {
+      unblockTool: "herdr_unblock",
+      has: () => true,
+      call: async (tool, args) => {
+        toolCalls.push({ tool, args });
+        return tool === "herdr_read"
+          ? `Run bun test? ${TAIL_MARKER}\n1. Yes\n2. No`
+          : `${tool} output`;
+      },
+    };
+    const advisor = new BlockerAdvisor({
+      models,
+      modelRef,
+      thinkingLevel: "off",
+      timeoutMs: 5_000,
+      resolveHost: () => host,
+    });
+    let adviseCalls = 0;
+    const mainCalls: string[] = [];
+    const telegramMessages: string[] = [];
+    const busAlerts: DirectEventBusAlert[] = [];
+    const router = new InboxRouter({
+      store,
+      config: {
+        ...DEFAULT_ROUTER_CONFIG,
+        budget: { ...DEFAULT_ROUTER_CONFIG.budget, ...options.budget },
+      },
+      autoScheduleTimers: false,
+      hasActiveHerdrBrokerRequest: () => options.hasActiveBroker ?? false,
+      adviseBlocker: (event) => {
+        adviseCalls += 1;
+        return options.adviseOverride ? options.adviseOverride(event) : advisor.advise(event);
+      },
+      submitAndWait: async (_requestId, prompt) => {
+        mainCalls.push(prompt);
+        return { text: "NO_REPLY" };
+      },
+      deliverToTelegram: async (text) => {
+        telegramMessages.push(text);
+        return true;
+      },
+      emitToEventBus: (alert) => {
+        busAlerts.push(alert);
+      },
+    });
+    return {
+      db,
+      store,
+      router,
+      toolCalls,
+      capturedContexts,
+      mainCalls,
+      telegramMessages,
+      busAlerts,
+      adviseCalls: () => adviseCalls,
+    };
+  }
+
+  it("delivers a question blocker with a read-only recommendation and keeps terminal text out of the main session", async () => {
+    const h = createHarness({
+      responses: [
+        JSON.stringify({ recommendation: "answer", reason: REASON, keys: ["1", "enter"] }),
+        JSON.stringify({ recommendation: "inspect", reason: "The agent exited with an error." }),
+      ],
+    });
+    const event = blockedEvent(h.store, { statusKind: "question" });
+    const outcome = await h.router.handleEvent(event);
+
+    expect(outcome).toEqual({
+      action: "triaged",
+      delivered: true,
+      noReply: false,
+      triageAction: "notify_now",
+    });
+    expect(h.toolCalls).toEqual([
+      { tool: "herdr_read", args: { target: "t7", lines: 80, machine: "work-a" } },
+      { tool: "git_inspect", args: { action: "status", repository: "/Users/example/dev/acme" } },
+      { tool: "git_inspect", args: { action: "diff", repository: "/Users/example/dev/acme" } },
+      {
+        tool: "backlog_inspect",
+        args: { action: "show", repository: "/Users/example/dev/acme", id: "BL-42" },
+      },
+    ]);
+    const userPrompt = String(h.capturedContexts[0]?.messages[0]?.content ?? "");
+    expect(userPrompt).toContain(TAIL_MARKER);
+    expect(h.capturedContexts[0]?.systemPrompt).toBe(BLOCKER_ADVISOR_SYSTEM_PROMPT);
+
+    expect(h.busAlerts).toHaveLength(1);
+    const alert = h.busAlerts[0];
+    const card = parseCard(alert?.card?.json);
+    const section = card.blocks.find(
+      (b) => b.type === "section" && b.title === "Recommendation (advisory)",
+    );
+    expect(JSON.stringify(section)).toContain(`Answer: ${REASON}`);
+    expect(JSON.stringify(section)).toContain("1 enter");
+    const actions = card.blocks.find((b) => b.type === "actions");
+    const propose = actions?.type === "actions" ? actions.items[0] : undefined;
+    expect(propose).toMatchObject({ action: "send_message", label: "Propose answer" });
+    expect(h.telegramMessages[0]).toContain(REASON);
+
+    // Main-session content: the event-bus text is recorded into the main session; it and every
+    // main-session prompt must carry no inspection output (or model reasoning about it).
+    expect(alert?.text).toContain("Recommendation (advisory): answer");
+    expect(alert?.text).not.toContain(TAIL_MARKER);
+    expect(alert?.text).not.toContain(REASON);
+    expect(h.mainCalls).toEqual([]);
+    expect(h.store.get(event.id)?.decisionNote).toBe("recommendation:answer");
+
+    // An `error` watch alert also gets a recommendation, without an unblock action.
+    const errorEvent = blockedEvent(h.store, { status: "error", statusKind: undefined });
+    await h.router.handleEvent(errorEvent);
+    expect(h.adviseCalls()).toBe(2);
+    const errorCard = parseCard(h.busAlerts[1]?.card?.json);
+    expect(JSON.stringify(errorCard)).toContain("Recommendation (advisory)");
+    expect(JSON.stringify(errorCard)).not.toContain("herdr_unblock");
+    expect(h.mainCalls).toEqual([]);
+    h.db.close();
+  });
+
+  it("makes no model call for a brokered blocker or an auth blocker", async () => {
+    const brokered = createHarness({ responses: [], hasActiveBroker: true });
+    const r1 = await brokered.router.handleEvent(blockedEvent(brokered.store));
+    expect(r1).toEqual({ action: "suppressed", reason: "herdr_broker_active" });
+    expect(brokered.adviseCalls()).toBe(0);
+    expect(brokered.capturedContexts).toHaveLength(0);
+    brokered.db.close();
+
+    const auth = createHarness({ responses: [] });
+    await auth.router.handleEvent(blockedEvent(auth.store, { statusKind: "auth" }));
+    expect(auth.adviseCalls()).toBe(0);
+    expect(auth.capturedContexts).toHaveLength(0);
+    expect(auth.toolCalls).toHaveLength(0);
+    expect(auth.busAlerts[0]?.source).toStartWith("inbox:auth:");
+    auth.db.close();
+  });
+
+  it("proposes herdr_unblock bound to the event preconditions, and the call still needs Tier-2 approval", async () => {
+    const h = createHarness({
+      responses: [JSON.stringify({ recommendation: "approve", reason: REASON, keys: ["y"] })],
+    });
+    const event = blockedEvent(h.store);
+    await h.router.handleEvent(event);
+    const card = parseCard(h.busAlerts[0]?.card?.json);
+    const actions = card.blocks.find((b) => b.type === "actions");
+    const propose = actions?.type === "actions" ? actions.items[0] : undefined;
+    expect(propose).toMatchObject({ action: "send_message", label: "Propose approval" });
+
+    const proposal = buildHerdrUnblockProposal(
+      event,
+      { recommendation: "approve", reason: REASON, keys: ["y"] },
+      "herdr_unblock",
+    );
+    expect(proposal?.args).toEqual({
+      target: "t7",
+      machine: "work-a",
+      expected_status_ms: 9000,
+      expected_turn: 3,
+      keys: ["y"],
+    });
+    expect(propose?.action === "send_message" ? propose.text : "").toBe(proposal?.text ?? "-");
+
+    const herdrExtension = AGENT_EXTENSIONS.find((ext) => ext.id === "herdr");
+    const gate = new PolicyGate(
+      h.db,
+      { approve: [...(herdrExtension?.defaultApproveTools ?? [])], deny: [], hosts: {} },
+      { extensions: AGENT_EXTENSIONS },
+    );
+    const result = await gate.checkToolCall({
+      type: "toolCall",
+      id: "call_1",
+      name: "herdr_unblock",
+      arguments: JSON.parse(JSON.stringify(proposal?.args ?? {})),
+    });
+    expect(result?.block).toStartWith("Approval required");
+    const pending = gate.listPending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.toolName).toBe("herdr_unblock");
+    expect(JSON.parse(pending[0]?.argsJson ?? "{}")).toEqual(proposal?.args);
+    h.db.close();
+  });
+
+  it("delivers the plain card when the budget is spent, the model throws, or the output misfits", async () => {
+    const expectPlainCard = (h: ReturnType<typeof createHarness>, eventId: string) => {
+      const alert = h.busAlerts.at(-1);
+      expect(alert?.source).toStartWith("inbox:failopen:");
+      expect(alert?.card?.json).not.toContain("Recommendation (advisory)");
+      expect(h.store.get(eventId)?.status).toBe("bypassed");
+      expect(h.mainCalls).toEqual([]);
+    };
+
+    const spent = createHarness({
+      responses: [],
+      budget: { max_per_source_per_hour: 0, max_total_per_day: 100 },
+    });
+    const e1 = blockedEvent(spent.store);
+    expect(await spent.router.handleEvent(e1)).toMatchObject({ action: "bypassed" });
+    expect(spent.adviseCalls()).toBe(0);
+    expectPlainCard(spent, e1.id);
+    spent.db.close();
+
+    const throwing = createHarness({
+      responses: [],
+      adviseOverride: async () => {
+        throw new Error("provider down");
+      },
+    });
+    const e2 = blockedEvent(throwing.store);
+    expect(await throwing.router.handleEvent(e2)).toEqual({
+      action: "bypassed",
+      reason: "recommendation_provider_error",
+    });
+    expectPlainCard(throwing, e2.id);
+    throwing.db.close();
+
+    const misfit = createHarness({
+      responses: [JSON.stringify({ recommendation: "approve", reason: "x".repeat(281) })],
+    });
+    const e3 = blockedEvent(misfit.store);
+    expect(await misfit.router.handleEvent(e3)).toEqual({
+      action: "bypassed",
+      reason: "recommendation_invalid_json",
+    });
+    expectPlainCard(misfit, e3.id);
+    misfit.db.close();
   });
 });

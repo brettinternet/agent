@@ -87,3 +87,59 @@ Each change emits a durable `supervision.mode_changed` session event with
 `from`, `to`, `source`, and `expires_at` (epoch ms, or `null`).
 `GET /v1/presence` on the Inbox also reports `mode`, `mode_source`, and
 `mode_expires_at`.
+
+## Blocker recommendations
+
+When a coding agent's terminal blocks on a prompt that no broker owns, the Inbox
+card that reaches the operator carries a short recommendation under the heading
+**Recommendation (advisory)**.
+
+Recommendations are advisory. They are only displayed, never act on their own,
+and never feed automatic decisions: autopilot rules, grants, and keepalive read
+structured request fields only, never a recommendation.
+
+### When it runs
+
+- A Herdr `blocked` event of kind `question` or `permission` with no active Pi
+  question or Claude Code approval broker request for the same terminal.
+- An `error` Herdr watch alert.
+
+Brokered requests keep their existing path and make no model call. `auth`
+blockers stay notify-only. Recommendations need `inbox.triage.enabled`, use the
+triage model and `inbox.triage.timeout_ms`, and spend one proactive wake from
+the Inbox budget.
+
+### Evidence
+
+Inspection runs on the blocker's host and calls only read-only tools:
+
+| Tool              | Input                                                |
+| ----------------- | ---------------------------------------------------- |
+| `herdr_read`      | The terminal's last 80 lines                         |
+| `git_inspect`     | `status` and `diff` for the terminal's `cwd`         |
+| `backlog_inspect` | `show` for the terminal's `bl` label, when it is set |
+
+For in-process Herdr events these are the daemon's own tools. For events a host
+MCP bridge forwards, they are that bridge's tools, found through the
+`mcp_remote` server whose name or `host` matches the bridge's Inbox client name
+(for example client `linux-herdr` and server `linux_herdr`); list `herdr_read`,
+`git_inspect`, and `backlog_inspect` in its `allow_tools`. Repository tools run
+only for terminals on the host's own Herdr, since they read that host's
+filesystem. PolicyGate checks every call as a Tier-1 read-only tool, so
+restricted-machine limits on `herdr_read` still apply.
+
+The evidence goes to one isolated, tool-free model call with no session history.
+Terminal text never enters the main session: the main session's record of the
+alert names only the recommendation kind.
+
+### Output
+
+The model returns a fixed shape: `recommendation` (`approve`, `deny`, `answer`,
+or `inspect`), a `reason` of at most 280 characters, and optional `keys` or
+`text`. When the budget is spent, the model call fails, or the output does not
+fit the shape, the plain card is delivered without delay.
+
+For a blocked terminal with suggested keys or text, the card offers one action
+that proposes the matching `herdr_unblock` call with the event's
+`expected_status_ms` and `expected_turn`. That call still needs the operator's
+Tier-2 approval bound to its action hash.

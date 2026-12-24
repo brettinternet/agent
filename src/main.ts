@@ -35,9 +35,10 @@ import {
 } from "./herdr/watcher.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
-import { InboxStore } from "./inbox/store.ts";
-import { InboxTriageRunner } from "./inbox/triage.ts";
-import { getMcpRemoteServers } from "./mcp/config.ts";
+import { type InboxEventRecord, InboxStore } from "./inbox/store.ts";
+import { BlockerAdvisor, type BlockerInspectionHost, InboxTriageRunner } from "./inbox/triage.ts";
+import { normalizeMcpToolName } from "./mcp/bridge.ts";
+import { getMcpRemoteServers, type McpServerConfig } from "./mcp/config.ts";
 import {
   buildAgentModels,
   resolveCompactionModelSelection,
@@ -45,7 +46,7 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
-import { openService } from "./service.ts";
+import { type AgentService, openService } from "./service.ts";
 import { resolveAgentVersion } from "./version.ts";
 import { watchExtension } from "./watch/extension.ts";
 import {
@@ -57,6 +58,42 @@ import {
 } from "./watch/ingest.ts";
 import { WatchPullScheduler } from "./watch/pull.ts";
 import { hasWatchDelta, type WatchIngestDelta } from "./watch/store.ts";
+
+/**
+ * Read-only inspection tools on the host that owns a blocked terminal: the daemon's own tools for
+ * in-process Herdr events (`herdr:<machine>` clients), or the MCP bridge whose server name or
+ * `host` matches the forwarding Inbox client. Repository tools only see the host's own filesystem,
+ * so they are offered only for terminals on that host's local Herdr.
+ */
+function resolveBlockerInspectionHost(
+  service: AgentService,
+  mcpServers: Record<string, McpServerConfig>,
+  event: InboxEventRecord,
+): BlockerInspectionHost | null {
+  const machine = event.herdr?.machine?.trim().toLowerCase() || "local";
+  const target = event.herdr?.pane_id ?? "";
+  const onHostFilesystem = machine === "local" && !target.includes("/");
+  let toolName: (raw: string) => string;
+  if (event.client.startsWith("herdr:")) {
+    toolName = (raw) => raw;
+  } else {
+    const client = normalizeMcpToolName(event.client, "");
+    const server = Object.entries(mcpServers).find(
+      ([name, srv]) =>
+        srv.enabled &&
+        (normalizeMcpToolName(name, "") === client ||
+          srv.host?.trim().toLowerCase() === event.client.trim().toLowerCase()),
+    )?.[0];
+    if (!server) return null;
+    toolName = (raw) => normalizeMcpToolName(server, raw);
+  }
+  return {
+    unblockTool: toolName("herdr_unblock"),
+    has: (tool) =>
+      (tool === "herdr_read" || onHostFilesystem) && service.hasReadOnlyTool(toolName(tool)),
+    call: (tool, args) => service.callReadOnlyTool(toolName(tool), args),
+  };
+}
 
 async function main() {
   const config = loadConfig(process.cwd(), process.env);
@@ -404,6 +441,17 @@ async function main() {
         })
       : null;
     const supervision = service.supervision;
+    const blockerAdvisor = triage
+      ? new BlockerAdvisor({
+          models: service.models,
+          modelRef: triage.model,
+          thinkingLevel: triage.thinkingLevel,
+          timeoutMs: config.inbox.triage.timeout_ms,
+          telemetry: service.telemetry,
+          spendGuard: service.spendGuard,
+          resolveHost: (event) => resolveBlockerInspectionHost(service, mcpServers, event),
+        })
+      : null;
     const herdrClient = service.herdr?.client;
     const defaultBrokerDwellSeconds = config.inbox.sources["herdr:*"]?.desk_dwell_seconds ?? 60;
     questionBroker = new PiQuestionBroker({
@@ -488,6 +536,7 @@ async function main() {
         return true;
       },
       emitToEventBus: emitProactiveEventBusAlert,
+      adviseBlocker: blockerAdvisor ? (event) => blockerAdvisor.advise(event) : undefined,
       hasActiveHerdrBrokerRequest: (groupKey) =>
         Boolean(
           questionBroker?.hasActiveForHerdrGroupKey(groupKey) ||

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { CardAction, CardArtifact, CardBlock } from "@unharness/protocol";
 import type {
   InboxConfig,
   InboxQuietHoursConfig,
@@ -32,11 +33,16 @@ import {
   type InboxStore,
   isNoReply,
   MAX_DIGEST_FEEDBACK_ITEMS,
+  readHerdrDetailsMeta,
   redactInboxText,
 } from "./store.ts";
 import {
+  type BlockerAdviceOutcome,
+  type BlockerRecommendation,
+  type BlockerRecommendationKind,
   formatTriageDecisionNote,
   formatTriageNotifyAlert,
+  resolveBlockerTarget,
   type TriageAction,
   type TriageOutcome,
 } from "./triage.ts";
@@ -147,6 +153,143 @@ export function formatHerdrBlockedNotificationTag(groupKey: string): string {
   return `herdr:blocked:${safe}`;
 }
 
+/**
+ * A screen-level Herdr blocker with no structured fast path: a `question` or `permission` prompt
+ * (brokered requests are suppressed before this point), or an `error` watch alert. `auth`
+ * blockers never qualify.
+ */
+export function isAdvisableHerdrBlocker(event: InboxEventRecord): boolean {
+  if (!event.herdr) return false;
+  if (event.kind === "blocked") {
+    return event.herdr.status_kind === "question" || event.herdr.status_kind === "permission";
+  }
+  return event.kind === "alert" && readHerdrDetailsMeta(event.details).status === "error";
+}
+
+export interface HerdrUnblockProposal {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  /** Message the card action sends to the main session to propose the call. */
+  readonly text: string;
+}
+
+/**
+ * Builds the `herdr_unblock` call matching a recommendation, bound to the event's
+ * `expected_status_ms` and `expected_turn`. The call still needs Tier-2 operator approval.
+ * Returns null when the recommendation has no concrete response or the event cannot be addressed.
+ */
+export function buildHerdrUnblockProposal(
+  event: InboxEventRecord,
+  recommendation: BlockerRecommendation,
+  toolName: string,
+): HerdrUnblockProposal | null {
+  const herdr = event.herdr;
+  const target = resolveBlockerTarget(event);
+  if (
+    event.kind !== "blocked" ||
+    !herdr ||
+    !target ||
+    herdr.status_ms === undefined ||
+    herdr.turn === undefined ||
+    recommendation.recommendation === "inspect"
+  ) {
+    return null;
+  }
+  let response: { keys: string[] } | { text: string };
+  if (recommendation.keys) {
+    response = { keys: recommendation.keys };
+  } else if (recommendation.text && redactInboxText(recommendation.text) === recommendation.text) {
+    response = { text: recommendation.text };
+  } else {
+    return null;
+  }
+  const args = {
+    target: target.target,
+    ...(target.machine ? { machine: target.machine } : {}),
+    expected_status_ms: herdr.status_ms,
+    expected_turn: herdr.turn,
+    ...response,
+  };
+  return {
+    toolName,
+    args,
+    text: `Call ${toolName} with exactly these arguments (advisory ${recommendation.recommendation} for a blocked Herdr terminal; it needs my approval): ${JSON.stringify(args)}`,
+  };
+}
+
+const RECOMMENDATION_ACTION_LABELS: Record<BlockerRecommendationKind, string> = {
+  approve: "Propose approval",
+  deny: "Propose denial",
+  answer: "Propose answer",
+  inspect: "Inspect",
+};
+
+function attachRecommendationToCard(
+  card: CardArtifact,
+  recommendation: BlockerRecommendation,
+  proposal: HerdrUnblockProposal | null,
+): void {
+  const kind = recommendation.recommendation;
+  const section: CardBlock = {
+    type: "section",
+    title: "Recommendation (advisory)",
+    default_open: true,
+    blocks: [
+      {
+        type: "callout",
+        tone: "neutral",
+        text: `${kind[0]?.toUpperCase()}${kind.slice(1)}: ${redactInboxText(recommendation.reason)}`,
+      },
+      ...(recommendation.keys
+        ? [
+            {
+              type: "fields" as const,
+              items: [{ label: "Keys", value: recommendation.keys.join(" "), mono: true }],
+            },
+          ]
+        : recommendation.text
+          ? [
+              {
+                type: "code" as const,
+                label: "Reply",
+                code: redactInboxText(recommendation.text).slice(0, 1_200),
+              },
+            ]
+          : []),
+    ],
+  };
+  const actionsIndex = card.blocks.findLastIndex((block) => block.type === "actions");
+  const insertAt = actionsIndex >= 0 ? actionsIndex : card.blocks.length;
+  card.blocks.splice(insertAt, 0, section);
+  if (!proposal) return;
+  const proposeAction: CardAction = {
+    action: "send_message",
+    label: RECOMMENDATION_ACTION_LABELS[kind],
+    text: proposal.text,
+  };
+  const actions = card.blocks[insertAt + 1];
+  if (actions?.type === "actions") {
+    actions.items.unshift(proposeAction);
+  } else {
+    card.blocks.push({ type: "actions", items: [proposeAction] });
+  }
+}
+
+function formatRecommendationAlert(
+  event: InboxEventRecord,
+  recommendation: BlockerRecommendation,
+  herdrFocusBaseUrl?: string,
+): string {
+  const lines = [
+    `**[${redactInboxText(event.client)}]** (${event.kind}, ${event.urgency})`,
+    redactInboxText(event.summary).slice(0, 300),
+  ];
+  const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
+  if (focusUrl) lines.push(`[Focus in Herdr](${focusUrl})`);
+  lines.push(`Recommendation (advisory): ${recommendation.recommendation}`);
+  return lines.join("\n");
+}
+
 export interface InboxSubmitReply {
   readonly text?: string | null;
   readonly answerId?: number;
@@ -244,6 +387,11 @@ export interface InboxRouterOptions {
     readonly event: InboxEventRecord;
   }) => void | Promise<void>;
   readonly hasActiveHerdrBrokerRequest?: (groupKey: string) => boolean;
+  /**
+   * Advisory recommendation for screen-level Herdr blockers (question/permission prompts with no
+   * broker request, and `error` watch alerts). Runs in isolation; its output is only displayed.
+   */
+  readonly adviseBlocker?: (event: InboxEventRecord) => Promise<BlockerAdviceOutcome>;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -266,6 +414,7 @@ export class InboxRouter {
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
   private readonly onHerdrResolved?: InboxRouterOptions["onHerdrResolved"];
   private readonly hasActiveHerdrBrokerRequest?: InboxRouterOptions["hasActiveHerdrBrokerRequest"];
+  private readonly adviseBlocker?: InboxRouterOptions["adviseBlocker"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
@@ -292,6 +441,7 @@ export class InboxRouter {
     this.emitToEventBus = options.emitToEventBus;
     this.onHerdrResolved = options.onHerdrResolved;
     this.hasActiveHerdrBrokerRequest = options.hasActiveHerdrBrokerRequest;
+    this.adviseBlocker = options.adviseBlocker;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
@@ -609,6 +759,11 @@ export class InboxRouter {
       return this.dispatchSkillScript(event, src.run);
     }
 
+    // 7c. Screen-level Herdr blockers -> isolated advisory recommendation on the plain card.
+    if (this.adviseBlocker && isAdvisableHerdrBlocker(event)) {
+      return this.dispatchBlockerRecommendation(event, this.adviseBlocker);
+    }
+
     // 8. Immediate mode -> enforce persistent proactive LLM wake budget.
     return this.dispatchImmediate(event);
   }
@@ -669,6 +824,70 @@ export class InboxRouter {
       noReply: false,
       triageAction: "notify_now",
     };
+  }
+
+  private async dispatchBlockerRecommendation(
+    event: InboxEventRecord,
+    advise: NonNullable<InboxRouterOptions["adviseBlocker"]>,
+  ): Promise<RouteOutcome> {
+    const budget = this.store.tryConsumeWakeBudget(
+      event.client,
+      this.config.budget.max_per_source_per_hour,
+      this.config.budget.max_total_per_day,
+    );
+    if (!budget.allowed) {
+      const reason = budget.reason ?? "budget_exhausted";
+      await this.deliverFailOpen(event, `recommendation_${reason}`);
+      return { action: "bypassed", reason };
+    }
+
+    let advice: BlockerAdviceOutcome;
+    try {
+      advice = await advise(event);
+    } catch (err) {
+      advice = {
+        ok: false,
+        kind: "provider_error",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    if (!advice.ok) {
+      const reason = `recommendation_${advice.kind}`;
+      await this.deliverFailOpen(event, reason);
+      return { action: "bypassed", reason };
+    }
+
+    const focusBaseUrl = this.config.herdr_focus_base_url;
+    const { recommendation } = advice;
+    const proposal = buildHerdrUnblockProposal(event, recommendation, advice.unblockTool);
+    const card = buildInboxAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
+    attachRecommendationToCard(card, recommendation, proposal);
+    // The event-bus text is recorded into the main session, so it carries only the
+    // recommendation kind; the model's reason stays on the card and the Telegram message.
+    const alertText = formatRecommendationAlert(event, recommendation, focusBaseUrl);
+    const safeClient = sanitizeSegment(event.client);
+    const herdrKey = event.kind === "blocked" ? computeHerdrGroupKey(event.herdr) : null;
+    const tag = herdrKey
+      ? formatHerdrBlockedNotificationTag(herdrKey)
+      : `inbox:${safeClient}:${event.id}`;
+
+    if (this.emitToEventBus) {
+      await this.emitToEventBus({
+        messageId: `msg_inbox_advice_${event.id}`,
+        source: `inbox:advice:${safeClient}`,
+        text: alertText,
+        pushUrgency: event.urgency,
+        notificationTag: tag,
+        card: { title: card.title ?? event.summary, json: JSON.stringify(card) },
+        correlation: { inboxClient: event.client, inboxEventId: event.id },
+      });
+    }
+    if (this.deliverToTelegram) {
+      const reason = redactInboxText(recommendation.reason);
+      await this.deliverToTelegram(`${alertText}\n${reason}`).catch(() => false);
+    }
+    this.store.markTriaged(event.id, "triaged", `recommendation:${recommendation.recommendation}`);
+    return { action: "triaged", delivered: true, noReply: false, triageAction: "notify_now" };
   }
 
   private async dispatchSkillScript(
