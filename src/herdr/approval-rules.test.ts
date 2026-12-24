@@ -78,6 +78,10 @@ describe("evaluateApprovalRules", () => {
     ["question glob", "cat .en?.local"],
     ["bracket glob", "cat .en[v].local"],
     ["tilde", "cat ~/.ssh/id_ed25519"],
+    ["flag-value", "cat --file=.env.local"],
+    ["quoted flag-value", 'cat --file=".env.local"'],
+    ["glob flag-value", "cat --file=.env*"],
+    ["nested flag-value", "cat --opt=key=.env.local"],
   ])(
     "a %s sensitive command argument evaluates to ask under a matching allow prefix",
     (_form, command) => {
@@ -88,6 +92,20 @@ describe("evaluateApprovalRules", () => {
       ).toBe("allow");
     },
   );
+
+  test("a sensitive --env-file=value evaluates to ask like the separated form", () => {
+    for (const command of ["bun test --env-file=.env.local", "bun test --env-file .env.local"]) {
+      expect(evaluateApprovalRules(facts({ command }), context(), [bunTest])).toEqual({
+        effect: "ask",
+        ruleId: null,
+        reason: "sensitive_path",
+      });
+    }
+    expect(
+      evaluateApprovalRules(facts({ command: "bun test --reporter=junit" }), context(), [bunTest])
+        .effect,
+    ).toBe("allow");
+  });
 
   test("allows an edit lexically inside cwd", () => {
     expect(

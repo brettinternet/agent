@@ -202,10 +202,10 @@ and no roots. `task doctor` warns about an allow rule that constrains none of
 Whatever the rules say, these always evaluate to `ask` instead of `allow`: a
 mode other than `autopilot`, a restricted-trust machine or client, a missing
 `cwd` or one outside `supervision.autopilot.roots.<machine>` (a machine with no
-roots never auto-allows), a `cwd`, path, or unquoted command argument on the
-sensitive-path list, a tool input in which redaction found a secret, and an
-agent that already received `max_auto_allows_per_agent_per_hour` automatic
-allows in the last hour.
+roots never auto-allows), a `cwd`, path, unquoted command argument, or value
+after an `=` in an argument (`--env-file=.env.local`) on the sensitive-path
+list, a tool input in which redaction found a secret, and an agent that already
+received `max_auto_allows_per_agent_per_hour` automatic allows in the last hour.
 
 Every evaluation is stored in `autopilot_audit` (30 days) with the time, mode,
 source, machine, agent, terminal, tool, redacted input preview, effect, rule ID,

@@ -187,9 +187,14 @@ function touchesSensitivePath(facts: ApprovalFacts, cwd: string): boolean {
   const candidates = [cwd, ...facts.paths.map((path) => resolveLexical(path, cwd))];
   if (facts.command !== null) {
     // Unquoted argv catches `".env"` and `.en""v`; unparseable commands never match an allow rule.
-    candidates.push(
-      ...(splitSimpleCommand(facts.command) ?? facts.command.split(/\s+/).filter(Boolean)),
-    );
+    const argv = splitSimpleCommand(facts.command) ?? facts.command.split(/\s+/).filter(Boolean);
+    for (const token of argv) {
+      candidates.push(token);
+      // `--env-file=.env.local`: every value after an `=` is a path candidate too.
+      for (let idx = token.indexOf("="); idx !== -1; idx = token.indexOf("=", idx + 1)) {
+        candidates.push(token.slice(idx + 1));
+      }
+    }
   }
   return candidates.some((candidate) => isSensitiveRelativePath(candidate));
 }
