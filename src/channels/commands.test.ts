@@ -3,12 +3,13 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentConfigSchema } from "../config.ts";
+import { AgentConfigSchema, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
+import { AutopilotApprovals } from "../herdr/approval-rules.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
-import { openService } from "../service.ts";
+import { type AgentService, openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import {
   formatApprovalsCommand,
@@ -452,5 +453,57 @@ describe("/dispatch, /run, and /runs", () => {
       await rm(dir, { recursive: true, force: true });
       await rm(allowedDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("/autopilot log", () => {
+  it("prints recent decisions with redacted input and makes no model call", async () => {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    const presence = new DeskPresenceTracker({ now: () => clock.now, autoScheduleTimers: false });
+    const supervision = new SupervisionController({
+      db,
+      presence,
+      now: () => clock.now,
+      autoScheduleTimers: false,
+    });
+    supervision.setOverride("autopilot", 3_600_000);
+    const autopilot = new AutopilotApprovals({
+      db,
+      config: AutopilotConfigSchema.parse({
+        rules: [{ id: "curl", effect: "allow", command_prefix: ["curl"] }],
+        roots: { "work-a": ["/Users/example/dev"] },
+      }),
+      supervision,
+      now: () => clock.now,
+    });
+    const secret = "abcdef1234567890secret";
+    autopilot.evaluate({
+      source: "claude",
+      tool: "Bash",
+      toolInput: { command: `curl -H "Authorization: Bearer ${secret}" https://example.com` },
+      cwd: "/Users/example/dev/watch",
+      machine: "work-a",
+      client: "work-a",
+      agent: "claude-1",
+    });
+
+    // Any service member other than supervision/store (model, prompt, submit, ...) is a model path.
+    const touched: string[] = [];
+    const service = new Proxy({ supervision, store: { appDb: db } } as Record<string, unknown>, {
+      get(target, prop) {
+        if (typeof prop === "string" && !(prop in target)) touched.push(prop);
+        return target[prop as string];
+      },
+    }) as unknown as AgentService;
+
+    const out = await handleSlashCommand(service, "autopilot", "log 5");
+    expect(out).toContain("**Autopilot log**");
+    expect(out).toContain("ask (secret)");
+    expect(out).toContain("claude work-a/claude-1 · Bash");
+    expect(out).toContain("[REDACTED]");
+    expect(out).not.toContain(secret);
+    expect(touched).toEqual([]);
+    db.close();
   });
 });

@@ -26,6 +26,7 @@ import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
 import { ClaudeApprovalBroker, ClaudePermissionRequestSchema } from "./herdr/approval-broker.ts";
+import { AutopilotApprovals } from "./herdr/approval-rules.ts";
 import { FleetAttentionMonitor } from "./herdr/attention.ts";
 import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
@@ -507,12 +508,19 @@ async function main() {
       : null;
     const herdrClient = service.herdr?.client;
     const defaultBrokerDwellSeconds = config.inbox.sources["herdr:*"]?.desk_dwell_seconds ?? 60;
+    const autopilot = new AutopilotApprovals({
+      db: service.store.appDb,
+      config: config.supervision.autopilot,
+      supervision,
+      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+    });
     questionBroker = new PiQuestionBroker({
       db: service.store.appDb,
       questions: service.questions,
       presence: supervision,
       events: service.events,
       defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
+      autopilot,
       writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
@@ -524,6 +532,7 @@ async function main() {
       events: service.events,
       restrictedHosts: collectRestrictedHosts(config),
       resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
+      autopilot,
       writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,

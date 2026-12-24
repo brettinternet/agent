@@ -20,6 +20,7 @@ import {
 } from "./config.ts";
 import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
 import type { AgentExtension } from "./extensions/types.ts";
+import { isUnconstrainedAllowRule } from "./herdr/approval-rules.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
 import { HttpMcpClient } from "./mcp/bridge.ts";
@@ -133,6 +134,15 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       detail: `invalid config: ${error instanceof Error ? error.message : String(error)}`,
     });
     return checks;
+  }
+
+  const unconstrained = config.supervision.autopilot.rules.filter(isUnconstrainedAllowRule);
+  if (unconstrained.length > 0) {
+    checks.push({
+      name: "supervision:autopilot",
+      status: "warn",
+      detail: `allow rule(s) ${unconstrained.map((rule) => rule.id).join(", ")} constrain none of tool, command_prefix, or path_within`,
+    });
   }
 
   const hostTrustProfiles = collectHostTrustProfiles(config);

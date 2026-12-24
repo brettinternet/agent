@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { ModelRef, UsageState } from "@earendil-works/pi-durable";
 import { formatCallDuration } from "@unharness/live-voice";
@@ -5,6 +6,7 @@ import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import { formatHandoffReplyText } from "../handoff.ts";
+import { type AutopilotAuditRow, listAutopilotAudit } from "../herdr/approval-rules.ts";
 import { formatFleetTree } from "../herdr/fleet.ts";
 import { formatRunsList } from "../herdr/runs.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
@@ -91,6 +93,19 @@ export function formatSupervisionMode(status: SupervisionStatus, now = Date.now(
   return `**Mode:** \`${status.mode}\` · ${status.source}${expiry}`;
 }
 
+const DEFAULT_AUTOPILOT_LOG_ROWS = 10;
+
+export function formatAutopilotLog(rows: readonly AutopilotAuditRow[], now = Date.now()): string {
+  if (rows.length === 0) return "No autopilot decisions recorded.";
+  const lines = rows.map((row) => {
+    const origin = [row.machine, row.agent ?? row.terminal].filter(Boolean).join("/");
+    const verdict = row.ruleId ? `${row.effect} \`rule:${row.ruleId}\`` : row.effect;
+    const reason = row.effect === "ask" ? ` (${row.reason})` : "";
+    return `- ${formatRelativeAge(row.at, now)} · ${verdict}${reason} · ${row.mode} · ${row.source} ${origin} · ${row.tool}: \`${row.inputPreview.replaceAll("`", "'")}\``;
+  });
+  return ["**Autopilot log**", "", ...lines].join("\n");
+}
+
 const AWAY_USAGE =
   "Usage: `/away [duration]` — e.g. `/away 30m`; without a duration it lasts until `/desk`.";
 
@@ -103,8 +118,14 @@ export function handleSupervisionCommand(
   command: string,
   args: string,
   now = Date.now(),
+  auditDb?: Database,
 ): string | null {
   const raw = args.trim();
+  const log = /^log(?:\s+(\d{1,3}))?$/i.exec(raw);
+  if (command === "autopilot" && log && auditDb) {
+    const limit = log[1] ? Number(log[1]) : DEFAULT_AUTOPILOT_LOG_ROWS;
+    return formatAutopilotLog(listAutopilotAudit(auditDb, limit), now);
+  }
   switch (command) {
     case "mode":
       return formatSupervisionMode(supervision.getStatus(), now);
@@ -758,7 +779,13 @@ export async function handleSlashCommand(
     case "desk":
     case "away":
     case "autopilot":
-      return handleSupervisionCommand(service.supervision, command, args);
+      return handleSupervisionCommand(
+        service.supervision,
+        command,
+        args,
+        Date.now(),
+        service.store.appDb,
+      );
     case "fleet": {
       if (!service.fleet)
         return "No fleet hosts: enable Herdr or bridge a host exposing herdr_snapshot.";

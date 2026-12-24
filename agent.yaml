@@ -175,6 +175,13 @@ supervision:
   # Example (put real templates in agent.local.yaml):
   #   implement: { host: local, kind: pi, role: worker, prompt: "/skill:backlog-implement {args}" }
   run_templates: {}
+  # Host-enforced approval rules applied only in `autopilot` (see docs/agent-brokers.md).
+  # Ships with no rules and no roots, so every request is relayed to the operator.
+  autopilot:
+    rules: []
+    # Per-machine directories in which requests may be auto-allowed: `<machine>: [/abs/path]`.
+    roots: {}
+    max_auto_allows_per_agent_per_hour: 30
 
 channels:
   telegram:

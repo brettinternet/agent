@@ -197,12 +197,15 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                                               |
 | `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again                 |
 | `/mode`                                                 | Show the supervision mode, its source (`presence` or `override`), and the expiry                                         |
+| `/autopilot log [n]`                                    | Show recent autopilot approval-rule decisions with redacted input                                                        |
 
 The supervision mode decides whether coding-agent questions and permission
 requests stay at the desk or relay to the phone. It follows desk presence unless
 overridden; `/autopilot` needs a duration up to
-`supervision.autopilot_max_hours` (default 12). See
-[docs/fleet.md](docs/fleet.md).
+`supervision.autopilot_max_hours` (default 12). In `autopilot`, approvals
+matching host-configured `supervision.autopilot.rules` resolve without the phone
+(none ship by default). See [docs/fleet.md](docs/fleet.md) and
+[docs/agent-brokers.md](docs/agent-brokers.md#autopilot-rules).
 
 ### Telemetry, Trace Spans & Spend Guard (`telemetry`, `budgets`)
 

@@ -1276,6 +1276,24 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           return jsonResponse(formatPermissionHookOutput(submitted), 200);
         }
 
+        if (submitted.status === "resolved") {
+          const hookOutput = formatPermissionHookOutput(submitted.outcome);
+          if (isAsync) {
+            return jsonResponse(
+              {
+                ok: true,
+                status: submitted.status,
+                request_id: submitted.requestId,
+                rule_id: submitted.ruleId,
+                decision: submitted.outcome.decision,
+                hook_output: hookOutput,
+              },
+              200,
+            );
+          }
+          return jsonResponse(hookOutput, 200);
+        }
+
         if (isAsync) {
           return jsonResponse(
             {

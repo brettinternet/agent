@@ -66,16 +66,17 @@ blocking silently in a background terminal:
 
 ### Field Constraints
 
-| Field                | Type    | Constraints / Defaults                                                 |
-| -------------------- | ------- | ---------------------------------------------------------------------- |
-| `request_id`         | string  | Optional, 1..64 chars matching `/^[A-Za-z0-9._:-]+$/`                  |
-| `session_id`         | string  | Optional, 1..64 chars (defaults to `"main"`)                           |
-| `machine`            | string  | Optional, 1..64 chars matching `/^[a-zA-Z0-9._-]+$/`                   |
-| `agent`              | string  | Optional, 1..64 chars matching `/^[a-zA-Z0-9._-]+$/`                   |
-| `pane_id`            | string  | Optional, `w<id>:p<id>` or `[machine/]t<id>`                           |
-| `questions`          | array   | Required, 1..4 question items                                          |
-| `expires_in_seconds` | integer | Optional, 60..3600 (default `900`)                                     |
-| `desk_dwell_seconds` | integer | Optional, 0..3600 (defaults to broker `defaultDeskDwellSeconds`, `60`) |
+| Field                | Type    | Constraints / Defaults                                                        |
+| -------------------- | ------- | ----------------------------------------------------------------------------- |
+| `request_id`         | string  | Optional, 1..64 chars matching `/^[A-Za-z0-9._:-]+$/`                         |
+| `session_id`         | string  | Optional, 1..64 chars (defaults to `"main"`)                                  |
+| `machine`            | string  | Optional, 1..64 chars matching `/^[a-zA-Z0-9._-]+$/`                          |
+| `agent`              | string  | Optional, 1..64 chars matching `/^[a-zA-Z0-9._-]+$/`                          |
+| `pane_id`            | string  | Optional, `w<id>:p<id>` or `[machine/]t<id>`                                  |
+| `questions`          | array   | Required, 1..4 question items                                                 |
+| `expires_in_seconds` | integer | Optional, 60..3600 (default `900`)                                            |
+| `desk_dwell_seconds` | integer | Optional, 0..3600 (defaults to broker `defaultDeskDwellSeconds`, `60`)        |
+| `approval`           | object  | Optional structured command approval; see [Autopilot Rules](#autopilot-rules) |
 
 Each item in `questions`:
 
@@ -94,6 +95,122 @@ When `pane_id` or `agent` is supplied, the broker derives `herdr_group_key` via
 `computeHerdrGroupKey` (`herdr:<machine>:<pane_id|agent>`, defaulting `machine`
 to `local`). Resolving or closing that Herdr pane cancels all `deferred` and
 `open` broker requests for that group key.
+
+## Autopilot Rules
+
+In the `autopilot` supervision mode (see `docs/fleet.md`), host code resolves
+structured approval requests from both brokers against
+`supervision.autopilot.rules` before relaying them. Outside `autopilot` every
+request takes the normal relay path, and rules have no effect.
+
+### The `approval` object
+
+A Pi broker request with exactly one question may carry a top-level `approval`
+describing the command the question asks about:
+
+```json
+{
+  "questions": [
+    {
+      "header": "Command guard",
+      "question": "Run `bun test src/herdr`?",
+      "options": [{ "label": "Allow once" }, { "label": "Block" }]
+    }
+  ],
+  "approval": {
+    "kind": "command",
+    "command": "bun test src/herdr",
+    "cwd": "/Users/example/dev/watch",
+    "rule_id": "guard.unknown-command",
+    "allow_option": "Allow once",
+    "deny_option": "Block"
+  }
+}
+```
+
+| Field          | Constraints                                                                  |
+| -------------- | ---------------------------------------------------------------------------- |
+| `kind`         | `"command"`                                                                  |
+| `command`      | 1..4000 chars; longer requests are rejected                                  |
+| `cwd`          | 1..512 chars, the command's working directory                                |
+| `rule_id`      | Optional, the command guard's rule; informational only                       |
+| `allow_option` | Label of the option to answer with when a rule allows; must exist            |
+| `deny_option`  | Label of the option to answer with when a rule denies; must exist and differ |
+
+A single-question request whose option fields name no option of that question is
+rejected with `400`. A request without `approval`, or with more than one
+question, is always relayed. When a rule resolves the request, it is stored as
+`answered` with the chosen option and `resolvedBy: "rule:<id>"`, and it is never
+surfaced to the operator. Pi requests evaluate as `source: pi` and `tool: bash`.
+
+Claude Code `PermissionRequest` payloads are already structured: the tool name,
+`tool_input`, `cwd`, and `machine` feed the evaluator directly (see
+`docs/claude-permission-hook.md`).
+
+### Rule schema
+
+```yaml
+supervision:
+  autopilot:
+    rules:
+      - {
+          id: tests,
+          effect: allow,
+          tool: Bash,
+          command_prefix: [bun test, task test],
+        }
+      - {
+          id: edits,
+          effect: allow,
+          tool: Edit,
+          path_within: cwd,
+          machines: [work-a],
+        }
+      - { id: no-push, effect: deny, command_prefix: [git push] }
+    roots:
+      work-a: [/Users/example/dev]
+    max_auto_allows_per_agent_per_hour: 30
+```
+
+| Field            | Meaning                                                                         |
+| ---------------- | ------------------------------------------------------------------------------- |
+| `id`             | Unique rule ID, `[A-Za-z0-9._-]{1,64}`                                          |
+| `effect`         | `allow` or `deny`                                                               |
+| `source`         | Optional `claude`, `pi`, or `codex`                                             |
+| `tool`           | Optional tool name, compared case-insensitively                                 |
+| `command_prefix` | Optional list of argv prefixes, each written space-separated (`bun test`)       |
+| `path_within`    | Optional `cwd`: every path in the tool input must stay inside the request `cwd` |
+| `machines`       | Optional list of machine labels                                                 |
+| `repos`          | Optional list of names, matched against the segments of the request `cwd`       |
+
+Every field a rule sets must match. A matching deny rule wins, then a matching
+allow rule, else the request is relayed (`ask`). The defaults ship with no rules
+and no roots. `task doctor` warns about an allow rule that constrains none of
+`tool`, `command_prefix`, or `path_within`.
+
+- **Commands:** an allow prefix matches only one simple command whose argv
+  starts with the prefix. A command containing `;`, `&`, `|`, `<`, `>`, `$`,
+  backticks, parentheses, braces, glob or tilde characters (`*`, `?`, `[`, `~`),
+  a backslash, a newline, unbalanced quotes, or a leading environment assignment
+  never matches an allow rule. Deny prefixes match the start of any command
+  segment.
+- **Paths:** the evaluator reads `file_path`, `path`, and `notebook_path` from
+  the tool input. `path_within: cwd` needs at least one path, and every path
+  must normalise lexically inside `cwd`. Symlinks are not resolved because the
+  daemon may not share the agent's filesystem.
+
+Whatever the rules say, these always evaluate to `ask` instead of `allow`: a
+mode other than `autopilot`, a restricted-trust machine or client, a missing
+`cwd` or one outside `supervision.autopilot.roots.<machine>` (a machine with no
+roots never auto-allows), a `cwd`, path, unquoted command argument, or value
+after an `=` in an argument (`--env-file=.env.local`) on the sensitive-path
+list, a tool input in which redaction found a secret, and an agent that already
+received `max_auto_allows_per_agent_per_hour` automatic allows in the last hour.
+
+Every evaluation is stored in `autopilot_audit` (30 days) with the time, mode,
+source, machine, agent, terminal, tool, redacted input preview, effect, rule ID,
+and reason. `/autopilot log [n]` prints the most recent rows without a model
+call.
 
 ## Terminal Result Contract
 

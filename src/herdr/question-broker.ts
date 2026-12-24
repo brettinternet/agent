@@ -15,6 +15,7 @@ import {
   type QuestionRecord,
   type QuestionStore,
 } from "../questions/store.ts";
+import type { AutopilotApprovals } from "./approval-rules.ts";
 
 export const DEFAULT_BROKER_EXPIRES_IN_SECONDS = 900;
 export const DEFAULT_DESK_DWELL_SECONDS = 60;
@@ -46,6 +47,26 @@ export const PiBrokerQuestionItemSchema = z
 
 export type PiBrokerQuestionItemInput = z.input<typeof PiBrokerQuestionItemSchema>;
 export type PiBrokerQuestionItem = z.infer<typeof PiBrokerQuestionItemSchema>;
+
+export const MAX_BROKER_APPROVAL_COMMAND_CHARS = 4000;
+
+/** Structured command approval a single-question request may carry for autopilot rules. */
+export const PiBrokerApprovalSchema = z
+  .object({
+    kind: z.literal("command"),
+    command: z.string().min(1).max(MAX_BROKER_APPROVAL_COMMAND_CHARS),
+    cwd: z.string().trim().min(1).max(512),
+    rule_id: z.string().trim().min(1).max(128).optional(),
+    allow_option: z.string().trim().min(1).max(120),
+    deny_option: z.string().trim().min(1).max(120),
+  })
+  .strict()
+  .refine((approval) => approval.allow_option !== approval.deny_option, {
+    message: "allow_option and deny_option must differ",
+    path: ["deny_option"],
+  });
+
+export type PiBrokerApproval = z.infer<typeof PiBrokerApprovalSchema>;
 
 export const PiBrokerQuestionRequestSchema = z
   .object({
@@ -89,8 +110,22 @@ export const PiBrokerQuestionRequestSchema = z
       .max(3600)
       .default(DEFAULT_BROKER_EXPIRES_IN_SECONDS),
     desk_dwell_seconds: z.number().int().min(0).max(3600).optional(),
+    approval: PiBrokerApprovalSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((request, ctx) => {
+    const first = request.questions[0];
+    if (!request.approval || request.questions.length !== 1 || !first) return;
+    for (const field of ["allow_option", "deny_option"] as const) {
+      if (!first.options.some((opt) => opt.label === request.approval?.[field])) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["approval", field],
+          message: `${field} must name an option of the question`,
+        });
+      }
+    }
+  });
 
 export type PiBrokerQuestionRequestInput = z.input<typeof PiBrokerQuestionRequestSchema>;
 export type PiBrokerQuestionRequest = z.infer<typeof PiBrokerQuestionRequestSchema>;
@@ -210,6 +245,8 @@ export interface PiQuestionBrokerOptions {
   readonly writeDoc?: (key: string, value: unknown, machine?: string) => Promise<void>;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
+  /** Host-enforced autopilot rules evaluated for single-question requests carrying `approval`. */
+  readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
 }
 
 interface BrokerRow {
@@ -478,6 +515,7 @@ export class PiQuestionBroker {
   private readonly writeDoc?: (key: string, value: unknown, machine?: string) => Promise<void>;
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
+  private readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
 
   private readonly dwellTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly waiters = new Map<string, Set<(result: PiBrokerTerminalResult) => void>>();
@@ -494,6 +532,7 @@ export class PiQuestionBroker {
     this.writeDoc = options.writeDoc;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
+    this.autopilot = options.autopilot;
     this.initSchema();
     this.restoreDwellTimers();
   }
@@ -759,6 +798,82 @@ export class PiQuestionBroker {
 
     const redactedQuestions = redactQuestionItems(parsed.questions);
     const expiresAt = nowMs + parsed.expires_in_seconds * 1000;
+
+    if (parsed.approval && parsed.questions.length === 1 && this.autopilot) {
+      const approval = parsed.approval;
+      const ruled = this.autopilot.evaluate({
+        source: "pi",
+        tool: "bash",
+        toolInput: { command: approval.command },
+        cwd: approval.cwd,
+        machine: machine ?? client,
+        client,
+        agent,
+        terminal: paneId,
+      });
+      if (ruled.effect !== "ask" && ruled.ruleId) {
+        const label = ruled.effect === "allow" ? approval.allow_option : approval.deny_option;
+        const optionIndex = parsed.questions[0]?.options.findIndex((opt) => opt.label === label);
+        const item = redactedQuestions[0];
+        const selected = optionIndex === undefined ? undefined : item?.options[optionIndex];
+        if (item && selected) {
+          const result: PiBrokerAnsweredResult = {
+            status: "answered",
+            requestId,
+            answers: [
+              {
+                index: 0,
+                header: item.header,
+                question: item.question,
+                selectedOptions: [selected.label],
+                customText: null,
+                rawText: null,
+                resolvedBy: `rule:${ruled.ruleId}`,
+                answeredAt: nowMs,
+              },
+            ],
+            cancelled: false,
+            resolvedAt: nowMs,
+          };
+          this.db
+            .prepare(
+              `INSERT INTO pi_question_broker (
+                 request_id, client, session_id, machine, agent, pane_id, herdr_group_key,
+                 questions_json, answers_json, current_index, active_question_id,
+                 state, due_at, created_at, expires_at, resolved_at, result_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'answered', NULL, ?, ?, ?, ?)`,
+            )
+            .run(
+              requestId,
+              client,
+              sessionId,
+              machine,
+              agent,
+              paneId,
+              herdrGroupKey,
+              JSON.stringify(redactedQuestions),
+              JSON.stringify(result.answers),
+              nowMs,
+              expiresAt,
+              nowMs,
+              JSON.stringify(result),
+            );
+          void this.writeBrokerDoc(requestId, result, machine);
+          const record = this.get(requestId);
+          if (!record) throw new Error(`Failed to persist broker request "${requestId}"`);
+          return {
+            requestId,
+            status: record.state,
+            activeQuestionId: null,
+            herdrGroupKey,
+            dueAt: null,
+            expiresAt,
+            deduplicated: false,
+            record,
+          };
+        }
+      }
+    }
     const effectiveDwellSeconds = parsed.desk_dwell_seconds ?? this.defaultDeskDwellSeconds;
     const presenceState = this.presence.getState();
     const shouldDefer = presenceState === "active" && effectiveDwellSeconds > 0;

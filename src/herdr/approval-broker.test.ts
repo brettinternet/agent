@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { type AutopilotConfig, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
@@ -12,6 +13,7 @@ import {
   CODEX_PERMISSION_TOOL_NAME,
   formatPermissionHookOutput,
 } from "./approval-broker.ts";
+import { AutopilotApprovals, listAutopilotAudit } from "./approval-rules.ts";
 
 function createTestHarness(
   options: {
@@ -20,6 +22,7 @@ function createTestHarness(
     resolveTrustProfile?: (host: string) => "standard" | "restricted";
     writeDoc?: (key: string, value: unknown, machine?: string) => Promise<void>;
     emitApprovalRequested?: boolean;
+    autopilot?: AutopilotConfig;
   } = {},
 ) {
   const db = new Database(":memory:");
@@ -34,6 +37,15 @@ function createTestHarness(
     now,
     autoScheduleTimers: false,
   });
+  const autopilot = options.autopilot
+    ? new AutopilotApprovals({
+        db,
+        config: options.autopilot,
+        supervision,
+        resolveTrustProfile: options.resolveTrustProfile,
+        now,
+      })
+    : undefined;
   const broker = new ClaudeApprovalBroker({
     db,
     policy,
@@ -44,6 +56,7 @@ function createTestHarness(
     writeDoc: options.writeDoc,
     now,
     emitApprovalRequested: options.emitApprovalRequested,
+    autopilot,
   });
   return { db, policy, events, presence, supervision, broker };
 }
@@ -841,6 +854,156 @@ describe("Codex PermissionRequest", () => {
     } finally {
       await server.stop();
       presence.stop();
+      db.close();
+    }
+  });
+});
+
+describe("ClaudeApprovalBroker autopilot rules", () => {
+  const NOW = 1_700_000_000_000;
+  const autopilotConfig = (): AutopilotConfig =>
+    AutopilotConfigSchema.parse({
+      rules: [
+        { id: "tests", effect: "allow", tool: "Bash", command_prefix: ["bun test"] },
+        { id: "no-push", effect: "deny", command_prefix: ["git push"] },
+      ],
+      roots: { "work-a": ["/Users/example/dev"] },
+    });
+  const request = (id: string, command = "bun test src/herdr") => ({
+    request_id: id,
+    tool_name: "Bash",
+    tool_input: { command },
+    cwd: "/Users/example/dev/watch",
+    machine: "work-a",
+    agent: "claude-1",
+  });
+
+  test("allows a matching request in autopilot without a PolicyGate approval and audits the rule", async () => {
+    const { db, policy, supervision, broker } = createTestHarness({
+      now: () => NOW,
+      autopilot: autopilotConfig(),
+    });
+    try {
+      const notified: ApprovalRecord[] = [];
+      policy.addApprovalListener((approval) => {
+        notified.push(approval);
+      });
+      supervision.setOverride("autopilot", 3_600_000);
+
+      const res = await broker.submit("work-a", request("auto-allow"));
+      expect(res.status).toBe("resolved");
+      if (res.status !== "resolved") return;
+      expect(res.ruleId).toBe("tests");
+      expect(formatPermissionHookOutput(res.outcome)).toEqual({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+      });
+      expect(policy.listPending(NOW)).toHaveLength(0);
+      expect(notified).toHaveLength(0);
+      expect((await broker.waitForDecision("auto-allow", 1_000)).decision).toEqual({
+        behavior: "allow",
+      });
+      expect(listAutopilotAudit(db, 5)).toEqual([
+        expect.objectContaining({
+          mode: "autopilot",
+          source: "claude",
+          machine: "work-a",
+          agent: "claude-1",
+          tool: "Bash",
+          inputPreview: "bun test src/herdr",
+          effect: "allow",
+          ruleId: "tests",
+        }),
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a matching deny rule returns a deny decision naming the rule", async () => {
+    const { db, policy, supervision, broker } = createTestHarness({
+      now: () => NOW,
+      autopilot: AutopilotConfigSchema.parse({
+        ...autopilotConfig(),
+        rules: [
+          { id: "any-git", effect: "allow", command_prefix: ["git"] },
+          { id: "no-push", effect: "deny", command_prefix: ["git push"] },
+        ],
+      }),
+    });
+    try {
+      supervision.setOverride("autopilot", 3_600_000);
+      const res = await broker.submit("work-a", request("auto-deny", "git push origin main"));
+      expect(res.status).toBe("resolved");
+      if (res.status !== "resolved") return;
+      expect(res.ruleId).toBe("no-push");
+      expect(formatPermissionHookOutput(res.outcome)).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "deny", message: "Denied by autopilot rule:no-push" },
+        },
+      });
+      expect(policy.listPending(NOW)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("relays in away and passes through in desk exactly as with no rules configured", async () => {
+    const outcomes = async (autopilot?: AutopilotConfig) => {
+      const { db, policy, presence, supervision, broker } = createTestHarness({
+        now: () => NOW,
+        autopilot,
+      });
+      try {
+        presence.report("desk-host", { state: "active", ttl_seconds: 180 });
+        const desk = await broker.submit("work-a", request("desk-1"));
+        supervision.setOverride("away", 3_600_000);
+        const away = await broker.submit("work-a", request("away-1"));
+        return {
+          desk,
+          awayStatus: away.status,
+          pending: policy.listPending(NOW).map((approval) => approval.summary),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const withRules = await outcomes(autopilotConfig());
+    expect(withRules).toEqual(await outcomes());
+    expect(withRules.desk.status).toBe("passthrough");
+    expect(withRules.awayStatus).toBe("pending");
+    expect(withRules.pending).toHaveLength(1);
+  });
+
+  test("evaluates rules for an Inbox HTTP request in autopilot with no herdr extension or doc writer", async () => {
+    const { db, policy, presence, supervision, broker } = createTestHarness({
+      now: () => Date.now(),
+      autopilot: autopilotConfig(),
+    });
+    const token = `claude-a-${"a".repeat(20)}`;
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`work-a:${token}`),
+      store: new InboxStore(db),
+      presence,
+      approvalBroker: broker,
+    });
+    try {
+      supervision.setOverride("autopilot", 3_600_000);
+      const res = await fetch(`${server.url}/v1/broker/approvals/claude`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(request("http-auto")),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+      });
+      expect(policy.listPending()).toHaveLength(0);
+      expect(listAutopilotAudit(db, 1)[0]).toMatchObject({ effect: "allow", ruleId: "tests" });
+    } finally {
+      await server.stop();
       db.close();
     }
   });

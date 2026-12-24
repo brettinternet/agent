@@ -51,11 +51,11 @@ desk or reach the operator's phone. Every presence consumer reads it: Inbox desk
 suppression and dwell, the Pi question broker, the Claude Code approval broker,
 and the `presence` value passed to inbox skill scripts.
 
-| Mode        | Behavior                                                                                      |
-| ----------- | --------------------------------------------------------------------------------------------- |
-| `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue. |
-| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                |
-| `autopilot` | Relays like `away`, and keeps recorded runs alive (see [Keepalive](#keepalive)).              |
+| Mode        | Behavior                                                                                                                                                          |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue.                                                                     |
+| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                                                                                    |
+| `autopilot` | Resolves approvals matching `supervision.autopilot.rules` in host code, relays the rest like `away`, and keeps recorded runs alive (see [Keepalive](#keepalive)). |
 
 ### Effective mode
 
@@ -76,12 +76,16 @@ All are handled in Unharness, Telegram, and the CLI chat without a model call.
 | ----------------------- | ----------------------------------------------------------------------------------------- |
 | `/away [duration]`      | Override to `away`, for example `/away 30m`. Without a duration it lasts until `/desk`.   |
 | `/autopilot <duration>` | Override to `autopilot`, for example `/autopilot 2h`. Required, at most the maximum.      |
+| `/autopilot log [n]`    | Print the last `n` (default 10) autopilot rule evaluations with redacted input.           |
 | `/desk`                 | Clear any override; the mode follows presence again.                                      |
 | `/mode`                 | Show the mode, its source (`presence` or `override`), and the expiry. `/status` does too. |
 
 Durations use hours and minutes: `30m`, `2h`, `1h30m`. `/autopilot` refuses a
 missing duration or one above `supervision.autopilot_max_hours` (default `12`)
 and leaves the mode unchanged.
+
+Rules, per-machine roots, the hourly auto-allow cap, and the audit trail are
+described in [Autopilot Rules](agent-brokers.md#autopilot-rules).
 
 Each change emits a durable `supervision.mode_changed` session event with
 `from`, `to`, `source`, and `expires_at` (epoch ms, or `null`).
