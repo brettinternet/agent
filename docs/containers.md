@@ -295,9 +295,9 @@ The bridge is fail-closed across every mode (stdio, `--listen-socket`, and
 
 - **Explicit allowlist:** exposes zero tools unless `--groups` (or
   `HOST_MCP_BRIDGE_GROUPS`) lists one or more of `macos`, `herdr`, `watch`,
-  `tell`, `repos`, with optional `--allow-tools` narrowing and `policy.deny`
-  filtering. Generic shell execution and arbitrary filesystem tools are never
-  exposed.
+  `tell`, `repos`, `system`, with optional `--allow-tools` narrowing and
+  `policy.deny` filtering. Generic shell execution and arbitrary filesystem
+  tools are never exposed.
 - **Local containment preserved:** `herdr.allowed_roots`,
   `herdr.restricted_read_roots`, `herdr.ignore_focused`,
   `trust_profile: restricted`, `repos.allowed_roots` + sensitive-path blocking,
@@ -369,6 +369,36 @@ extensions:
       auto_allow_tools:
         - herdr_watch
 ```
+
+### Bridged system tools (keep a desk host awake)
+
+The opt-in `system` group serves the host's system tools, gated by two settings
+in that host's private `agent.local.yaml`:
+
+| Setting                           | Bridge serves                                                                                                      |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `extensions.system.enabled`       | `system_info` (read-only)                                                                                          |
+| `extensions.system.allow_actions` | `system_action` (`keep_awake`, `cancel_keep_awake`, `sleep_display`, `service_restart`, `audio_set`), with enabled |
+
+```yaml
+# Desk host agent.local.yaml
+extensions:
+  system:
+    enabled: true
+    allow_actions: true
+```
+
+Install the bridge with `system` in `--groups` (for example
+`task service:bridge:install -- --groups macos,herdr,watch,tell,system`). Use
+`--allow-tools` to keep `system_info` while removing `system_action`. On the
+daemon, add `system_info` and `system_action` to the bridge server's
+`allow_tools`; `system_info` classifies as read (Tier-1), while `system_action`
+fails closed to Tier-2 approval with the host badge (list it in `approve_tools`
+to make that explicit). `keep_awake` runs `caffeinate -t <seconds>`, so the
+power assertion ends at its requested duration even if the bridge exits;
+`cancel_keep_awake` or a bridge restart ends it sooner. Keep-awake state lives
+in the `--listen-socket` daemon, so a later `cancel_keep_awake` reaches the same
+assertion through `--connect-socket`.
 
 Recommended policy settings for a `macos_bridge: true` server:
 

@@ -1537,6 +1537,43 @@ describe("PolicyGate 3-tier enforcement", () => {
     }
   });
 
+  it("gates bridged system_action at Tier-2 with the host badge and keeps bridged system_info read-only", () => {
+    const db = new Database(":memory:");
+    try {
+      const desk = {
+        enabled: true,
+        host: "desk-host",
+        macos_bridge: true,
+        lazy: true,
+        command: ["echo"],
+        allow_tools: ["system_info", "system_action"],
+      };
+      const gate = new PolicyGate(db, basePolicy, {
+        mcpServers: {
+          desk,
+          desk_auto: { ...desk, auto_allow_tools: ["system_action"] },
+        },
+      });
+
+      expect(gate.evaluate("mcp_desk_system_info", { action: "power_assertions" })).toEqual({
+        tier: "allow",
+      });
+      const keepAwake = gate.evaluate("mcp_desk_system_action", {
+        action: "keep_awake",
+        duration_minutes: 10,
+      });
+      expect(keepAwake.tier).toBe("approve");
+      if (keepAwake.tier === "approve") {
+        expect(keepAwake.summary).toContain("[host: desk-host] system_action");
+      }
+      expect(gate.evaluate("mcp_desk_auto_system_action", { action: "keep_awake" })).toEqual({
+        tier: "allow",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it("enforces Tier-2 approval for Linkding write/batch tools while keeping read-only Linkding tools Tier-1", () => {
     const db = new Database(":memory:");
     try {

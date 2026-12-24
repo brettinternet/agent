@@ -155,6 +155,87 @@ describe("Host MCP Bridge", () => {
     }
   });
 
+  it("serves system tools only with the system group and gates them on enabled/allow_actions", async () => {
+    expect(parseHostBridgeGroups("system")).toEqual(["system"]);
+    const systemConfig = (system: Record<string, unknown>) =>
+      AgentConfigSchema.parse({ extensions: { system } });
+    const toolNamesFor = (
+      groups: Parameters<typeof createHostMcpBridge>[0]["groups"],
+      system: Record<string, unknown>,
+      allowTools?: string[],
+    ) => {
+      const bridge = createHostMcpBridge({
+        groups,
+        allowTools,
+        config: systemConfig(system),
+        platform: "darwin",
+      });
+      const names = [...bridge.toolNames];
+      bridge.close();
+      return names;
+    };
+
+    const all = { enabled: true, allow_actions: true };
+    expect(toolNamesFor([], all)).toEqual([]);
+    expect(toolNamesFor(["tell"], all)).not.toContain("system_action");
+    expect(toolNamesFor(["system"], { enabled: true, allow_actions: false })).toEqual([
+      "system_info",
+    ]);
+    expect(toolNamesFor(["system"], all)).toEqual(["system_info", "system_action"]);
+    expect(toolNamesFor(["system"], { enabled: false, allow_actions: true })).toEqual([]);
+    expect(toolNamesFor(["system"], all, ["system_info"])).toEqual(["system_info"]);
+
+    // keep_awake starts a caffeinate assertion bounded by its duration; cancel and close stop it.
+    const spawned: Array<{ durationSeconds: number; stopped: boolean }> = [];
+    const bridge = createHostMcpBridge({
+      groups: ["system"],
+      config: systemConfig(all),
+      platform: "darwin",
+      runner: new StubRunner(() => ({ exitCode: 0, stdout: "", stderr: "" })),
+      spawnKeepAwake: (durationSeconds) => {
+        const entry = { durationSeconds, stopped: false };
+        spawned.push(entry);
+        return {
+          pid: 4242,
+          startedAt: Date.now(),
+          expiresAt: Date.now() + durationSeconds * 1000,
+          stop() {
+            entry.stopped = true;
+          },
+        };
+      },
+    });
+    const callAction = async (args: Record<string, unknown>) => {
+      const res = await bridge.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "system_action", arguments: args },
+      });
+      const result = res?.result as { isError?: boolean; content: Array<{ text: string }> };
+      return { isError: result.isError, text: result.content[0]?.text ?? "" };
+    };
+    try {
+      const started = await callAction({ action: "keep_awake", duration_minutes: 10 });
+      expect(started.isError).toBeUndefined();
+      expect(started.text).toContain("keep-awake active for 10 minutes");
+      expect(spawned).toEqual([{ durationSeconds: 600, stopped: false }]);
+
+      const cancelled = await callAction({ action: "cancel_keep_awake" });
+      expect(cancelled.text).toContain("Cancelled active agent keep-awake");
+      expect(spawned[0]?.stopped).toBe(true);
+      expect((await callAction({ action: "cancel_keep_awake" })).text).toContain(
+        "No active agent keep-awake",
+      );
+
+      await callAction({ action: "keep_awake", duration_minutes: 5 });
+      expect(spawned[1]).toEqual({ durationSeconds: 300, stopped: false });
+    } finally {
+      bridge.close();
+    }
+    expect(spawned[1]?.stopped).toBe(true);
+  });
+
   it("enforces O_NOFOLLOW vault confinement and rejects path traversal and symlinks", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-host-bridge-vault-"));
     const vaultDir = join(dir, "vault");

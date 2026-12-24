@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Standalone, fail-closed MCP server exposing ONLY explicitly allowlisted
- * host tool groups (`macos`, `herdr`, `watch`, `tell`, `repos`) so a containerized
+ * host tool groups (`macos`, `herdr`, `watch`, `tell`, `repos`, `system`) so a containerized
  * Linux agent can invoke host-native integrations outward over SSH
  * (`mlkem768x25519-sha256` KEX) while enforcing all local containment invariants
  * (`allowed_roots`, `restricted_read_roots`, `ignore_focused`, `O_NOFOLLOW`
