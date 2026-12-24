@@ -227,6 +227,8 @@ export interface AgentService extends KernelService {
   readonly autopilot: AutopilotApprovals;
   /** Claude Code and Codex `PermissionRequest` broker (`/grant`). */
   readonly approvalBroker: ClaudeApprovalBroker;
+  /** Registers an extra active-broker check (e.g. `PiQuestionBroker`) to prevent duplicate `ask_user` cards. */
+  setHerdrBrokerActiveCheck(check?: (groupKey: string) => boolean): void;
   /** A fleet host's tool for keepalive (in process, federated machine, or bridged); null when absent. */
   hostToolFor(host: string, rawTool: string): HostTool | null;
   /** Runs a keepalive call host-side once PolicyGate `evaluateRunAction` allows it. */
@@ -510,6 +512,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const approvalBroker = new ClaudeApprovalBroker({
     db: stores.store.appDb,
     policy,
+    questions: stores.questions,
     presence: supervision,
     events: stores.events,
     restrictedHosts,
@@ -520,6 +523,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
       : undefined,
   });
+  let extraHerdrBrokerActiveCheck: ((groupKey: string) => boolean) | undefined;
+  const isHerdrBrokerActive = (groupKey: string): boolean =>
+    approvalBroker.hasActiveForHerdrGroupKey(groupKey) ||
+    Boolean(extraHerdrBrokerActiveCheck?.(groupKey));
 
   const extensionDisposables: Array<() => void> = [];
   const disposeExtensions = () => {
@@ -1102,6 +1109,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     getSessionArtifactLabels,
     getCreateHandoff: () => runtimeRef?.sessionManager.createHandoff ?? null,
     onSendDraft: options.onSendDraft,
+    isHerdrBrokerActive,
     now: nowFn,
   });
 
@@ -1334,6 +1342,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     brief,
     autopilot,
     approvalBroker,
+    setHerdrBrokerActiveCheck: (check) => {
+      extraHerdrBrokerActiveCheck = check;
+    },
     hostToolFor: (host, rawTool) => {
       const resolved = resolveHostTool(
         config.extensions,

@@ -235,6 +235,44 @@ describe("ask_user tool & service integration", () => {
     }
   });
 
+  test("ask_user skips creating a duplicate card when an active Herdr broker already owns the target", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "Duplicate ask_user for t91",
+          options: [
+            { id: "deny", label: "Deny" },
+            { id: "allow_once", label: "Allow once" },
+          ],
+          herdr_group_key: "herdr:local:t91",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxText("Done.")),
+    ]);
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
+    });
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config,
+    });
+
+    try {
+      service.setHerdrBrokerActiveCheck((groupKey) => groupKey === "herdr:local:t91");
+      await service.ask("cli:q-dedup", "Handle blocked pane");
+      expect(service.questions.listOpen()).toHaveLength(0);
+    } finally {
+      await service.close();
+    }
+  });
+
   test("ask_user is in core tools for main session and deep worker instructions forbid asking directly", () => {
     const catalog = buildToolCatalog(["ask_user", "memory_search", "history_read"]);
     expect(catalog.coreTools).toContain("ask_user");

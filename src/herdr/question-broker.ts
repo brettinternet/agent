@@ -5,6 +5,7 @@ import type { SessionEventBus } from "../events/bus.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { DeskPresenceTracker } from "../inbox/presence.ts";
 import {
+  buildHerdrFocusUrl,
   computeHerdrGroupKey,
   expandHerdrGroupKeyAliases,
   redactInboxText,
@@ -242,6 +243,7 @@ export interface PiQuestionBrokerOptions {
   readonly presence: Pick<DeskPresenceTracker, "getState">;
   readonly events?: Pick<SessionEventBus, "emitDurable">;
   readonly defaultDeskDwellSeconds?: number;
+  readonly herdrFocusBaseUrl?: string;
   readonly writeDoc?: (key: string, value: unknown, machine?: string) => Promise<void>;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -348,21 +350,87 @@ function buildQuestionStoreOptions(item: PiBrokerQuestionItem): QuestionOption[]
   }));
 }
 
+function markdownFenceFor(content: string): string {
+  let maxRun = 0;
+  for (const match of content.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+function formatQuestionBody(question: string): string {
+  const lines = question.split("\n");
+  const cmdLineIndex = lines.findIndex((line) => /^Command:\s*/.test(line));
+  if (cmdLineIndex === -1) return question;
+
+  const before = lines.slice(0, cmdLineIndex).join("\n").trim();
+  const cmdLine = lines[cmdLineIndex] ?? "";
+  const inlineCommand = cmdLine.replace(/^Command:\s*/, "");
+
+  let commandText = inlineCommand;
+  let afterStartIndex = cmdLineIndex + 1;
+  if (!inlineCommand.trim()) {
+    const cmdLines: string[] = [];
+    while (afterStartIndex < lines.length) {
+      const nextLine = lines[afterStartIndex] ?? "";
+      if (
+        nextLine.trim() === "" ||
+        /^Destructive-command checks remain enabled\.?$/i.test(nextLine.trim())
+      ) {
+        break;
+      }
+      cmdLines.push(nextLine);
+      afterStartIndex += 1;
+    }
+    commandText = cmdLines.join("\n");
+  }
+
+  const afterLines = lines
+    .slice(afterStartIndex)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) =>
+      /^Destructive-command checks remain enabled\.?$/i.test(line) ? `*${line}*` : line,
+    );
+
+  const sections: string[] = [];
+  if (before) sections.push(before);
+  if (commandText.trim()) {
+    const fence = markdownFenceFor(commandText);
+    sections.push(`${fence}sh\n${commandText.trim()}\n${fence}`);
+  }
+  if (afterLines.length > 0) sections.push(afterLines.join("\n"));
+  return sections.join("\n\n");
+}
+
 function formatSurfacePrompt(
   item: PiBrokerQuestionItem,
   index: number,
   total: number,
-  meta: { machine: string | null; agent: string | null; paneId: string | null },
+  meta: {
+    machine: string | null;
+    agent: string | null;
+    paneId: string | null;
+    herdrFocusBaseUrl?: string;
+  },
 ): string {
   const lines: string[] = [];
   const stepPrefix = total > 1 ? `[${index + 1}/${total}] ` : "";
   const originParts = [meta.agent, meta.machine, meta.paneId].filter((part): part is string =>
     Boolean(part),
   );
-  const originSuffix = originParts.length > 0 ? ` (${originParts.join(" · ")})` : "";
-  lines.push(`${stepPrefix}${item.header}${originSuffix}`);
+  const focusUrl = buildHerdrFocusUrl(
+    {
+      ...(meta.machine ? { machine: meta.machine } : {}),
+      ...(meta.paneId ? { pane_id: meta.paneId } : {}),
+    },
+    meta.herdrFocusBaseUrl,
+  );
+  const headerSegments = [`**${stepPrefix}${item.header}**`];
+  if (originParts.length > 0) headerSegments.push(`\`${originParts.join(" · ")}\``);
+  lines.push(headerSegments.join(" · "));
   lines.push("");
-  lines.push(item.question);
+  lines.push(formatQuestionBody(item.question));
 
   const hasDescriptionsOrPreviews = item.options.some(
     (opt) => Boolean(opt.description) || Boolean(opt.preview),
@@ -385,6 +453,11 @@ function formatSurfacePrompt(
   if (item.multiSelect && item.options.length > 0) {
     lines.push("");
     lines.push('Multi-select: reply with comma-separated numbers or labels (e.g. "1, 3").');
+  }
+
+  if (focusUrl) {
+    lines.push("");
+    lines.push(`[Focus in Herdr](${focusUrl})`);
   }
 
   const combined = lines.join("\n").trim();
@@ -512,6 +585,7 @@ export class PiQuestionBroker {
   private readonly presence: Pick<DeskPresenceTracker, "getState">;
   private readonly events?: Pick<SessionEventBus, "emitDurable">;
   private readonly defaultDeskDwellSeconds: number;
+  private readonly herdrFocusBaseUrl?: string;
   private readonly writeDoc?: (key: string, value: unknown, machine?: string) => Promise<void>;
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
@@ -529,6 +603,7 @@ export class PiQuestionBroker {
       0,
       Math.floor(options.defaultDeskDwellSeconds ?? DEFAULT_DESK_DWELL_SECONDS),
     );
+    this.herdrFocusBaseUrl = options.herdrFocusBaseUrl;
     this.writeDoc = options.writeDoc;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
@@ -666,6 +741,20 @@ export class PiQuestionBroker {
     }
   }
 
+  private withdrawSupersededNonBrokerQuestionsInTx(
+    herdrGroupKey: string | null,
+    nowMs: number,
+  ): QuestionRecord[] {
+    if (!herdrGroupKey) return [];
+    const activeRows = this.db
+      .prepare(
+        "SELECT active_question_id FROM pi_question_broker WHERE active_question_id IS NOT NULL AND state = 'open'",
+      )
+      .all() as Array<{ active_question_id: string }>;
+    const excludeIds = new Set(activeRows.map((row) => row.active_question_id));
+    return this.questions.withdrawByHerdrGroupKey(herdrGroupKey, nowMs, excludeIds);
+  }
+
   private createSurfacedQuestionInTx(
     row: {
       sessionId: string;
@@ -687,6 +776,7 @@ export class PiQuestionBroker {
       machine: row.machine,
       agent: row.agent,
       paneId: row.paneId,
+      herdrFocusBaseUrl: this.herdrFocusBaseUrl,
     });
     const options = buildQuestionStoreOptions(item);
     return this.questions.create({
@@ -703,6 +793,7 @@ export class PiQuestionBroker {
   private promoteRequest(requestId: string, nowMs: number): PiBrokerRecord | null {
     this.clearDwellTimer(requestId);
     let surfaced: QuestionRecord | null = null;
+    let superseded: QuestionRecord[] = [];
     let promoted: PiBrokerRecord | null = null;
 
     const tx = this.db.transaction(() => {
@@ -713,6 +804,7 @@ export class PiQuestionBroker {
       if (row.expires_at <= nowMs) return;
 
       const record = rowToRecord(row);
+      superseded = this.withdrawSupersededNonBrokerQuestionsInTx(record.herdrGroupKey, nowMs);
       const created = this.createSurfacedQuestionInTx(
         {
           sessionId: record.sessionId,
@@ -747,6 +839,9 @@ export class PiQuestionBroker {
     });
 
     tx();
+    for (const old of superseded) {
+      this.emitQuestionResolved(old, "withdrawn", "broker:superseded");
+    }
     if (surfaced) {
       this.emitQuestionRequested(surfaced);
     }
@@ -796,7 +891,25 @@ export class PiQuestionBroker {
           })
         : null;
 
-    const redactedQuestions = redactQuestionItems(parsed.questions);
+    const rawQuestions =
+      rawInput &&
+      typeof rawInput === "object" &&
+      Array.isArray((rawInput as { questions?: unknown }).questions)
+        ? ((rawInput as { questions: unknown[] }).questions as Array<{ allowText?: unknown }>)
+        : [];
+    const normalizedQuestions = parsed.questions.map((item, idx) => {
+      const rawAllowText = rawQuestions[idx]?.allowText;
+      if (
+        parsed.approval &&
+        rawAllowText === undefined &&
+        item.options.length > 0 &&
+        !item.multiSelect
+      ) {
+        return { ...item, allowText: false };
+      }
+      return item;
+    });
+    const redactedQuestions = redactQuestionItems(normalizedQuestions);
     const expiresAt = nowMs + parsed.expires_in_seconds * 1000;
 
     if (parsed.approval && parsed.questions.length === 1 && this.autopilot) {
@@ -880,6 +993,7 @@ export class PiQuestionBroker {
     const dueAt = shouldDefer ? nowMs + effectiveDwellSeconds * 1000 : null;
 
     let surfaced: QuestionRecord | null = null;
+    let superseded: QuestionRecord[] = [];
     let persistedRecord: PiBrokerRecord | null = null;
 
     const tx = this.db.transaction(() => {
@@ -929,6 +1043,7 @@ export class PiQuestionBroker {
         return;
       }
 
+      superseded = this.withdrawSupersededNonBrokerQuestionsInTx(herdrGroupKey, nowMs);
       const created = this.createSurfacedQuestionInTx(
         {
           sessionId,
@@ -994,6 +1109,10 @@ export class PiQuestionBroker {
       throw new Error(`Failed to persist broker request "${requestId}"`);
     }
     const finalRecord: PiBrokerRecord = persistedRecord;
+
+    for (const old of superseded) {
+      this.emitQuestionResolved(old, "withdrawn", "broker:superseded");
+    }
 
     if (shouldDefer && dueAt !== null) {
       this.armDwellTimer(requestId, dueAt);

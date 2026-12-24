@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { hostname } from "node:os";
 import { type AutopilotConfig, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableSessionEvent } from "../events/types.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
-import { InboxStore } from "../inbox/store.ts";
+import { expandHerdrGroupKeyAliases, InboxStore } from "../inbox/store.ts";
 import { QuestionStore } from "../questions/store.ts";
 import { AutopilotApprovals } from "./approval-rules.ts";
 import {
@@ -19,6 +20,7 @@ function createTestHarness(
   options: {
     initialNow?: number;
     defaultDeskDwellSeconds?: number;
+    herdrFocusBaseUrl?: string;
     autoScheduleTimers?: boolean;
     writeDoc?: PiQuestionBrokerOptions["writeDoc"];
     autopilot?: AutopilotConfig;
@@ -54,6 +56,7 @@ function createTestHarness(
     presence: supervision,
     events,
     defaultDeskDwellSeconds: options.defaultDeskDwellSeconds ?? 60,
+    herdrFocusBaseUrl: options.herdrFocusBaseUrl,
     writeDoc: options.writeDoc,
     now,
     autoScheduleTimers: options.autoScheduleTimers ?? false,
@@ -789,6 +792,80 @@ describe("PiQuestionBroker autopilot approvals", () => {
         broker.submit("work-a", { machine: "work-a", questions: [question], approval: body }),
       ).toThrow();
     } finally {
+      db.close();
+    }
+  });
+
+  test("aliases local with local hostname, supersedes open ask_user for same pane, formats Command as fenced markdown with focus link, and disables allowText on approval prompts", () => {
+    expect(expandHerdrGroupKeyAliases("herdr:local:t91", "work-a")).toEqual(
+      expect.arrayContaining([
+        "herdr:local:t91",
+        "herdr:local:local/t91",
+        "herdr:work-a:t91",
+        "herdr:work-a:work-a/t91",
+      ]),
+    );
+    expect(expandHerdrGroupKeyAliases("herdr:work-a:t91", "work-a")).toEqual(
+      expect.arrayContaining(["herdr:local:t91", "herdr:work-a:t91"]),
+    );
+
+    const localHost = (hostname().split(".")[0] ?? "local").trim().toLowerCase() || "local";
+    const { db, questions, broker, emitted } = createTestHarness({
+      herdrFocusBaseUrl: "https://inbox.example.com",
+    });
+    try {
+      // Simulate watcher/assistant having created an ask_user using herdr:local:t91 before the broker arrives.
+      const prior = questions.create({
+        prompt: "Prior ask_user for t91",
+        options: [{ id: "allow", label: "Allow once" }],
+        herdrGroupKey: "herdr:local:t91",
+      });
+
+      const sub = broker.submit("pi-client", {
+        request_id: "piq-fmt-1",
+        machine: localHost,
+        agent: "pi",
+        pane_id: "t91",
+        questions: [
+          {
+            header: "Directory access",
+            question:
+              "Allow directory access to /Users/example/dev?\nCommand: rg -l foo\nDestructive-command checks remain enabled.",
+            options: [
+              { label: "Deny" },
+              { label: "Allow once" },
+              { label: "Allow for this session" },
+            ],
+          },
+        ],
+        approval: approval({
+          command: "rg -l foo",
+          allow_option: "Allow once",
+          deny_option: "Deny",
+        }),
+      });
+
+      // Local alias matches both local and host key, and prior non-broker ask_user is withdrawn.
+      expect(broker.hasActiveForHerdrGroupKey("herdr:local:t91")).toBe(true);
+      expect(questions.get(prior.id)?.state).toBe("withdrawn");
+      expect(
+        emitted.some(
+          (ev) =>
+            ev.type === "question.resolved" &&
+            ev.data.questionId === prior.id &&
+            ev.data.status === "withdrawn",
+        ),
+      ).toBe(true);
+
+      const surfaced = sub.activeQuestionId ? questions.get(sub.activeQuestionId) : null;
+      expect(surfaced).not.toBeNull();
+      expect(surfaced?.allowText).toBe(false);
+      expect(surfaced?.prompt).toContain("**Directory access**");
+      expect(surfaced?.prompt).toContain("[Focus in Herdr](https://inbox.example.com/focus/herdr?");
+      expect(surfaced?.prompt).toContain("```sh\nrg -l foo\n```");
+      expect(surfaced?.prompt).toContain("*Destructive-command checks remain enabled.*");
+    } finally {
+      broker.stop();
       db.close();
     }
   });

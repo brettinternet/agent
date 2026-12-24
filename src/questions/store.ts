@@ -490,7 +490,11 @@ export class QuestionStore {
    * Atomically withdraws all open questions correlated to a Herdr target group key
    * (e.g. `herdr:local:t7`) and returns the withdrawn records.
    */
-  withdrawByHerdrGroupKey(groupKey: string, nowMs = this.now()): QuestionRecord[] {
+  withdrawByHerdrGroupKey(
+    groupKey: string,
+    nowMs = this.now(),
+    excludeIds?: ReadonlySet<string>,
+  ): QuestionRecord[] {
     const keys = expandHerdrGroupKeyAliases(groupKey);
     if (keys.length === 0) return [];
     const placeholders = keys.map(() => "?").join(", ");
@@ -512,6 +516,7 @@ export class QuestionStore {
       );
       const withdrawn: QuestionRecord[] = [];
       for (const row of rows) {
+        if (excludeIds?.has(row.question_id)) continue;
         const res = update.run(nowMs, row.question_id);
         if (res.changes === 1) {
           withdrawn.push({ ...rowToRecord(row), state: "withdrawn", resolvedAt: nowMs });

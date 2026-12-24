@@ -516,12 +516,17 @@ async function main() {
       presence: supervision,
       events: service.events,
       defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
+      herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
       autopilot: service.autopilot,
       writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
     approvalBroker = service.approvalBroker;
+    const activeQuestionBroker = questionBroker;
+    service.setHerdrBrokerActiveCheck((groupKey) =>
+      activeQuestionBroker.hasActiveForHerdrGroupKey(groupKey),
+    );
     const fleetQuestionBroker = questionBroker;
     const fleetApprovalBroker = approvalBroker;
     service.fleet?.addPendingSource(() => [

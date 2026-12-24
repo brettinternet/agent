@@ -1,5 +1,10 @@
 import { Type } from "@earendil-works/pi-ai";
-import { type ConversationId, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import {
+  type ConversationId,
+  defineTool,
+  type ToolExecutionResult,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
 import {
   MAX_QUESTION_OPTION_ID_CHARS,
   MAX_QUESTION_OPTION_LABEL_CHARS,
@@ -25,9 +30,13 @@ export type AskQuestionFn = (input: AskQuestionParams) => Promise<QuestionRecord
 
 export function createQuestionTools(
   askQuestion: AskQuestionFn,
-  options: { now?: () => number } = {},
+  options: {
+    now?: () => number;
+    isHerdrBrokerActive?: (groupKey: string) => boolean;
+  } = {},
 ): ToolRegistration[] {
   const nowFn = options.now ?? Date.now;
+  const isHerdrBrokerActive = options.isHerdrBrokerActive;
 
   const askUser = defineTool({
     name: "ask_user",
@@ -82,7 +91,21 @@ export function createQuestionTools(
         }),
       ),
     }),
-    execute: async (params, api) => {
+    execute: async (params, api): Promise<ToolExecutionResult> => {
+      if (params.herdr_group_key && isHerdrBrokerActive?.(params.herdr_group_key)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `A direct broker prompt is already open for ${params.herdr_group_key}. Do not ask the user again; end your turn now.`,
+            },
+          ],
+          details: {
+            deduplicated: true,
+            herdr_group_key: params.herdr_group_key,
+          },
+        };
+      }
       const expiresAt =
         params.expires_in_seconds !== undefined
           ? nowFn() + Math.floor(params.expires_in_seconds * 1_000)

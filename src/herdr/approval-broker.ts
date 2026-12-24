@@ -16,6 +16,7 @@ import {
   type PolicyGate,
   resolveApprovalRisk,
 } from "../policy/gate.ts";
+import type { QuestionStore } from "../questions/store.ts";
 import type { ApprovalGrant, GrantOffer } from "./approval-grants.ts";
 import {
   type AutopilotApprovals,
@@ -189,6 +190,7 @@ export interface BrokerRecord {
 export interface ClaudeApprovalBrokerOptions {
   readonly db: Database;
   readonly policy: PolicyGate;
+  readonly questions?: QuestionStore;
   readonly presence: Pick<DeskPresenceTracker, "getState">;
   readonly events?: Pick<SessionEventBus, "emitDurable">;
   readonly restrictedHosts?: ReadonlySet<string>;
@@ -373,6 +375,7 @@ export function formatPermissionHookOutput(outcome: BrokerOutcome): PermissionHo
 export class ClaudeApprovalBroker {
   private readonly db: Database;
   private readonly policy: PolicyGate;
+  private readonly questions?: QuestionStore;
   private readonly presence: Pick<DeskPresenceTracker, "getState">;
   private readonly events?: Pick<SessionEventBus, "emitDurable">;
   private readonly restrictedHosts: ReadonlySet<string>;
@@ -388,6 +391,7 @@ export class ClaudeApprovalBroker {
   constructor(options: ClaudeApprovalBrokerOptions) {
     this.db = options.db;
     this.policy = options.policy;
+    this.questions = options.questions;
     this.presence = options.presence;
     this.events = options.events;
     this.restrictedHosts = new Set(
@@ -694,6 +698,22 @@ export class ClaudeApprovalBroker {
         parsed.source,
         JSON.stringify(grantOffer),
       );
+
+    if (this.questions && herdrGroupKey) {
+      const withdrawn = this.questions.withdrawByHerdrGroupKey(herdrGroupKey, nowMs);
+      for (const old of withdrawn) {
+        this.events?.emitDurable(
+          {
+            type: "question.resolved",
+            sessionId: old.sessionId,
+            questionId: old.id,
+            status: "withdrawn",
+            resolvedBy: "broker:superseded",
+          },
+          old.sessionId,
+        );
+      }
+    }
 
     await this.policy.notifyApprovalRequested(approval);
 

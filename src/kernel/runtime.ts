@@ -309,9 +309,18 @@ export function createBaseKernelTools(deps: {
     | ((input?: CreateHandoffInput) => Promise<CreateHandoffResult>)
     | null;
   readonly onSendDraft?: DraftSender;
+  readonly isHerdrBrokerActive?: (groupKey: string) => boolean;
   readonly now: () => number;
 }): ToolRegistration[] {
-  const { stores, policy, getSessionArtifactLabels, getCreateHandoff, onSendDraft, now } = deps;
+  const {
+    stores,
+    policy,
+    getSessionArtifactLabels,
+    getCreateHandoff,
+    onSendDraft,
+    isHerdrBrokerActive,
+    now,
+  } = deps;
   return [
     ...createDraftTools({
       saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
@@ -372,7 +381,7 @@ export function createBaseKernelTools(deps: {
           herdrGroupKey: params.herdrGroupKey,
           sessionId: stores.resolveSessionIdForConversation(params.conversationId),
         }),
-      { now },
+      { now, isHerdrBrokerActive },
     ),
     createProposePlanTool(policy, {
       getContext: () => context,

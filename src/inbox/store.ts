@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import {
   type CardAction,
   type CardArtifact,
@@ -433,12 +434,19 @@ export function computeHerdrGroupKey(herdr: InboxHerdrContext | null | undefined
   return `herdr:${machine}:${target}`;
 }
 
+const DEFAULT_LOCAL_HOST_ALIAS = (hostname().split(".")[0] ?? "").trim().toLowerCase();
+
 /**
  * Expands a canonical Herdr group key (`herdr:<machine>:<target>`) to include
- * both bare (`t7`) and machine-prefixed (`<machine>/t7`) terminal aliases so
- * brokered prompts, watcher events, and `herdr:resolved` withdrawals always correlate.
+ * both bare (`t7`) and machine-prefixed (`<machine>/t7`) terminal aliases, as
+ * well as aliasing `"local"` with the local machine's short hostname so local
+ * watcher events (`herdr:local:t7`) and local broker requests (`herdr:<host>:t7`)
+ * always correlate for suppression, deduplication, and desk-resolution withdrawal.
  */
-export function expandHerdrGroupKeyAliases(groupKey: string): string[] {
+export function expandHerdrGroupKeyAliases(
+  groupKey: string,
+  localHost: string = DEFAULT_LOCAL_HOST_ALIAS,
+): string[] {
   const normalized = groupKey.trim().toLowerCase();
   if (!normalized) return [];
   const match = /^herdr:([^:]+):(.+)$/.exec(normalized);
@@ -446,15 +454,43 @@ export function expandHerdrGroupKeyAliases(groupKey: string): string[] {
   const machine = match[1];
   const target = match[2];
   if (!machine || !target) return [normalized];
-  const prefix = `${machine}/`;
-  if (target.startsWith(prefix)) {
-    const bare = target.slice(prefix.length);
-    return bare ? [normalized, `herdr:${machine}:${bare}`] : [normalized];
+
+  const cleanLocalHost = localHost.trim().toLowerCase();
+  const machineAliases = [machine];
+  if (cleanLocalHost && cleanLocalHost !== "local") {
+    if (machine === "local") {
+      machineAliases.push(cleanLocalHost);
+    } else if (machine === cleanLocalHost) {
+      machineAliases.push("local");
+    }
   }
+
+  let bare: string | null = null;
   if (!target.includes("/")) {
-    return [normalized, `herdr:${machine}:${machine}/${target}`];
+    bare = target;
+  } else {
+    for (const candidate of machineAliases) {
+      const prefix = `${candidate}/`;
+      if (target.startsWith(prefix)) {
+        const rest = target.slice(prefix.length);
+        if (rest && !rest.includes("/")) {
+          bare = rest;
+          break;
+        }
+      }
+    }
   }
-  return [normalized];
+
+  const out = new Set<string>([normalized]);
+  for (const m of machineAliases) {
+    if (bare) {
+      out.add(`herdr:${m}:${bare}`);
+      out.add(`herdr:${m}:${m}/${bare}`);
+    } else {
+      out.add(`herdr:${m}:${target}`);
+    }
+  }
+  return [...out];
 }
 
 export const MAX_DIGEST_FEEDBACK_ITEMS = 5;
@@ -657,7 +693,7 @@ export function formatInboxEventPrompt(
         ...(event.kind === "blocked" && event.herdr.status_kind !== "auth"
           ? [
               "- Delegation hierarchy: if this terminal has a live supervisor `parent` agent in `herdr_snapshot` (`working`, `idle`, `done`, or `blocked`), do NOT answer the child behind the parent's back — inspect the parent first and surface/unblock the parent if it is waiting on the operator.",
-              `- Interactive single-click Unharness UI: when escalating a non-auth blocked \`herdr-core\` prompt, NEVER reply in prose asking the user to type back an option. For multi-choice prompts (2–4 discrete options like \`Deny\` / \`Allow once\` / \`Allow for this session\`), call \`ask_user\` with those exact options${herdrGroupKeyHint} so Unharness renders 1-tap buttons (then apply the chosen option via \`herdr_unblock\`). For a clear binary approval with one obvious safe action, invoke \`herdr_unblock\` directly (with exact \`expected_status_ms\` and \`expected_turn\` from this event or \`herdr_snapshot\`) so Unharness renders a 1-click Tier-2 Approve/Deny card.`,
+              `- Interactive single-click Unharness UI: when escalating a non-auth blocked \`herdr-core\` prompt, NEVER reply in prose asking the user to type back an option. For fixed multi-choice prompts (2–4 discrete options like \`Deny\` / \`Allow once\` / \`Allow for this session\`), call \`ask_user\` with those exact options and \`allow_text: false\`${herdrGroupKeyHint} so Unharness renders 1-tap buttons without binding the composer (then apply the chosen option via \`herdr_unblock\`). For a clear binary approval with one obvious safe action, invoke \`herdr_unblock\` directly (with exact \`expected_status_ms\` and \`expected_turn\` from this event or \`herdr_snapshot\`) so Unharness renders a 1-click Tier-2 Approve/Deny card.`,
             ]
           : []),
         ...(event.herdr.status_kind === "auth"
