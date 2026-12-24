@@ -5,6 +5,7 @@ import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import { formatHandoffReplyText } from "../handoff.ts";
+import { formatFleetTree } from "../herdr/fleet.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import {
   parseSupervisionDuration,
@@ -726,6 +727,16 @@ export async function handleSlashCommand(
     case "away":
     case "autopilot":
       return handleSupervisionCommand(service.supervision, command, args);
+    case "fleet": {
+      if (!service.fleet)
+        return "No fleet hosts: enable Herdr or bridge a host exposing herdr_snapshot.";
+      const host = args.trim();
+      try {
+        return formatFleetTree(await service.fleet.query(host ? { host } : {}));
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }
     case "approvals":
       return formatApprovalsCommand(service.policy.listPending(undefined, sessionId));
     case "approve": {

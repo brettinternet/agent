@@ -1,14 +1,20 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { rm } from "node:fs/promises";
+import { AgentConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
+import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
+import { openService } from "../service.ts";
+import { fake, testDirectory } from "../tests/test-support.ts";
 import {
   formatApprovalsCommand,
   formatCompactNumber,
   formatCost,
   formatStatusCommand,
   formatUsageCommand,
+  handleSlashCommand,
   handleSupervisionCommand,
 } from "./commands.ts";
 import { markdownToTelegramHtml } from "./telegram-format.ts";
@@ -304,5 +310,56 @@ describe("Supervision mode commands", () => {
       ["away", "away", "override", NOW + 30 * 60_000],
       ["away", "desk", "presence", null],
     ]);
+  });
+});
+
+describe("/fleet", () => {
+  it("prints the agent tree from host code without a model call", async () => {
+    const statusMs = Date.now() - 120_000;
+    const mock = await startMockHerdrCoreServer({
+      terminals: ["t1", "t2"].map((address) => ({
+        address,
+        name: address === "t1" ? "sup" : "worker",
+        argv: ["pi"],
+        cwd: "/Users/example/dev/agent",
+        state: "live" as const,
+        reported: true,
+        status:
+          address === "t1"
+            ? { state: "working", app: "pi" }
+            : { state: "blocked", kind: "auth", app: "pi" },
+        status_ms: statusMs,
+        ...(address === "t2"
+          ? { parent: "t1", labels: { role: "worker", bl: "BL-109", branch: "bl-109-fleet" } }
+          : {}),
+      })),
+    });
+    const dir = await testDirectory();
+    const f = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({
+        extensions: { herdr: { enabled: true, socket: mock.socketPath } },
+      }),
+    });
+    try {
+      const reply = await handleSlashCommand(service, "fleet", "");
+      expect(reply).toBe(
+        [
+          "**Fleet**",
+          "",
+          "**local**",
+          "- `sup` · supervisor · working 2m",
+          "  - `worker` · worker · blocked 2m · BL-109 · `bl-109-fleet` · waits on auth",
+        ].join("\n"),
+      );
+      expect(f.provider.state.callCount).toBe(0);
+    } finally {
+      await service.close();
+      await mock.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

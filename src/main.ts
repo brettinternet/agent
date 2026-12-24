@@ -475,6 +475,16 @@ async function main() {
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
+    const fleetQuestionBroker = questionBroker;
+    const fleetApprovalBroker = approvalBroker;
+    service.fleet?.addPendingSource(() => [
+      ...fleetQuestionBroker
+        .listActiveHerdrGroupKeys()
+        .map((groupKey) => ({ groupKey, kind: "operator_question" as const })),
+      ...fleetApprovalBroker
+        .listActiveHerdrGroupKeys()
+        .map((groupKey) => ({ groupKey, kind: "operator_approval" as const })),
+    ]);
     approvalBrokerExpiryTimer = setInterval(() => {
       approvalBroker?.expireDue();
     }, 30_000);

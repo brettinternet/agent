@@ -44,7 +44,9 @@ import { FollowupStore } from "./followups/store.ts";
 // reader, and remote MCP). All config selection, status summaries, and domain store/task
 // construction stay inside the owning extension modules.
 import {
+  createHerdrFleet,
   createHerdrRuntime,
+  type Fleet,
   type HerdrClient,
   type HerdrWatcher,
   type WatchAlertHandler,
@@ -205,6 +207,8 @@ export interface AgentService extends KernelService {
   hasReadOnlyTool(name: string): boolean;
   /** Calls a registered Tier-1 read-only tool host-side, re-checking PolicyGate for `args`. */
   callReadOnlyTool(name: string, args: Record<string, unknown>): Promise<string>;
+  /** Fleet hosts for `fleet_status` and `/fleet`; null when no host exists. */
+  readonly fleet: Fleet | null;
   listSkillScripts(): SkillScriptStatusEntry[];
   runSkillScript(
     scriptRef: string,
@@ -425,6 +429,22 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     hostTrustProfiles,
     onAlert: options.onHerdrAlert,
   });
+  const fleet = createHerdrFleet(config.extensions, {
+    herdr,
+    servers: mcpServers,
+    policyDeny: config.policy.deny,
+    hostTrustProfiles,
+    mcpBridge,
+  });
+  fleet?.addPendingSource(() =>
+    policy
+      .listPending()
+      .flatMap((approval) =>
+        approval.herdrGroupKey
+          ? [{ groupKey: approval.herdrGroupKey, kind: "operator_approval" as const }]
+          : [],
+      ),
+  );
 
   const extensionDisposables: Array<() => void> = [];
   const disposeExtensions = () => {
@@ -929,6 +949,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       followups,
       localWatchPath,
       herdr,
+      fleet,
       skills,
       skillScripts: {
         store: skillScripts,
@@ -1232,6 +1253,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       const result = await tool.execute(args, { signal: AbortSignal.timeout(30_000) });
       return typeof result === "string" ? result : JSON.stringify(result ?? "");
     },
+    fleet,
     listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
     runSkillScript: (scriptRef, opts = {}) => {
       const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;

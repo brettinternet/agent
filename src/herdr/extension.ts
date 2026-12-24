@@ -14,10 +14,11 @@ import { redactInboxText } from "../inbox/store.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
+import { createFleet, createFleetTool, type Fleet, resolveFleetSources } from "./fleet.ts";
 import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
 
-export type { HerdrClient, HerdrWatcher, WatchAlertHandler };
+export type { Fleet, HerdrClient, HerdrWatcher, WatchAlertHandler };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);
@@ -97,6 +98,24 @@ export function createHerdrRuntime(
     onAlert: options.onAlert,
   });
   return { client, watcher };
+}
+
+/** Fleet over the in-process Herdr hosts and bridged `herdr_snapshot` servers; null without hosts. */
+export function createHerdrFleet(
+  extensionsConfig: Record<string, unknown>,
+  options: Omit<Parameters<typeof resolveFleetSources>[0], "herdr"> & {
+    readonly herdr: HerdrRuntime | null;
+  },
+): Fleet | null {
+  const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+  return createFleet(
+    resolveFleetSources({
+      ...options,
+      herdr: options.herdr
+        ? { client: options.herdr.client, machines: config.allowed_machines }
+        : null,
+    }),
+  );
 }
 
 function formatHerdrApproval(
@@ -239,12 +258,12 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
     return entries;
   },
   extension(ctx) {
-    if (!ctx.herdr) {
-      return defineExtension({ name: "herdr", tools: [] });
-    }
     return defineExtension({
       name: "herdr",
-      tools: createHerdrTools(ctx.herdr.client, ctx.herdr.watcher),
+      tools: [
+        ...(ctx.herdr ? createHerdrTools(ctx.herdr.client, ctx.herdr.watcher) : []),
+        ...(ctx.fleet ? [createFleetTool(ctx.fleet)] : []),
+      ],
     });
   },
   labels: {
@@ -256,6 +275,7 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
     herdr_unblock: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_pane_close: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     herdr_watch: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    fleet_status: { integrity: "untrusted", confidentiality: "private" },
   },
   toolGroups: [
     {
@@ -270,6 +290,7 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
         "herdr_unblock",
         "herdr_pane_close",
         "herdr_watch",
+        "fleet_status",
       ],
     },
   ],

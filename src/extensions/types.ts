@@ -14,6 +14,7 @@ import type { AgentConfig } from "../config.ts";
 import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
 import type { FollowupStore } from "../followups/store.ts";
 import type { HerdrClient } from "../herdr/client.ts";
+import type { Fleet } from "../herdr/fleet.ts";
 import type { HerdrWatcher } from "../herdr/watcher.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import type { McpAuthSummary } from "../mcp/auth.ts";
@@ -106,6 +107,7 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly followups?: FollowupStore;
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;
+  readonly fleet?: Fleet | null;
   readonly skills?: SkillCatalog;
   readonly skillScripts?: {
     readonly store: SkillScriptStore;

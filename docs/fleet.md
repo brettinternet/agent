@@ -143,3 +143,36 @@ For a blocked terminal with suggested keys or text, the card offers one action
 that proposes the matching `herdr_unblock` call with the event's
 `expected_status_ms` and `expected_turn`. That call still needs the operator's
 Tier-2 approval bound to its action hash.
+
+## Fleet Status
+
+`fleet_status` is a read-only tool that returns every coding agent as one tree
+per host. `/fleet [host]` prints the same tree compactly without a model call.
+
+Hosts are the in-process Herdr client (the local machine and each
+`allowed_machines` entry) when the `herdr` extension is enabled, plus every MCP
+server whose read-allowed `herdr_snapshot` is bridged. The tool is registered
+whenever at least one host exists, including when the daemon's own `herdr`
+extension is disabled. Optional `host` and `run` arguments limit the result to
+one host or one run label.
+
+Each node is keyed `host/terminal` and nests under its `parent` terminal:
+
+| Field                         | Value                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `role`                        | The `role` label, else `supervisor` with agent children, else `agent`     |
+| `status`, `blocked_kind`      | Herdr status and, when blocked, its kind                                  |
+| `status_seconds`              | Seconds in the current status, from `status_ms`                           |
+| `turn`, `focused`             | Herdr turn counter and focus state                                        |
+| `bl`, `repo`, `branch`, `run` | Fleet labels                                                              |
+| `waiting_on`                  | `operator_question`, `operator_approval`, `auth`, `supervisor`, or `null` |
+| `orphaned`                    | `true` when the node names a parent that is no longer live                |
+
+`waiting_on` is `operator_question` for an open Pi broker question,
+`operator_approval` for an open Claude approval or pending `PolicyGate` approval
+correlated by Herdr group key, `auth` for an `auth` blocker, and `supervisor`
+when a blocked node's parent is live.
+
+An unreachable host is returned as `unreachable` with its error; the other hosts
+still return. Nodes on restricted-trust hosts expose only `id`, `name`, `kind`,
+`status`, and `status_seconds`.
