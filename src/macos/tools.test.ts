@@ -809,4 +809,98 @@ describe("macOS host tools safety and boundaries", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("resolves first-name contact lookup directly in imessage_recent across formatted phones and emails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-imsg-contact-"));
+    const dbPath = join(dir, "chat.db");
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.exec(`
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, handle_id INTEGER, is_from_me INTEGER, date INTEGER, text TEXT);
+      `);
+      db.prepare(
+        "INSERT INTO handle (ROWID, id) VALUES (1, '+15552345678'), (2, 'alex.r@example.com'), (3, '+15559990000')",
+      ).run();
+      db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text) VALUES " +
+          "(1, 1, 0, 780000000000000000, 'Flight lands at 6pm'), " +
+          "(2, 2, 0, 780000060000000000, 'My flight is delayed'), " +
+          "(3, 3, 0, 780000120000000000, 'Unrelated flight message')",
+      ).run();
+      db.close();
+
+      const mockRunner: CommandRunner = {
+        async exec(argv) {
+          const payload = JSON.parse(argv[argv.length - 1] ?? "{}") as { query?: string };
+          if (payload.query === "Alex") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                { name: "Alex Smith", emails: [], phones: ["(555) 234-5678"] },
+                { name: "Alex Rivera", emails: ["alex.r@example.com"], phones: [] },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "[]", stderr: "" };
+        },
+      };
+
+      const tools = createMacosTools({
+        config: {
+          app_name: "Personal Agent",
+          calendar: false,
+          reminders: false,
+          contacts: true,
+          notes: false,
+          mail: false,
+          imessage_read: true,
+          imessage_send: false,
+        },
+        platform: "darwin",
+        chatDbPath: dbPath,
+        runner: mockRunner,
+      });
+      const imsgTool = tools.find((t) => t.name === "imessage_recent");
+      expect(imsgTool).toBeDefined();
+      if (!imsgTool) return;
+
+      const hitRes = await imsgTool.execute(
+        { contact: "Alex", query: "flight" } as never,
+        {} as never,
+        {} as never,
+      );
+      const hitBlock = hitRes.content?.[0];
+      const hitText = hitBlock?.type === "text" ? hitBlock.text : "[]";
+      const hits = JSON.parse(hitText) as Array<{
+        id: number;
+        handle: string;
+        contact_name?: string;
+        text: string;
+      }>;
+      expect(hits).toHaveLength(2);
+      expect(hits[0]).toMatchObject({
+        id: 2,
+        handle: "alex.r@example.com",
+        contact_name: "Alex Rivera",
+      });
+      expect(hits[1]).toMatchObject({
+        id: 1,
+        handle: "+15552345678",
+        contact_name: "Alex Smith",
+      });
+
+      const missRes = await imsgTool.execute(
+        { contact: "Nobody", query: "flight" } as never,
+        {} as never,
+        {} as never,
+      );
+      const missBlock = missRes.content?.[0];
+      const missText = missBlock?.type === "text" ? missBlock.text : "[]";
+      expect(JSON.parse(missText)).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
