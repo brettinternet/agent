@@ -827,6 +827,7 @@ export const AgentConfigSchema = z
     supervision: z
       .object({
         autopilot_max_hours: z.number().positive().max(168).default(DEFAULT_AUTOPILOT_MAX_HOURS),
+        brief_min_away_minutes: z.number().int().min(1).max(1440).default(15),
         attention: FleetAttentionConfigSchema.default(() => FleetAttentionConfigSchema.parse({})),
         keepalive: KeepaliveConfigSchema.default(() => KeepaliveConfigSchema.parse({})),
         run_templates: z
@@ -840,6 +841,7 @@ export const AgentConfigSchema = z
       .strict()
       .default(() => ({
         autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS,
+        brief_min_away_minutes: 15,
         attention: FleetAttentionConfigSchema.parse({}),
         keepalive: KeepaliveConfigSchema.parse({}),
         run_templates: {},

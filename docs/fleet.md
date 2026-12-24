@@ -79,6 +79,7 @@ All are handled in Unharness, Telegram, and the CLI chat without a model call.
 | `/autopilot log [n]`    | Print the last `n` (default 10) autopilot rule evaluations with redacted input.           |
 | `/desk`                 | Clear any override; the mode follows presence again.                                      |
 | `/mode`                 | Show the mode, its source (`presence` or `override`), and the expiry. `/status` does too. |
+| `/brief`                | Print the [return brief](#return-brief) for the period since the previous brief.          |
 
 Durations use hours and minutes: `30m`, `2h`, `1h30m`. `/autopilot` refuses a
 missing duration or one above `supervision.autopilot_max_hours` (default `12`)
@@ -237,6 +238,30 @@ In `away` and `autopilot`, Herdr events relay exactly as before and no attention
 notices are sent; the queue stays available through `fleet_status` and `/fleet`.
 Notice state is stored in `app.sqlite`, so a restart never re-sends a notice
 already delivered.
+
+## Return Brief
+
+Coming back to `desk` after at least `supervision.brief_min_away_minutes`
+(default `15`) in `away` or `autopilot` sends one low-urgency brief to the
+operator channel and one desktop notice through `tell`. `/brief` returns it on
+demand for the period since the previous brief (the last 24 hours when there is
+none). The brief covers the time since the operator left or since the previous
+brief, whichever is later.
+
+| Section           | Contents                                                                                     |
+| ----------------- | -------------------------------------------------------------------------------------------- |
+| Header            | The period and the modes it covered                                                          |
+| Decided for you   | Autopilot allows and denies by rule, with counts and the most recent redacted example        |
+| Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ... |
+| Agents            | Agents whose state changed in the period, grouped by `run` then `bl`, with their state now   |
+| Needs you         | The `fleet_status` attention queue, when it is not empty                                     |
+| Keepalive actions | Keepalive actions in the period by action, when any                                          |
+
+The brief is composed from stored records and one fleet snapshot with no model
+call. Inputs appear only as the redacted previews already in the autopilot
+audit; no terminal text is added. Nothing is sent on return when the period held
+no decisions, no keepalive actions, and no agent state change. Mode changes are
+logged in `app.sqlite`, so a restart does not lose the time away.
 
 ## Runs
 

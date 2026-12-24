@@ -93,6 +93,10 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     args_hint: "[host]",
   },
   {
+    name: "brief",
+    description: "Show what happened since the last brief",
+  },
+  {
     name: "dispatch",
     description: "Propose starting an agent from a run template",
     args_hint: "<template> <cwd> [args]",

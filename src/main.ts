@@ -946,6 +946,30 @@ async function main() {
   }
   attentionMonitor?.start();
   keepalive?.start(config.supervision.attention.refresh_seconds * 1000);
+  service.brief.observeMode(service.supervision.getStatus().mode);
+  const unsubscribeBrief = service.events.subscribe((event) => {
+    if (event.type !== "supervision.mode_changed") return;
+    void service.brief
+      .handleModeChange(event.data.from, event.data.to)
+      .then(async (brief) => {
+        if (!brief) return;
+        await emitProactiveEventBusAlert({
+          messageId: `msg_return_brief_${crypto.randomUUID()}`,
+          source: "fleet:brief",
+          text: brief.text,
+          pushUrgency: "low",
+          notificationTag: "fleet:brief",
+        });
+        if (config.channels.tell.enabled) {
+          await service.tell.notify({ title: "Return brief", body: brief.summary, level: "low" });
+        }
+      })
+      .catch((error) =>
+        process.stderr.write(
+          `return-brief: ${error instanceof Error ? error.message : String(error)}\n`,
+        ),
+      );
+  });
 
   if (service.herdr && inboxStore && inboxRouter) {
     service.herdr.watcher.setAlertHandler(
@@ -1069,6 +1093,7 @@ async function main() {
       if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();
       unsubscribeBlockerEscalator?.();
+      unsubscribeBrief();
       blockerEscalator?.stop();
       service.supervision.stop();
       if (inboxServer) await inboxServer.stop();

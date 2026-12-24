@@ -796,6 +796,8 @@ export async function handleSlashCommand(
         return error instanceof Error ? error.message : String(error);
       }
     }
+    case "brief":
+      return (await service.brief.onDemand()).text;
     case "runs":
       try {
         return formatRunsList(await service.runs.list());

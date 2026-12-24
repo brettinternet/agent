@@ -198,6 +198,7 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again                 |
 | `/mode`                                                 | Show the supervision mode, its source (`presence` or `override`), and the expiry                                         |
 | `/autopilot log [n]`                                    | Show recent autopilot approval-rule decisions with redacted input                                                        |
+| `/brief`                                                | What was decided and which agents changed since the last brief (see [docs/fleet.md](docs/fleet.md#return-brief))         |
 
 The supervision mode decides whether coding-agent questions and permission
 requests stay at the desk or relay to the phone. It follows desk presence unless
