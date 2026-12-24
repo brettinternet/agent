@@ -123,8 +123,15 @@ function formatHerdrApproval(
           ? "primary checkout"
           : String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`);
       const promptPreview = args.prompt ? ` — "${String(args.prompt).slice(0, 140)}"` : "";
+      const labels =
+        typeof args.labels === "object" && args.labels !== null
+          ? Object.entries(args.labels as Record<string, unknown>)
+              .map(([key, value]) => `${key}=${trimApprovalText(String(value), 64)}`)
+              .join(" ")
+          : "";
+      const labelsPreview = labels ? ` [${labels}]` : "";
       return {
-        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${promptPreview}`,
+        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${labelsPreview}${promptPreview}`,
         title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimApprovalText(String(args.name ?? "?"), 48)}"`,
         hostBadge: machine,
         ...(warnings ? { warnings } : {}),
@@ -134,6 +141,7 @@ function formatHerdrApproval(
           machine: machine === "local" ? undefined : machine,
           cwd: args.cwd,
           worktree,
+          labels: args.labels,
           prompt: args.prompt,
         },
       };

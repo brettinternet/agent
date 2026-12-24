@@ -1,7 +1,22 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { HerdrClient } from "./client.ts";
+import { FLEET_LABEL_VALUE_PATTERN, FLEET_ROLES, type HerdrClient, labelsMatch } from "./client.ts";
 import { DEFAULT_WATCH_STATES, type HerdrWatcher } from "./watcher.ts";
+
+const fleetLabelValue = () => Type.Optional(Type.String({ pattern: FLEET_LABEL_VALUE_PATTERN }));
+
+/** Fleet label contract (docs/fleet.md); the backend re-validates before any terminal starts. */
+const FleetLabelsSchema = (description: string) =>
+  Type.Object(
+    {
+      bl: fleetLabelValue(),
+      repo: fleetLabelValue(),
+      branch: fleetLabelValue(),
+      role: Type.Optional(StringEnum(FLEET_ROLES)),
+      run: fleetLabelValue(),
+    },
+    { additionalProperties: false, description },
+  );
 
 export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrSnapshot = defineTool({
@@ -17,12 +32,18 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
             description: "Optional allowlisted federated herdr-core machine label",
           }),
         ),
+        labels: Type.Optional(
+          FleetLabelsSchema("Return only agents and panes whose labels contain every given pair"),
+        ),
       },
       { additionalProperties: false },
     ),
     replay: "safe",
     async execute(args) {
       const snap = await client.snapshot(args.machine);
+      const filter: Record<string, string> = { ...args.labels };
+      const agents = snap.agents.filter((a) => labelsMatch(a.labels, filter));
+      const panes = snap.panes.filter((p) => labelsMatch(p.labels, filter));
       return {
         content: [
           {
@@ -38,7 +59,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
                 panes: w.pane_count,
                 agent_status: w.agent_status ?? null,
               })),
-              agents: snap.agents.map((a) => ({
+              agents: agents.map((a) => ({
                 name: a.name ?? null,
                 kind: a.agent ?? null,
                 status: a.agent_status,
@@ -53,7 +74,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
                 ...(a.parent ? { parent: a.parent } : {}),
                 ...(a.labels && Object.keys(a.labels).length > 0 ? { labels: a.labels } : {}),
               })),
-              panes: snap.panes.map((p) => ({
+              panes: panes.map((p) => ({
                 pane_id: p.pane_id,
                 tab_id: p.tab_id,
                 workspace_id: p.workspace_id,
@@ -153,6 +174,9 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         worktree_branch: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         worktree_base: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         use_primary_checkout: Type.Optional(Type.Boolean()),
+        labels: Type.Optional(
+          FleetLabelsSchema("Fleet labels: bl item ID, repo name, branch, role, run ID"),
+        ),
         watch: Type.Optional(
           Type.Boolean({ description: "Automatically watch this agent for blocked/done alerts" }),
         ),
@@ -172,6 +196,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         worktreeBranch: args.worktree_branch,
         worktreeBase: args.worktree_base,
         usePrimaryCheckout: args.use_primary_checkout,
+        labels: args.labels,
         machine: args.machine,
       });
       if (args.watch !== false) {

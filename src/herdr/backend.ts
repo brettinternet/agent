@@ -115,6 +115,7 @@ export interface HerdrStartAgentOptions {
   worktreeBranch?: string;
   worktreeBase?: string;
   usePrimaryCheckout?: boolean;
+  labels?: Readonly<Record<string, unknown>>;
   machine?: string;
 }
 
@@ -438,6 +439,56 @@ export function normalizeBlockedKind(raw: unknown): HerdrBlockedKind | undefined
   return undefined;
 }
 
+/** Fleet label contract keys (see docs/fleet.md). */
+export const FLEET_LABEL_KEYS = ["bl", "repo", "branch", "role", "run"] as const;
+export type FleetLabelKey = (typeof FLEET_LABEL_KEYS)[number];
+export type FleetLabels = Partial<Record<FleetLabelKey, string>>;
+export const FLEET_ROLES = ["supervisor", "worker", "verifier", "reviewer"] as const;
+export const FLEET_LABEL_VALUE_PATTERN = "^[A-Za-z0-9._/-]{1,64}$";
+const FLEET_LABEL_VALUE_RE = new RegExp(FLEET_LABEL_VALUE_PATTERN);
+
+function isFleetLabelKey(key: string): key is FleetLabelKey {
+  return (FLEET_LABEL_KEYS as readonly string[]).includes(key);
+}
+
+function isValidFleetLabelValue(key: FleetLabelKey, value: string): boolean {
+  if (!FLEET_LABEL_VALUE_RE.test(value)) return false;
+  return key !== "role" || (FLEET_ROLES as readonly string[]).includes(value);
+}
+
+/** Validates caller-supplied fleet labels; rejects non-contract keys and invalid values. */
+export function assertValidFleetLabels(raw: Readonly<Record<string, unknown>>): FleetLabels {
+  const out: FleetLabels = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isFleetLabelKey(key)) {
+      throw new Error(
+        `Invalid Herdr label key "${key}": allowed keys are ${FLEET_LABEL_KEYS.join(", ")}`,
+      );
+    }
+    if (typeof value !== "string" || !isValidFleetLabelValue(key, value)) {
+      throw new Error(
+        key === "role"
+          ? `Invalid Herdr label role: must be one of ${FLEET_ROLES.join(", ")}`
+          : `Invalid Herdr label value for "${key}": must match /${FLEET_LABEL_VALUE_PATTERN}/`,
+      );
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/** True when `labels` contains every key/value pair in `filter`. */
+export function labelsMatch(
+  labels: Readonly<Record<string, string>> | undefined,
+  filter: Readonly<Record<string, string>>,
+): boolean {
+  return Object.entries(filter).every(([key, value]) => labels?.[key] === value);
+}
+
+/**
+ * Normalizes untrusted terminal labels: bounds key/value sizes and drops fleet
+ * contract keys whose values fail contract validation.
+ */
 export function normalizeTerminalLabels(raw: unknown): Record<string, string> | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
@@ -446,6 +497,7 @@ export function normalizeTerminalLabels(raw: unknown): Record<string, string> | 
     if (count >= 32) break;
     const trimmedKey = key.trim();
     if (!trimmedKey || trimmedKey.length > 64 || typeof value !== "string") continue;
+    if (isFleetLabelKey(trimmedKey) && !isValidFleetLabelValue(trimmedKey, value)) continue;
     out[trimmedKey] = value.slice(0, 256);
     count += 1;
   }
