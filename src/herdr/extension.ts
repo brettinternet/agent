@@ -17,6 +17,7 @@ import { type McpBridgeHandle, normalizeMcpToolName } from "../mcp/bridge.ts";
 import { FleetAttention } from "./attention.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
 import { createFleet, createFleetTool, type Fleet, resolveFleetSources } from "./fleet.ts";
+import type { HostTool } from "./keepalive.ts";
 import {
   createRuns,
   formatKeepalive,
@@ -28,7 +29,7 @@ import {
 import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
 
-export type { Fleet, HerdrClient, HerdrWatcher, Runs, WatchAlertHandler };
+export type { Fleet, HerdrClient, HerdrWatcher, HostTool, Runs, WatchAlertHandler };
 export { RunStore };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -138,33 +139,46 @@ export function createHerdrFleet(
   );
 }
 
+export interface HostToolSources {
+  readonly herdr: HerdrRuntime | null;
+  readonly mcpBridge: Pick<McpBridgeHandle, "hasTool">;
+  readonly servers: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Resolves a fleet host's tool: an in-process Herdr tool on `local` or an allowed machine
+ * (with `machine`), or the bridged server's tool. Null when the host does not expose it.
+ */
+export function resolveHostTool(
+  extensionsConfig: Record<string, unknown>,
+  sources: HostToolSources,
+  host: string,
+  rawTool: string,
+): HostTool | null {
+  const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+  const wanted = host.trim().toLowerCase();
+  if (sources.herdr && rawTool.startsWith("herdr_")) {
+    if (wanted === "local") return { toolName: rawTool };
+    const machine = config.allowed_machines.find((m) => m.toLowerCase() === wanted);
+    if (machine) return { toolName: rawTool, machine };
+  }
+  const server = Object.keys(sources.servers).find((s) => s.toLowerCase() === wanted);
+  return server && sources.mcpBridge.hasTool(server, rawTool)
+    ? { toolName: normalizeMcpToolName(server, rawTool) }
+    : null;
+}
+
 /**
  * Run operations over fleet hosts. Templates resolve their host to the in-process
  * `herdr_agent_start` (`local` or an allowed machine) or a bridged server's.
  */
 export function createHerdrRuns(
   extensionsConfig: Record<string, unknown>,
-  options: Omit<RunsOptions, "startToolFor"> & {
-    readonly herdr: HerdrRuntime | null;
-    readonly mcpBridge: Pick<McpBridgeHandle, "hasTool">;
-    readonly servers: Readonly<Record<string, unknown>>;
-  },
+  options: Omit<RunsOptions, "startToolFor"> & HostToolSources,
 ): Runs {
-  const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
   return createRuns({
     ...options,
-    startToolFor(host) {
-      const wanted = host.trim().toLowerCase();
-      if (options.herdr) {
-        if (wanted === "local") return { toolName: START_TOOL };
-        const machine = config.allowed_machines.find((m) => m.toLowerCase() === wanted);
-        if (machine) return { toolName: START_TOOL, machine };
-      }
-      const server = Object.keys(options.servers).find((s) => s.toLowerCase() === wanted);
-      return server && options.mcpBridge.hasTool(server, START_TOOL)
-        ? { toolName: normalizeMcpToolName(server, START_TOOL) }
-        : null;
-    },
+    startToolFor: (host) => resolveHostTool(extensionsConfig, options, host, START_TOOL),
   });
 }
 

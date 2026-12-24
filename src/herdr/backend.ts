@@ -139,6 +139,8 @@ export interface HerdrPromptAgentOptions {
   target: string;
   prompt: string;
   machine?: string;
+  /** Also accept a `working` agent whose turn still equals this value (a stalled turn). */
+  expectedTurn?: number;
 }
 
 export interface HerdrPromptAgentResult {

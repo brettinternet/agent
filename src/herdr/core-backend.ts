@@ -799,13 +799,27 @@ export class HerdrCoreBackend implements HerdrBackend {
       );
     }
     if (info.agent_status === "working") {
-      throw new Error(
-        `Agent "${options.target}" is currently working; wait until it reaches idle or done.`,
-      );
+      const stalled =
+        options.expectedTurn !== undefined &&
+        info.turn !== undefined &&
+        info.turn !== null &&
+        info.turn === options.expectedTurn;
+      if (!stalled) {
+        throw new Error(
+          options.expectedTurn === undefined
+            ? `Agent "${options.target}" is currently working; wait until it reaches idle or done.`
+            : `Agent "${options.target}" is working past turn ${options.expectedTurn}; it is no longer stalled.`,
+        );
+      }
     }
     if (info.agent_status === "error") {
       throw new Error(
         `Refusing to prompt errored agent "${options.target}": read its terminal output first.`,
+      );
+    }
+    if (info.focused) {
+      throw new Error(
+        `Refusing to prompt focused agent "${options.target}" while the user is actively viewing it.`,
       );
     }
     const promptText = options.prompt.trim();

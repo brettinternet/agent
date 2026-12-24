@@ -50,8 +50,10 @@ import {
   type Fleet,
   type HerdrClient,
   type HerdrWatcher,
+  type HostTool,
   RunStore,
   type Runs,
+  resolveHostTool,
   type WatchAlertHandler,
 } from "./herdr/extension.ts";
 import { DeskPresenceTracker, SupervisionController } from "./inbox/presence.ts";
@@ -96,6 +98,7 @@ import {
   type ApprovalRequestHandler,
   buildApprovalProvenance,
   PolicyGate,
+  type RunActionCall,
   resolveApprovalRisk,
 } from "./policy/gate.ts";
 import { buildPolicyLabelOverrides, type ContentLabel, joinContentLabel } from "./policy/labels.ts";
@@ -214,6 +217,10 @@ export interface AgentService extends KernelService {
   readonly fleet: Fleet | null;
   /** Run records and `/dispatch`, `/run adopt`, `/runs`, `/run close`. */
   readonly runs: Runs;
+  /** A fleet host's tool for keepalive (in process, federated machine, or bridged); null when absent. */
+  hostToolFor(host: string, rawTool: string): HostTool | null;
+  /** Runs a keepalive call host-side once PolicyGate `evaluateRunAction` allows it. */
+  executeRunAction(call: RunActionCall, derived: readonly RunActionCall[]): Promise<string>;
   listSkillScripts(): SkillScriptStatusEntry[];
   runSkillScript(
     scriptRef: string,
@@ -1285,6 +1292,33 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     fleet,
     runs,
+    hostToolFor: (host, rawTool) => {
+      const resolved = resolveHostTool(
+        config.extensions,
+        { herdr, mcpBridge, servers: mcpServers },
+        host,
+        rawTool,
+      );
+      if (resolved) return resolved;
+      // In-process non-Herdr tools (system_action) run on the local host only.
+      const local = host.trim().toLowerCase() === "local" && !rawTool.startsWith("herdr_");
+      return local && runtime.allTools.some((t) => t.name === rawTool)
+        ? { toolName: rawTool }
+        : null;
+    },
+    executeRunAction: async (call, derived) => {
+      const decision = policy.evaluateRunAction(call, derived);
+      if (decision.tier === "deny") throw new Error(decision.reason);
+      if (decision.tier === "approve") {
+        throw new Error(`${call.toolName} requires approval outside the run record`);
+      }
+      const registration = runtime.allTools.find((t) => t.name === call.toolName);
+      if (!registration) throw new Error(`${call.toolName} is not registered`);
+      const [tool] = adaptToolRegistrationsForCodemode([registration]);
+      if (!tool) throw new Error(`${call.toolName} is not registered`);
+      const result = await tool.execute(call.args, { signal: AbortSignal.timeout(120_000) });
+      return typeof result === "string" ? result : JSON.stringify(result ?? "");
+    },
     listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
     runSkillScript: (scriptRef, opts = {}) => {
       const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;
