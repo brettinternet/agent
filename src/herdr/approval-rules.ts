@@ -48,8 +48,9 @@ const SECRET_KEY_RE =
   /^(?:.*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|authorization|token)$/i;
 const MAX_REDACT_DEPTH = 8;
 const PATH_KEYS = ["file_path", "path", "notebook_path"] as const;
-// Any shell control, expansion, redirection, grouping, or escape character disqualifies an allow match.
-const UNSAFE_COMMAND_RE = /[;&|<>`$(){}\\\n\r]/;
+// Any shell control, expansion (including glob and tilde), redirection, grouping, or escape
+// character disqualifies an allow match.
+const UNSAFE_COMMAND_RE = /[;&|<>`$(){}*?[~\\\n\r]/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const HOUR_MS = 3_600_000;
 const AUDIT_RETENTION_MS = 30 * 24 * HOUR_MS;
@@ -185,7 +186,10 @@ function ruleMatches(rule: AutopilotRule, facts: ApprovalFacts, cwd: string | nu
 function touchesSensitivePath(facts: ApprovalFacts, cwd: string): boolean {
   const candidates = [cwd, ...facts.paths.map((path) => resolveLexical(path, cwd))];
   if (facts.command !== null) {
-    candidates.push(...facts.command.split(/\s+/).filter(Boolean));
+    // Unquoted argv catches `".env"` and `.en""v`; unparseable commands never match an allow rule.
+    candidates.push(
+      ...(splitSimpleCommand(facts.command) ?? facts.command.split(/\s+/).filter(Boolean)),
+    );
   }
   return candidates.some((candidate) => isSensitiveRelativePath(candidate));
 }

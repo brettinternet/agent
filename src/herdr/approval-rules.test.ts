@@ -69,6 +69,26 @@ describe("evaluateApprovalRules", () => {
     expect(result.effect).toBe("ask");
   });
 
+  test.each([
+    ["plain", "cat .env.local"],
+    ["double-quoted", 'cat ".env.local"'],
+    ["single-quoted", "cat '.env.local'"],
+    ["quote-concatenated", 'cat .en""v.local'],
+    ["star glob", "cat .env*"],
+    ["question glob", "cat .en?.local"],
+    ["bracket glob", "cat .en[v].local"],
+    ["tilde", "cat ~/.ssh/id_ed25519"],
+  ])(
+    "a %s sensitive command argument evaluates to ask under a matching allow prefix",
+    (_form, command) => {
+      const cat: AutopilotRule = { id: "cat", effect: "allow", command_prefix: ["cat"] };
+      expect(evaluateApprovalRules(facts({ command }), context(), [cat]).effect).toBe("ask");
+      expect(
+        evaluateApprovalRules(facts({ command: "cat README.md" }), context(), [cat]).effect,
+      ).toBe("allow");
+    },
+  );
+
   test("allows an edit lexically inside cwd", () => {
     expect(
       evaluateApprovalRules(facts({ tool: "Edit", paths: ["src/a/../b.ts"] }), context(), [

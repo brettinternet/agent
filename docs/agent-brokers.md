@@ -190,9 +190,10 @@ and no roots. `task doctor` warns about an allow rule that constrains none of
 
 - **Commands:** an allow prefix matches only one simple command whose argv
   starts with the prefix. A command containing `;`, `&`, `|`, `<`, `>`, `$`,
-  backticks, parentheses, braces, a backslash, a newline, unbalanced quotes, or
-  a leading environment assignment never matches an allow rule. Deny prefixes
-  match the start of any command segment.
+  backticks, parentheses, braces, glob or tilde characters (`*`, `?`, `[`, `~`),
+  a backslash, a newline, unbalanced quotes, or a leading environment assignment
+  never matches an allow rule. Deny prefixes match the start of any command
+  segment.
 - **Paths:** the evaluator reads `file_path`, `path`, and `notebook_path` from
   the tool input. `path_within: cwd` needs at least one path, and every path
   must normalise lexically inside `cwd`. Symlinks are not resolved because the
@@ -201,7 +202,7 @@ and no roots. `task doctor` warns about an allow rule that constrains none of
 Whatever the rules say, these always evaluate to `ask` instead of `allow`: a
 mode other than `autopilot`, a restricted-trust machine or client, a missing
 `cwd` or one outside `supervision.autopilot.roots.<machine>` (a machine with no
-roots never auto-allows), a `cwd`, path, or command argument on the
+roots never auto-allows), a `cwd`, path, or unquoted command argument on the
 sensitive-path list, a tool input in which redaction found a secret, and an
 agent that already received `max_auto_allows_per_agent_per_hour` automatic
 allows in the last hour.
