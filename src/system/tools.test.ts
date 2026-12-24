@@ -1,5 +1,11 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDoctorChecks } from "../doctor.ts";
 import type { CommandExecOptions, CommandRunner } from "../macos/runner.ts";
+import { McpDescriptorCache } from "../mcp/descriptor-cache.ts";
 import { SystemConfigSchema } from "./extension.ts";
 import {
   buildKeepAwakeArgv,
@@ -590,5 +596,148 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
     expect(text).toContain("route=fail_open_direct_card");
     expect(text).not.toContain("javascript:alert");
     expect(text).toContain('rating=down client=watch:local msg="Traffic alert on I-5"');
+  });
+
+  it("reports missing MCP allowlisted tools and tool schema footprint warnings in service_config and doctor", async () => {
+    const controller = new SystemController();
+    const text = await runSystemInfo(
+      { action: "service_config" },
+      {
+        config: SystemConfigSchema.parse({}),
+        rootDir: "/tmp",
+        getServiceConfig: () => ({
+          model: { provider: "faux", modelId: "faux-1", thinking: "off" },
+          deepModel: { provider: "faux", modelId: "faux-1", thinking: "high" },
+          tools: {
+            coreTools: ["memory_search"],
+            groups: ["mcp_work_relay"],
+            schemaReport: {
+              totalTools: 3,
+              totalSchemaChars: 1500,
+              warnThresholdChars: 1000,
+              exceedsThreshold: true,
+              groups: [
+                { groupId: "core", toolCount: 1, schemaChars: 400 },
+                { groupId: "mcp_work_relay", toolCount: 2, schemaChars: 1100 },
+              ],
+            },
+          },
+          context: { maxTokens: 100_000, keepRecentTokens: 12_000, idleResetHours: 8 },
+          memory: { coreFiles: ["profile.md"], maxCoreChars: 4000 },
+          policy: { deny: [], approve: [] },
+          channels: { telegram: false, telegramVoice: false, telegramMedia: false, tell: false },
+          integrations: {
+            macos: {
+              calendar: false,
+              reminders: false,
+              contacts: false,
+              notes: false,
+              mail: false,
+              imessageRead: false,
+              imessageSend: false,
+              notesVault: false,
+            },
+            watch: {
+              localEnabled: false,
+              ingestEnabled: false,
+              pullSourceCount: 0,
+              retentionDays: 14,
+            },
+            herdr: {
+              enabled: false,
+              defaultKind: "pi",
+              defaultWorktree: true,
+              ignoreFocused: true,
+              allowedKinds: ["pi"],
+              allowedMachineCount: 0,
+            },
+            repos: { enabled: false, allowedRootCount: 0, selfRepoPath: null },
+            web: { searchEnabled: false, fetchEnabled: false },
+            inbox: { enabled: false, retentionDays: 30 },
+            system: {
+              enabled: true,
+              allowActions: false,
+              outdatedPackages: false,
+              allowedLaunchdLabels: [],
+            },
+            mcpServers: [
+              {
+                name: "work_relay",
+                allowTools: ["real_tool", "phantom_tool"],
+                missingTools: ["phantom_tool"],
+                requireApproval: [],
+              },
+            ],
+          },
+        }),
+      },
+      controller,
+    );
+
+    expect(text).toContain(
+      "Tool schema footprint: 3 tool(s), 1500 chars (warn_threshold=1000) [WARN: exceeds threshold]",
+    );
+    expect(text).toContain("- core: 1 tool(s), 400 schema chars");
+    expect(text).toContain("- mcp_work_relay: 2 tool(s), 1100 schema chars");
+    expect(text).toContain("- work_relay: allow=[real_tool, phantom_tool], missing=[phantom_tool]");
+
+    // Verify doctor reports both missing MCP allowlisted tools and tools:schemas threshold warning.
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-mcp-cache-"));
+    const stateDir = join(dir, ".state");
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await chmod(stateDir, 0o700);
+    await writeFile(
+      join(dir, "agent.yaml"),
+      `schema_version: 2
+context:
+  tool_schema_warn_chars: 100
+extensions:
+  work_relay:
+    type: mcp_remote
+    enabled: true
+    lazy: true
+    command: ["echo"]
+    allow_tools:
+      - real_tool
+      - phantom_tool
+`,
+    );
+    const db = new Database(join(stateDir, "app.sqlite"), { create: true });
+    const cache = new McpDescriptorCache(db);
+    cache.write(
+      "work_relay",
+      [
+        {
+          name: "real_tool",
+          description: "A real tool with enough schema text to exceed the 100 char warn threshold",
+          inputSchema: {
+            type: "object",
+            properties: {
+              target: { type: "string", description: "Target pane identifier" },
+            },
+          },
+        },
+      ],
+      new Set(["real_tool", "phantom_tool"]),
+    );
+    db.close();
+
+    try {
+      const checks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        env: { AGENT_STATE_DIR: stateDir },
+      });
+      const missingCheck = checks.find((c) => c.name === "mcp:work_relay:missing_tools");
+      expect(missingCheck?.status).toBe("warn");
+      expect(missingCheck?.detail).toContain("phantom_tool");
+
+      const schemaCheck = checks.find((c) => c.name === "tools:schemas");
+      expect(schemaCheck?.status).toBe("warn");
+      expect(schemaCheck?.detail).toContain("mcp_work_relay=1");
+      expect(schemaCheck?.detail).toContain("exceeds threshold");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

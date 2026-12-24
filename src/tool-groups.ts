@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { AGENT_EXTENSIONS, getExtensionToolGroups } from "./extensions/registry.ts";
 import type { AgentExtension, ToolGroupSpec } from "./extensions/types.ts";
 
@@ -27,6 +28,109 @@ const CORE_TOOL_NAMES = new Set([
 
 function cleanMcpServerId(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+}
+
+export interface ToolGroupSizeStat {
+  readonly groupId: string;
+  readonly toolCount: number;
+  readonly schemaChars: number;
+}
+
+export interface ToolSchemaSizeReport {
+  readonly totalTools: number;
+  readonly totalSchemaChars: number;
+  readonly warnThresholdChars: number;
+  readonly exceedsThreshold: boolean;
+  readonly groups: readonly ToolGroupSizeStat[];
+}
+
+export function measureToolSchemaChars(tool: {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+}): number {
+  let paramsChars = 0;
+  if (tool.parameters !== undefined) {
+    try {
+      paramsChars = JSON.stringify(tool.parameters).length;
+    } catch {
+      paramsChars = 0;
+    }
+  }
+  return tool.name.length + (tool.description?.length ?? 0) + paramsChars;
+}
+
+export function computeToolSchemaSizeReport(
+  catalog: ToolCatalog,
+  tools: readonly {
+    readonly name: string;
+    readonly description?: string;
+    readonly parameters?: unknown;
+  }[],
+  warnThresholdChars: number,
+): ToolSchemaSizeReport {
+  const charsByName = new Map<string, number>();
+  for (const tool of tools) {
+    charsByName.set(tool.name, measureToolSchemaChars(tool));
+  }
+
+  const groups: ToolGroupSizeStat[] = [];
+  const counted = new Set<string>();
+
+  const addGroup = (groupId: string, names: readonly string[]) => {
+    let toolCount = 0;
+    let schemaChars = 0;
+    for (const name of names) {
+      if (counted.has(name)) continue;
+      counted.add(name);
+      toolCount += 1;
+      schemaChars += charsByName.get(name) ?? name.length;
+    }
+    if (toolCount > 0) {
+      groups.push({ groupId, toolCount, schemaChars });
+    }
+  };
+
+  addGroup("core", catalog.coreTools);
+  for (const group of catalog.groups) {
+    addGroup(group.id, group.tools);
+  }
+
+  let totalTools = 0;
+  let totalSchemaChars = 0;
+  for (const g of groups) {
+    totalTools += g.toolCount;
+    totalSchemaChars += g.schemaChars;
+  }
+
+  return {
+    totalTools,
+    totalSchemaChars,
+    warnThresholdChars,
+    exceedsThreshold: warnThresholdChars > 0 && totalSchemaChars > warnThresholdChars,
+    groups,
+  };
+}
+
+export function saveToolSchemaSnapshot(
+  db: Database,
+  report: ToolSchemaSizeReport,
+  now = Date.now(),
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tool_schema_snapshot (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      report_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare(
+    `INSERT INTO tool_schema_snapshot (id, report_json, updated_at)
+     VALUES (1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       report_json = excluded.report_json,
+       updated_at = excluded.updated_at`,
+  ).run(JSON.stringify(report), now);
 }
 
 export interface ToolCatalog {

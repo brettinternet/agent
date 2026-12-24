@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { Type } from "@earendil-works/pi-ai";
 import { type ConversationId, defineTool } from "@earendil-works/pi-durable";
 import {
@@ -46,6 +47,14 @@ import {
   type McpServerConfigInput,
   McpServerConfigSchema,
 } from "./config.ts";
+import {
+  computeDescriptorSetHash,
+  MCP_DESCRIPTOR_LIMITS,
+  type McpCachedToolDescriptor,
+  McpDescriptorCache,
+  type McpDescriptorLimits,
+  validateMcpToolDescriptor,
+} from "./descriptor-cache.ts";
 
 const MAX_MCP_OUTPUT_CHARS = 16_000;
 const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -106,6 +115,14 @@ export interface OpenMcpBridgeOptions {
   labelOverrides?: PolicyLabelOverrides;
   /** Optional shared or custom response cache store for SEP-2549 ttlMs/cacheScope hints. */
   responseCacheStore?: ResponseCacheStore;
+  /** Optional SQLite app database for persisting lazy MCP tool descriptors across restarts. */
+  appDb?: Database;
+  /** Optional explicit descriptor cache instance (overrides `appDb`). */
+  descriptorCache?: McpDescriptorCache;
+  /** Optional descriptor size/timeout cap overrides. */
+  descriptorLimits?: Partial<McpDescriptorLimits>;
+  /** Whether to start a background discovery after a cold-cache timeout (default true). */
+  backgroundColdDiscovery?: boolean;
   /** Optional ArtifactStore enabling the artifact-as-handle data plane for MCP content. */
   artifacts?: ArtifactStore;
   /** Optional resolver mapping Pi Durable conversation IDs to session IDs for artifact scoping. */
@@ -114,6 +131,20 @@ export interface OpenMcpBridgeOptions {
   onArtifactCreated?: (record: ArtifactRecord, sessionId: string) => void;
   /** Optional callback after a registered tool returns successfully (failures are ignored). */
   onToolResult?: (result: McpToolResultEvent) => void;
+}
+
+export interface McpServerDiagnostics {
+  readonly serverName: string;
+  readonly registeredTools: readonly string[];
+  readonly missingTools: readonly string[];
+  readonly discoveryState: "cached" | "discovered" | "macos_bridge_preload" | "unreachable";
+  readonly descriptorHash: string | null;
+}
+
+interface McpClientHooks {
+  readonly discoverOnConnect?: boolean;
+  readonly onToolsDiscovered?: (descriptors: McpToolDescriptor[]) => void;
+  readonly onWarn?: (message: string) => void;
 }
 
 export interface McpToolResultEvent {
@@ -729,6 +760,7 @@ export class StdioMcpClient implements McpClient {
     private readonly config: McpServerConfig,
     private readonly rootDir: string,
     private readonly options: OpenMcpBridgeOptions = {},
+    private readonly hooks: McpClientHooks = {},
   ) {
     this.cacheStore = options.responseCacheStore ?? new InMemoryResponseCacheStore();
   }
@@ -746,9 +778,11 @@ export class StdioMcpClient implements McpClient {
   }
 
   async listTools(options?: { cacheMode?: CacheMode }): Promise<McpToolDescriptor[]> {
-    const { client } = await this.ensureConnected();
+    const { client } = await this.ensureConnected({ skipOnConnectDiscovery: true });
     try {
-      return await listSdkTools(client, this.config.timeout_ms, options?.cacheMode);
+      const descriptors = await listSdkTools(client, this.config.timeout_ms, options?.cacheMode);
+      this.hooks.onToolsDiscovered?.(descriptors);
+      return descriptors;
     } catch (error) {
       throw this.formatTransportError(error);
     }
@@ -827,7 +861,9 @@ export class StdioMcpClient implements McpClient {
     return error instanceof Error ? error : new Error(String(error));
   }
 
-  private async ensureConnected(): Promise<{ client: Client; tasksExt: TasksClientExtension }> {
+  private async ensureConnected(options?: {
+    skipOnConnectDiscovery?: boolean;
+  }): Promise<{ client: Client; tasksExt: TasksClientExtension }> {
     if (this.closed) {
       throw new Error(`MCP server "${this.serverName}" is closed`);
     }
@@ -842,7 +878,7 @@ export class StdioMcpClient implements McpClient {
       return { client: this.client, tasksExt: this.tasksExt };
     }
 
-    const attempt = this.spawnAndConnect();
+    const attempt = this.spawnAndConnect(Boolean(options?.skipOnConnectDiscovery));
     this.connectPromise = attempt;
     try {
       await attempt;
@@ -857,7 +893,7 @@ export class StdioMcpClient implements McpClient {
     return { client: this.client, tasksExt: this.tasksExt };
   }
 
-  private async spawnAndConnect(): Promise<void> {
+  private async spawnAndConnect(skipOnConnectDiscovery: boolean): Promise<void> {
     if (!this.config.command || this.config.command.length === 0) {
       throw new Error(`MCP server "${this.serverName}" is missing stdio command`);
     }
@@ -888,6 +924,7 @@ export class StdioMcpClient implements McpClient {
       env,
       stderr: "ignore",
     });
+    this.transport = transport;
 
     try {
       await client.connect(transport, {
@@ -911,7 +948,20 @@ export class StdioMcpClient implements McpClient {
         }
         prevOnClose?.();
       };
+      if (this.hooks.discoverOnConnect && !skipOnConnectDiscovery && !this.closed) {
+        try {
+          const discovered = await listSdkTools(client, this.config.timeout_ms, "refresh");
+          this.hooks.onToolsDiscovered?.(discovered);
+        } catch (error) {
+          this.hooks.onWarn?.(
+            `MCP server "${this.serverName}" tools/list on connect failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
     } catch (error) {
+      if (this.transport === transport) {
+        this.transport = null;
+      }
       await client.close().catch(() => {});
       await transport.close().catch(() => {});
       throw error;
@@ -938,11 +988,13 @@ export class HttpMcpClient implements McpClient {
   private readonly fetchImpl: FetchFn;
   private readonly env: Record<string, string | undefined>;
   private readonly nowFn: () => number;
+  private readonly closeController = new AbortController();
 
   constructor(
     readonly serverName: string,
     private readonly config: McpServerConfig,
     private readonly options: OpenMcpBridgeOptions = {},
+    private readonly hooks: McpClientHooks = {},
   ) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.env = options.env ?? process.env;
@@ -966,9 +1018,12 @@ export class HttpMcpClient implements McpClient {
   }
 
   async listTools(options?: { cacheMode?: CacheMode }): Promise<McpToolDescriptor[]> {
-    return this.withSessionRecovery((client) =>
-      listSdkTools(client, this.config.timeout_ms, options?.cacheMode),
+    const descriptors = await this.withSessionRecovery(
+      (client) => listSdkTools(client, this.config.timeout_ms, options?.cacheMode),
+      { skipOnConnectDiscovery: true },
     );
+    this.hooks.onToolsDiscovered?.(descriptors);
+    return descriptors;
   }
 
   async callToolRaw(
@@ -1000,27 +1055,31 @@ export class HttpMcpClient implements McpClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.closeController.abort();
     await this.resetSession();
   }
 
   private async withSessionRecovery<T>(
     fn: (client: Client, tasksExt: TasksClientExtension) => Promise<T>,
+    options?: { skipOnConnectDiscovery?: boolean },
   ): Promise<T> {
-    const conn = await this.ensureConnected();
+    const conn = await this.ensureConnected(options);
     try {
       return await fn(conn.client, conn.tasksExt);
     } catch (error) {
       if (this.transport?.sessionId && isHttp404Error(error) && !this.closed) {
         // Server already reported the session expired (404); skip redundant DELETE.
         await this.resetSession(false);
-        const reconnected = await this.ensureConnected();
+        const reconnected = await this.ensureConnected(options);
         return await fn(reconnected.client, reconnected.tasksExt);
       }
       throw error;
     }
   }
 
-  private async ensureConnected(): Promise<{ client: Client; tasksExt: TasksClientExtension }> {
+  private async ensureConnected(options?: {
+    skipOnConnectDiscovery?: boolean;
+  }): Promise<{ client: Client; tasksExt: TasksClientExtension }> {
     if (this.closed) {
       throw new Error(`MCP server "${this.serverName}" is closed`);
     }
@@ -1038,7 +1097,7 @@ export class HttpMcpClient implements McpClient {
       return { client: this.client, tasksExt: this.tasksExt };
     }
 
-    const attempt = this.connectTransport();
+    const attempt = this.connectTransport(Boolean(options?.skipOnConnectDiscovery));
     this.connectPromise = attempt;
     try {
       await attempt;
@@ -1053,7 +1112,7 @@ export class HttpMcpClient implements McpClient {
     return { client: this.client, tasksExt: this.tasksExt };
   }
 
-  private async connectTransport(): Promise<void> {
+  private async connectTransport(skipOnConnectDiscovery: boolean): Promise<void> {
     if (!this.config.url) {
       throw new Error(`MCP server "${this.serverName}" is missing HTTP url`);
     }
@@ -1065,6 +1124,7 @@ export class HttpMcpClient implements McpClient {
     const transport = new StreamableHTTPClientTransport(new URL(this.config.url), {
       fetch: (input, init) => this.fetchWithAuth(input, init),
     });
+    this.transport = transport;
 
     try {
       await client.connect(transport, {
@@ -1082,7 +1142,20 @@ export class HttpMcpClient implements McpClient {
       this.client = client;
       this.tasksExt = tasksExt;
       this.transport = transport;
+      if (this.hooks.discoverOnConnect && !skipOnConnectDiscovery && !this.closed) {
+        try {
+          const discovered = await listSdkTools(client, this.config.timeout_ms, "refresh");
+          this.hooks.onToolsDiscovered?.(discovered);
+        } catch (error) {
+          this.hooks.onWarn?.(
+            `MCP server "${this.serverName}" tools/list on connect failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
     } catch (error) {
+      if (this.transport === transport) {
+        this.transport = null;
+      }
       await client.close().catch(() => {});
       await transport.close().catch(() => {});
       throw error;
@@ -1128,7 +1201,9 @@ export class HttpMcpClient implements McpClient {
 
       const timeoutMs = isDelete ? Math.min(this.config.timeout_ms, 2_000) : this.config.timeout_ms;
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
-      const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+      const signals: AbortSignal[] = [timeoutSignal, this.closeController.signal];
+      if (init?.signal) signals.push(init.signal);
+      const signal = AbortSignal.any(signals);
 
       const res = await this.fetchImpl(urlStr, {
         ...init,
@@ -1261,6 +1336,7 @@ export interface McpBridgeHandle {
   tools: Array<ReturnType<typeof defineTool<any, any>>>;
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   toolsByServer: ReadonlyMap<string, Array<ReturnType<typeof defineTool<any, any>>>>;
+  serverDiagnostics: ReadonlyMap<string, McpServerDiagnostics>;
   approvalTools: string[];
   hasTool(serverName: string, rawToolName: string): boolean;
   callTool(
@@ -1278,7 +1354,7 @@ export interface McpBridgeHandle {
  */
 let cachedMacosBridgeDescriptors: ReadonlyMap<string, McpToolDescriptor> | null = null;
 
-function getMacosBridgeDescriptors(): ReadonlyMap<string, McpToolDescriptor> {
+export function getMacosBridgeDescriptors(): ReadonlyMap<string, McpToolDescriptor> {
   if (cachedMacosBridgeDescriptors) return cachedMacosBridgeDescriptors;
   const descriptors = new Map<string, McpToolDescriptor>();
   const registerDescriptors = (
@@ -1345,7 +1421,16 @@ export async function openMcpBridge(
   onWarn?: (message: string) => void,
   options: OpenMcpBridgeOptions = {},
 ): Promise<McpBridgeHandle> {
+  const limits: McpDescriptorLimits = options.descriptorLimits
+    ? { ...MCP_DESCRIPTOR_LIMITS, ...options.descriptorLimits }
+    : MCP_DESCRIPTOR_LIMITS;
+  const descriptorCache =
+    options.descriptorCache ?? (options.appDb ? new McpDescriptorCache(options.appDb) : null);
+  const nowFn = options.now ?? Date.now;
+
   const clients: McpClient[] = [];
+  const backgroundClients = new Set<McpClient>();
+  let bridgeClosed = false;
   const serverClients = new Map<
     string,
     {
@@ -1359,6 +1444,7 @@ export async function openMcpBridge(
   const tools: Array<ReturnType<typeof defineTool<any, any>>> = [];
   // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
   const toolsByServer = new Map<string, Array<ReturnType<typeof defineTool<any, any>>>>();
+  const serverDiagnostics = new Map<string, McpServerDiagnostics>();
   const approvalTools: string[] = [];
 
   const invokeWithDataPlane = async (
@@ -1402,6 +1488,14 @@ export async function openMcpBridge(
     });
   };
 
+  interface PreparedServer {
+    readonly serverName: string;
+    readonly cfg: McpServerConfig;
+    readonly hostTrust?: TrustProfile;
+    readonly allowSet: Set<string>;
+  }
+
+  const preparedServers: PreparedServer[] = [];
   for (const [serverName, rawCfg] of Object.entries(servers)) {
     let cfg: McpServerConfig;
     try {
@@ -1419,32 +1513,48 @@ export async function openMcpBridge(
       continue;
     }
 
-    const client: McpClient =
-      cfg.transport === "http"
-        ? new HttpMcpClient(serverName, cfg, options)
-        : new StdioMcpClient(serverName, cfg, rootDir, options);
-
-    const labelPrefix = cfg.host ? `[MCP ${serverName} @ ${cfg.host}]` : `[MCP ${serverName}]`;
-
     const hostKey = (cfg.host ?? serverName).trim().toLowerCase();
     const hostTrust = options.hostTrustProfiles?.get(hostKey);
+    const allowSet = new Set(
+      cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
+    );
+    preparedServers.push({ serverName, cfg, hostTrust, allowSet });
+  }
 
+  const createClient = (
+    serverName: string,
+    cfg: McpServerConfig,
+    hooks: McpClientHooks,
+  ): McpClient =>
+    cfg.transport === "http"
+      ? new HttpMcpClient(serverName, cfg, options, hooks)
+      : new StdioMcpClient(serverName, cfg, rootDir, options, hooks);
+
+  const registerValidatedTools = (
+    server: PreparedServer,
+    client: McpClient,
+    descriptors: readonly McpCachedToolDescriptor[],
+  ): {
+    // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
+    readonly serverTools: Array<ReturnType<typeof defineTool<any, any>>>;
+    readonly registeredNames: Set<string>;
+  } => {
+    const { serverName, cfg, hostTrust } = server;
+    const labelPrefix = cfg.host ? `[MCP ${serverName} @ ${cfg.host}]` : `[MCP ${serverName}]`;
     // biome-ignore lint/suspicious/noExplicitAny: dynamic JSON schemas discovered from MCP servers
     const serverTools: Array<ReturnType<typeof defineTool<any, any>>> = [];
-    const registerTool = (desc: McpToolDescriptor) => {
+    const registeredNames = new Set<string>();
+
+    for (const desc of descriptors) {
+      if (!server.allowSet.has(desc.name)) continue;
       const resolved = resolveMcpToolPolicy(serverName, cfg, desc.name, hostTrust);
       const toolName = resolved.normalizedName;
       if (resolved.tier === "approve") approvalTools.push(toolName);
 
-      const rawSchema =
-        desc.inputSchema && typeof desc.inputSchema === "object"
-          ? desc.inputSchema
-          : { type: "object", properties: {}, additionalProperties: true };
-
       const registered = defineTool({
         name: toolName,
         description: `${labelPrefix} ${desc.description ?? desc.name}`,
-        parameters: Type.Unsafe<Record<string, unknown>>(rawSchema),
+        parameters: Type.Unsafe<Record<string, unknown>>(desc.inputSchema),
         replay: resolved.tier === "allow" && !resolved.isMutating ? "safe" : "unsafe",
         // Keep execute.length === 1 (optional runtime via rest) so MCP tools remain eligible
         // for propose_plan batch plans and direct-host approval execution.
@@ -1482,48 +1592,340 @@ export async function openMcpBridge(
       });
       tools.push(registered);
       serverTools.push(registered);
-    };
-
-    if (cfg.lazy) {
-      clients.push(client);
-      const allowedTools = new Set(
-        cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
-      );
-      serverClients.set(serverName, { client, cfg, hostTrust, allowedTools });
-      const macosDescriptors = cfg.macos_bridge ? getMacosBridgeDescriptors() : null;
-      for (const allowedName of allowedTools) {
-        registerTool(macosDescriptors?.get(allowedName) ?? { name: allowedName });
-      }
-      toolsByServer.set(serverName, serverTools);
-      continue;
+      registeredNames.add(desc.name);
     }
 
-    try {
-      const discovered = await client.start();
-      clients.push(client);
-      const allowSet = new Set(
-        cfg.browser ? cfg.allow_tools.filter((t) => isBrowserAllowedTool(t)) : cfg.allow_tools,
-      );
-      const registeredTools = new Set<string>();
+    return { serverTools, registeredNames };
+  };
 
-      for (const desc of discovered) {
-        if (!allowSet.has(desc.name)) continue;
-        registeredTools.add(desc.name);
-        registerTool(desc);
+  const validateDescriptorsInMemory = (
+    rawList: readonly McpToolDescriptor[],
+    allowSet: ReadonlySet<string>,
+  ): {
+    readonly descriptors: McpCachedToolDescriptor[];
+    readonly missingTools: string[];
+    readonly rejected: string[];
+    readonly descriptorHash: string;
+  } => {
+    const candidates: Array<{ descriptor: McpCachedToolDescriptor; totalChars: number }> = [];
+    const seen = new Set<string>();
+    const rejected: string[] = [];
+
+    for (const item of rawList) {
+      if (!allowSet.has(item.name) || seen.has(item.name)) continue;
+      seen.add(item.name);
+      const validated = validateMcpToolDescriptor(item, limits, "cap");
+      if (!validated.ok) {
+        rejected.push(validated.reason);
+        continue;
       }
-      serverClients.set(serverName, { client, cfg, hostTrust, allowedTools: registeredTools });
-      toolsByServer.set(serverName, serverTools);
+      candidates.push({ descriptor: validated.descriptor, totalChars: validated.totalChars });
+    }
+    candidates.sort((a, b) =>
+      a.descriptor.name < b.descriptor.name ? -1 : a.descriptor.name > b.descriptor.name ? 1 : 0,
+    );
+
+    const descriptors: McpCachedToolDescriptor[] = [];
+    let total = 0;
+    for (const entry of candidates) {
+      if (total + entry.totalChars > limits.maxServerSchemaChars) {
+        rejected.push(
+          `tool "${entry.descriptor.name}" skipped: server schema size would exceed cap (${limits.maxServerSchemaChars} chars)`,
+        );
+        continue;
+      }
+      total += entry.totalChars;
+      descriptors.push(entry.descriptor);
+    }
+    const present = new Set(descriptors.map((d) => d.name));
+    const missingTools = [...allowSet].filter((name) => !present.has(name));
+    return {
+      descriptors,
+      missingTools,
+      rejected,
+      descriptorHash: computeDescriptorSetHash(descriptors),
+    };
+  };
+
+  interface ServerStartupOutcome {
+    readonly server: PreparedServer;
+    readonly client: McpClient | null;
+    readonly descriptors: readonly McpCachedToolDescriptor[];
+    readonly missingTools: readonly string[];
+    readonly discoveryState: McpServerDiagnostics["discoveryState"];
+    readonly descriptorHash: string | null;
+  }
+
+  const runColdLazyDiscovery = async (server: PreparedServer): Promise<ServerStartupOutcome> => {
+    const { serverName, cfg, allowSet } = server;
+    const boundMs = Math.min(cfg.timeout_ms, limits.coldDiscoveryTimeoutMs);
+    let registeredHash: string | null = null;
+
+    const handleConnectDiscovery = (discovered: McpToolDescriptor[]) => {
+      if (!descriptorCache || registeredHash === null) return;
+      const writeRes = descriptorCache.write(serverName, discovered, allowSet, limits, nowFn());
+      for (const reason of writeRes.rejected) {
+        onWarn?.(`MCP server "${serverName}" descriptor warning: ${reason}`);
+      }
+      if (writeRes.descriptorHash !== registeredHash) {
+        onWarn?.(
+          `MCP server "${serverName}" tool descriptor drift detected (${registeredHash.slice(0, 12)} -> ${writeRes.descriptorHash.slice(0, 12)}); cache updated for next restart`,
+        );
+      }
+    };
+
+    const client = createClient(serverName, cfg, {
+      discoverOnConnect: true,
+      onToolsDiscovered: handleConnectDiscovery,
+      onWarn,
+    });
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      const discovered = await Promise.race([
+        client.start(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`cold discovery timed out after ${boundMs}ms`));
+          }, boundMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+
+      const persisted = descriptorCache
+        ? descriptorCache.write(serverName, discovered, allowSet, limits, nowFn())
+        : validateDescriptorsInMemory(discovered, allowSet);
+      for (const reason of persisted.rejected) {
+        onWarn?.(`MCP server "${serverName}" descriptor warning: ${reason}`);
+      }
+      registeredHash = persisted.descriptorHash;
+      return {
+        server,
+        client,
+        descriptors: persisted.descriptors,
+        missingTools: persisted.missingTools,
+        discoveryState: "discovered",
+        descriptorHash: persisted.descriptorHash,
+      };
     } catch (error) {
-      await client.close();
+      if (timer) clearTimeout(timer);
+      const reason = error instanceof Error ? error.message : String(error);
+      // Tear down the timed-out/failed discovery client without stalling startup.
+      if (timedOut) {
+        void client.close().catch(() => {});
+      } else {
+        await client.close().catch(() => {});
+      }
       onWarn?.(
-        `MCP server "${serverName}" unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        `MCP lazy server "${serverName}" unavailable during cold discovery (${reason}); tools left unregistered`,
       );
+
+      // Kick off a single background discovery to warm the cache for the next restart.
+      if (descriptorCache && options.backgroundColdDiscovery !== false && !bridgeClosed) {
+        const bgClient = createClient(serverName, cfg, { onWarn });
+        backgroundClients.add(bgClient);
+        void bgClient
+          .start()
+          .then((discovered) => {
+            if (bridgeClosed) return;
+            descriptorCache.write(serverName, discovered, allowSet, limits, nowFn());
+          })
+          .catch(() => {
+            // Best-effort cache warm-up; errors already surfaced on startup.
+          })
+          .finally(() => {
+            backgroundClients.delete(bgClient);
+            void bgClient.close().catch(() => {});
+          });
+      }
+
+      return {
+        server,
+        client: null,
+        descriptors: [],
+        missingTools: [],
+        discoveryState: "unreachable",
+        descriptorHash: null,
+      };
+    }
+  };
+
+  // Resolve each server; run cold-cache external lazy servers in parallel so startup stays bounded.
+  const outcomePromises: Array<Promise<ServerStartupOutcome>> = preparedServers.map((server) => {
+    const { serverName, cfg, allowSet } = server;
+
+    if (cfg.lazy) {
+      const cached = descriptorCache?.read(serverName, allowSet, limits);
+      if (cached?.found) {
+        for (const reason of cached.rejected) {
+          onWarn?.(`MCP server "${serverName}" cached descriptor ignored: ${reason}`);
+        }
+        const registeredHash = cached.descriptorHash;
+        const client = createClient(serverName, cfg, {
+          discoverOnConnect: true,
+          onWarn,
+          onToolsDiscovered: (discovered) => {
+            if (!descriptorCache) return;
+            const writeRes = descriptorCache.write(
+              serverName,
+              discovered,
+              allowSet,
+              limits,
+              nowFn(),
+            );
+            for (const reason of writeRes.rejected) {
+              onWarn?.(`MCP server "${serverName}" descriptor warning: ${reason}`);
+            }
+            if (registeredHash !== null && writeRes.descriptorHash !== registeredHash) {
+              onWarn?.(
+                `MCP server "${serverName}" tool descriptor drift detected (${registeredHash.slice(0, 12)} -> ${writeRes.descriptorHash.slice(0, 12)}); cache updated for next restart`,
+              );
+            }
+          },
+        });
+        return Promise.resolve({
+          server,
+          client,
+          descriptors: cached.descriptors,
+          missingTools: cached.missingTools,
+          discoveryState: "cached" as const,
+          descriptorHash: registeredHash,
+        });
+      }
+
+      if (cfg.macos_bridge) {
+        const macosDescriptors = getMacosBridgeDescriptors();
+        const preloadedRaw: McpToolDescriptor[] = [];
+        for (const allowedName of allowSet) {
+          const desc = macosDescriptors.get(allowedName);
+          if (desc) {
+            preloadedRaw.push(desc);
+          } else {
+            onWarn?.(
+              `MCP server "${serverName}" allowlisted tool "${allowedName}" has no host-bridge descriptor; skipped until discovered`,
+            );
+          }
+        }
+        const validated = validateDescriptorsInMemory(preloadedRaw, allowSet);
+        const registeredHash = validated.descriptorHash;
+        const client = createClient(serverName, cfg, {
+          discoverOnConnect: true,
+          onWarn,
+          onToolsDiscovered: (discovered) => {
+            if (!descriptorCache) return;
+            const writeRes = descriptorCache.write(
+              serverName,
+              discovered,
+              allowSet,
+              limits,
+              nowFn(),
+            );
+            for (const reason of writeRes.rejected) {
+              onWarn?.(`MCP server "${serverName}" descriptor warning: ${reason}`);
+            }
+            if (writeRes.descriptorHash !== registeredHash) {
+              onWarn?.(
+                `MCP server "${serverName}" tool descriptor drift detected (${registeredHash.slice(0, 12)} -> ${writeRes.descriptorHash.slice(0, 12)}); cache updated for next restart`,
+              );
+            }
+          },
+        });
+        return Promise.resolve({
+          server,
+          client,
+          descriptors: validated.descriptors,
+          missingTools: [],
+          discoveryState: "macos_bridge_preload" as const,
+          descriptorHash: registeredHash,
+        });
+      }
+
+      return runColdLazyDiscovery(server);
+    }
+
+    // Eager (lazy: false) server
+    return (async (): Promise<ServerStartupOutcome> => {
+      const client = createClient(serverName, cfg, { onWarn });
+      try {
+        const discovered = await client.start();
+        const persisted = descriptorCache
+          ? descriptorCache.write(serverName, discovered, allowSet, limits, nowFn())
+          : validateDescriptorsInMemory(discovered, allowSet);
+        for (const reason of persisted.rejected) {
+          onWarn?.(`MCP server "${serverName}" descriptor warning: ${reason}`);
+        }
+        return {
+          server,
+          client,
+          descriptors: persisted.descriptors,
+          missingTools: persisted.missingTools,
+          discoveryState: "discovered",
+          descriptorHash: persisted.descriptorHash,
+        };
+      } catch (error) {
+        await client.close().catch(() => {});
+        onWarn?.(
+          `MCP server "${serverName}" unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return {
+          server,
+          client: null,
+          descriptors: [],
+          missingTools: [],
+          discoveryState: "unreachable",
+          descriptorHash: null,
+        };
+      }
+    })();
+  });
+
+  const outcomes = await Promise.all(outcomePromises);
+
+  // Register tools in deterministic config order.
+  for (const outcome of outcomes) {
+    const { server, client, descriptors, missingTools, discoveryState, descriptorHash } = outcome;
+    const { serverName, cfg, hostTrust } = server;
+    if (missingTools.length > 0) {
+      onWarn?.(
+        `MCP server "${serverName}" missing allowlisted tool(s) not exposed by server: ${missingTools.join(", ")}`,
+      );
+    }
+    if (client) {
+      clients.push(client);
+      const { serverTools, registeredNames } = registerValidatedTools(server, client, descriptors);
+      serverClients.set(serverName, {
+        client,
+        cfg,
+        hostTrust,
+        allowedTools: registeredNames,
+      });
+      toolsByServer.set(serverName, serverTools);
+      serverDiagnostics.set(serverName, {
+        serverName,
+        registeredTools: [...registeredNames],
+        missingTools,
+        discoveryState,
+        descriptorHash,
+      });
+    } else {
+      toolsByServer.set(serverName, []);
+      serverDiagnostics.set(serverName, {
+        serverName,
+        registeredTools: [],
+        missingTools,
+        discoveryState,
+        descriptorHash,
+      });
     }
   }
 
   return {
     tools,
     toolsByServer,
+    serverDiagnostics,
     approvalTools,
     hasTool(serverName: string, rawToolName: string): boolean {
       return serverClients.get(serverName)?.allowedTools.has(rawToolName) ?? false;
@@ -1549,7 +1951,12 @@ export async function openMcpBridge(
       return res.text;
     },
     async close() {
-      await Promise.all(clients.map((c) => c.close()));
+      bridgeClosed = true;
+      await Promise.all([
+        ...clients.map((c) => c.close()),
+        ...[...backgroundClients].map((c) => c.close()),
+      ]);
+      backgroundClients.clear();
     },
   };
 }

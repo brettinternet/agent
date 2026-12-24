@@ -16,6 +16,7 @@ import { runDoctorChecks } from "../doctor.ts";
 import { extractFirstSafeUrl, redactInboxText } from "../inbox/store.ts";
 import { redactLogText } from "../logs.ts";
 import { brokeredCommandRunner, type CommandRunner, runJxa } from "../macos/runner.ts";
+import type { ToolSchemaSizeReport } from "../tool-groups.ts";
 import type { SystemConfig } from "./extension.ts";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -96,6 +97,7 @@ export interface ServiceConfigSummary {
     coreTools: readonly string[];
     groups: readonly string[];
     groupTools?: Readonly<Record<string, readonly string[]>>;
+    schemaReport?: ToolSchemaSizeReport;
   };
   context: { maxTokens: number; keepRecentTokens: number; idleResetHours: number };
   memory: { coreFiles: readonly string[]; maxCoreChars: number };
@@ -207,6 +209,7 @@ export interface ServiceConfigSummary {
       transport?: "stdio" | "http";
       authType?: string;
       allowTools: readonly string[];
+      missingTools?: readonly string[];
       approveTools?: readonly string[];
       autoAllowTools?: readonly string[];
       requireApproval: readonly string[];
@@ -937,6 +940,15 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
         ]
       : [];
 
+  const schemaReportLines = summary.tools.schemaReport
+    ? [
+        `Tool schema footprint: ${summary.tools.schemaReport.totalTools} tool(s), ${summary.tools.schemaReport.totalSchemaChars} chars (warn_threshold=${summary.tools.schemaReport.warnThresholdChars > 0 ? summary.tools.schemaReport.warnThresholdChars : "disabled"})${summary.tools.schemaReport.exceedsThreshold ? " [WARN: exceeds threshold]" : ""}`,
+        ...summary.tools.schemaReport.groups.map(
+          (g) => `- ${g.groupId}: ${g.toolCount} tool(s), ${g.schemaChars} schema chars`,
+        ),
+      ]
+    : [];
+
   const allowReminderLists =
     summary.policy.allowReminderLists ?? summary.integrations.reminders?.allowLists ?? [];
   const allowNoteFolders =
@@ -950,6 +962,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Deep model: ${summary.deepModel.provider}/${summary.deepModel.modelId} (thinking=${summary.deepModel.thinking})`,
     `Tools: dispatch=pinned | core (${summary.tools.coreTools.length}): ${fmtList(summary.tools.coreTools)} | groups: ${fmtList(summary.tools.groups)}`,
     ...groupToolsLines,
+    ...schemaReportLines,
     `Context: max_tokens=${summary.context.maxTokens}, keep_recent_tokens=${summary.context.keepRecentTokens}, idle_reset_hours=${summary.context.idleResetHours}`,
     `Memory: core_files=${fmtList(summary.memory.coreFiles)} (max_core_chars=${summary.memory.maxCoreChars})`,
     `Policy deny: ${fmtList(summary.policy.deny)}`,
@@ -1000,7 +1013,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
       ? `MCP servers (${summary.integrations.mcpServers.length}):\n${summary.integrations.mcpServers
           .map(
             (s) =>
-              `- ${s.name}${s.trustProfile === "restricted" ? " [restricted]" : ""}: allow=[${fmtList(s.allowTools)}]${s.requireApproval.length > 0 ? `, approve=[${fmtList(s.requireApproval)}]` : ""}`,
+              `- ${s.name}${s.trustProfile === "restricted" ? " [restricted]" : ""}: allow=[${fmtList(s.allowTools)}]${s.missingTools && s.missingTools.length > 0 ? `, missing=[${fmtList(s.missingTools)}]` : ""}${s.requireApproval.length > 0 ? `, approve=[${fmtList(s.requireApproval)}]` : ""}`,
           )
           .join("\n")}`
       : "MCP servers: none",

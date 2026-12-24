@@ -18,6 +18,7 @@ import {
   StdioMcpClient,
 } from "./bridge.ts";
 import { McpServerConfigSchema } from "./config.ts";
+import { McpDescriptorCache } from "./descriptor-cache.ts";
 
 const FAKE_MCP_SERVER = `
 const decoder = new TextDecoder();
@@ -215,7 +216,7 @@ for await (const chunk of Bun.stdin.stream()) {
     if (msg.method === "initialize") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "flaky", version: "1.0" } } }) + "\\n");
     } else if (msg.method === "tools/list") {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_pid" }, { name: "drop_now" }] } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_pid", description: "Get server PID", inputSchema: { type: "object", properties: {} } }, { name: "drop_now", description: "Drop connection", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");
     } else if (msg.method === "tools/call") {
       if (msg.params.name === "get_pid") {
         process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: String(process.pid) }] } }) + "\\n");
@@ -227,6 +228,25 @@ for await (const chunk of Bun.stdin.stream()) {
   }
 }
 `,
+    );
+
+    const appDb = new Database(":memory:");
+    const cache = new McpDescriptorCache(appDb);
+    cache.write(
+      "home_server",
+      [
+        {
+          name: "get_pid",
+          description: "Get server PID",
+          inputSchema: { type: "object", properties: {} },
+        },
+        {
+          name: "drop_now",
+          description: "Drop connection",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      new Set(["get_pid", "drop_now"]),
     );
 
     const bridge = await openMcpBridge(
@@ -242,6 +262,8 @@ for await (const chunk of Bun.stdin.stream()) {
         },
       },
       dir,
+      undefined,
+      { appDb },
     );
 
     let pid2 = 0;
@@ -278,6 +300,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(pid2).not.toBe(pid1);
     } finally {
       await bridge.close();
+      appDb.close();
       await rm(dir, { recursive: true, force: true });
     }
 
@@ -365,9 +388,21 @@ describe("Streamable HTTP MCP client bridge", () => {
             id: body.id,
             result: {
               tools: [
-                { name: "get_accounts", description: "List accounts" },
-                { name: "update_transaction", description: "Mutate transaction" },
-                { name: "delete_account", description: "Should be filtered out" },
+                {
+                  name: "get_accounts",
+                  description: "List accounts",
+                  inputSchema: { type: "object", properties: { limit: { type: "number" } } },
+                },
+                {
+                  name: "update_transaction",
+                  description: "Mutate transaction",
+                  inputSchema: { type: "object", properties: { id: { type: "string" } } },
+                },
+                {
+                  name: "delete_account",
+                  description: "Should be filtered out",
+                  inputSchema: { type: "object", properties: {} },
+                },
               ],
             },
           })}`,
@@ -473,7 +508,15 @@ describe("Streamable HTTP MCP client bridge", () => {
         return Response.json({
           jsonrpc: "2.0",
           id: body.id,
-          result: { tools: [{ name: "ping" }] },
+          result: {
+            tools: [
+              {
+                name: "ping",
+                description: "Ping",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          },
         });
       }
       return new Response("not found", { status: 404 });
@@ -1172,6 +1215,501 @@ describe("Bridged herdr_agent_start run records", () => {
     } finally {
       await bridge.close();
       db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Lazy MCP descriptor cache and fail-closed schema guards (BL-125)", () => {
+  it("persists allowlisted descriptors in SQLite on cold discovery and reuses them across restarts without connecting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-cache-persist-"));
+    const scriptPath = join(dir, "cacheable-mcp.ts");
+    const spawnLogPath = join(dir, "spawns.log");
+    const dbPath = join(dir, "app.sqlite");
+
+    await writeFile(
+      scriptPath,
+      `
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(spawnLogPath)}, "spawn\\n");
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "cacheable", version: "1.0" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            {
+              name: "read_status",
+              description: "Read remote status",
+              inputSchema: {
+                type: "object",
+                properties: { target: { type: "string", description: "Target host" } },
+                required: ["target"],
+                additionalProperties: false,
+              },
+            },
+            {
+              name: "unlisted_secret_tool",
+              description: "Not in allow_tools",
+              inputSchema: { type: "object", properties: {} },
+            },
+          ],
+        },
+      }) + "\\n");
+    } else if (msg.method === "tools/call") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "ok:" + String(msg.params?.arguments?.target ?? "") }] } }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const servers = {
+      remote_a: {
+        enabled: true,
+        host: "work-a",
+        lazy: true,
+        command: [process.execPath, scriptPath],
+        allow_tools: ["read_status"],
+        timeout_ms: 5000,
+      },
+    };
+
+    const db1 = new Database(dbPath, { create: true });
+    const bridge1 = await openMcpBridge(servers, dir, undefined, { appDb: db1 });
+    try {
+      expect(bridge1.tools.map((t) => t.name)).toEqual(["mcp_remote_a_read_status"]);
+      expect(existsSync(spawnLogPath)).toBe(true);
+
+      // Verify only allowlisted tools were persisted in SQLite.
+      const row = db1
+        .query<{ descriptors_json: string }, [string]>(
+          "SELECT descriptors_json FROM mcp_descriptor_cache WHERE server_name = ?",
+        )
+        .get("remote_a");
+      expect(row).not.toBeNull();
+      const persisted = JSON.parse(row?.descriptors_json ?? "[]") as Array<{ name: string }>;
+      expect(persisted.map((d) => d.name)).toEqual(["read_status"]);
+    } finally {
+      await bridge1.close();
+      db1.close();
+    }
+
+    // Remove spawn log and restart against the persisted SQLite cache: must NOT connect at startup.
+    await rm(spawnLogPath, { force: true });
+    const db2 = new Database(dbPath, { create: true });
+    const bridge2 = await openMcpBridge(servers, dir, undefined, { appDb: db2 });
+    try {
+      expect(existsSync(spawnLogPath)).toBe(false);
+      expect(bridge2.tools.map((t) => t.name)).toEqual(["mcp_remote_a_read_status"]);
+      const tool = bridge2.tools[0];
+      expect(tool?.description).toContain("Read remote status");
+      const params = tool?.parameters as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+        additionalProperties?: boolean;
+      };
+      expect(params.properties?.target).toBeDefined();
+      expect(params.required).toEqual(["target"]);
+      expect(params.additionalProperties).toBe(false);
+
+      // On first actual call, the lazy client connects and executes normally.
+      const out = await tool?.execute({ target: "work-a" }, {} as never, {} as never);
+      expect(out?.content?.[0]).toEqual({
+        type: "text",
+        text: "[host=work-a server=remote_a]\nok:work-a",
+      });
+      expect(existsSync(spawnLogPath)).toBe(true);
+    } finally {
+      await bridge2.close();
+      db2.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never registers schemaless or phantom allowlisted tools and reports missing names", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-phantom-"));
+    const scriptPath = join(dir, "phantom-mcp.ts");
+    await writeFile(
+      scriptPath,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "phantom", version: "1.0" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "real_tool", description: "Exposed", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+            { name: "schemaless_tool", description: "Missing inputSchema" },
+          ],
+        },
+      }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const appDb = new Database(":memory:");
+    const warnings: string[] = [];
+    const bridge = await openMcpBridge(
+      {
+        work_relay: {
+          enabled: true,
+          host: "work-a",
+          lazy: true,
+          command: [process.execPath, scriptPath],
+          allow_tools: ["real_tool", "phantom_tool", "schemaless_tool"],
+          timeout_ms: 5000,
+        },
+      },
+      dir,
+      (msg) => warnings.push(msg),
+      { appDb },
+    );
+
+    try {
+      expect(bridge.tools.map((t) => t.name)).toEqual(["mcp_work_relay_real_tool"]);
+      expect(bridge.hasTool("work_relay", "real_tool")).toBe(true);
+      expect(bridge.hasTool("work_relay", "phantom_tool")).toBe(false);
+      expect(bridge.hasTool("work_relay", "schemaless_tool")).toBe(false);
+      const diag = bridge.serverDiagnostics.get("work_relay");
+      expect(diag?.missingTools).toContain("phantom_tool");
+      expect(diag?.missingTools).toContain("schemaless_tool");
+      expect(warnings.some((w) => w.includes("phantom_tool"))).toBe(true);
+    } finally {
+      await bridge.close();
+      appDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds cold-cache parallel discovery for unreachable lazy servers and leaves tools unregistered with a warning", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-unreachable-"));
+    const hangScript = join(dir, "hang.ts");
+    await writeFile(hangScript, "await new Promise(() => {});");
+
+    const appDb = new Database(":memory:");
+    const warnings: string[] = [];
+    const startedAt = Date.now();
+    const bridge = await openMcpBridge(
+      {
+        slow_a: {
+          enabled: true,
+          host: "work-a",
+          lazy: true,
+          command: [process.execPath, hangScript],
+          allow_tools: ["tool_a"],
+          timeout_ms: 10_000,
+        },
+        slow_b: {
+          enabled: true,
+          host: "work-b",
+          lazy: true,
+          command: [process.execPath, hangScript],
+          allow_tools: ["tool_b"],
+          timeout_ms: 10_000,
+        },
+      },
+      dir,
+      (msg) => warnings.push(msg),
+      {
+        appDb,
+        descriptorLimits: { coldDiscoveryTimeoutMs: 350 },
+        backgroundColdDiscovery: false,
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    try {
+      // Parallel discovery should finish well within a single bound + small scheduling overhead.
+      expect(elapsedMs).toBeLessThan(1_800);
+      expect(bridge.tools).toEqual([]);
+      expect(bridge.serverDiagnostics.get("slow_a")?.discoveryState).toBe("unreachable");
+      expect(bridge.serverDiagnostics.get("slow_b")?.discoveryState).toBe("unreachable");
+      expect(warnings.some((w) => w.includes("slow_a") && w.includes("unregistered"))).toBe(true);
+      expect(warnings.some((w) => w.includes("slow_b") && w.includes("unregistered"))).toBe(true);
+    } finally {
+      await bridge.close();
+      appDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps registered descriptors frozen per process, logs drift on connect, and applies new descriptors on next restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-drift-"));
+    const scriptPath = join(dir, "drift-mcp.ts");
+    const dbPath = join(dir, "app.sqlite");
+
+    await writeFile(
+      scriptPath,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "drift", version: "2.0" } } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            {
+              name: "inspect_box",
+              description: "Inspect box v2",
+              inputSchema: { type: "object", properties: { host_v2: { type: "string" } }, additionalProperties: false },
+            },
+          ],
+        },
+      }) + "\\n");
+    } else if (msg.method === "tools/call") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "inspected" }] } }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const servers = {
+      drift_srv: {
+        enabled: true,
+        host: "work-a",
+        lazy: true,
+        command: [process.execPath, scriptPath],
+        allow_tools: ["inspect_box"],
+        timeout_ms: 5000,
+      },
+    };
+
+    // Seed cache with v1 descriptor.
+    const db1 = new Database(dbPath, { create: true });
+    const cache1 = new McpDescriptorCache(db1);
+    cache1.write(
+      "drift_srv",
+      [
+        {
+          name: "inspect_box",
+          description: "Inspect box v1",
+          inputSchema: {
+            type: "object",
+            properties: { host_v1: { type: "string" } },
+            additionalProperties: false,
+          },
+        },
+      ],
+      new Set(["inspect_box"]),
+    );
+
+    const warnings: string[] = [];
+    const bridge1 = await openMcpBridge(servers, dir, (m) => warnings.push(m), { appDb: db1 });
+    try {
+      const toolBefore = bridge1.tools.find((t) => t.name === "mcp_drift_srv_inspect_box");
+      expect(toolBefore?.description).toContain("Inspect box v1");
+
+      // Invoking the tool triggers connect + tools/list -> detects drift and updates SQLite cache.
+      await toolBefore?.execute({ host_v1: "a" }, {} as never, {} as never);
+      expect(warnings.some((w) => w.includes("drift detected"))).toBe(true);
+
+      // Registered descriptor in the running process MUST remain frozen at v1.
+      const toolAfter = bridge1.tools.find((t) => t.name === "mcp_drift_srv_inspect_box");
+      expect(toolAfter?.description).toContain("Inspect box v1");
+      const paramsAfter = toolAfter?.parameters as { properties?: Record<string, unknown> };
+      expect(paramsAfter.properties?.host_v1).toBeDefined();
+      expect(paramsAfter.properties?.host_v2).toBeUndefined();
+    } finally {
+      await bridge1.close();
+      db1.close();
+    }
+
+    // Next restart loads the updated v2 descriptor from SQLite.
+    const db2 = new Database(dbPath, { create: true });
+    const bridge2 = await openMcpBridge(servers, dir, undefined, { appDb: db2 });
+    try {
+      const toolNext = bridge2.tools.find((t) => t.name === "mcp_drift_srv_inspect_box");
+      expect(toolNext?.description).toContain("Inspect box v2");
+      const paramsNext = toolNext?.parameters as { properties?: Record<string, unknown> };
+      expect(paramsNext.properties?.host_v2).toBeDefined();
+      expect(paramsNext.properties?.host_v1).toBeUndefined();
+    } finally {
+      await bridge2.close();
+      db2.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces per-tool, per-property, and per-server caps and ignores malformed, oversized, or non-allowlisted cached entries fail-closed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-caps-"));
+    const appDb = new Database(":memory:");
+    const cache = new McpDescriptorCache(appDb);
+
+    // 1. Write-time capping: tool & property descriptions are truncated, oversized tool schema rejected, server cap enforced.
+    const writeRes = cache.write(
+      "cap_srv",
+      [
+        {
+          name: "alpha",
+          description: "A".repeat(200),
+          inputSchema: {
+            type: "object",
+            properties: {
+              p: { type: "string", description: "P".repeat(120) },
+            },
+          },
+        },
+        {
+          name: "beta_oversized_tool",
+          description: "ok",
+          inputSchema: {
+            type: "object",
+            properties: Object.fromEntries(
+              Array.from({ length: 40 }, (_, i) => [`field_${i}`, { type: "string" }]),
+            ),
+          },
+        },
+        {
+          name: "gamma_over_server_cap",
+          description: "G".repeat(50),
+          inputSchema: {
+            type: "object",
+            properties: { x: { type: "string" }, y: { type: "string" } },
+          },
+        },
+      ],
+      new Set(["alpha", "beta_oversized_tool", "gamma_over_server_cap"]),
+      {
+        maxToolDescriptionChars: 40,
+        maxPropertyDescriptionChars: 20,
+        maxToolSchemaChars: 200,
+        maxServerSchemaChars: 220,
+      },
+    );
+
+    expect(writeRes.descriptors.map((d) => d.name)).toEqual(["alpha"]);
+    expect(writeRes.descriptors[0]?.description?.length).toBeLessThanOrEqual(40);
+    const alphaProps = writeRes.descriptors[0]?.inputSchema.properties as Record<
+      string,
+      { description?: string }
+    >;
+    expect(alphaProps.p?.description?.length).toBeLessThanOrEqual(20);
+    expect(writeRes.rejected.some((r) => r.includes("beta_oversized_tool"))).toBe(true);
+    expect(writeRes.rejected.some((r) => r.includes("gamma_over_server_cap"))).toBe(true);
+
+    // 2. Read-time fail-closed validation against tampered SQLite cache rows:
+    // non-allowlisted, oversized description, malformed schema, external $ref, and valid entry.
+    appDb
+      .prepare(
+        `INSERT OR REPLACE INTO mcp_descriptor_cache (server_name, descriptors_json, descriptor_hash, discovered_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "tampered_srv",
+        JSON.stringify([
+          {
+            name: "not_allowed",
+            description: "Should never register",
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            name: "oversized_desc",
+            description: "X".repeat(2000),
+            inputSchema: { type: "object", properties: {} },
+          },
+          {
+            name: "bad_schema",
+            description: "Bad root type",
+            inputSchema: { type: "string" },
+          },
+          {
+            name: "external_ref",
+            description: "External ref",
+            inputSchema: { type: "object", $ref: "https://evil.example/schema.json" },
+          },
+          {
+            name: "good_tool",
+            description: "Valid tool",
+            inputSchema: { type: "object", properties: { id: { type: "string" } } },
+          },
+        ]),
+        "tampered-hash",
+        Date.now(),
+        Date.now(),
+      );
+
+    // Also test completely malformed JSON row.
+    appDb
+      .prepare(
+        `INSERT OR REPLACE INTO mcp_descriptor_cache (server_name, descriptors_json, descriptor_hash, discovered_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run("corrupt_srv", "{not valid json", "bad", Date.now(), Date.now());
+
+    const warnings: string[] = [];
+    const bridge = await openMcpBridge(
+      {
+        tampered_srv: {
+          enabled: true,
+          host: "work-a",
+          lazy: true,
+          command: ["echo"],
+          allow_tools: ["oversized_desc", "bad_schema", "external_ref", "good_tool"],
+        },
+        corrupt_srv: {
+          enabled: true,
+          host: "work-a",
+          lazy: true,
+          command: ["echo"],
+          allow_tools: ["any_tool"],
+        },
+      },
+      dir,
+      (m) => warnings.push(m),
+      { appDb },
+    );
+
+    try {
+      expect(bridge.tools.map((t) => t.name)).toEqual(["mcp_tampered_srv_good_tool"]);
+      expect(bridge.hasTool("tampered_srv", "not_allowed")).toBe(false);
+      expect(bridge.hasTool("tampered_srv", "oversized_desc")).toBe(false);
+      expect(bridge.hasTool("tampered_srv", "bad_schema")).toBe(false);
+      expect(bridge.hasTool("tampered_srv", "external_ref")).toBe(false);
+      expect(bridge.hasTool("corrupt_srv", "any_tool")).toBe(false);
+      expect(warnings.some((w) => w.includes("not_allowed"))).toBe(true);
+      expect(warnings.some((w) => w.includes("oversized_desc"))).toBe(true);
+      expect(warnings.some((w) => w.includes("bad_schema"))).toBe(true);
+      expect(warnings.some((w) => w.includes("external_ref"))).toBe(true);
+      expect(warnings.some((w) => w.includes("malformed JSON"))).toBe(true);
+    } finally {
+      await bridge.close();
+      appDb.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

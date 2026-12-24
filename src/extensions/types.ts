@@ -21,6 +21,7 @@ import type { HerdrWatcher } from "../herdr/watcher.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import type { McpAuthSummary } from "../mcp/auth.ts";
 import type { McpBridgeHandle } from "../mcp/bridge.ts";
+import type { McpDescriptorCacheSummary } from "../mcp/descriptor-cache.ts";
 import type { MemoryStore } from "../memory/store.ts";
 import type { TranscriptIndex } from "../memory/transcript-index.ts";
 import type { ApprovalProvenance } from "../policy/gate.ts";
@@ -177,6 +178,7 @@ export interface ExtensionDoctorContext<TConfig = unknown> {
   readonly fetchImpl?: typeof fetch;
   readonly hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
   readonly mcpAuthSummaries?: ReadonlyMap<string, McpAuthSummary>;
+  readonly mcpDescriptorSummaries?: ReadonlyMap<string, McpDescriptorCacheSummary>;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: heterogeneous registry array holds extensions with distinct config types

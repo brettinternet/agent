@@ -147,7 +147,14 @@ export function createMcpRemoteExtension(
       if (!meta) return null;
       return formatMcpExtensionApproval(meta, args);
     },
-    doctorChecks({ config, env, rootDir, hostTrustProfiles, mcpAuthSummaries }): DoctorCheck[] {
+    doctorChecks({
+      config,
+      env,
+      rootDir,
+      hostTrustProfiles,
+      mcpAuthSummaries,
+      mcpDescriptorSummaries,
+    }): DoctorCheck[] {
       const parsedCfg = McpServerConfigSchema.safeParse(config);
       const srv =
         parsedCfg.success && config && Object.keys(config).length > 0 ? parsedCfg.data : cfg;
@@ -162,6 +169,22 @@ export function createMcpRemoteExtension(
           },
         ];
       }
+
+      const cachedDesc = mcpDescriptorSummaries?.get(options.serverName);
+      const cachedToolSet = cachedDesc ? new Set(cachedDesc.toolNames) : null;
+      const missingAllowTools = cachedToolSet
+        ? [...new Set(srv.allow_tools)].filter((tool) => !cachedToolSet.has(tool))
+        : [];
+      const extraChecks: DoctorCheck[] =
+        missingAllowTools.length > 0
+          ? [
+              {
+                name: `${checkName}:missing_tools`,
+                status: "warn",
+                detail: `allowlisted tool(s) not exposed by server: ${missingAllowTools.join(", ")}`,
+              },
+            ]
+          : [];
 
       const resolvedHostTrust =
         hostTrustProfiles?.get(hostKey) ?? options.hostTrustProfiles?.get(hostKey);
@@ -216,6 +239,7 @@ export function createMcpRemoteExtension(
             status: "pass",
             detail: `stdio ready (${toolsSummary}${envNote})`,
           },
+          ...extraChecks,
         ];
       }
 
@@ -230,6 +254,7 @@ export function createMcpRemoteExtension(
             status: "pass",
             detail: `http ready (auth=none; ${toolsSummary})`,
           },
+          ...extraChecks,
         ];
       }
       if (srv.auth.type === "bearer") {
@@ -242,6 +267,7 @@ export function createMcpRemoteExtension(
               status: "pass",
               detail: `http ready (auth=bearer via ${hasEnv ? srv.auth.token_env : ".state/mcp-auth.json"}; ${toolsSummary})`,
             },
+            ...extraChecks,
           ];
         }
         const hint = srv.auth.token_env
@@ -289,6 +315,7 @@ export function createMcpRemoteExtension(
             status: "pass",
             detail: `http ready (auth=headers; ${toolsSummary})`,
           },
+          ...extraChecks,
         ];
       }
       // OAuth
@@ -309,6 +336,7 @@ export function createMcpRemoteExtension(
               status: "warn",
               detail: `http OAuth access token expired (refresh token present; will auto-refresh; ${toolsSummary})`,
             },
+            ...extraChecks,
           ];
         }
         return [
@@ -329,6 +357,7 @@ export function createMcpRemoteExtension(
           status: "pass",
           detail: `http ready (auth=oauth${mins !== null ? `, ~${mins}m left` : ""}; ${toolsSummary})`,
         },
+        ...extraChecks,
       ];
     },
   };

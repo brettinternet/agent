@@ -5,7 +5,8 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { formatApprovalsCommand } from "../channels/commands.ts";
 import { approvalRecordToUspRequest } from "../channels/unharness/streams.ts";
 import type { CommandRunner } from "../macos/runner.ts";
-import { classifyMcpTool } from "../mcp/bridge.ts";
+import { classifyMcpTool, openMcpBridge } from "../mcp/bridge.ts";
+import { McpDescriptorCache } from "../mcp/descriptor-cache.ts";
 import {
   type ApprovalRecord,
   canonicalJson,
@@ -2106,6 +2107,82 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(report.failed?.error.toLowerCase()).toContain("restricted");
       expect(executionLog).toEqual(["reminders_add:Step 1"]);
     } finally {
+      db.close();
+    }
+  });
+
+  it("rejects invalid arguments against cached lazy MCP schemas before requesting Tier-2 approval", async () => {
+    const db = new Database(":memory:");
+    const cache = new McpDescriptorCache(db);
+    cache.write(
+      "work_relay",
+      [
+        {
+          name: "herdr_agent_prompt",
+          description: "Send prompt to a remote Herdr agent",
+          inputSchema: {
+            type: "object",
+            properties: {
+              target: { type: "string", description: "Target pane ID" },
+              prompt: { type: "string", description: "Prompt text" },
+            },
+            required: ["target", "prompt"],
+            additionalProperties: false,
+          },
+        },
+      ],
+      new Set(["herdr_agent_prompt"]),
+    );
+
+    const servers = {
+      work_relay: {
+        enabled: true,
+        host: "work-a",
+        lazy: true,
+        command: ["echo"],
+        allow_tools: ["herdr_agent_prompt"],
+        approve_tools: ["herdr_agent_prompt"],
+      },
+    };
+    const bridge = await openMcpBridge(servers, "/tmp", undefined, { appDb: db });
+    const prompted: string[] = [];
+    const gate = new PolicyGate(
+      db,
+      { deny: [], approve: [] },
+      {
+        mcpServers: servers,
+        onApprovalRequested: (appr) => {
+          prompted.push(appr.id);
+        },
+      },
+    );
+    gate.setTools(bridge.tools);
+
+    try {
+      // Invalid arguments (`pane_id` instead of required `target`) must fail local schema validation
+      // before creating any Tier-2 approval request.
+      const invalidRes = await gate.checkToolCall({
+        type: "toolCall",
+        id: "call_invalid",
+        name: "mcp_work_relay_herdr_agent_prompt",
+        arguments: { pane_id: "t1", prompt: "hello" },
+      });
+      expect(invalidRes?.block).toContain("Invalid arguments");
+      expect(gate.listPending()).toEqual([]);
+      expect(prompted).toEqual([]);
+
+      // Valid arguments against the cached schema proceed normally to Tier-2 approval.
+      const validRes = await gate.checkToolCall({
+        type: "toolCall",
+        id: "call_valid",
+        name: "mcp_work_relay_herdr_agent_prompt",
+        arguments: { target: "t1", prompt: "hello" },
+      });
+      expect(validRes?.block).toContain("Approval required");
+      expect(gate.listPending()).toHaveLength(1);
+      expect(prompted).toHaveLength(1);
+    } finally {
+      await bridge.close();
       db.close();
     }
   });

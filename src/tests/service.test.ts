@@ -1,5 +1,7 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { CompactionEntry, InboxDoc, ResetEntry, UserEntry } from "@earendil-works/pi-durable";
@@ -10,6 +12,7 @@ import type { DeepJobCompletion } from "../deep-worker.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
+import { McpDescriptorCache } from "../mcp/descriptor-cache.ts";
 import { readConversationHistory, recallConversationHistory } from "../memory/tools.ts";
 import { type ReminderFiredEvent, RemindersDoc } from "../reminders.ts";
 import {
@@ -1175,6 +1178,24 @@ describe("AgentService core durability, security, and approval gates", () => {
     ).toEqual(["tell-client", "work-a"]);
 
     const directory = await testDirectory();
+    const seedDb = new Database(join(directory, "app.sqlite"), { create: true });
+    new McpDescriptorCache(seedDb).write(
+      "work_b",
+      [
+        {
+          name: "slack_mark_read",
+          description: "Mark Slack item read",
+          inputSchema: {
+            type: "object",
+            properties: { item_key: { type: "string" } },
+            required: ["item_key"],
+          },
+        },
+      ],
+      new Set(["slack_mark_read"]),
+    );
+    seedDb.close();
+    await chmod(join(directory, "app.sqlite"), 0o600);
     const approvalSummaries: string[] = [];
     const f = fake([
       fauxAssistantMessage(

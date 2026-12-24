@@ -1891,6 +1891,22 @@ export class PolicyGate {
     sessionId = "main",
   ): Promise<{ readonly block?: string } | undefined> {
     const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
+    const registeredTool =
+      call.name !== PROPOSE_PLAN_TOOL_NAME ? this.tools.get(call.name) : undefined;
+    if (registeredTool) {
+      try {
+        const prepared = registeredTool.prepareArguments
+          ? registeredTool.prepareArguments({ ...callArgs })
+          : callArgs;
+        validateToolArguments(registeredTool, {
+          ...call,
+          arguments: prepared as never,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return { block: `Invalid arguments for tool ${call.name}: ${msg}` };
+      }
+    }
     // Every start is a run: the approval (and so the started terminal) carries a run ID.
     const args = this.isStartTool(call.name) ? assignRunId(callArgs) : callArgs;
     const { decision } = this.evaluateDetailed(call.name, args, evalContext, { sessionId });
