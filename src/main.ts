@@ -928,6 +928,11 @@ async function main() {
             return res?.handled === true;
           }
         : undefined,
+      onQuestionDismissed: questionBroker
+        ? (questionId) => {
+            questionBroker?.dismissByQuestionId(questionId);
+          }
+        : undefined,
       onApprovalResolved: approvalBroker
         ? (approval, decision) => {
             return approvalBroker?.handleApprovalResolved(approval.id, decision) !== null;

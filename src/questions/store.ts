@@ -73,6 +73,26 @@ export type AnswerQuestionResult =
   | { readonly ok: false; readonly error: "option_required" }
   | { readonly ok: false; readonly error: "empty_answer" };
 
+export interface DismissQuestionInput {
+  readonly sessionId?: string;
+  readonly resolvedBy?: string;
+  readonly now?: number;
+}
+
+export type DismissQuestionResult =
+  | {
+      readonly ok: true;
+      readonly alreadyWithdrawn: boolean;
+      readonly question: QuestionRecord;
+    }
+  | { readonly ok: false; readonly error: "not_found" }
+  | {
+      readonly ok: false;
+      readonly error: "already_closed";
+      readonly state: Exclude<QuestionState, "open" | "withdrawn">;
+    }
+  | { readonly ok: false; readonly error: "expired"; readonly question: QuestionRecord };
+
 export type QuestionRequestHandler = (question: QuestionRecord) => Promise<void> | void;
 
 interface QuestionRow {
@@ -383,6 +403,86 @@ export class QuestionStore {
           answerMessageId: input.answerMessageId,
           answerOptionId: matchedOption?.id ?? null,
           answerText,
+          resolvedBy,
+          resolvedAt: nowMs,
+        },
+      };
+    });
+
+    return tx();
+  }
+
+  /**
+   * Atomically dismisses (withdraws) an open question by ID for a session.
+   *
+   * - Idempotent when the question is already `withdrawn` (`alreadyWithdrawn: true`).
+   * - Transitions overdue open questions to `expired` and returns `{ ok: false, error: "expired" }`.
+   * - Returns `{ ok: false, error: "already_closed" }` for `answered` or `expired` questions.
+   */
+  dismiss(questionId: string, input: DismissQuestionInput = {}): DismissQuestionResult {
+    const sessionId = input.sessionId?.trim() || DEFAULT_SESSION_ID;
+    const nowMs = input.now ?? this.now();
+
+    const tx = this.db.transaction((): DismissQuestionResult => {
+      const row = this.db
+        .prepare("SELECT * FROM questions WHERE question_id = ?")
+        .get(questionId) as QuestionRow | null;
+      if (!row || row.session_id !== sessionId) {
+        return { ok: false, error: "not_found" };
+      }
+
+      const record = rowToRecord(row);
+      if (record.state === "withdrawn") {
+        return { ok: true, alreadyWithdrawn: true, question: record };
+      }
+      if (record.state !== "open") {
+        return { ok: false, error: "already_closed", state: record.state };
+      }
+
+      if (record.expiresAt !== null && nowMs >= record.expiresAt) {
+        this.db
+          .prepare(
+            `UPDATE questions
+             SET state = 'expired', resolved_at = ?
+             WHERE question_id = ? AND state = 'open'`,
+          )
+          .run(nowMs, questionId);
+        return {
+          ok: false,
+          error: "expired",
+          question: { ...record, state: "expired", resolvedAt: nowMs },
+        };
+      }
+
+      const resolvedBy = input.resolvedBy?.trim() || null;
+      const result = this.db
+        .prepare(
+          `UPDATE questions
+           SET state = 'withdrawn',
+               resolved_by = ?,
+               resolved_at = ?
+           WHERE question_id = ? AND state = 'open'`,
+        )
+        .run(resolvedBy, nowMs, questionId);
+
+      if (result.changes !== 1) {
+        const refreshed = this.get(questionId);
+        if (refreshed?.state === "withdrawn") {
+          return { ok: true, alreadyWithdrawn: true, question: refreshed };
+        }
+        return {
+          ok: false,
+          error: "already_closed",
+          state: refreshed?.state === "expired" ? "expired" : "answered",
+        };
+      }
+
+      return {
+        ok: true,
+        alreadyWithdrawn: false,
+        question: {
+          ...record,
+          state: "withdrawn",
           resolvedBy,
           resolvedAt: nowMs,
         },

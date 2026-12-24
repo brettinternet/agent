@@ -3848,6 +3848,152 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
+  test("DELETE /sessions/:id/questions/:question_id withdraws open questions without waking the assistant and invokes onQuestionDismissed", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([fauxAssistantMessage(fauxText("Unexpected turn."))]);
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
+    });
+    let nowMs = 1_700_000_200_000;
+    const dismissedBrokerIds: string[] = [];
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config,
+      now: () => nowMs,
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      now: () => nowMs,
+      onQuestionDismissed: (questionId) => {
+        dismissedBrokerIds.push(questionId);
+      },
+    });
+    channel.start();
+
+    try {
+      const mintedFull = await channel.mintPairingCode({ scopes: ["read", "send"] });
+      const pairFull = (await (
+        await fetch(`${channel.url}/usp/v1/pair`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            code: mintedFull.code,
+            device_name: "Phone",
+            credential: "bearer",
+          }),
+        })
+      ).json()) as { token: string; device_id: string };
+
+      const mintedReadOnly = await channel.mintPairingCode({ scopes: ["read"] });
+      const pairReadOnly = (await (
+        await fetch(`${channel.url}/usp/v1/pair`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            code: mintedReadOnly.code,
+            device_name: "Reader",
+            credential: "bearer",
+          }),
+        })
+      ).json()) as { token: string };
+
+      // GET /info advertises dismiss_question capability.
+      const info = (await (
+        await fetch(`${channel.url}/usp/v1/info`, {
+          headers: { authorization: `Bearer ${pairFull.token}` },
+        })
+      ).json()) as { capabilities: { dismiss_question?: boolean } };
+      expect(info.capabilities.dismiss_question).toBe(true);
+
+      const q = await service.askQuestion({
+        prompt: "Handle on remote workstation?",
+        options: [{ id: "done", label: "Done" }],
+        allowText: true,
+        herdrGroupKey: "herdr:work-a:t100",
+      });
+
+      // Read-only credential cannot dismiss.
+      const forbidden = await fetch(`${channel.url}/usp/v1/sessions/main/questions/${q.id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${pairReadOnly.token}` },
+      });
+      expect(forbidden.status).toBe(403);
+
+      // Dismiss succeeds, withdraws question, invokes broker detach hook, and starts no turn.
+      const dismissed = await fetch(`${channel.url}/usp/v1/sessions/main/questions/${q.id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${pairFull.token}` },
+      });
+      expect(dismissed.status).toBe(204);
+      expect(service.questions.get(q.id)?.state).toBe("withdrawn");
+      expect(service.questions.get(q.id)?.resolvedBy).toBe(pairFull.device_id);
+      expect(dismissedBrokerIds).toEqual([q.id]);
+
+      // Repeat DELETE is idempotent and does not re-trigger the hook.
+      const repeat = await fetch(`${channel.url}/usp/v1/sessions/main/questions/${q.id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${pairFull.token}` },
+      });
+      expect(repeat.status).toBe(204);
+      expect(dismissedBrokerIds).toEqual([q.id]);
+
+      // Cleared from /attention and durable event log recorded withdrawn resolution with no assistant reply.
+      const attn = (await (
+        await fetch(`${channel.url}/usp/v1/attention`, {
+          headers: { authorization: `Bearer ${pairFull.token}` },
+        })
+      ).json()) as { open_questions: unknown[] };
+      expect(attn.open_questions).toEqual([]);
+
+      const history = (await (
+        await fetch(`${channel.url}/usp/v1/sessions/main/history?limit=20`, {
+          headers: { authorization: `Bearer ${pairFull.token}` },
+        })
+      ).json()) as { events: Array<{ event: string; data: Record<string, unknown> }> };
+      expect(
+        history.events.some(
+          (e) =>
+            e.event === "question.resolved" &&
+            e.data.question_id === q.id &&
+            e.data.status === "withdrawn" &&
+            e.data.resolved_by === pairFull.device_id,
+        ),
+      ).toBe(true);
+      expect(history.events.some((e) => e.event === "run.started")).toBe(false);
+
+      // Unknown question returns 404.
+      const missing = await fetch(`${channel.url}/usp/v1/sessions/main/questions/q_missing`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${pairFull.token}` },
+      });
+      expect(missing.status).toBe(404);
+
+      // Already-expired question transitions to expired and returns 409 question_closed.
+      const expQ = await service.askQuestion({
+        prompt: "Expiring?",
+        options: [{ id: "ok", label: "OK" }],
+        expiresAt: nowMs + 1_000,
+      });
+      nowMs += 2_000;
+      const expiredRes = await fetch(`${channel.url}/usp/v1/sessions/main/questions/${expQ.id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${pairFull.token}` },
+      });
+      expect(expiredRes.status).toBe(409);
+      expect(((await expiredRes.json()) as { code: string }).code).toBe("question_closed");
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
   test("supports multi-session auto-titles, user rename precedence, per-session stop/archive/restore, push routing, and restart persistence", async () => {
     const pairSessionToken = async (
       channel: UnharnessChannel,

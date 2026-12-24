@@ -278,4 +278,63 @@ describe("ask_user tool & service integration", () => {
     expect(catalog.coreTools).toContain("ask_user");
     expect(DEEP_WORKER_INSTRUCTIONS).toContain("Do not ask the user questions directly");
   });
+
+  test("QuestionStore.dismiss withdraws open questions idempotently and rejects answered or expired questions", () => {
+    let nowMs = 1_700_000_000_000;
+    const db = new Database(":memory:");
+    const store = new QuestionStore(db, { now: () => nowMs });
+    try {
+      const openQ = store.create({
+        prompt: "Handle on remote host?",
+        options: [{ id: "ok", label: "OK" }],
+        allowText: true,
+      });
+
+      const first = store.dismiss(openQ.id, { resolvedBy: "dev_phone" });
+      expect(first.ok).toBe(true);
+      if (first.ok) {
+        expect(first.alreadyWithdrawn).toBe(false);
+        expect(first.question.state).toBe("withdrawn");
+        expect(first.question.resolvedBy).toBe("dev_phone");
+      }
+
+      const second = store.dismiss(openQ.id, { resolvedBy: "dev_other" });
+      expect(second.ok).toBe(true);
+      if (second.ok) {
+        expect(second.alreadyWithdrawn).toBe(true);
+        expect(second.question.resolvedBy).toBe("dev_phone");
+      }
+
+      const answeredQ = store.create({
+        prompt: "Already answered?",
+        options: [{ id: "yes", label: "Yes" }],
+      });
+      expect(
+        store.answer(answeredQ.id, {
+          optionId: "yes",
+          answerMessageId: "msg_1",
+          resolvedBy: "dev_a",
+        }).ok,
+      ).toBe(true);
+      const afterAnswer = store.dismiss(answeredQ.id, { resolvedBy: "dev_b" });
+      expect(afterAnswer).toEqual({ ok: false, error: "already_closed", state: "answered" });
+
+      const expQ = store.create({
+        prompt: "Expiring?",
+        options: [{ id: "yes", label: "Yes" }],
+        expiresAt: nowMs + 1_000,
+      });
+      nowMs += 2_000;
+      const afterExpiry = store.dismiss(expQ.id, { resolvedBy: "dev_a" });
+      expect(afterExpiry.ok).toBe(false);
+      if (!afterExpiry.ok) {
+        expect(afterExpiry.error).toBe("expired");
+      }
+      expect(store.get(expQ.id)?.state).toBe("expired");
+
+      expect(store.dismiss("q_missing")).toEqual({ ok: false, error: "not_found" });
+    } finally {
+      db.close();
+    }
+  });
 });

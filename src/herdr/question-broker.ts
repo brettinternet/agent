@@ -201,6 +201,7 @@ export interface PiBrokerRecord {
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly resolvedAt: number | null;
+  readonly dismissedAt: number | null;
   readonly cancelReason: string | null;
   readonly result: PiBrokerTerminalResult | null;
 }
@@ -268,6 +269,7 @@ interface BrokerRow {
   created_at: number;
   expires_at: number;
   resolved_at: number | null;
+  dismissed_at?: number | null;
   cancel_reason: string | null;
   result_json: string | null;
 }
@@ -310,6 +312,7 @@ function rowToRecord(row: BrokerRow): PiBrokerRecord {
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     resolvedAt: row.resolved_at,
+    dismissedAt: row.dismissed_at ?? null,
     cancelReason: row.cancel_reason,
     result: parseJsonObject<PiBrokerTerminalResult>(row.result_json),
   };
@@ -676,6 +679,17 @@ export class PiQuestionBroker {
       CREATE INDEX IF NOT EXISTS idx_pi_question_broker_state_expires
         ON pi_question_broker (state, expires_at);
     `);
+
+    const columns = new Set(
+      (
+        this.db.prepare("PRAGMA table_info(pi_question_broker)").all() as Array<{
+          name: string;
+        }>
+      ).map((col) => col.name),
+    );
+    if (!columns.has("dismissed_at")) {
+      this.db.exec("ALTER TABLE pi_question_broker ADD COLUMN dismissed_at INTEGER");
+    }
   }
 
   private restoreDwellTimers(): void {
@@ -1068,6 +1082,7 @@ export class PiQuestionBroker {
           createdAt: nowMs,
           expiresAt,
           resolvedAt: null,
+          dismissedAt: null,
           cancelReason: null,
           result: null,
         };
@@ -1129,6 +1144,7 @@ export class PiQuestionBroker {
         createdAt: nowMs,
         expiresAt,
         resolvedAt: null,
+        dismissedAt: null,
         cancelReason: null,
         result: null,
       };
@@ -1226,6 +1242,26 @@ export class PiQuestionBroker {
       )
       .get(questionId);
     return row !== null;
+  }
+
+  /**
+   * Detaches the surfaced mobile/Unharness prompt for an open broker request without cancelling
+   * the remote Pi prompt (does not write a terminal broker doc or wake waiters).
+   *
+   * Stops escalations and removes the card from `listOpen()` / `listActiveHerdrGroupKeys()`,
+   * while keeping `hasActiveForHerdrGroupKey()` active until the remote pane resolves or expires
+   * so Herdr does not re-relay duplicate prompts while the user handles it at the machine.
+   */
+  dismissByQuestionId(questionId: string, nowMs = this.now()): boolean {
+    const updated = this.db
+      .prepare(
+        `UPDATE pi_question_broker
+         SET active_question_id = NULL,
+             dismissed_at = ?
+         WHERE active_question_id = ? AND state = 'open'`,
+      )
+      .run(nowMs, questionId);
+    return updated.changes === 1;
   }
 
   async handleQuestionAnswered(
@@ -1430,18 +1466,22 @@ export class PiQuestionBroker {
     const rows = this.db
       .prepare(
         `SELECT DISTINCT herdr_group_key FROM pi_question_broker
-         WHERE herdr_group_key IS NOT NULL AND state IN ('deferred', 'open')`,
+         WHERE herdr_group_key IS NOT NULL
+           AND state IN ('deferred', 'open')
+           AND dismissed_at IS NULL`,
       )
       .all() as Array<{ herdr_group_key: string }>;
     return rows.map((row) => row.herdr_group_key);
   }
 
-  /** Surfaced (`open`), non-expired requests, oldest first. */
+  /** Surfaced (`open`), non-expired, non-dismissed requests, oldest first. */
   listOpen(nowMs = this.now()): PiBrokerRecord[] {
     this.expireDue(nowMs);
     const rows = this.db
       .prepare(
-        "SELECT * FROM pi_question_broker WHERE state = 'open' ORDER BY created_at ASC, request_id ASC",
+        `SELECT * FROM pi_question_broker
+         WHERE state = 'open' AND active_question_id IS NOT NULL AND dismissed_at IS NULL
+         ORDER BY created_at ASC, request_id ASC`,
       )
       .all() as BrokerRow[];
     return rows.map(rowToRecord);

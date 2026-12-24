@@ -912,4 +912,67 @@ describe("PiQuestionBroker autopilot approvals", () => {
       db.close();
     }
   });
+
+  test("dismissByQuestionId detaches mobile surfacing without cancelling remote Pi or re-relaying duplicates", async () => {
+    const docWrites: Array<{ key: string; value: unknown }> = [];
+    const { db, questions, broker, advance } = createTestHarness({
+      writeDoc: async (key, value) => {
+        docWrites.push({ key, value });
+      },
+    });
+    try {
+      const submitted = broker.submit("work-a", {
+        request_id: "piq-dismiss-local",
+        machine: "work-a",
+        agent: "pi",
+        pane_id: "t100",
+        expires_in_seconds: 300,
+        questions: [
+          {
+            header: "Secrets",
+            question: "Add release secrets?",
+            options: [{ label: "Done" }, { label: "Skip" }],
+          },
+        ],
+      });
+      const questionId = submitted.activeQuestionId;
+      expect(questionId).toBeTruthy();
+      expect(broker.listOpen()).toHaveLength(1);
+      expect(broker.listActiveHerdrGroupKeys()).toEqual(["herdr:work-a:t100"]);
+
+      // Dismiss detaches the surfaced card without writing a terminal broker doc or cancelling Pi.
+      const detached = broker.dismissByQuestionId(questionId ?? "");
+      expect(detached).toBe(true);
+      expect(broker.ownsQuestion(questionId ?? "")).toBe(false);
+      expect(broker.listOpen()).toHaveLength(0);
+      expect(broker.listActiveHerdrGroupKeys()).toEqual([]);
+      expect(docWrites).toHaveLength(0);
+
+      // Still suppresses duplicate Herdr blocker relays while user handles it at the machine.
+      expect(broker.hasActiveForHerdrGroupKey("herdr:work-a:t100")).toBe(true);
+      const record = broker.get("piq-dismiss-local");
+      expect(record?.state).toBe("open");
+      expect(record?.activeQuestionId).toBeNull();
+      expect(record?.dismissedAt).not.toBeNull();
+      expect(record?.result).toBeNull();
+
+      // Long-poll wait sees non-terminal pending rather than cancelled.
+      const waited = await broker.waitForResult("piq-dismiss-local", 0);
+      expect(waited?.status).toBe("pending");
+
+      // Second dismiss is a no-op.
+      expect(broker.dismissByQuestionId(questionId ?? "")).toBe(false);
+
+      // When the pane later resolves at the machine or expires, broker closes cleanly.
+      advance(301_000);
+      const expired = broker.expireDue();
+      expect(expired).toHaveLength(1);
+      expect(expired[0]?.requestId).toBe("piq-dismiss-local");
+      expect(broker.hasActiveForHerdrGroupKey("herdr:work-a:t100")).toBe(false);
+      expect(questions.get(questionId ?? "")?.state).toBe("open"); // Caller withdraws QuestionStore.
+    } finally {
+      broker.stop();
+      db.close();
+    }
+  });
 });

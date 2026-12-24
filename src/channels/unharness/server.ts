@@ -585,6 +585,8 @@ export interface UnharnessChannelOptions {
     questionId: string,
     answer: { optionId?: string | null; text?: string | null; resolvedBy?: string | null },
   ) => Promise<boolean> | boolean;
+  /** Optional broker hook invoked when a user dismisses an open question locally in Unharness. */
+  onQuestionDismissed?: (questionId: string) => void;
   /** Optional broker hook for externally brokered approvals (e.g. ClaudeApprovalBroker). Return true if handled externally to skip host tool execution. */
   onApprovalResolved?: (
     approval: ApprovalRecord,
@@ -687,6 +689,7 @@ export class UnharnessChannel {
   private unsubscribeSessionChanges: (() => void) | null = null;
   private readonly ownsBrokerQuestion?: UnharnessChannelOptions["ownsBrokerQuestion"];
   private readonly onQuestionAnswered?: UnharnessChannelOptions["onQuestionAnswered"];
+  private readonly onQuestionDismissed?: UnharnessChannelOptions["onQuestionDismissed"];
   private readonly onApprovalResolved?: UnharnessChannelOptions["onApprovalResolved"];
   private hydrated = false;
 
@@ -729,6 +732,7 @@ export class UnharnessChannel {
     this.inboxStore = options.inboxStore;
     this.ownsBrokerQuestion = options.ownsBrokerQuestion;
     this.onQuestionAnswered = options.onQuestionAnswered;
+    this.onQuestionDismissed = options.onQuestionDismissed;
     this.onApprovalResolved = options.onApprovalResolved;
     this.initSessionStateSchema(db);
     this.deviceStore = new SqliteDeviceStore(db);
@@ -1553,6 +1557,28 @@ export class UnharnessChannel {
       return this.handleDeleteMessage(sessionId, decodeURIComponent(messageDeleteMatch[2]));
     }
 
+    const questionDismissMatch = /^\/sessions\/([^/]+)\/questions\/([^/]+)$/.exec(subPath);
+    if (method === "DELETE" && questionDismissMatch?.[1] && questionDismissMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScopes: ["read", "send"],
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+
+      const sessionId = decodeURIComponent(questionDismissMatch[1]);
+      if (!this.getSessionRuntime(sessionId)) {
+        return problemResponse(404, "not_found", {
+          detail: `Session "${sessionId}" not found`,
+        });
+      }
+
+      return this.handleDismissQuestion(
+        sessionId,
+        decodeURIComponent(questionDismissMatch[2]),
+        auth.device.device_id,
+      );
+    }
+
     const liveCallsMatch = /^\/sessions\/([^/]+)\/live\/calls$/.exec(subPath);
     if (method === "POST" && liveCallsMatch?.[1]) {
       const auth = await this.devices.authenticateRequest(request, {
@@ -1908,6 +1934,7 @@ export class UnharnessChannel {
         approvals: true,
         batch_approvals: true,
         questions: true,
+        dismiss_question: true,
         message_feedback: this.messageFeedbackEnabled,
         message_resolution: this.messageResolutionEnabled,
         artifacts: true,
@@ -2979,6 +3006,61 @@ export class UnharnessChannel {
       },
       sessionId,
     );
+    return new Response(null, { status: 204 });
+  }
+
+  private handleDismissQuestion(sessionId: string, questionId: string, deviceId: string): Response {
+    const result = this.service.questions.dismiss(questionId, {
+      sessionId,
+      resolvedBy: deviceId,
+      now: this.now(),
+    });
+    if (!result.ok) {
+      switch (result.error) {
+        case "not_found":
+          return problemResponse(404, "not_found", {
+            detail: `Question "${questionId}" was not found in session "${sessionId}"`,
+          });
+        case "already_closed":
+          return problemResponse(409, "question_closed", {
+            detail: `Question "${questionId}" is already ${result.state}`,
+          });
+        case "expired":
+          this.service.events.emitDurable(
+            {
+              type: "question.resolved",
+              sessionId: result.question.sessionId,
+              questionId,
+              status: "expired",
+            },
+            result.question.sessionId,
+          );
+          return problemResponse(409, "question_closed", {
+            detail: `Question "${questionId}" has expired`,
+          });
+      }
+    }
+
+    if (!result.alreadyWithdrawn) {
+      this.onQuestionDismissed?.(questionId);
+      this.service.events.emitDurable(
+        {
+          type: "question.resolved",
+          sessionId,
+          questionId,
+          status: "withdrawn",
+          resolvedBy: deviceId,
+        },
+        sessionId,
+      );
+      if (result.question.herdrGroupKey) {
+        this.supersedePushTag(
+          `herdr:blocked:${result.question.herdrGroupKey}`,
+          "Dismissed — handling elsewhere",
+        );
+      }
+    }
+
     return new Response(null, { status: 204 });
   }
 
