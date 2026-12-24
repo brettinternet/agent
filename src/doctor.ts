@@ -23,8 +23,9 @@ import type { AgentExtension } from "./extensions/types.ts";
 import { isUnconstrainedAllowRule } from "./herdr/approval-rules.ts";
 import { parseInboxTokens } from "./inbox/server.ts";
 import { inspectMcpAuthStore, type McpAuthSummary } from "./mcp/auth.ts";
-import { HttpMcpClient } from "./mcp/bridge.ts";
+import { getMacosBridgeDescriptors, HttpMcpClient } from "./mcp/bridge.ts";
 import { getMcpRemoteServers } from "./mcp/config.ts";
+import { inspectMcpStateReadOnly } from "./mcp/descriptor-cache.ts";
 import { createMcpRemoteExtensions } from "./mcp/extension.ts";
 import {
   resolveCompactionModelSelection,
@@ -33,6 +34,7 @@ import {
   resolveTriageModelSelection,
 } from "./models.ts";
 import type { SandboxIsolationReport } from "./sandbox/isolation.ts";
+import type { ToolGroupSizeStat } from "./tool-groups.ts";
 
 export type CheckStatus = "pass" | "warn" | "fail" | "info";
 
@@ -573,10 +575,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
   }
 
   // 8. Registered AgentExtensions (built-in domains + remote MCP servers)
+  const mcpServers = getMcpRemoteServers(config.extensions);
   const mcpExtensions = createMcpRemoteExtensions({
-    servers: getMcpRemoteServers(config.extensions),
+    servers: mcpServers,
     hostTrustProfiles,
   });
+  const { descriptorSummaries: mcpDescriptorSummaries, schemaSnapshot } =
+    inspectMcpStateReadOnly(stateDir);
   let mcpAuthSummaries: ReadonlyMap<string, McpAuthSummary> | undefined;
   if (mcpExtensions.length > 0) {
     const authInspection = await inspectMcpAuthStore(stateDir);
@@ -603,10 +608,69 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         fetchImpl: fetchImpl as typeof fetch,
         hostTrustProfiles,
         mcpAuthSummaries,
+        mcpDescriptorSummaries,
       },
       [...(options.extensions ?? AGENT_EXTENSIONS), ...mcpExtensions],
     )),
   );
+
+  // 8a. Tool schema footprint per tool group (from daemon snapshot + MCP descriptor cache)
+  {
+    const groupsById = new Map<string, ToolGroupSizeStat>();
+    for (const g of schemaSnapshot?.groups ?? []) {
+      groupsById.set(g.groupId, g);
+    }
+    for (const [serverName, srv] of Object.entries(mcpServers)) {
+      if (!srv.enabled || srv.allow_tools.length === 0) continue;
+      const groupId = `mcp_${serverName.toLowerCase().replace(/[^a-z0-9_]+/g, "_")}`;
+      const cached = mcpDescriptorSummaries.get(serverName);
+      if (cached) {
+        groupsById.set(groupId, {
+          groupId,
+          toolCount: cached.descriptorCount,
+          schemaChars: cached.schemaChars,
+        });
+      } else if (!groupsById.has(groupId) && srv.macos_bridge) {
+        const macosDescs = getMacosBridgeDescriptors();
+        let count = 0;
+        let chars = 0;
+        for (const name of new Set(srv.allow_tools)) {
+          const desc = macosDescs.get(name);
+          if (!desc) continue;
+          count += 1;
+          chars +=
+            desc.name.length +
+            (desc.description?.length ?? 0) +
+            JSON.stringify(desc.inputSchema ?? {}).length;
+        }
+        if (count > 0) {
+          groupsById.set(groupId, { groupId, toolCount: count, schemaChars: chars });
+        }
+      }
+    }
+
+    const groups = [...groupsById.values()];
+    const warnThreshold = config.context.tool_schema_warn_chars;
+    if (groups.length > 0) {
+      const totalTools = groups.reduce((acc, g) => acc + g.toolCount, 0);
+      const totalChars = groups.reduce((acc, g) => acc + g.schemaChars, 0);
+      const exceeds = warnThreshold > 0 && totalChars > warnThreshold;
+      const groupBreakdown = groups
+        .map((g) => `${g.groupId}=${g.toolCount} (${g.schemaChars}c)`)
+        .join(", ");
+      checks.push({
+        name: "tools:schemas",
+        status: exceeds ? "warn" : "pass",
+        detail: `${totalTools} tool(s), ${totalChars} schema chars (warn threshold: ${warnThreshold > 0 ? warnThreshold : "disabled"})${exceeds ? " — exceeds threshold" : ""}; ${groupBreakdown}`,
+      });
+    } else {
+      checks.push({
+        name: "tools:schemas",
+        status: "info",
+        detail: "no tool schema snapshot recorded yet (start daemon once to populate)",
+      });
+    }
+  }
 
   // 8b. Compute sandbox sidecar isolation probes (inside-sidecar egress, state mounts, env secrets)
   for (const [serverName, srv] of Object.entries(getMcpRemoteServers(config.extensions))) {

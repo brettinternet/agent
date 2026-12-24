@@ -144,7 +144,12 @@ import {
 import type { ServiceConfigSummary, SystemToolsOptions } from "./system/tools.ts";
 import type { PerMillionTokenRates } from "./telemetry/conventions.ts";
 import type { TelemetryHookCoordinator } from "./telemetry/hooks.ts";
-import { buildToolCatalog, type ToolCatalog } from "./tool-groups.ts";
+import {
+  buildToolCatalog,
+  computeToolSchemaSizeReport,
+  saveToolSchemaSnapshot,
+  type ToolCatalog,
+} from "./tool-groups.ts";
 import { createWatchRuntime, type WatchStore } from "./watch/extension.ts";
 
 export {
@@ -334,6 +339,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     {
       authStore: mcpAuth,
+      appDb: stores.store.appDb,
       hostTrustProfiles,
       labelOverrides: buildPolicyLabelOverrides(config.policy),
       artifacts: stores.artifacts,
@@ -602,6 +608,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           groupTools: Object.fromEntries(
             (catalogRef?.groups ?? []).map((g) => [g.id, g.tools] as const),
           ),
+          ...(catalogRef && runtimeRef
+            ? {
+                schemaReport: computeToolSchemaSizeReport(
+                  catalogRef,
+                  runtimeRef.allTools,
+                  config.context.tool_schema_warn_chars,
+                ),
+              }
+            : {}),
         },
         context: {
           maxTokens: config.context.max_tokens,
@@ -672,6 +687,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
                 transport: srv.transport,
                 authType: srv.auth.type,
                 allowTools: srv.allow_tools,
+                ...(mcpBridge.serverDiagnostics.get(name)?.missingTools.length
+                  ? { missingTools: mcpBridge.serverDiagnostics.get(name)?.missingTools }
+                  : {}),
                 approveTools: [
                   ...new Set(
                     srv.allow_tools.filter(
@@ -1298,6 +1316,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     now: nowFn,
   });
   runtimeRef = runtime;
+  saveToolSchemaSnapshot(
+    stores.store.appDb,
+    computeToolSchemaSizeReport(catalog, runtime.allTools, config.context.tool_schema_warn_chars),
+    nowFn(),
+  );
 
   const bindReadOnlyTool = (name: string) => {
     const registration = runtime.allTools.find((tool) => tool.name === name);

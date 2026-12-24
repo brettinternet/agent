@@ -464,6 +464,43 @@ config — both break as soon as the laptop changes networks:
   (`--groups macos,watch,tell`) so remote Herdr machines remain supervised even
   when the Mac is asleep or off-LAN.
 
+### Lazy MCP descriptor cache & schema size guard
+
+Every `lazy: true` MCP server runs `tools/list` on connect and persists the
+discovered descriptors (strictly filtered to `allow_tools`) in `app.sqlite`
+(`mcp_descriptor_cache`). On subsequent restarts, the daemon registers tools
+from the cache without connecting at startup:
+
+- **No schema, no tool:** tools are never registered with an empty fallback
+  schema. Once discovery succeeds, only `allow_tools ∩ discovered` tools are
+  registered; allowlisted names not exposed by the server are omitted and
+  reported as warnings in `task doctor` and `system_info` (`service_config`). On
+  a cold cache, `macos_bridge: true` servers preload local host-bridge
+  descriptors; external lazy servers run a bounded parallel discovery (5s
+  default) and leave tools unregistered with a warning if unreachable, warming
+  the cache in the background for the next start.
+- **Frozen per process:** registered tool descriptors stay byte-stable for the
+  lifetime of the daemon process. If a later `tools/list` detects descriptor
+  drift, the cache is updated and drift is logged, and the new descriptors take
+  effect on the next restart.
+- **Fail-closed untrusted descriptor caps:** cached descriptions and JSON
+  schemas are validated before registration; malformed, oversized, or
+  non-allowlisted cached entries are ignored fail-closed.
+
+| Guard                                | Default        | Scope / config key               |
+| ------------------------------------ | -------------- | -------------------------------- |
+| Per-tool description cap             | `1024` chars   | `MCP_DESCRIPTOR_LIMITS`          |
+| Per-property description cap         | `256` chars    | `MCP_DESCRIPTOR_LIMITS`          |
+| Per-tool `inputSchema` cap           | `8192` chars   | `MCP_DESCRIPTOR_LIMITS`          |
+| Per-server total descriptor cap      | `65536` chars  | `MCP_DESCRIPTOR_LIMITS`          |
+| Max JSON Schema nesting depth        | `16`           | `MCP_DESCRIPTOR_LIMITS`          |
+| Cold-cache startup discovery timeout | `5000` ms      | `MCP_DESCRIPTOR_LIMITS`          |
+| Total tool schema warning threshold  | `120000` chars | `context.tool_schema_warn_chars` |
+
+`task doctor` (`tools:schemas`) and `system_info` (`service_config`) report tool
+counts and schema characters per tool group and warn when the total exceeds
+`context.tool_schema_warn_chars` (set to `0` to disable the warning).
+
 ## Linux Host Herdr Bridge (systemd user unit + Unix socket or PQ SSH)
 
 To remove the macOS workstation bridge as a single point of failure for

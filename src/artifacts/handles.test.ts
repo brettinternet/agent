@@ -273,8 +273,16 @@ describe("MCP content <-> artifact handle data plane", () => {
               id: body.id,
               result: {
                 tools: [
-                  { name: "produce_media", description: "Returns image, resources, and links" },
-                  { name: "consume_media", description: "Accepts MCP content blocks" },
+                  {
+                    name: "produce_media",
+                    description: "Returns image, resources, and links",
+                    inputSchema: { type: "object", properties: {} },
+                  },
+                  {
+                    name: "consume_media",
+                    description: "Accepts MCP content blocks",
+                    inputSchema: { type: "object", properties: {}, additionalProperties: true },
+                  },
                 ],
               },
             }),

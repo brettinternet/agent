@@ -63,6 +63,8 @@ context:
   keep_recent_tokens: 12000
   # Cleanly reset active context after this many minutes of silence when no approvals are pending (0 disables).
   idle_rollover_minutes: 480
+  # Warn in `task doctor` and `system_info` `service_config` when total tool schema characters exceed this cap (0 disables).
+  tool_schema_warn_chars: 120000
 
 policy:
   # Optional per-host trust profiles (`standard` | `restricted`, strictest-wins across Watch, MCP, Herdr, and Inbox).
