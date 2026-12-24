@@ -11,6 +11,8 @@ import {
 } from "@modelcontextprotocol/client";
 import { parseCardArtifact } from "@unharness/protocol";
 import { isSyntheticHarnessPromptText } from "../context.ts";
+import { SessionEventBus } from "../events/bus.ts";
+import type { DurableEventPayload } from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { HttpMcpClient } from "../mcp/bridge.ts";
 import { McpServerConfigSchema } from "../mcp/config.ts";
@@ -20,7 +22,7 @@ import {
   mapNtfyPriority,
   mapPushoverPriority,
 } from "./adapters.ts";
-import { DeskPresenceTracker } from "./presence.ts";
+import { DeskPresenceTracker, SupervisionController } from "./presence.ts";
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
 import {
@@ -3167,6 +3169,100 @@ describe("Relay node_id, tags, ../watch push contract, and tag-based router rule
       expect(store.listQueuedForDigest(10).map((e) => e.id)).toContain(event.id);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("SupervisionController effective mode", () => {
+  function harness(db: Database, clock: { now: number }) {
+    const events = new SessionEventBus(db, { now: () => clock.now });
+    const changes: DurableEventPayload[] = [];
+    events.subscribe((ev) => {
+      if (ev.kind === "durable" && ev.type === "supervision.mode_changed") changes.push(ev.data);
+    });
+    const presence = new DeskPresenceTracker({ now: () => clock.now, autoScheduleTimers: false });
+    const supervision = new SupervisionController({
+      db,
+      presence,
+      events,
+      now: () => clock.now,
+      autoScheduleTimers: false,
+    });
+    return { presence, supervision, changes };
+  }
+
+  it("applies a timed /away override over active presence and returns to desk on expiry", () => {
+    const db = new Database(":memory:");
+    const clock = { now: 1_700_000_000_000 };
+    const { presence, supervision, changes } = harness(db, clock);
+    presence.report("desk-host", { state: "active", ttl_seconds: 3_600 });
+    expect(supervision.getStatus()).toEqual({ mode: "desk", source: "presence", expiresAt: null });
+    changes.length = 0;
+
+    const expiresAt = clock.now + 30 * 60_000;
+    expect(supervision.setOverride("away", 30 * 60_000)).toEqual({
+      mode: "away",
+      source: "override",
+      expiresAt,
+    });
+    expect(supervision.getState()).toBe("away");
+
+    clock.now += 30 * 60_000 - 1;
+    expect(supervision.getStatus().mode).toBe("away");
+    clock.now += 1;
+    expect(supervision.getStatus()).toEqual({ mode: "desk", source: "presence", expiresAt: null });
+    expect(supervision.getState()).toBe("active");
+    expect(changes).toEqual([
+      {
+        type: "supervision.mode_changed",
+        from: "desk",
+        to: "away",
+        source: "override",
+        expires_at: expiresAt,
+      },
+      {
+        type: "supervision.mode_changed",
+        from: "away",
+        to: "desk",
+        source: "presence",
+        expires_at: null,
+      },
+    ]);
+    db.close();
+  });
+
+  it("restores an unexpired override after reopening the store and drops an expired one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-supervision-"));
+    const path = join(dir, "app.sqlite");
+    const clock = { now: 1_700_000_000_000 };
+    try {
+      const first = new Database(path, { create: true });
+      harness(first, clock).supervision.setOverride("autopilot", 2 * 3_600_000);
+      first.close();
+
+      clock.now += 3_600_000;
+      const second = new Database(path);
+      expect(harness(second, clock).supervision.getStatus()).toEqual({
+        mode: "autopilot",
+        source: "override",
+        expiresAt: 1_700_000_000_000 + 2 * 3_600_000,
+      });
+      second.close();
+
+      clock.now += 3_600_000;
+      const third = new Database(path);
+      const reopened = harness(third, clock);
+      expect(reopened.supervision.getStatus()).toEqual({
+        mode: "away",
+        source: "presence",
+        expiresAt: null,
+      });
+      expect(
+        third.prepare("SELECT COUNT(*) AS n FROM supervision_override").get() as { n: number },
+      ).toEqual({ n: 0 });
+      third.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

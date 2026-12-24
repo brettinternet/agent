@@ -36,7 +36,12 @@ import {
   parseNtfyPayload,
   parsePushoverRawBody,
 } from "./adapters.ts";
-import { type DeskPresenceTracker, PresenceReportSchema, type PresenceState } from "./presence.ts";
+import {
+  type DeskPresenceTracker,
+  PresenceReportSchema,
+  type PresenceState,
+  type SupervisionController,
+} from "./presence.ts";
 import {
   type InboxEventInput,
   InboxEventInputSchema,
@@ -366,6 +371,7 @@ export interface InboxServerOptions {
   credentials: readonly InboxClientCredential[];
   store: InboxStore;
   presence?: DeskPresenceTracker;
+  supervision?: Pick<SupervisionController, "getStatus">;
   questionBroker?: PiQuestionBroker;
   approvalBroker?: ClaudeApprovalBroker;
   rateLimitPerMinute?: number;
@@ -861,7 +867,18 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         const snapshot = options.presence
           ? options.presence.getSnapshot()
           : { state: "away" as PresenceState, reporters: [] };
-        return jsonResponse(snapshot, 200);
+        const supervision = options.supervision?.getStatus();
+        return jsonResponse(
+          supervision
+            ? {
+                ...snapshot,
+                mode: supervision.mode,
+                mode_source: supervision.source,
+                mode_expires_at: supervision.expiresAt,
+              }
+            : snapshot,
+          200,
+        );
       }
 
       if (request.method === "POST" && url.pathname === "/v1/presence") {

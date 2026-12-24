@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableSessionEvent } from "../events/types.ts";
-import { DeskPresenceTracker } from "../inbox/presence.ts";
+import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
@@ -32,6 +32,13 @@ function createTestHarness(
   const questions = new QuestionStore(db, { now });
   const events = new SessionEventBus(db, { now });
   const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+  const supervision = new SupervisionController({
+    db,
+    presence,
+    events,
+    now,
+    autoScheduleTimers: false,
+  });
 
   const emitted: DurableSessionEvent[] = [];
   events.subscribe((ev) => {
@@ -41,7 +48,7 @@ function createTestHarness(
   const broker = new PiQuestionBroker({
     db,
     questions,
-    presence,
+    presence: supervision,
     events,
     defaultDeskDwellSeconds: options.defaultDeskDwellSeconds ?? 60,
     writeDoc: options.writeDoc,
@@ -49,7 +56,7 @@ function createTestHarness(
     autoScheduleTimers: options.autoScheduleTimers ?? false,
   });
 
-  return { db, questions, events, presence, broker, emitted, now, advance };
+  return { db, questions, events, presence, supervision, broker, emitted, now, advance };
 }
 
 describe("PiBrokerQuestionRequestSchema", () => {
@@ -205,6 +212,27 @@ describe("PiQuestionBroker", () => {
 
     const requestedEvents = emitted.filter((ev) => ev.type === "question.requested");
     expect(requestedEvents).toHaveLength(3);
+  });
+
+  test("promotes a deferred question when an away override is set while presence is active", () => {
+    const { broker, presence, supervision, questions } = createTestHarness({
+      defaultDeskDwellSeconds: 300,
+    });
+    supervision.setLeaveDeskHandler(() => {
+      broker.promoteForAway();
+    });
+    presence.report("desk-host", { state: "active", ttl_seconds: 600 });
+
+    const deferred = broker.submit("pi-client", {
+      request_id: "req-override-1",
+      questions: [{ header: "Deploy", question: "Ship it?" }],
+    });
+    expect(deferred.status).toBe("deferred");
+    expect(questions.listOpen()).toHaveLength(0);
+
+    supervision.setOverride("away", null);
+    expect(broker.get("req-override-1")?.state).toBe("open");
+    expect(questions.listOpen()).toHaveLength(1);
   });
 
   test("steps multi-question flow, parses single/multi-select + custom text, resolves waiter, and writes doc best-effort", async () => {

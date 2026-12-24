@@ -191,6 +191,14 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/handoff [instructions]`                               | Emit a redacted portable handoff artifact (`application/vnd.unharness.handoff+json`) for another backend |
 | `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
+| `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again |
+| `/mode`                                                 | Show the supervision mode, its source (`presence` or `override`), and the expiry                         |
+
+The supervision mode decides whether coding-agent questions and permission
+requests stay at the desk or relay to the phone. It follows desk presence unless
+overridden; `/autopilot` needs a duration up to
+`supervision.autopilot_max_hours` (default 12). See
+[docs/fleet.md](docs/fleet.md).
 
 ### Telemetry, Trace Spans & Spend Guard (`telemetry`, `budgets`)
 

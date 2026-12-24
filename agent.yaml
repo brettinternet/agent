@@ -149,6 +149,10 @@ inbox:
     # Recent user-rated proactive messages (0..20) injected into triage prompts as untrusted calibration data; 0 disables.
     max_feedback_examples: 5
 
+supervision:
+  # Upper bound for `/autopilot <duration>`; `/away` and `/desk` overrides need no limit.
+  autopilot_max_hours: 12
+
 channels:
   telegram:
     enabled: false

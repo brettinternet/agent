@@ -6,6 +6,11 @@ import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import { formatHandoffReplyText } from "../handoff.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
+import {
+  parseSupervisionDuration,
+  type SupervisionController,
+  type SupervisionStatus,
+} from "../inbox/presence.ts";
 import { isThinkingLevel } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
@@ -29,6 +34,7 @@ export interface StatusSnapshot {
   activeSchedules?: readonly ScheduleRecord[];
   activeWait?: RunWaitState | null;
   context?: ContextStats;
+  supervision?: SupervisionStatus;
   pendingApprovals: number;
   watchHosts: readonly StoredWatchHost[];
   herdrWatches: readonly (Omit<WatchEntry, "machine"> & { machine?: string })[];
@@ -73,12 +79,63 @@ function pluralize(count: number, singular: string, plural = `${singular}s`): st
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+export function formatSupervisionMode(status: SupervisionStatus, now = Date.now()): string {
+  const expiry =
+    status.source === "presence"
+      ? ""
+      : status.expiresAt === null
+        ? " · until /desk"
+        : ` · expires in ${formatTimeRemaining(status.expiresAt, now)}`;
+  return `**Mode:** \`${status.mode}\` · ${status.source}${expiry}`;
+}
+
+const AWAY_USAGE =
+  "Usage: `/away [duration]` — e.g. `/away 30m`; without a duration it lasts until `/desk`.";
+
+/**
+ * Handles `/mode`, `/desk`, `/away [duration]`, and `/autopilot <duration>` without a model call.
+ * Returns `null` for any other command.
+ */
+export function handleSupervisionCommand(
+  supervision: SupervisionController,
+  command: string,
+  args: string,
+  now = Date.now(),
+): string | null {
+  const raw = args.trim();
+  switch (command) {
+    case "mode":
+      return formatSupervisionMode(supervision.getStatus(), now);
+    case "desk":
+      return formatSupervisionMode(supervision.clearOverride(), now);
+    case "away": {
+      if (!raw) return formatSupervisionMode(supervision.setOverride("away", null), now);
+      const durationMs = parseSupervisionDuration(raw);
+      if (durationMs === null) return AWAY_USAGE;
+      return formatSupervisionMode(supervision.setOverride("away", durationMs), now);
+    }
+    case "autopilot": {
+      const maxHours = supervision.autopilotMaxMs / 3_600_000;
+      const durationMs = parseSupervisionDuration(raw);
+      if (durationMs === null || durationMs > supervision.autopilotMaxMs) {
+        return `Usage: \`/autopilot <duration>\` — e.g. \`/autopilot 2h\`, at most ${maxHours}h.`;
+      }
+      return formatSupervisionMode(supervision.setOverride("autopilot", durationMs), now);
+    }
+    default:
+      return null;
+  }
+}
+
 export function formatStatusCommand(snapshot: StatusSnapshot, now = Date.now()): string {
   const lines: string[] = [
     "**Status**",
     "",
     `- **Model:** \`${snapshot.provider}/${snapshot.modelId}\` · thinking \`${snapshot.thinkingLevel}\``,
   ];
+  if (snapshot.supervision) {
+    lines.push(`- ${formatSupervisionMode(snapshot.supervision, now)}`);
+  }
   if (snapshot.activeWait) {
     const w = snapshot.activeWait;
     const kindLabel =
@@ -528,6 +585,7 @@ export async function handleSlashCommand(
         activeSchedules,
         activeWait: service.getActiveWait(sessionId),
         context: await service.contextStats(sessionId),
+        supervision: service.supervision.getStatus(),
         pendingApprovals: service.policy.listPending(undefined, sessionId).length,
         watchHosts: service.watch.listHosts(),
         herdrWatches: service.herdr?.watcher.list() ?? [],
@@ -663,6 +721,11 @@ export async function handleSlashCommand(
       await service.stop(all, sessionId);
       return all ? "Stopped active and background runs." : "Stopped active run.";
     }
+    case "mode":
+    case "desk":
+    case "away":
+    case "autopilot":
+      return handleSupervisionCommand(service.supervision, command, args);
     case "approvals":
       return formatApprovalsCommand(service.policy.listPending(undefined, sessionId));
     case "approve": {

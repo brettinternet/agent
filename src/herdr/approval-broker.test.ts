@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { SessionEventBus } from "../events/bus.ts";
-import { DeskPresenceTracker } from "../inbox/presence.ts";
+import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import { type ApprovalRecord, PolicyGate } from "../policy/gate.ts";
@@ -26,10 +26,17 @@ function createTestHarness(
   const policy = new PolicyGate(db, { approve: [], deny: [] }, { ttlMs: 15 * 60_000 });
   const events = new SessionEventBus(db, { now });
   const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+  const supervision = new SupervisionController({
+    db,
+    presence,
+    events,
+    now,
+    autoScheduleTimers: false,
+  });
   const broker = new ClaudeApprovalBroker({
     db,
     policy,
-    presence,
+    presence: supervision,
     events,
     restrictedHosts: options.restrictedHosts,
     resolveTrustProfile: options.resolveTrustProfile,
@@ -37,7 +44,7 @@ function createTestHarness(
     now,
     emitApprovalRequested: options.emitApprovalRequested,
   });
-  return { db, policy, events, presence, broker };
+  return { db, policy, events, presence, supervision, broker };
 }
 
 describe("ClaudePermissionRequestSchema", () => {
@@ -100,6 +107,27 @@ describe("ClaudeApprovalBroker", () => {
       if (res.status === "passthrough") {
         expect(formatClaudeHookOutput(res)).toEqual({});
       }
+    } finally {
+      presence.stop();
+      db.close();
+    }
+  });
+
+  test("relays instead of passing through when an away override is set while presence is active", async () => {
+    const { db, policy, presence, supervision, broker } = createTestHarness();
+    try {
+      presence.report("desk-host", { state: "active", ttl_seconds: 180 });
+      supervision.setOverride("away", 30 * 60_000);
+
+      const res = await broker.submit("desk-host", {
+        request_id: "req-override-1",
+        tool_name: "Bash",
+        tool_input: { command: "git status" },
+      });
+
+      expect(res.status).toBe("pending");
+      expect(policy.listPending(1_700_000_000_000)).toHaveLength(1);
+      expect(broker.get("req-override-1")?.status).toBe("pending");
     } finally {
       presence.stop();
       db.close();

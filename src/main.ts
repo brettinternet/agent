@@ -33,7 +33,6 @@ import {
   createHerdrInboxRouterHandler,
   withdrawCorrelatedHerdrAttention,
 } from "./herdr/watcher.ts";
-import { DeskPresenceTracker } from "./inbox/presence.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
 import { InboxStore } from "./inbox/store.ts";
@@ -164,7 +163,6 @@ async function main() {
   let inboxStore: InboxStore | null = null;
   let inboxServer: InboxServer | null = null;
   let inboxRouter: InboxRouter | null = null;
-  let inboxPresence: DeskPresenceTracker | null = null;
   let questionBroker: PiQuestionBroker | null = null;
   let approvalBroker: ClaudeApprovalBroker | null = null;
   let approvalBrokerExpiryTimer: ReturnType<typeof setInterval> | null = null;
@@ -405,13 +403,13 @@ async function main() {
           loadPreferences: (maxChars) => service.memory.readNotificationPreferences(maxChars),
         })
       : null;
-    inboxPresence = new DeskPresenceTracker();
+    const supervision = service.supervision;
     const herdrClient = service.herdr?.client;
     const defaultBrokerDwellSeconds = config.inbox.sources["herdr:*"]?.desk_dwell_seconds ?? 60;
     questionBroker = new PiQuestionBroker({
       db: service.store.appDb,
       questions: service.questions,
-      presence: inboxPresence,
+      presence: supervision,
       events: service.events,
       defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
       writeDoc: herdrClient
@@ -421,7 +419,7 @@ async function main() {
     approvalBroker = new ClaudeApprovalBroker({
       db: service.store.appDb,
       policy: service.policy,
-      presence: inboxPresence,
+      presence: supervision,
       events: service.events,
       restrictedHosts: collectRestrictedHosts(config),
       resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
@@ -436,7 +434,7 @@ async function main() {
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
-      presence: inboxPresence,
+      presence: supervision,
       feedbackStore,
       resolveTrustProfile: (client) => resolveHostTrustProfile(config, client),
       triageEvent: triageRunner ? (event) => triageRunner.evaluate(event) : undefined,
@@ -508,11 +506,9 @@ async function main() {
         });
       },
     });
-    inboxPresence.setTransitionHandler((from, to) => {
-      if (from === "active" && to === "away") {
-        void inboxRouter?.promoteDeskDwellForAway().catch(() => {});
-        questionBroker?.promoteForAway();
-      }
+    supervision.setLeaveDeskHandler(() => {
+      void inboxRouter?.promoteDeskDwellForAway().catch(() => {});
+      questionBroker?.promoteForAway();
     });
     inboxRouter.start();
     if (config.inbox.enabled) {
@@ -522,7 +518,8 @@ async function main() {
         port: config.inbox.port,
         credentials,
         store: inboxStore,
-        presence: inboxPresence,
+        presence: supervision.presence,
+        supervision,
         questionBroker,
         approvalBroker,
         rateLimitPerMinute: config.inbox.rate_limit_per_minute,
@@ -897,7 +894,7 @@ async function main() {
       brokerDocSub?.close();
       if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();
-      inboxPresence?.stop();
+      service.supervision.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();
       followupRouter?.stop();
