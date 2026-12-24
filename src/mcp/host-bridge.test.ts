@@ -230,7 +230,12 @@ describe("Host MCP Bridge", () => {
     await mkdir(outsideDir, { recursive: true });
     await symlink(outsideDir, join(allowedDir, "escape-link"));
 
+    let failSends = false;
     const herdrMock = await startMockHerdrCoreServer({
+      onCall: (method) => {
+        if (method === "terminal.send" && failSends) throw new Error("settle timeout");
+        return undefined;
+      },
       terminals: [
         {
           address: "t1",
@@ -417,6 +422,28 @@ describe("Host MCP Bridge", () => {
       expect(started.isError).toBeUndefined();
       const runCall = herdrMock.calls.find((c) => c.method === "terminal.run");
       expect(runCall?.params.labels).toEqual(fleetLabels);
+
+      // 6. First-prompt delivery is reported with the same shape for delivered and undelivered.
+      const startPrompted = async (name: string) => {
+        const res = await call(id++, "herdr_agent_start", {
+          name,
+          cwd: allowedDir,
+          prompt: "run tests",
+          use_primary_checkout: true,
+          watch: false,
+        });
+        expect(res.isError).toBeUndefined();
+        return JSON.parse(res.content[0]?.text ?? "{}") as Record<string, unknown>;
+      };
+      const delivered = await startPrompted("bridged-ok");
+      expect(delivered).toMatchObject({ name: "bridged-ok", kind: "pi", prompted: true });
+      expect(delivered.status).toBe("working");
+      failSends = true;
+      const undelivered = await startPrompted("bridged-lost");
+      expect(undelivered).toMatchObject({ name: "bridged-lost", kind: "pi", prompted: false });
+      expect(undelivered.status).toBe("idle");
+      expect(String(undelivered.reason)).toContain(`herdr_read ${String(undelivered.paneId)}`);
+      expect(Object.keys(undelivered).sort()).toEqual([...Object.keys(delivered), "reason"].sort());
     } finally {
       bridge.close();
       await herdrMock.close();

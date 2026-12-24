@@ -126,7 +126,13 @@ export interface HerdrStartAgentResult {
   workspaceId?: string;
   tabId?: string;
   worktreePath?: string;
+  /** True only once herdr-core shows the agent went `working` or advanced its turn. */
   prompted: boolean;
+  /** Agent status when delivery was confirmed or abandoned (only when a prompt was given). */
+  status?: HerdrAgentStatus;
+  blockedKind?: HerdrBlockedKind;
+  /** Why the prompt was not confirmed, and how to recover. */
+  reason?: string;
 }
 
 export interface HerdrPromptAgentOptions {

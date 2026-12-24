@@ -100,6 +100,7 @@ export interface HerdrClientOptions {
   hostTrustProfiles?: ReadonlyMap<string, TrustProfile>;
   socketPath?: string;
   env?: Record<string, string | undefined>;
+  promptConfirmTimeoutMs?: number;
 }
 
 /**
@@ -140,6 +141,7 @@ export class HerdrClient {
       socketPath: options.socketPath ?? config.socket,
       env: options.env,
       runner,
+      promptConfirmTimeoutMs: options.promptConfirmTimeoutMs,
       policy: {
         assertAllowedMachine: (machine?: string) => this.assertAllowedMachine(machine),
         isRestrictedMachine: (machine?: string) => this.isRestrictedMachine(machine),

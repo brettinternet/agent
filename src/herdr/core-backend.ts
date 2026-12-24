@@ -93,10 +93,19 @@ export interface HerdrCoreBackendOptions {
   readonly env?: Record<string, string | undefined>;
   readonly runner: CommandRunner;
   readonly policy: CorePolicyHelpers;
+  /** Bounded wait for first-prompt delivery confirmation (default 20s). */
+  readonly promptConfirmTimeoutMs?: number;
 }
+
+type FirstPromptOutcome = Pick<
+  HerdrStartAgentResult,
+  "prompted" | "status" | "blockedKind" | "reason"
+>;
 
 const KNOWN_AGENT_BINS = new Set(["pi", "claude", "codex"]);
 const REQUEST_TIMEOUT_MS = 15_000;
+const PROMPT_CONFIRM_TIMEOUT_MS = 20_000;
+const PROMPT_CONFIRM_POLL_MS = 500;
 const SUBSCRIBE_TIMEOUT_MS = 5_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -282,8 +291,10 @@ export class HerdrCoreBackend implements HerdrBackend {
   private readonly socketPath: string;
   private readonly runner: CommandRunner;
   private readonly policy: CorePolicyHelpers;
+  private readonly promptConfirmTimeoutMs: number;
 
   constructor(options: HerdrCoreBackendOptions) {
+    this.promptConfirmTimeoutMs = options.promptConfirmTimeoutMs ?? PROMPT_CONFIRM_TIMEOUT_MS;
     this.socketPath = resolveHerdrCoreSocketPath(options.session, {
       socketOverride: options.socketPath,
       env: options.env,
@@ -638,6 +649,8 @@ export class HerdrCoreBackend implements HerdrBackend {
   async startAgent(options: HerdrStartAgentOptions): Promise<HerdrStartAgentResult> {
     const name = assertValidAgentName(options.name);
     const fleetLabels = assertValidFleetLabels(options.labels ?? {});
+    const promptText = options.prompt?.trim();
+    if (promptText?.includes("\0")) throw new Error("Invalid prompt");
     const kind = options.kind ?? this.policy.defaultKind;
     if (!this.policy.allowedKinds.has(kind)) {
       throw new Error(`Herdr agent kind not allowlisted: ${kind}`);
@@ -690,25 +703,92 @@ export class HerdrCoreBackend implements HerdrBackend {
       throw new Error("herdr-core terminal.run returned no terminal address");
     }
 
-    let prompted = false;
-    const promptText = options.prompt?.trim();
-    if (promptText) {
-      if (promptText.includes("\0")) throw new Error("Invalid prompt");
-      // Wait briefly for the interactive agent to become ready before sending the first prompt.
-      await this.request("terminal.wait", { terminal: address, timeout: 15 }, 20_000).catch(
-        () => {},
-      );
-      await this.request("terminal.send", { terminal: address, text: promptText }, 15_000);
-      prompted = true;
-    }
-
-    return {
+    const launched = {
       name,
       kind,
       paneId: address,
       ...(worktreePath ? { worktreePath } : {}),
-      prompted,
     };
+    if (!promptText) return { ...launched, prompted: false };
+    return {
+      ...launched,
+      ...(await this.deliverFirstPrompt(address, promptText, allowedMachine || undefined)),
+    };
+  }
+
+  /**
+   * Sends the launch prompt at most once and confirms delivery from herdr-core state: the
+   * terminal must go `working` or advance its turn within the bounded wait. Never throws
+   * after launch, so the caller keeps the live terminal and its watch.
+   */
+  private async deliverFirstPrompt(
+    address: string,
+    promptText: string,
+    machine: string | undefined,
+  ): Promise<FirstPromptOutcome> {
+    const readFirst = `read the terminal (herdr_read ${address}) before sending again; the prompt may still have arrived`;
+    const notDelivered = (
+      reason: string,
+      info?: HerdrAgentInfo | null,
+      hint = readFirst,
+    ): FirstPromptOutcome => ({
+      prompted: false,
+      ...(info ? { status: info.agent_status } : {}),
+      ...(info?.status_kind ? { blockedKind: info.status_kind } : {}),
+      reason: `${reason}; ${hint}`,
+    });
+    const blockedHint = `resolve it with herdr_unblock, then read the terminal (herdr_read ${address}) before sending the prompt`;
+
+    // Wait briefly for the interactive agent to settle before checking readiness.
+    await this.request("terminal.wait", { terminal: address, timeout: 15 }, 20_000).catch(() => {});
+    const before = await this.getAgent(address, machine).catch(() => null);
+    if (!before) {
+      return notDelivered("prompt not sent: terminal not found after launch");
+    }
+    if (before.agent_status === "blocked") {
+      return notDelivered("prompt not sent: agent is blocked at start", before, blockedHint);
+    }
+    if (before.agent_status === "error") {
+      return notDelivered("prompt not sent: agent reported an error at start", before);
+    }
+
+    let baselineTurn = before.turn ?? 0;
+    try {
+      const sent = await this.request<{ turn?: unknown }>(
+        "terminal.send",
+        { terminal: address, text: promptText },
+        15_000,
+      );
+      baselineTurn = normalizeNonNegativeInt(sent?.turn) ?? baselineTurn;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return notDelivered(`prompt send failed: ${detail}`, before);
+    }
+
+    const deadline = Date.now() + this.promptConfirmTimeoutMs;
+    let last: HerdrAgentInfo | null = before;
+    for (;;) {
+      const info = await this.getAgent(address, machine).catch(() => null);
+      if (info) {
+        last = info;
+        const advanced = (info.turn ?? 0) > baselineTurn;
+        if (info.agent_status === "working" || advanced) {
+          return { prompted: true, status: info.agent_status };
+        }
+        if (info.agent_status === "blocked") {
+          return notDelivered("prompt not confirmed: agent is blocked", info, blockedHint);
+        }
+        if (info.agent_status === "error") {
+          return notDelivered("prompt not confirmed: agent reported an error", info);
+        }
+      }
+      if (Date.now() >= deadline) break;
+      await Bun.sleep(PROMPT_CONFIRM_POLL_MS);
+    }
+    return notDelivered(
+      `prompt not confirmed within ${Math.round(this.promptConfirmTimeoutMs / 1000)}s`,
+      last,
+    );
   }
 
   async promptAgent(options: HerdrPromptAgentOptions): Promise<HerdrPromptAgentResult> {

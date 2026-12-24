@@ -158,7 +158,7 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
   const herdrAgentStart = defineTool({
     name: "herdr_agent_start",
     description:
-      "Start a named interactive coding agent (pi, claude, or codex) in herdr-core inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. Requires Tier-2 operator approval.",
+      "Start a named interactive coding agent (pi, claude, or codex) in herdr-core inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. `prompted` is true only once the agent started on it; when false, `reason` explains why and the terminal stays live: read it before sending the prompt again. Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
         name: Type.String({
