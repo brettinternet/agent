@@ -55,6 +55,7 @@ import {
   type HerdrWatcher,
   type HostTool,
   ReturnBrief,
+  RunReporter,
   RunStore,
   type Runs,
   resolveHostTool,
@@ -221,6 +222,8 @@ export interface AgentService extends KernelService {
   readonly fleet: Fleet | null;
   /** Run records and `/dispatch`, `/run adopt`, `/runs`, `/run close`. */
   readonly runs: Runs;
+  /** Follows open runs to their end: run reports, `/run <id>`, `fleet_status` `runs`. */
+  readonly runReporter: RunReporter | null;
   /** Return brief on coming back to `desk` and `/brief`. */
   readonly brief: ReturnBrief;
   /** Host-enforced autopilot rules, operator grants (`/grants`), and their audit. */
@@ -484,6 +487,28 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       return `Approval required (\`${res.approval.id}\`): ${res.approval.summary}`;
     },
   });
+  // Tier-1 inspection tool for a run's host: in process for `local`, else the host's bridge.
+  const inspectToolName = (host: string, tool: string): string | null =>
+    host.trim().toLowerCase() === "local"
+      ? tool
+      : (resolveHostTool(config.extensions, { herdr, mcpBridge, servers: mcpServers }, host, tool)
+          ?.toolName ?? null);
+  const runReporter = fleet
+    ? new RunReporter({
+        store: runStore,
+        fleet,
+        settleSeconds: config.supervision.runs.settle_seconds,
+        herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
+        now: nowFn,
+        inspector: {
+          has: (host, tool) => {
+            const name = inspectToolName(host, tool);
+            return name !== null && bindReadOnlyTool(name) !== null;
+          },
+          call: (host, tool, args) => callReadOnlyTool(inspectToolName(host, tool) ?? tool, args),
+        },
+      })
+    : null;
   const brief = new ReturnBrief({
     db: stores.store.appDb,
     fleet,
@@ -1033,6 +1058,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       herdr,
       fleet,
       runs: runStore,
+      runReporter,
       skills,
       skillScripts: {
         store: skillScripts,
@@ -1282,6 +1308,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     return boundTools[0] ?? null;
   };
 
+  async function callReadOnlyTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const tool = bindReadOnlyTool(name);
+    if (!tool) throw new Error(`"${name}" is not an available Tier-1 read-only tool`);
+    const result = await tool.execute(args, { signal: AbortSignal.timeout(30_000) });
+    return typeof result === "string" ? result : JSON.stringify(result ?? "");
+  }
+
   const memoryHygiene = memoryRuntime.startHygieneScheduler({
     isClosing: () => runtime.isClosing(),
     getSessionConversation: (sessionId) => runtime.sessionManager.getSessionConversation(sessionId),
@@ -1331,14 +1364,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     herdr,
     supervision,
     hasReadOnlyTool: (name) => bindReadOnlyTool(name) !== null,
-    callReadOnlyTool: async (name, args) => {
-      const tool = bindReadOnlyTool(name);
-      if (!tool) throw new Error(`"${name}" is not an available Tier-1 read-only tool`);
-      const result = await tool.execute(args, { signal: AbortSignal.timeout(30_000) });
-      return typeof result === "string" ? result : JSON.stringify(result ?? "");
-    },
+    callReadOnlyTool,
     fleet,
     runs,
+    runReporter,
     brief,
     autopilot,
     approvalBroker,

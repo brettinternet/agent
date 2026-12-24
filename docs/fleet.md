@@ -200,7 +200,9 @@ actions:
 
 Review and Follow up still need Tier-2 approval, and the host enforces its own
 `allowed_roots`. Diff and Review need the terminal's `cwd`. No action is offered
-for a terminal on a restricted-trust host.
+for a terminal on a restricted-trust host. A member of an open run sends no
+completion card of its own; the [run report](#run-report) carries these actions
+instead.
 
 ## Fleet Status
 
@@ -223,6 +225,7 @@ Each node is keyed `host/terminal` and nests under its `parent` terminal:
 | `status_seconds`              | Seconds in the current status, from `status_ms`                           |
 | `turn`, `focused`             | Herdr turn counter and focus state                                        |
 | `bl`, `repo`, `branch`, `run` | Fleet labels                                                              |
+| `cwd`                         | The agent's working directory                                             |
 | `waiting_on`                  | `operator_question`, `operator_approval`, `auth`, `supervisor`, or `null` |
 | `orphaned`                    | `true` when the node names a parent that is no longer live                |
 
@@ -234,6 +237,9 @@ when a blocked node's parent is live.
 An unreachable host is returned as `unreachable` with its error; the other hosts
 still return. Nodes on restricted-trust hosts expose only `id`, `name`, `kind`,
 `status`, and `status_seconds`.
+
+`fleet_status` also returns `runs`: the [run report](#run-report) facts for each
+open run.
 
 ## Attention Queue
 
@@ -262,13 +268,14 @@ Each entry carries `id`, `host`, `name`, `class`, `status`, `age_seconds`,
 
 ### Desk notices
 
-In `desk` mode a Herdr `blocked` or `completed` event sends nothing on its own:
-`completed` is suppressed and `blocked` is held until the operator leaves the
-desk, when it relays like any `away` event. When an entry enters the queue the
-operator gets one low-urgency notice with a Focus-in-Herdr link and no model
-call. The notice is withdrawn when the entry resolves or its terminal is
-focused. An entry still in the queue is notified again at most every
-`renudge_seconds` (default `3600`) and at most three times in total.
+In `desk` mode a Herdr `blocked` or `completed` event sends nothing on its own
+(a run member's stop is covered by the [run report](#run-report)): `completed`
+is suppressed and `blocked` is held until the operator leaves the desk, when it
+relays like any `away` event. When an entry enters the queue the operator gets
+one low-urgency notice with a Focus-in-Herdr link and no model call. The notice
+is withdrawn when the entry resolves or its terminal is focused. An entry still
+in the queue is notified again at most every `renudge_seconds` (default `3600`)
+and at most three times in total.
 
 In `away` and `autopilot`, Herdr events relay exactly as before and no attention
 notices are sent; the queue stays available through `fleet_status` and `/fleet`.
@@ -308,10 +315,12 @@ operator asked for.
 
 ### Records
 
-When an approved `herdr_agent_start` carrying `labels.run` returns, the daemon
-stores the run, whether the call ran on the in-process Herdr client or through a
-host MCP bridge. A bridged run's host is the MCP server name, matching
-`fleet_status`.
+Every approved `herdr_agent_start` is a run. A call without `labels.run` gets a
+generated one (`run-` and 8 hex digits) before approval is requested, so the ID
+is in the hashed arguments, the approval summary, and the started terminal's
+labels. When the call returns, the daemon stores the run, whether it ran on the
+in-process Herdr client or through a host MCP bridge. A bridged run's host is
+the MCP server name, matching `fleet_status`.
 
 | Field                 | Value                                                        |
 | --------------------- | ------------------------------------------------------------ |
@@ -395,8 +404,56 @@ tree: the root's subtree, agents labelled with the run ID, and any agent seen as
 a descendant before.
 
 A run closes when its root and every descendant are absent from a reachable
-host, checked whenever `/runs` runs, or on `/run close <id>`. Open runs survive
-restarts.
+host, checked on every attention refresh and whenever `/runs` runs, or on
+`/run close <id>`. Open runs survive restarts.
+
+### Following a run
+
+The watch `herdr_agent_start` registers for a terminal carrying a `run` label is
+kept after `done` and `idle` and removed when the terminal exits, so `blocked`,
+`error`, and exit events relay on every turn, not just the first; its `idle`
+turns, like its `done`, are left to the run report.
+
+On each attention refresh and each Herdr Inbox event, the daemon reads one fleet
+snapshot and updates every open run; it adds no timer of its own. A run is
+stopped once no member is `working` or `blocked` for
+`supervision.runs.settle_seconds` (default `120`). It is running again as soon
+as a member works, and can stop and report again.
+
+```yaml
+supervision:
+  runs:
+    settle_seconds: 120
+```
+
+### Run report
+
+A `completed` event for a member of an open run is not delivered on its own.
+When the run stops, the operator gets one run report, built on the root's
+completion card so it keeps the labels and the [done handoff](#done-handoff)
+actions. It adds:
+
+- the run's `/runs` line and its elapsed time;
+- for each `bl` label in the run, the item's status and checked and total
+  acceptance criteria, from `backlog_inspect` `show`;
+- for each member `cwd`, the branch and whether it has uncommitted changes, from
+  `git_inspect` `status`.
+
+| Mode                | Report                                                   |
+| ------------------- | -------------------------------------------------------- |
+| `away`, `autopilot` | Normal urgency                                           |
+| `desk`              | Low urgency; not sent while the root terminal is focused |
+
+When the monitor closes a run whose last activity was never reported, it sends
+the report then, without the handoff actions. `/run <id>` prints the same report
+without a model call, and `fleet_status` returns it for each open run as `runs`.
+
+The report is composed from the run record, the snapshot, and the two read-only
+tools on the run's host, checked by PolicyGate as Tier-1, with no model call. It
+carries only structured fields (status, counts, branch names) and is never an
+input to an automatic decision. For a run on a restricted-trust host it holds
+only the fields `fleet_status` exposes for that host: no inspection runs and no
+handoff action is offered.
 
 ## Keepalive
 

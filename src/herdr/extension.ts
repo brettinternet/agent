@@ -21,6 +21,7 @@ import { ReturnBrief } from "./brief.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
 import { createFleet, createFleetTool, type Fleet, resolveFleetSources } from "./fleet.ts";
 import type { HostTool } from "./keepalive.ts";
+import { RunReporter } from "./run-report.ts";
 import {
   createRuns,
   formatKeepalive,
@@ -33,7 +34,7 @@ import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
 
 export type { Fleet, HerdrClient, HerdrWatcher, HostTool, Runs, WatchAlertHandler };
-export { AutopilotApprovals, ClaudeApprovalBroker, ReturnBrief, RunStore };
+export { AutopilotApprovals, ClaudeApprovalBroker, ReturnBrief, RunReporter, RunStore };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);
@@ -334,7 +335,9 @@ export const herdrExtension: AgentExtension<HerdrConfig> = {
         ...(ctx.herdr
           ? createHerdrTools(ctx.herdr.client, ctx.herdr.watcher, ctx.runs ?? undefined)
           : []),
-        ...(ctx.fleet ? [createFleetTool(ctx.fleet)] : []),
+        ...(ctx.fleet
+          ? [createFleetTool(ctx.fleet, ctx.runReporter?.reports.bind(ctx.runReporter))]
+          : []),
       ],
     });
   },

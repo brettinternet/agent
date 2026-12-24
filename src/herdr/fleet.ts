@@ -19,6 +19,7 @@ import {
   normalizeTerminalLabels,
   parseHerdrCoreAddress,
 } from "./client.ts";
+import type { RunReport } from "./run-report.ts";
 
 const SNAPSHOT_TOOL = "herdr_snapshot";
 const AGENT_STATUSES: ReadonlySet<string> = new Set([
@@ -49,6 +50,7 @@ export interface FleetTerminal {
   readonly focused: boolean;
   readonly parent: string | null;
   readonly labels: Readonly<Record<string, string>>;
+  readonly cwd?: string | null;
 }
 
 export interface FleetHostSnapshot {
@@ -80,6 +82,7 @@ export interface FleetNode {
   readonly repo?: string | null;
   readonly branch?: string | null;
   readonly run?: string | null;
+  readonly cwd?: string | null;
   readonly waiting_on?: FleetWaitingOn | null;
   readonly orphaned?: boolean;
   readonly children: FleetNode[];
@@ -182,6 +185,7 @@ function buildHostNodes(
       repo: t.labels.repo ?? null,
       branch: t.labels.branch ?? null,
       run: t.labels.run ?? null,
+      cwd: t.cwd ?? null,
       waiting_on: waitingOn,
       orphaned: Boolean(t.parent) && !parentLive,
       children,
@@ -292,6 +296,8 @@ function fromHerdrAgent(a: {
   focused: boolean;
   parent?: string | null;
   labels?: Record<string, string>;
+  cwd?: string | null;
+  foreground_cwd?: string | null;
 }): FleetTerminal {
   return {
     address: a.pane_id,
@@ -304,6 +310,7 @@ function fromHerdrAgent(a: {
     focused: a.focused,
     parent: a.parent ?? null,
     labels: a.labels ?? {},
+    cwd: a.foreground_cwd || a.cwd || null,
   };
 }
 
@@ -324,6 +331,7 @@ const BridgedSnapshotSchema = z.object({
         focused: z.boolean().catch(false).default(false),
         parent: nullableString,
         labels: z.unknown().optional(),
+        cwd: z.string().max(512).nullish().catch(null),
       }),
     )
     .max(500)
@@ -360,6 +368,7 @@ export function parseBridgedSnapshot(raw: string): FleetHostSnapshot {
         focused: a.focused,
         parent: a.parent ?? null,
         labels: normalizeTerminalLabels(a.labels) ?? {},
+        cwd: a.cwd ?? null,
       };
     }),
     live: parsed.data.panes.map((p) => p.pane_id),
@@ -416,10 +425,13 @@ export function resolveFleetSources(options: {
   return sources;
 }
 
-export function createFleetTool(fleet: Fleet) {
+export function createFleetTool(
+  fleet: Fleet,
+  runReports?: (status: FleetStatus) => Promise<readonly RunReport[]>,
+) {
   return defineTool({
     name: "fleet_status",
-    description: `Show every coding agent across fleet hosts (${fleet.hosts.join(", ")}) as one tree: role, status, seconds in status, bl/repo/branch/run labels, and what each waits on (operator_question, operator_approval, auth, supervisor). \`attention\` ranks agents needing the operator: auth/error, orphaned, stale blocked, stalled, unreviewed done. Unreachable hosts are marked, not fatal. Read-only.`,
+    description: `Show every coding agent across fleet hosts (${fleet.hosts.join(", ")}) as one tree: role, status, seconds in status, bl/repo/branch/run labels, cwd, and what each waits on (operator_question, operator_approval, auth, supervisor). \`attention\` ranks agents needing the operator: auth/error, orphaned, stale blocked, stalled, unreviewed done. ${runReports ? "`runs` reports each open run the assistant started or adopted: state, elapsed time, backlog item status and criteria, and each checkout's branch and uncommitted changes. " : ""}Unreachable hosts are marked, not fatal. Read-only.`,
     parameters: Type.Object(
       {
         host: Type.Optional(
@@ -437,7 +449,17 @@ export function createFleetTool(fleet: Fleet) {
     replay: "safe",
     async execute(args) {
       const status = await fleet.query({ host: args.host, run: args.run });
-      return { content: [{ type: "text", text: JSON.stringify(status) }] };
+      const wantedHost = args.host?.trim().toLowerCase();
+      const runs = runReports
+        ? (await runReports(status)).filter(
+            (r) =>
+              (!wantedHost || r.host.toLowerCase() === wantedHost) &&
+              (!args.run || r.id === args.run),
+          )
+        : null;
+      return {
+        content: [{ type: "text", text: JSON.stringify(runs ? { ...status, runs } : status) }],
+      };
     },
   });
 }

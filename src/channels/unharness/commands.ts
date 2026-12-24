@@ -26,8 +26,9 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
   },
   {
     name: "run",
-    description: "Run a skill script, or adopt or close a run",
-    args_hint: "[<skill>/<script> [json-input] | adopt <host/terminal> [duration] | close <id>]",
+    description: "Run a skill script, report on a run, or adopt or close a run",
+    args_hint:
+      "[<skill>/<script> [json-input] | <run-id> | adopt <host/terminal> [duration] | close <id>]",
   },
   {
     name: "think",

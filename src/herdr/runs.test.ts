@@ -138,6 +138,100 @@ describe("run records", () => {
     }
   });
 
+  it("assigns a run ID to an unlabelled herdr_agent_start before approval, so the approved start records a run and labels its terminal, in process and through a host bridge", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-runs-assign-"));
+    const mock = await startMockHerdrCoreServer({ terminals: [] });
+    const db = new Database(":memory:");
+    const runner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const client = new HerdrClient(
+      HerdrConfigSchema.parse({ enabled: true, allowed_roots: [allowedDir] }),
+      runner,
+      { socketPath: mock.socketPath },
+    );
+    const watcher = new HerdrWatcher(db, client, {});
+    const store = new RunStore(db, { now: () => 1_000 });
+    const start = createHerdrTools(client, watcher, store).find(
+      (t) => t.name === "herdr_agent_start",
+    );
+    if (!start) throw new Error("missing herdr_agent_start");
+    const gate = new PolicyGate(
+      db,
+      { approve: ["herdr_agent_start"], deny: [] },
+      {
+        extensions: [herdrExtension],
+        keepaliveLimits: LIMITS,
+        mcpServers: {
+          far: {
+            enabled: true,
+            command: ["unused"],
+            allow_tools: ["herdr_agent_start"],
+            require_approval: ["herdr_agent_start"],
+            timeout_ms: 5000,
+          },
+        },
+      },
+    );
+    const args = {
+      name: "impl-1",
+      cwd: allowedDir,
+      prompt: "Implement BL-42",
+      use_primary_checkout: true,
+      watch: false,
+      labels: { bl: "BL-42" },
+      keepalive: { max_actions: 2, hours: 1 },
+    };
+    const approvedArgs = async (name: string) => {
+      const blocked = await gate.checkToolCall({
+        type: "toolCall",
+        id: name,
+        name,
+        arguments: args,
+      });
+      const pending = gate.listPending().find((p) => p.toolName === name);
+      if (!pending) throw new Error(`no approval for ${name}`);
+      const proposed = JSON.parse(pending.argsJson) as typeof args & {
+        labels: { bl: string; run: string };
+      };
+      expect(proposed.labels).toEqual({
+        bl: "BL-42",
+        run: expect.stringMatching(/^run-[0-9a-f]{8}$/),
+      });
+      expect(pending.summary).toContain(proposed.labels.run);
+      expect(blocked?.block).toContain(proposed.labels.run);
+      return proposed;
+    };
+    try {
+      const local = await approvedArgs("herdr_agent_start");
+      await start.execute(local as never, {} as never, {} as never);
+      expect(store.get(local.labels.run)).toMatchObject({
+        host: "local",
+        root: "t1",
+        budget: { maxActions: 2 },
+      });
+      expect(mock.calls.find((c) => c.method === "terminal.run")?.params.labels).toMatchObject({
+        run: local.labels.run,
+      });
+
+      const bridged = await approvedArgs("mcp_far_herdr_agent_start");
+      expect(bridged.labels.run).not.toBe(local.labels.run);
+      store.recordToolResult({
+        serverName: "far",
+        rawToolName: "herdr_agent_start",
+        restricted: false,
+        args: bridged,
+        text: JSON.stringify({ name: "impl-1", paneId: "t5", prompted: true }),
+      });
+      expect(store.get(bridged.labels.run)).toMatchObject({ host: "far", root: "t5" });
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
   it("adopts only live agents, drops the budget on restricted hosts, closes gone and operator-closed runs, and keeps open runs across a reopen", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-runs-db-"));
     const path = join(dir, "app.sqlite");

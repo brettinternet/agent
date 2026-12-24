@@ -306,6 +306,8 @@ export interface FleetAttentionMonitorOptions {
   readonly notify: (notice: FleetAttentionNotice) => void | Promise<void>;
   readonly withdraw: (tag: string) => void;
   readonly herdrFocusBaseUrl?: string;
+  /** Receives each refresh's fleet snapshot (the run monitor). */
+  readonly onStatus?: (status: FleetStatus) => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -382,5 +384,6 @@ export class FleetAttentionMonitor {
       },
       withdraw: (tag) => this.options.withdraw(tag),
     });
+    await this.options.onStatus?.(status);
   }
 }
