@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { CommandExecOptions, CommandRunner } from "../macos/runner.ts";
 import { SystemConfigSchema } from "./extension.ts";
 import {
+  buildKeepAwakeArgv,
   formatBluetoothBattery,
   formatListeningPorts,
   formatMemoryPressure,
@@ -303,6 +304,11 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
     );
     expect(restarted).toContain("com.example.watch");
     expect(calls.at(-1)?.argv.slice(0, 3)).toEqual(["/bin/launchctl", "kickstart", "-k"]);
+
+    // keep_awake keeps system/disk awake (-ims) without -d/-u so displays can still sleep.
+    const keepAwakeArgv = buildKeepAwakeArgv(600);
+    expect(keepAwakeArgv).toEqual(["/usr/bin/caffeinate", "-ims", "-t", "600"]);
+    expect(keepAwakeArgv[1]).not.toMatch(/[du]/);
 
     // keep_awake enforces bounds and cleans up prior/active handles.
     await expect(

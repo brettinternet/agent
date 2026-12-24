@@ -339,10 +339,15 @@ function parseJsonObject(output: string, action: string): Record<string, unknown
   throw new Error(`${action} returned malformed JSON`);
 }
 
+export function buildKeepAwakeArgv(durationSeconds: number): string[] {
+  // Keep system, idle, and disk awake (-ims) without -d/-u so displays stay dark and sleep normally.
+  return ["/usr/bin/caffeinate", "-ims", "-t", String(durationSeconds)];
+}
+
 function defaultSpawnKeepAwake(durationSeconds: number, onExit: () => void): KeepAwakeHandle {
   const startedAt = Date.now();
   const expiresAt = startedAt + durationSeconds * 1000;
-  const proc = Bun.spawn(["/usr/bin/caffeinate", "-dimsu", "-t", String(durationSeconds)], {
+  const proc = Bun.spawn(buildKeepAwakeArgv(durationSeconds), {
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",
@@ -1505,7 +1510,7 @@ export function createSystemTools(options: SystemToolsOptions) {
       defineTool({
         name: "system_action",
         description:
-          "Approval-gated macOS host controls: keep_awake (5-480m caffeinate), cancel_keep_awake, sleep_display, service_restart (allowlisted launchd labels), or audio_set (volume/muted).",
+          "Approval-gated macOS host controls: keep_awake (5-480m system caffeinate, allows display sleep), cancel_keep_awake, sleep_display, service_restart (allowlisted launchd labels), or audio_set (volume/muted).",
         parameters: Type.Object(
           {
             action: StringEnum(SYSTEM_MUTATION_ACTIONS),

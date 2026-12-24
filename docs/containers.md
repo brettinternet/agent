@@ -394,11 +394,11 @@ Install the bridge with `system` in `--groups` (for example
 daemon, add `system_info` and `system_action` to the bridge server's
 `allow_tools`; `system_info` classifies as read (Tier-1), while `system_action`
 fails closed to Tier-2 approval with the host badge (list it in `approve_tools`
-to make that explicit). `keep_awake` runs `caffeinate -t <seconds>`, so the
-power assertion ends at its requested duration even if the bridge exits;
-`cancel_keep_awake` or a bridge restart ends it sooner. Keep-awake state lives
-in the `--listen-socket` daemon, so a later `cancel_keep_awake` reaches the same
-assertion through `--connect-socket`.
+to make that explicit). `keep_awake` runs `caffeinate -ims -t <seconds>`, so
+displays still sleep normally and the power assertion ends at its requested
+duration even if the bridge exits; `cancel_keep_awake` or a bridge restart ends
+it sooner. Keep-awake state lives in the `--listen-socket` daemon, so a later
+`cancel_keep_awake` reaches the same assertion through `--connect-socket`.
 
 Recommended policy settings for a `macos_bridge: true` server:
 
