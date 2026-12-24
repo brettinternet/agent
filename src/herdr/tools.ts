@@ -239,6 +239,13 @@ export function createHerdrTools(
         target: Type.String({ minLength: 1, maxLength: 96 }),
         prompt: Type.String({ minLength: 1, maxLength: 8000 }),
         machine: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        expected_turn: Type.Optional(
+          Type.Integer({
+            minimum: 0,
+            description:
+              "Also accept a working agent whose turn still equals this value (a stalled turn)",
+          }),
+        ),
       },
       { additionalProperties: false },
     ),
@@ -248,6 +255,7 @@ export function createHerdrTools(
         target: args.target,
         prompt: args.prompt,
         machine: args.machine,
+        expectedTurn: args.expected_turn,
       });
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     },

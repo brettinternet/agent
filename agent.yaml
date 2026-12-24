@@ -159,10 +159,16 @@ supervision:
     done_unreviewed_seconds: 1800
     stalled_seconds: 1800
     renudge_seconds: 3600
-  # Upper bounds for a run's keepalive budget (`herdr_agent_start` `keepalive`, `/run adopt` duration).
+  # Keepalive in `autopilot` (docs/fleet.md). max_* bound a run's budget (`herdr_agent_start`
+  # `keepalive`, `/run adopt` duration); continue_prompt is the fixed text sent to a stalled or
+  # stopped agent; min_interval_seconds spaces actions on one target.
   keepalive:
     max_actions: 20
     max_hours: 12
+    continue_prompt:
+      "Continue the task you were working on. If a usage limit or quota paused
+      you, retry now."
+    min_interval_seconds: 600
   # `/dispatch <template> <cwd> [args]` templates; `{args}` is replaced in the prompt. See docs/fleet.md.
   # Example (put real templates in agent.local.yaml):
   #   implement: { host: local, kind: pi, role: worker, prompt: "/skill:backlog-implement {args}" }

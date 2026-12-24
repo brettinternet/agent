@@ -51,11 +51,11 @@ desk or reach the operator's phone. Every presence consumer reads it: Inbox desk
 suppression and dwell, the Pi question broker, the Claude Code approval broker,
 and the `presence` value passed to inbox skill scripts.
 
-| Mode        | Behavior                                                                                         |
-| ----------- | ------------------------------------------------------------------------------------------------ |
-| `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue.    |
-| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                   |
-| `autopilot` | Relays like `away`. Later items add rule-based approvals and keepalive on top of this mode only. |
+| Mode        | Behavior                                                                                      |
+| ----------- | --------------------------------------------------------------------------------------------- |
+| `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue. |
+| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                |
+| `autopilot` | Relays like `away`, and keeps recorded runs alive (see [Keepalive](#keepalive)).              |
 
 ### Effective mode
 
@@ -332,3 +332,60 @@ a descendant before.
 A run closes when its root and every descendant are absent from a reachable
 host, checked whenever `/runs` runs, or on `/run close <id>`. Open runs survive
 restarts.
+
+## Keepalive
+
+In `autopilot`, the daemon keeps each open run with a keepalive budget moving
+with three fixed actions, checked every `supervision.attention.refresh_seconds`.
+Every action runs on the run's host the way the run was launched: the in-process
+tool, or the host MCP bridge's.
+
+| Action       | When                                                                                                | Call                                                                                         |
+| ------------ | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `continue`   | An agent in the run is `stalled`, or `idle`, `done`, or `error` while it still has live descendants | `herdr_agent_prompt` with `supervision.keepalive.continue_prompt`                            |
+| `relaunch`   | The root is gone while descendants are live                                                         | `herdr_agent_start` with the stored launch arguments and the same `run` label                |
+| `stay_awake` | The run has a `working` agent and the host exposes `system_action`                                  | `system_action` `keep_awake` until the run expires (at most 480 minutes), renewed as it ends |
+
+- The continue prompt is fixed configuration. It is never written by a model and
+  never contains terminal text. A `stalled` agent is still `working`, so the
+  call pins `expected_turn` to its stalled turn; `herdr_agent_prompt` refuses it
+  once the turn advances.
+- A relaunch counts only when `herdr_agent_start` reports `prompted: true`; the
+  run then points at the new root. An adopted run has no launch arguments, so a
+  gone root escalates instead.
+- A host without `system_action` is skipped without error. A bridged host
+  exposes it through the `system` group with `system.allow_actions`.
+
+### Budget and limits
+
+- Each action spends one unit of the run's budget and is audited in `app.sqlite`
+  as `keepalive:<action>` with its target and outcome.
+- One target gets at most one action per
+  `supervision.keepalive.min_interval_seconds` (default `600`).
+- When the last unit is spent, the run expires, or an action fails, the operator
+  gets one high-urgency escalation naming the reason with the run's `/runs`
+  line, and keepalive stops for that run. `/runs` shows
+  `keepalive stopped (<reason>)`.
+- Keepalive never acts in `desk` or `away`, and `/desk` stops it before the next
+  action. It never targets a restricted-trust host, a focused terminal, a
+  blocked agent (including `auth`), or an agent waiting on an operator question
+  or approval, and it never answers a worker's question.
+
+### Policy
+
+The run record is the authorisation. A keepalive call whose tool, host, and
+arguments are exactly those derived from the record passes `PolicyGate` without
+a new approval. Any other `herdr_agent_prompt`, `herdr_agent_start`, or
+`system_action` call, including one that differs in a single argument, still
+needs Tier-2 approval, and hard denies still apply.
+
+```yaml
+supervision:
+  keepalive:
+    max_actions: 20
+    max_hours: 12
+    continue_prompt:
+      "Continue the task you were working on. If a usage limit or quota paused
+      you, retry now."
+    min_interval_seconds: 600
+```

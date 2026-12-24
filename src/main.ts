@@ -29,6 +29,7 @@ import { ClaudeApprovalBroker, ClaudePermissionRequestSchema } from "./herdr/app
 import { FleetAttentionMonitor } from "./herdr/attention.ts";
 import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
+import { Keepalive } from "./herdr/keepalive.ts";
 import { PiBrokerQuestionRequestSchema, PiQuestionBroker } from "./herdr/question-broker.ts";
 import {
   createHerdrInboxRouterHandler,
@@ -410,6 +411,30 @@ async function main() {
             ),
         })
       : null;
+  const keepaliveConfig = config.supervision.keepalive;
+  const keepalive = service.fleet
+    ? new Keepalive({
+        store: service.runs.store,
+        fleet: service.fleet,
+        mode: () => service.supervision.getStatus().mode,
+        continuePrompt: keepaliveConfig.continue_prompt,
+        minIntervalSeconds: keepaliveConfig.min_interval_seconds,
+        toolFor: (host, rawTool) => service.hostToolFor(host, rawTool),
+        execute: (call, derived) => service.executeRunAction(call, derived),
+        escalate: (run, text) =>
+          emitProactiveEventBusAlert({
+            messageId: `msg_fleet_keepalive_${crypto.randomUUID()}`,
+            source: "fleet:keepalive",
+            text,
+            pushUrgency: "high",
+            notificationTag: `fleet:keepalive:${run.id}`,
+          }),
+        onError: (error) =>
+          process.stderr.write(
+            `fleet-keepalive: ${error instanceof Error ? error.message : String(error)}\n`,
+          ),
+      })
+    : null;
   if (followupsConfig.enabled) {
     const restrictedHosts = collectRestrictedHosts(config);
     const followupTriageRunner = triage
@@ -861,6 +886,7 @@ async function main() {
     unharness.start();
   }
   attentionMonitor?.start();
+  keepalive?.start(config.supervision.attention.refresh_seconds * 1000);
 
   if (service.herdr && inboxStore && inboxRouter) {
     service.herdr.watcher.setAlertHandler(
@@ -979,6 +1005,7 @@ async function main() {
       if (watchServer) await watchServer.stop();
       service.herdr?.watcher.stop();
       await attentionMonitor?.stop();
+      keepalive?.stop();
       brokerDocSub?.close();
       if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();

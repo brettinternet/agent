@@ -36,10 +36,23 @@ import { DEFAULT_AUTOPILOT_MAX_HOURS } from "./inbox/presence.ts";
 import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 
-const KeepaliveLimitsSchema = z
+export const DEFAULT_CONTINUE_PROMPT =
+  "Continue the task you were working on. If a usage limit or quota paused you, retry now.";
+
+const KeepaliveConfigSchema = z
   .object({
     max_actions: z.number().int().min(1).max(1000).default(20),
     max_hours: z.number().positive().max(168).default(12),
+    /** Fixed text the `continue` action sends; never composed by a model. */
+    continue_prompt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2000)
+      .refine((s) => !s.includes("\0"), "continue_prompt must not contain NUL")
+      .default(DEFAULT_CONTINUE_PROMPT),
+    /** Minimum seconds between keepalive actions on one target. */
+    min_interval_seconds: z.number().int().min(60).max(86_400).default(600),
   })
   .strict();
 
@@ -766,7 +779,7 @@ export const AgentConfigSchema = z
       .object({
         autopilot_max_hours: z.number().positive().max(168).default(DEFAULT_AUTOPILOT_MAX_HOURS),
         attention: FleetAttentionConfigSchema.default(() => FleetAttentionConfigSchema.parse({})),
-        keepalive: KeepaliveLimitsSchema.default(() => KeepaliveLimitsSchema.parse({})),
+        keepalive: KeepaliveConfigSchema.default(() => KeepaliveConfigSchema.parse({})),
         run_templates: z
           .record(
             z.string().regex(/^[a-z][a-z0-9-]{0,22}$/, "invalid run template name"),
@@ -778,7 +791,7 @@ export const AgentConfigSchema = z
       .default(() => ({
         autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS,
         attention: FleetAttentionConfigSchema.parse({}),
-        keepalive: KeepaliveLimitsSchema.parse({}),
+        keepalive: KeepaliveConfigSchema.parse({}),
         run_templates: {},
       })),
     channels: z

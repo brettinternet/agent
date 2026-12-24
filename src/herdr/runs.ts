@@ -40,6 +40,20 @@ export interface RunRecord {
   readonly budget: RunBudget | null;
   readonly closedAt: number | null;
   readonly closeReason: "gone" | "operator" | null;
+  /** Why keepalive stopped for this run (budget spent, expired, failed action), or null. */
+  readonly keepaliveStopped: string | null;
+}
+
+/** One audited keepalive action (`keepalive:<action>`). */
+export interface KeepaliveActionRecord {
+  readonly runId: string;
+  readonly action: string;
+  readonly target: string;
+  readonly at: number;
+  readonly ok: boolean;
+  /** For `keepalive:stay_awake`, when the requested power assertion ends. */
+  readonly until: number | null;
+  readonly detail: string | null;
 }
 
 interface RunRow {
@@ -58,6 +72,7 @@ interface RunRow {
   members: string;
   closed_at: number | null;
   close_reason: "gone" | "operator" | null;
+  keepalive_stopped: string | null;
 }
 
 export const START_TOOL = "herdr_agent_start";
@@ -79,6 +94,7 @@ function rowToRecord(row: RunRow): RunRecord {
         : null,
     closedAt: row.closed_at,
     closeReason: row.close_reason,
+    keepaliveStopped: row.keepalive_stopped,
   };
 }
 
@@ -158,8 +174,28 @@ export class RunStore {
         members TEXT NOT NULL DEFAULT '[]',
         closed_at INTEGER,
         close_reason TEXT
-      )
+      );
+      CREATE TABLE IF NOT EXISTS herdr_keepalive_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        ok INTEGER NOT NULL,
+        until_at INTEGER,
+        detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS herdr_keepalive_actions_target_idx
+        ON herdr_keepalive_actions (target, at);
     `);
+    const columns = new Set(
+      (this.db.prepare("PRAGMA table_info(herdr_runs)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!columns.has("keepalive_stopped")) {
+      this.db.exec("ALTER TABLE herdr_runs ADD COLUMN keepalive_stopped TEXT");
+    }
   }
 
   /**
@@ -296,6 +332,82 @@ export class RunStore {
       .run(JSON.stringify([...members].sort()), id);
   }
 
+  /** Reserves one budget unit; false when the run is closed, stopped, expired, or spent. */
+  spendAction(id: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE herdr_runs SET actions_used = actions_used + 1
+           WHERE id = ? AND closed_at IS NULL AND keepalive_stopped IS NULL
+             AND max_actions IS NOT NULL AND actions_used < max_actions AND expires_at > ?`,
+        )
+        .run(id, this.now()).changes === 1
+    );
+  }
+
+  /** Stops keepalive for a run; true only for the call that stopped it. */
+  stopKeepalive(id: string, reason: string): boolean {
+    return (
+      this.db
+        .prepare(
+          "UPDATE herdr_runs SET keepalive_stopped = ? WHERE id = ? AND keepalive_stopped IS NULL",
+        )
+        .run(reason, id).changes === 1
+    );
+  }
+
+  /** Points a run at its relaunched root terminal. */
+  setRoot(id: string, root: string, rootName: string | null): void {
+    this.db
+      .prepare("UPDATE herdr_runs SET root = ?, root_name = ? WHERE id = ?")
+      .run(root, rootName, id);
+  }
+
+  recordAction(entry: Omit<KeepaliveActionRecord, "at">): void {
+    this.db
+      .prepare(
+        `INSERT INTO herdr_keepalive_actions (run_id, action, target, at, ok, until_at, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.runId,
+        entry.action,
+        entry.target,
+        this.now(),
+        entry.ok ? 1 : 0,
+        entry.until,
+        entry.detail,
+      );
+  }
+
+  /** Audited keepalive actions, newest first, optionally for one target. */
+  actions(target?: string): KeepaliveActionRecord[] {
+    const rows = (
+      target === undefined
+        ? this.db.prepare("SELECT * FROM herdr_keepalive_actions ORDER BY id DESC").all()
+        : this.db
+            .prepare("SELECT * FROM herdr_keepalive_actions WHERE target = ? ORDER BY id DESC")
+            .all(target)
+    ) as Array<{
+      run_id: string;
+      action: string;
+      target: string;
+      at: number;
+      ok: number;
+      until_at: number | null;
+      detail: string | null;
+    }>;
+    return rows.map((r) => ({
+      runId: r.run_id,
+      action: r.action,
+      target: r.target,
+      at: r.at,
+      ok: r.ok === 1,
+      until: r.until_at,
+      detail: r.detail,
+    }));
+  }
+
   close(id: string, reason: "gone" | "operator"): RunRecord | null {
     this.db
       .prepare(
@@ -314,11 +426,11 @@ export interface RunView {
   readonly bl: readonly string[];
 }
 
-function flattenNodes(nodes: readonly FleetNode[]): FleetNode[] {
+export function flattenNodes(nodes: readonly FleetNode[]): FleetNode[] {
   return nodes.flatMap((n) => [n, ...flattenNodes(n.children)]);
 }
 
-function nodeTerminal(node: FleetNode): string {
+export function nodeTerminal(node: FleetNode): string {
   return node.id.slice(node.id.indexOf("/") + 1);
 }
 
@@ -330,10 +442,29 @@ function findRoot(nodes: readonly FleetNode[], run: RunRecord): FleetNode | unde
 }
 
 /**
- * Joins one open run with its host's fleet tree: the root node, and descendants as the
- * root's subtree, agents labelled with the run ID, and members seen before.
+ * A run's live nodes on its (reachable) host: the root, and descendants as the root's
+ * subtree, agents labelled with the run ID, and members seen before.
  */
-function viewRun(
+export function runNodes(
+  run: RunRecord,
+  host: FleetHostNode,
+  knownMembers: readonly string[],
+): { root: FleetNode | undefined; descendants: Map<string, FleetNode> } {
+  const all = flattenNodes(host.agents);
+  const root = findRoot(all, run);
+  const byTerminal = new Map(all.map((n) => [nodeTerminal(n), n]));
+  const descendants = new Map<string, FleetNode>();
+  if (root) for (const n of flattenNodes(root.children)) descendants.set(nodeTerminal(n), n);
+  for (const n of all) if (n.run === run.id && n !== root) descendants.set(nodeTerminal(n), n);
+  for (const member of knownMembers) {
+    const n = byTerminal.get(member);
+    if (n && n !== root) descendants.set(member, n);
+  }
+  return { root, descendants };
+}
+
+/** Joins one open run with its host's fleet tree. */
+export function viewRun(
   run: RunRecord,
   host: FleetHostNode | undefined,
   knownMembers: readonly string[],
@@ -345,16 +476,7 @@ function viewRun(
       gone: false,
     };
   }
-  const all = flattenNodes(host.agents);
-  const root = findRoot(all, run);
-  const byTerminal = new Map(all.map((n) => [nodeTerminal(n), n]));
-  const descendants = new Map<string, FleetNode>();
-  if (root) for (const n of flattenNodes(root.children)) descendants.set(nodeTerminal(n), n);
-  for (const n of all) if (n.run === run.id && n !== root) descendants.set(nodeTerminal(n), n);
-  for (const member of knownMembers) {
-    const n = byTerminal.get(member);
-    if (n && n !== root) descendants.set(member, n);
-  }
+  const { root, descendants } = runNodes(run, host, knownMembers);
   const counts: Record<string, number> = {};
   for (const n of descendants.values()) counts[n.status] = (counts[n.status] ?? 0) + 1;
   const bl = [
@@ -500,28 +622,32 @@ export function createRuns(options: RunsOptions): Runs {
 /** Compact Markdown list for `/runs`. */
 export function formatRunsList(views: readonly RunView[], now = Date.now()): string {
   if (views.length === 0) return "**Runs**\n\nNo open runs.";
-  const lines = ["**Runs**", ""];
-  for (const { run, rootState, descendants, bl } of views) {
-    const counts = Object.entries(descendants)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([status, n]) => `${n} ${status}`);
-    const total = Object.values(descendants).reduce((sum, n) => sum + n, 0);
-    const budget = run.budget
-      ? run.budget.expiresAt <= now
+  return ["**Runs**", "", ...views.map((view) => `- ${formatRunLine(view, now)}`)].join("\n");
+}
+
+/** One run's compact line: root, descendants, bl items, and keepalive budget. */
+export function formatRunLine(view: RunView, now = Date.now()): string {
+  const { run, rootState, descendants, bl } = view;
+  const counts = Object.entries(descendants)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([status, n]) => `${n} ${status}`);
+  const total = Object.values(descendants).reduce((sum, n) => sum + n, 0);
+  const budget = run.budget
+    ? run.keepaliveStopped
+      ? `keepalive stopped (${run.keepaliveStopped})`
+      : run.budget.expiresAt <= now
         ? "budget expired"
         : `budget ${Math.max(0, run.budget.maxActions - run.budget.actionsUsed)}/${run.budget.maxActions} actions, ${formatRemaining(run.budget.expiresAt - now)} left`
-      : "no budget";
-    const parts = [
-      `\`${run.id}\``,
-      `\`${run.host}/${run.root}\`${run.role && run.role !== "agent" ? ` ${run.role}` : ""} ${rootState}`,
-      total > 0 ? `${total} descendant${total === 1 ? "" : "s"} (${counts.join(", ")})` : null,
-      bl.length > 0 ? bl.join(", ") : null,
-      budget,
-      run.launchArgs ? null : "adopted",
-    ];
-    lines.push(`- ${parts.filter((p): p is string => Boolean(p)).join(" · ")}`);
-  }
-  return lines.join("\n");
+    : "no budget";
+  const parts = [
+    `\`${run.id}\``,
+    `\`${run.host}/${run.root}\`${run.role && run.role !== "agent" ? ` ${run.role}` : ""} ${rootState}`,
+    total > 0 ? `${total} descendant${total === 1 ? "" : "s"} (${counts.join(", ")})` : null,
+    bl.length > 0 ? bl.join(", ") : null,
+    budget,
+    run.launchArgs ? null : "adopted",
+  ];
+  return parts.filter((p): p is string => Boolean(p)).join(" · ");
 }
 
 function formatRemaining(ms: number): string {

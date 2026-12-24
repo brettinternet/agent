@@ -82,6 +82,12 @@ export type PolicyDecision =
   | { tier: "deny"; reason: string }
   | { tier: "approve"; summary: string };
 
+/** A tool call derived from a run record for keepalive. */
+export interface RunActionCall {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+}
+
 export interface PolicyEvalContext {
   sourceHost?: string;
   sourceHosts?: readonly string[];
@@ -1945,6 +1951,33 @@ export class PolicyGate {
     const approval = this.requestApproval(toolName, args, summary, Date.now(), { sessionId });
     await this.notifyApprovalRequested(approval);
     return { approval };
+  }
+
+  /**
+   * Decision for a host-initiated keepalive call. The run record is the authorisation: a call
+   * whose tool and canonical arguments equal one derived from the record is allowed without a
+   * new approval, except on a restricted-trust host. Any other call keeps its normal tier, and
+   * hard denies are never weakened.
+   */
+  evaluateRunAction(call: RunActionCall, derived: readonly RunActionCall[]): PolicyDecision {
+    const decision = this.evaluate(
+      call.toolName,
+      call.args,
+      { runMode: "background" },
+      { recordShadow: false },
+    );
+    if (decision.tier !== "approve") return decision;
+    const mcpMeta = this.mcpToolPolicies.get(call.toolName);
+    const machine = typeof call.args.machine === "string" ? call.args.machine.trim() : "";
+    const restricted = mcpMeta
+      ? mcpMeta.trustProfile === "restricted"
+      : machine !== "" && this.restrictedHosts.has(machine.toLowerCase());
+    if (restricted) return decision;
+    const hash = hashToolInvocation(call.toolName, call.args);
+    const matches = derived.some((d) =>
+      constantTimeEqualUtf8(hashToolInvocation(d.toolName, d.args), hash),
+    );
+    return matches ? { tier: "allow" } : decision;
   }
 
   /** Dispatches an already-created pending approval to registered listeners (event bus, push, Telegram). */
