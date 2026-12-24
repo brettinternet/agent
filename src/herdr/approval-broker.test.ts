@@ -9,7 +9,8 @@ import {
   CLAUDE_PERMISSION_TOOL_NAME,
   ClaudeApprovalBroker,
   ClaudePermissionRequestSchema,
-  formatClaudeHookOutput,
+  CODEX_PERMISSION_TOOL_NAME,
+  formatPermissionHookOutput,
 } from "./approval-broker.ts";
 
 function createTestHarness(
@@ -45,6 +46,25 @@ function createTestHarness(
     emitApprovalRequested: options.emitApprovalRequested,
   });
   return { db, policy, events, presence, supervision, broker };
+}
+
+const CODEX_RESERVED_DECISION_FIELDS = ["interrupt", "updatedInput", "updatedPermissions"];
+
+/** Asserts a Codex hook output is a deny with a message and none of Codex's fail-closed reserved fields. */
+function expectCodexDeny(output: unknown): void {
+  const json = JSON.stringify(output);
+  for (const field of CODEX_RESERVED_DECISION_FIELDS) {
+    expect(json).not.toContain(`"${field}"`);
+  }
+  const decision = (
+    output as {
+      hookSpecificOutput?: { hookEventName?: string; decision?: Record<string, unknown> };
+    }
+  ).hookSpecificOutput;
+  expect(decision?.hookEventName).toBe("PermissionRequest");
+  expect(decision?.decision?.behavior).toBe("deny");
+  expect(typeof decision?.decision?.message).toBe("string");
+  expect(String(decision?.decision?.message).length).toBeGreaterThan(0);
 }
 
 describe("ClaudePermissionRequestSchema", () => {
@@ -105,7 +125,7 @@ describe("ClaudeApprovalBroker", () => {
       expect(notified).toHaveLength(0);
       expect(broker.get("req-active-1")).toBeNull();
       if (res.status === "passthrough") {
-        expect(formatClaudeHookOutput(res)).toEqual({});
+        expect(formatPermissionHookOutput(res)).toEqual({});
       }
     } finally {
       presence.stop();
@@ -270,7 +290,7 @@ describe("ClaudeApprovalBroker", () => {
       if (outcome) {
         expect(waited).toEqual(outcome);
       }
-      expect(formatClaudeHookOutput(waited)).toEqual({
+      expect(formatPermissionHookOutput(waited)).toEqual({
         hookSpecificOutput: {
           hookEventName: "PermissionRequest",
           decision: { behavior: "allow" },
@@ -303,7 +323,7 @@ describe("ClaudeApprovalBroker", () => {
         expect(resolved?.status).toBe(expectedStatus);
         expect(resolved?.decision.behavior).toBe("deny");
         if (resolved) {
-          const hookOut = formatClaudeHookOutput(resolved);
+          const hookOut = formatPermissionHookOutput(resolved);
           expect("hookSpecificOutput" in hookOut).toBe(true);
           if ("hookSpecificOutput" in hookOut) {
             expect(hookOut.hookSpecificOutput.decision.behavior).toBe("deny");
@@ -585,6 +605,239 @@ describe("ClaudeApprovalBroker", () => {
       expect(delJson.status).toBe("cancelled");
       expect(delJson.hook_output.hookSpecificOutput.decision.behavior).toBe("deny");
       expect(policy.listPending()).toHaveLength(0);
+    } finally {
+      await server.stop();
+      presence.stop();
+      db.close();
+    }
+  });
+});
+
+describe("Codex PermissionRequest", () => {
+  const codexRequest = (requestId: string) => ({
+    source: "codex" as const,
+    request_id: requestId,
+    tool_name: "Bash",
+    tool_input: { command: "cargo test" },
+  });
+
+  test("adds the source column to a pre-Codex broker table and keeps existing rows as Claude", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE claude_approval_broker (
+        request_id TEXT PRIMARY KEY, approval_id TEXT NOT NULL UNIQUE, action_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL, client TEXT NOT NULL, machine TEXT, agent TEXT, pane_id TEXT,
+        herdr_group_key TEXT, tool_name TEXT NOT NULL, status TEXT NOT NULL, decision_json TEXT,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, resolved_at INTEGER
+      );
+      INSERT INTO claude_approval_broker VALUES
+        ('old-1', 'appr-old-1', 'sha256:x', 'main', 'local', NULL, NULL, NULL, NULL, 'Bash',
+         'denied', NULL, 1, 2, 2);
+    `);
+    const now = () => 1_700_000_000_000;
+    const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+    try {
+      const broker = new ClaudeApprovalBroker({
+        db,
+        policy: new PolicyGate(db, { approve: [], deny: [] }, { ttlMs: 15 * 60_000 }),
+        presence,
+        now,
+      });
+      expect(broker.get("old-1")?.source).toBe("claude");
+      const res = await broker.submit("local", codexRequest("codex-migrated-1"));
+      expect(res.status).toBe("pending");
+      expect(broker.get("codex-migrated-1")?.source).toBe("codex");
+    } finally {
+      presence.stop();
+      db.close();
+    }
+  });
+
+  test("passes through at the desk without creating an approval", async () => {
+    const { db, policy, presence, broker } = createTestHarness();
+    try {
+      presence.report("desk-host", { state: "active", ttl_seconds: 180 });
+      const res = await broker.submit("desk-host", codexRequest("codex-active-1"));
+      expect(res.status).toBe("passthrough");
+      if (res.status === "passthrough") {
+        expect(formatPermissionHookOutput(res)).toEqual({});
+      }
+      expect(policy.listPending(1_700_000_000_000)).toHaveLength(0);
+      expect(broker.get("codex-active-1")).toBeNull();
+    } finally {
+      presence.stop();
+      db.close();
+    }
+  });
+
+  test("away creates a redacted codex_permission_request approval with the restricted warning", async () => {
+    const { db, policy, presence, broker } = createTestHarness({
+      restrictedHosts: new Set(["work-a"]),
+    });
+    try {
+      const syntheticBearer = `sk-${"x".repeat(18)}`;
+      const syntheticToken = `tok_${"y".repeat(14)}`;
+      const res = await broker.submit("work-a", {
+        ...codexRequest("codex-away-1"),
+        tool_input: {
+          command: `curl -H 'Authorization: Bearer ${syntheticBearer}' https://example.com`,
+          access_token: syntheticToken,
+        },
+        machine: "work-a",
+        pane_id: "work-a/t9",
+      });
+      expect(res.status).toBe("pending");
+      if (res.status !== "pending") return;
+
+      const approval = policy.get(res.approvalId);
+      expect(approval?.toolName).toBe(CODEX_PERMISSION_TOOL_NAME);
+      expect(approval?.title).toBe("Codex Bash");
+      expect(approval?.summary).toStartWith("[work-a] Codex Bash");
+      expect(approval?.warnings).toContain("RESTRICTED");
+      expect(approval?.provenance?.confidentiality).toBe("restricted");
+      expect(approval?.provenance?.sources).toContain("codex:work-a");
+      for (const text of [approval?.argsJson, approval?.summary, approval?.previewJson]) {
+        expect(text).not.toContain(syntheticBearer);
+        expect(text).not.toContain(syntheticToken);
+      }
+      expect(broker.get("codex-away-1")?.source).toBe("codex");
+    } finally {
+      presence.stop();
+      db.close();
+    }
+  });
+
+  test("approve returns allow; deny, withdrawal, timeout, abort, and expiry return deny without reserved fields", async () => {
+    let clock = 1_700_000_000_000;
+    const { db, presence, broker } = createTestHarness({ now: () => clock });
+    try {
+      const pending = async (id: string) => {
+        const res = await broker.submit("local", codexRequest(id));
+        if (res.status !== "pending") throw new Error("expected pending");
+        return res;
+      };
+
+      const approved = await pending("codex-allow-1");
+      const allowWait = broker.waitForDecision("codex-allow-1", 5_000);
+      broker.handleApprovalResolved(approved.approvalId, "approved");
+      const allowOutput = formatPermissionHookOutput(await allowWait);
+      expect(allowOutput).toEqual({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+      });
+
+      const denied = await pending("codex-deny-1");
+      const denyWait = broker.waitForDecision("codex-deny-1", 5_000);
+      broker.handleApprovalResolved(denied.approvalId, "denied");
+      const denyOutcome = await denyWait;
+      expect(denyOutcome.status).toBe("denied");
+      expectCodexDeny(formatPermissionHookOutput(denyOutcome));
+
+      const withdrawn = await pending("codex-withdraw-1");
+      const withdrawWait = broker.waitForDecision("codex-withdraw-1", 5_000);
+      broker.handleApprovalResolved(withdrawn.approvalId, "withdrawn");
+      const withdrawOutcome = await withdrawWait;
+      expect(withdrawOutcome.status).toBe("cancelled");
+      expectCodexDeny(formatPermissionHookOutput(withdrawOutcome));
+
+      await pending("codex-timeout-1");
+      const timeoutOutcome = await broker.waitForDecision("codex-timeout-1", 10);
+      expect(timeoutOutcome.status).toBe("timeout");
+      expectCodexDeny(formatPermissionHookOutput(timeoutOutcome));
+
+      await pending("codex-abort-1");
+      const ac = new AbortController();
+      const abortWait = broker.waitForDecision("codex-abort-1", 5_000, ac.signal);
+      ac.abort();
+      const abortOutcome = await abortWait;
+      expect(abortOutcome.status).toBe("aborted");
+      expectCodexDeny(formatPermissionHookOutput(abortOutcome));
+
+      await pending("codex-expire-1");
+      const expireWait = broker.waitForDecision("codex-expire-1", 600_000);
+      clock += 301_000;
+      broker.expireDue(clock);
+      const expireOutcome = await expireWait;
+      expect(expireOutcome.status).toBe("expired");
+      expectCodexDeny(formatPermissionHookOutput(expireOutcome));
+    } finally {
+      presence.stop();
+      db.close();
+    }
+  });
+
+  test("authenticated Inbox HTTP /v1/broker/approvals/codex relays allow and deny, passes through at the desk, and denies on a dropped transport", async () => {
+    const { db, policy, presence, broker } = createTestHarness({ now: () => Date.now() });
+    const token = `codex-a-${"c".repeat(20)}`;
+    const server = startInboxServer({
+      bind: "127.0.0.1",
+      port: 0,
+      credentials: parseInboxTokens(`codex-a:${token}`),
+      store: new InboxStore(db),
+      presence,
+      approvalBroker: broker,
+    });
+    const post = (body: unknown, query = "", signal?: AbortSignal) =>
+      fetch(`${server.url}/v1/broker/approvals/codex${query}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      });
+    const nextPending = async () => {
+      await Bun.sleep(30);
+      const [approval] = policy.listPending();
+      if (!approval) throw new Error("expected a pending approval");
+      return approval;
+    };
+
+    try {
+      presence.report("desk", { state: "active", ttl_seconds: 180 });
+      const deskRes = await post({ tool_name: "Bash", tool_input: { command: "ls" } });
+      expect(deskRes.status).toBe(200);
+      expect(await deskRes.json()).toEqual({});
+      expect(policy.listPending()).toHaveLength(0);
+
+      presence.report("desk", { state: "away", ttl_seconds: 180 });
+
+      // The path sets the source; a body claiming Claude still creates a Codex approval.
+      const allowRes = post(
+        { ...codexRequest("http-codex-allow"), source: "claude" },
+        "?wait_ms=5000",
+      );
+      const allowApproval = await nextPending();
+      expect(allowApproval.toolName).toBe(CODEX_PERMISSION_TOOL_NAME);
+      policy.resolve(allowApproval.id, "approved");
+      broker.handleApprovalResolved(allowApproval.id, "approved");
+      expect(await (await allowRes).json()).toEqual({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+      });
+
+      // A Codex request is not reachable through the Claude endpoint.
+      const crossSource = await fetch(`${server.url}/v1/broker/approvals/claude/http-codex-allow`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(crossSource.status).toBe(404);
+
+      const denyRes = post(codexRequest("http-codex-deny"), "?wait_ms=5000");
+      const denyApproval = await nextPending();
+      policy.resolve(denyApproval.id, "denied");
+      broker.handleApprovalResolved(denyApproval.id, "denied");
+      expectCodexDeny(await (await denyRes).json());
+
+      // Transport error: the hook's connection drops mid-wait, so the request is withdrawn and denies.
+      const ac = new AbortController();
+      const dropped = post(codexRequest("http-codex-drop"), "?wait_ms=5000", ac.signal);
+      await nextPending();
+      ac.abort();
+      await dropped.catch(() => undefined);
+      await Bun.sleep(30);
+      expect(broker.get("http-codex-drop")?.status).toBe("cancelled");
+      expect(policy.listPending()).toHaveLength(0);
+      const droppedRes = await fetch(
+        `${server.url}/v1/broker/approvals/codex/http-codex-drop?wait_ms=10`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expectCodexDeny(((await droppedRes.json()) as { hook_output: unknown }).hook_output);
     } finally {
       await server.stop();
       presence.stop();

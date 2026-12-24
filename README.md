@@ -631,6 +631,11 @@ consolidate LAN machines:
   durability, Unharness (`usp/1`) protocol & artifacts, compaction & FTS5
   recall, threat model, SSH MCP gateways, integration registry, and macOS
   `launchd`/TCC notes.
+- [docs/agent-brokers.md](docs/agent-brokers.md),
+  [docs/claude-permission-hook.md](docs/claude-permission-hook.md) &
+  [docs/codex-permission-hook.md](docs/codex-permission-hook.md) — answer Pi
+  questions and Claude Code or Codex approval prompts from Unharness while away
+  from the desk.
 - [docs/containers.md](docs/containers.md) &
   [docker-compose.example.yaml](docker-compose.example.yaml) — hardened Linux
   containers, household isolation, Traefik + Cloudflare Tunnel / Tailscale
