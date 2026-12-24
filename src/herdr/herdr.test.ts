@@ -1245,7 +1245,7 @@ describe("herdr-core backend and security boundaries", () => {
     try {
       // 0. herdr_snapshot exposes status_kind, status_ms, turn, and labels needed for herdr_unblock CAS.
       if (!snapshotTool) throw new Error("expected herdr_snapshot tool");
-      const snapshotRaw = await snapshotTool.execute({}, {} as never, {} as never);
+      const snapshotRaw = await snapshotTool.execute({} as never, {} as never, {} as never);
       const snapshotText = (snapshotRaw.content ?? [])
         .filter((part): part is { type: "text"; text: string } => part.type === "text")
         .map((part) => part.text)
@@ -1416,6 +1416,152 @@ describe("herdr-core backend and security boundaries", () => {
       expect(appr1.provenance?.confidentiality).toBe("restricted");
       expect(appr1.herdrGroupKey).toBe("herdr:work-phi:work-phi/t7");
     } finally {
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies the fleet label contract on agent start, snapshot filters, and untrusted terminal labels", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-labels-"));
+    const agentTerminal = (
+      address: string,
+      name: string,
+      labels: Record<string, string>,
+    ): MockCoreTerminal => ({
+      address,
+      name,
+      argv: ["pi"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "working", app: "pi" },
+      status_ms: 100,
+      turn: 1,
+      labels,
+    });
+    const localWorker = agentTerminal("t1", "local-worker", {
+      role: "worker",
+      bl: "BL-106",
+      repo: "../etc passwd",
+      run: "x".repeat(65),
+    });
+    const mock = await startMockHerdrCoreServer({
+      terminals: [
+        localWorker,
+        agentTerminal("t2", "local-lead", { role: "supervisor", bl: "BL-106" }),
+        agentTerminal("dev-box/t3", "remote-worker", { role: "worker" }),
+        agentTerminal("dev-box/t4", "remote-review", { role: "reviewer" }),
+      ],
+    });
+    const db = new Database(":memory:");
+    const noopRunner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const client = new HerdrClient(baseHerdrConfig([allowedDir]), noopRunner, {
+      socketPath: mock.socketPath,
+    });
+    const watcher = new HerdrWatcher(db, client, { autoWatchBlocked: true, autoWatchDwellMs: 0 });
+    const tools = createHerdrTools(client, watcher);
+    const runTool = async (name: string, args: Record<string, unknown>) => {
+      const tool = tools.find((t) => t.name === name);
+      if (!tool) throw new Error(`missing ${name}`);
+      const res = await tool.execute(args as never, {} as never, {} as never);
+      const text = (res.content ?? [])
+        .filter((part): part is { type: "text"; text: string } => part.type === "text")
+        .map((part) => part.text)
+        .join("");
+      return JSON.parse(text) as {
+        agents: Array<{ pane_id: string; labels?: Record<string, string> }>;
+        panes: Array<{ pane_id: string; labels?: Record<string, string> }>;
+      };
+    };
+
+    try {
+      // Snapshot filter returns only agents and panes containing every pair, locally and federated.
+      const local = await runTool("herdr_snapshot", { labels: { role: "worker" } });
+      expect(local.agents.map((a) => a.pane_id)).toEqual(["t1"]);
+      expect(local.panes.map((p) => p.pane_id)).toEqual(["t1"]);
+      const localPair = await runTool("herdr_snapshot", {
+        labels: { role: "supervisor", bl: "BL-106" },
+      });
+      expect(localPair.agents.map((a) => a.pane_id)).toEqual(["t2"]);
+      const remote = await runTool("herdr_snapshot", {
+        machine: "dev-box",
+        labels: { role: "worker" },
+      });
+      expect(remote.agents.map((a) => a.pane_id)).toEqual(["dev-box/t3"]);
+      expect(remote.panes.map((p) => p.pane_id)).toEqual(["dev-box/t3"]);
+
+      // Invalid contract values from a live terminal are omitted from snapshot output...
+      expect(local.agents[0]?.labels).toEqual({ role: "worker", bl: "BL-106" });
+      expect(local.panes[0]?.labels).toEqual({ role: "worker", bl: "BL-106" });
+
+      // ...and from the mapped Herdr Inbox event.
+      watcher.watch(["local-worker"], ["blocked"]);
+      localWorker.status = { state: "blocked", kind: "permission", app: "pi" };
+      localWorker.status_ms = 200;
+      const alert = (await watcher.reconcile()).find((ev) => ev.paneId === "t1");
+      if (!alert) throw new Error("expected blocked alert for t1");
+      expect(alert.labels).toEqual({ role: "worker", bl: "BL-106" });
+      const mapped = mapHerdrWatchAlertToInboxEvent(alert, 1_700_000_000_000);
+      expect(mapped.input.herdr?.labels).toEqual({ role: "worker", bl: "BL-106" });
+
+      // Non-contract keys, herdr.* keys, and invalid values are rejected before any terminal starts.
+      for (const labels of [
+        { owner: "me" },
+        { "herdr.space": "main" },
+        { bl: "BL 106; rm" },
+        { role: "lead" },
+      ]) {
+        await expect(
+          client.startAgent({ name: "bad-labels", cwd: allowedDir, labels }),
+        ).rejects.toThrow(/Invalid Herdr label/);
+      }
+      expect(mock.calls.filter((c) => c.method === "terminal.run")).toHaveLength(0);
+
+      // Valid contract labels are sent beside herdr.space and herdr.tab.
+      const fleetLabels = {
+        bl: "BL-106",
+        repo: "agent",
+        branch: "bl-106/labels",
+        role: "worker",
+        run: "run.42",
+      };
+      const startArgs = {
+        name: "labelled",
+        cwd: allowedDir,
+        workspace_label: "fleet",
+        tab_label: "bl-106",
+        use_primary_checkout: true,
+        watch: false,
+        labels: fleetLabels,
+      };
+      await runTool("herdr_agent_start", startArgs);
+      const runCall = mock.calls.find((c) => c.method === "terminal.run");
+      expect(runCall?.params.labels).toEqual({
+        ...fleetLabels,
+        "herdr.space": "fleet",
+        "herdr.tab": "bl-106",
+      });
+
+      // Approval shows the labels, and they bind into the approval hash.
+      const approval = herdrExtension.formatApproval?.("herdr_agent_start", startArgs);
+      expect(approval?.summary).toContain(
+        "[bl=BL-106 repo=agent branch=bl-106/labels role=worker run=run.42]",
+      );
+      expect(approval?.previewArgs).toMatchObject({ labels: fleetLabels });
+      const gate = new PolicyGate(
+        db,
+        { approve: ["herdr_agent_start"], deny: [] },
+        { extensions: [herdrExtension] },
+      );
+      const otherArgs = { ...startArgs, labels: { ...fleetLabels, role: "reviewer" } };
+      expect(gate.requestApproval("herdr_agent_start", startArgs, "").actionHash).not.toBe(
+        gate.requestApproval("herdr_agent_start", otherArgs, "").actionHash,
+      );
+    } finally {
+      watcher.stop();
       db.close();
       await mock.close();
       await rm(allowedDir, { recursive: true, force: true });

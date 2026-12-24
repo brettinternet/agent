@@ -9,6 +9,7 @@ import {
   assertSafePositional,
   assertValidAgentName,
   assertValidBranchName,
+  assertValidFleetLabels,
   assertValidUnblockKeys,
   assertValidUnblockText,
   expandHome,
@@ -636,6 +637,7 @@ export class HerdrCoreBackend implements HerdrBackend {
 
   async startAgent(options: HerdrStartAgentOptions): Promise<HerdrStartAgentResult> {
     const name = assertValidAgentName(options.name);
+    const fleetLabels = assertValidFleetLabels(options.labels ?? {});
     const kind = options.kind ?? this.policy.defaultKind;
     if (!this.policy.allowedKinds.has(kind)) {
       throw new Error(`Herdr agent kind not allowlisted: ${kind}`);
@@ -661,7 +663,7 @@ export class HerdrCoreBackend implements HerdrBackend {
     }
 
     const argv = kind === "codex" ? ["codex", "--no-daemon"] : [kind];
-    const labels: Record<string, string> = {};
+    const labels: Record<string, string> = { ...fleetLabels };
     if (options.workspaceLabel) {
       labels["herdr.space"] = assertSafePositional(options.workspaceLabel, "workspaceLabel");
     }

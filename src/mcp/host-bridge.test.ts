@@ -237,6 +237,7 @@ describe("Host MCP Bridge", () => {
           name: "blocked_worker",
           argv: ["pi"],
           cwd: allowedDir,
+          labels: { role: "worker" },
           state: "live",
           status: { state: "blocked", app: "pi", kind: "permission" },
           status_ms: 1000,
@@ -248,6 +249,7 @@ describe("Host MCP Bridge", () => {
           name: "restricted_bad",
           argv: ["pi"],
           cwd: "/srv/private/phi",
+          labels: { role: "reviewer" },
           state: "live",
           status: { state: "idle", app: "pi" },
           status_ms: 1000,
@@ -259,6 +261,7 @@ describe("Host MCP Bridge", () => {
           name: "restricted_ok",
           argv: ["pi"],
           cwd: "/srv/public/app",
+          labels: { role: "worker" },
           state: "live",
           status: { state: "idle", app: "pi" },
           status_ms: 1000,
@@ -352,6 +355,68 @@ describe("Host MCP Bridge", () => {
       };
       expect(blockedRes.isError).toBe(true);
       expect(blockedRes.content[0]?.text).toContain("blocked");
+
+      // 5. Fleet labels: snapshot filter and agent start validate identically through the bridge.
+      const call = async (id: number, name: string, args: Record<string, unknown>) => {
+        const res = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        return res?.result as { isError?: boolean; content: Array<{ type: string; text: string }> };
+      };
+      const paneIds = (res: { content: Array<{ text: string }> }) => {
+        const parsed = JSON.parse(res.content[0]?.text ?? "{}") as {
+          agents: Array<{ pane_id: string }>;
+          panes: Array<{ pane_id: string }>;
+        };
+        return [parsed.agents.map((a) => a.pane_id), parsed.panes.map((p) => p.pane_id)];
+      };
+      const localWorkers = await call(5, "herdr_snapshot", { labels: { role: "worker" } });
+      expect(localWorkers.isError).toBeUndefined();
+      expect(paneIds(localWorkers)).toEqual([["t1"], ["t1"]]);
+      const remoteWorkers = await call(6, "herdr_snapshot", {
+        machine: "work-a",
+        labels: { role: "worker" },
+      });
+      expect(paneIds(remoteWorkers)).toEqual([["work-a/t2"], ["work-a/t2"]]);
+
+      let id = 7;
+      const invalidArgs = async (name: string, args: Record<string, unknown>) => {
+        const res = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: id++,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        return (res as { error?: { code: number; message: string } } | null)?.error;
+      };
+      for (const labels of [{ owner: "me" }, { "herdr.space": "main" }, { bl: "BL 1; rm" }]) {
+        expect((await invalidArgs("herdr_snapshot", { labels }))?.code).toBe(-32602);
+        const startError = await invalidArgs("herdr_agent_start", {
+          name: "labelled",
+          cwd: allowedDir,
+          use_primary_checkout: true,
+          watch: false,
+          labels,
+        });
+        expect(startError?.code).toBe(-32602);
+        expect(startError?.message).toContain("labels");
+      }
+      expect(herdrMock.calls.filter((c) => c.method === "terminal.run")).toHaveLength(0);
+
+      const fleetLabels = { bl: "BL-1", repo: "agent", branch: "main", role: "worker", run: "r1" };
+      const started = await call(id++, "herdr_agent_start", {
+        name: "labelled",
+        cwd: allowedDir,
+        use_primary_checkout: true,
+        watch: false,
+        labels: fleetLabels,
+      });
+      expect(started.isError).toBeUndefined();
+      const runCall = herdrMock.calls.find((c) => c.method === "terminal.run");
+      expect(runCall?.params.labels).toEqual(fleetLabels);
     } finally {
       bridge.close();
       await herdrMock.close();
