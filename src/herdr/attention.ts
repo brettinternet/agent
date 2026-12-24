@@ -231,14 +231,14 @@ export class FleetAttention {
   }
 
   /**
-   * Applies desk notices for a complete (unfiltered) fleet read: notifies new entries in
-   * `desk` mode within the renudge and count limits, withdraws notices for entries that
-   * resolved or whose terminal is focused, and forgets terminals that closed.
+   * Applies notices for a complete (unfiltered) fleet read: notifies the entries `notifiable`
+   * selects within the renudge and count limits, withdraws notices for entries that resolved
+   * or whose terminal is focused, and forgets terminals that closed.
    */
   reconcile(
     status: FleetStatus,
     entries: readonly FleetAttentionEntry[],
-    mode: SupervisionMode,
+    notifiable: (entry: FleetAttentionEntry) => boolean,
     sink: {
       notify(entry: FleetAttentionEntry, tag: string): void;
       withdraw(tag: string): void;
@@ -263,7 +263,7 @@ export class FleetAttention {
     const tx = this.db.transaction(() => {
       for (const entry of entries) {
         const row = this.get(entry.id);
-        if (!row || mode !== "desk" || row.notices >= MAX_ATTENTION_NOTICES) continue;
+        if (!row || row.notices >= MAX_ATTENTION_NOTICES || !notifiable(entry)) continue;
         const due =
           row.last_notified_ms === null ||
           nowMs - row.last_notified_ms >= this.config.renudge_seconds * 1000;
@@ -297,6 +297,10 @@ export interface FleetAttentionNotice {
   readonly tag: string;
   readonly text: string;
   readonly focusUrl: string | null;
+  /** `low` for a desk notice; `normal` for a stuck run member while away. */
+  readonly urgency: "low" | "normal";
+  /** The open run of a stuck member, for a notice sent while away. */
+  readonly run: string | null;
 }
 
 export interface FleetAttentionMonitorOptions {
@@ -306,6 +310,15 @@ export interface FleetAttentionMonitorOptions {
   readonly notify: (notice: FleetAttentionNotice) => void | Promise<void>;
   readonly withdraw: (tag: string) => void;
   readonly herdrFocusBaseUrl?: string;
+  /**
+   * Away from the desk, the open run of a stuck member whose entry gets a notice, or null
+   * (the run monitor). Desk notices cover every entry.
+   */
+  readonly stuckRun?: (
+    entry: FleetAttentionEntry,
+    status: FleetStatus,
+    mode: SupervisionMode,
+  ) => string | null;
   /** Receives each refresh's fleet snapshot (the run monitor). */
   readonly onStatus?: (status: FleetStatus) => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
@@ -365,8 +378,17 @@ export class FleetAttentionMonitor {
   async refresh(): Promise<void> {
     const { fleet, attention } = this.options;
     const status = await fleet.query();
-    attention.reconcile(status, status.attention ?? [], this.options.mode(), {
+    const mode = this.options.mode();
+    const runs = new Map<string, string>();
+    const notifiable = (entry: FleetAttentionEntry): boolean => {
+      if (mode === "desk") return true;
+      const run = this.options.stuckRun?.(entry, status, mode) ?? null;
+      if (run) runs.set(entry.id, run);
+      return run !== null;
+    };
+    attention.reconcile(status, status.attention ?? [], notifiable, {
       notify: (entry, tag) => {
+        const run = runs.get(entry.id) ?? null;
         const machine = fleet.machineFor(entry.host);
         const focusUrl = machine
           ? buildHerdrFocusUrl(
@@ -375,12 +397,13 @@ export class FleetAttentionMonitor {
             )
           : null;
         const text = [
-          formatAttentionLine(entry),
+          `${run ? `Run \`${run}\` · ` : ""}${formatAttentionLine(entry)}`,
           ...(focusUrl ? [`[Focus in Herdr](${focusUrl})`] : []),
         ].join("\n");
-        void Promise.resolve(this.options.notify({ entry, tag, text, focusUrl })).catch((error) =>
-          this.options.onError?.(error),
-        );
+        const urgency = run ? "normal" : "low";
+        void Promise.resolve(
+          this.options.notify({ entry, tag, text, focusUrl, urgency, run }),
+        ).catch((error) => this.options.onError?.(error));
       },
       withdraw: (tag) => this.options.withdraw(tag),
     });

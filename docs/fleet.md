@@ -277,10 +277,10 @@ is withdrawn when the entry resolves or its terminal is focused. An entry still
 in the queue is notified again at most every `renudge_seconds` (default `3600`)
 and at most three times in total.
 
-In `away` and `autopilot`, Herdr events relay exactly as before and no attention
-notices are sent; the queue stays available through `fleet_status` and `/fleet`.
-Notice state is stored in `app.sqlite`, so a restart never re-sends a notice
-already delivered.
+In `away` and `autopilot`, Herdr events relay exactly as before and only
+[stuck notices](#stuck-notices) are sent; the queue stays available through
+`fleet_status` and `/fleet`. Notice state is stored in `app.sqlite`, so a
+restart never re-sends a notice already delivered.
 
 ## Return Brief
 
@@ -291,20 +291,22 @@ demand for the period since the previous brief (the last 24 hours when there is
 none). The brief covers the time since the operator left or since the previous
 brief, whichever is later.
 
-| Section           | Contents                                                                                     |
-| ----------------- | -------------------------------------------------------------------------------------------- |
-| Header            | The period and the modes it covered                                                          |
-| Decided for you   | Autopilot allows and denies by rule, with counts and the most recent redacted example        |
-| Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ... |
-| Agents            | Agents whose state changed in the period, grouped by `run` then `bl`, with their state now   |
-| Needs you         | The `fleet_status` attention queue, when it is not empty                                     |
-| Keepalive actions | Keepalive actions in the period by action, when any                                          |
+| Section           | Contents                                                                                            |
+| ----------------- | --------------------------------------------------------------------------------------------------- |
+| Header            | The period and the modes it covered                                                                 |
+| Decided for you   | Autopilot allows and denies by rule, with counts and the most recent redacted example               |
+| Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ...        |
+| Runs              | Runs that started, stopped, or closed in the period, with their `bl` items' status and criteria now |
+| Agents            | Agents whose state changed in the period, grouped by `run` then `bl`, with their state now          |
+| Needs you         | The `fleet_status` attention queue, when it is not empty                                            |
+| Keepalive actions | Keepalive actions in the period by action, when any                                                 |
 
 The brief is composed from stored records and one fleet snapshot with no model
 call. Inputs appear only as the redacted previews already in the autopilot
 audit; no terminal text is added. Nothing is sent on return when the period held
-no decisions, no keepalive actions, and no agent state change. Mode changes are
-logged in `app.sqlite`, so a restart does not lose the time away.
+no decisions, no keepalive actions, no run change, and no agent state change.
+Mode changes are logged in `app.sqlite`, so a restart does not lose the time
+away.
 
 ## Runs
 
@@ -424,6 +426,7 @@ as a member works, and can stop and report again.
 supervision:
   runs:
     settle_seconds: 120
+    progress_minutes: 30
 ```
 
 ### Run report
@@ -454,6 +457,36 @@ carries only structured fields (status, counts, branch names) and is never an
 input to an automatic decision. For a run on a restricted-trust host it holds
 only the fields `fleet_status` exposes for that host: no inspection runs and no
 handoff action is offered.
+
+### Progress updates
+
+In `away` and `autopilot`, each open run with a `working` member gets a
+low-urgency progress update: the run's `/runs` line, its elapsed time, and each
+`bl` item's status and checked and total criteria from `backlog_inspect` `show`.
+An update is sent only when those facts (root state, member counts by status,
+`bl` items, and their status and criteria) changed since the last one, and at
+most every `supervision.runs.progress_minutes` (default `30`, counted from the
+start for the first update; `0` turns updates off). Every update and the run
+report use the notification tag `fleet:run:<id>`, so each replaces the previous
+one. Nothing is sent in `desk`, and a run on a restricted-trust host gets no
+update.
+
+### Stuck notices
+
+In `away` and `autopilot`, an [attention](#attention-queue) entry for a member
+of an open run that is `stalled`, `orphaned`, or `blocked` waiting on its live
+supervisor sends one normal-urgency notice naming the run, with a Focus-in-Herdr
+link, when it enters the queue. It follows the [desk notice](#desk-notices)
+rules: withdrawn when the entry resolves, repeated at most every
+`renudge_seconds`, three times in total. In `autopilot`, a `stalled` member of a
+run with an active keepalive budget gets no notice: [keepalive](#keepalive) acts
+on it and escalates if it fails. Other classes reach the operator through Herdr
+events, and agents outside a recorded run get none. Restricted-trust hosts are
+not tracked, so their runs get no stuck notice.
+
+Progress updates and stuck notices are composed from the run record, the fleet
+snapshot, and `backlog_inspect` `show`, with no model call, and never feed an
+automatic decision.
 
 ## Keepalive
 

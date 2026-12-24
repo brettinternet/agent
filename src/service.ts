@@ -498,6 +498,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         store: runStore,
         fleet,
         settleSeconds: config.supervision.runs.settle_seconds,
+        progressMinutes: config.supervision.runs.progress_minutes,
         herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
         now: nowFn,
         inspector: {
@@ -512,6 +513,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const brief = new ReturnBrief({
     db: stores.store.appDb,
     fleet,
+    runs: runReporter,
     minAwayMinutes: config.supervision.brief_min_away_minutes,
     now: nowFn,
   });

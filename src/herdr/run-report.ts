@@ -8,6 +8,7 @@ import {
   InboxHerdrContextSchema,
 } from "../inbox/store.ts";
 import { stripMcpProvenance } from "../mcp/bridge.ts";
+import type { FleetAttentionEntry } from "./attention.ts";
 import type { Fleet, FleetHostNode, FleetNode, FleetStatus } from "./fleet.ts";
 import { terminalId } from "./fleet.ts";
 import {
@@ -59,6 +60,8 @@ export interface RunReport {
 }
 
 export interface RunReportDelivery {
+  /** `report` when the run stopped or ended; `progress` for an update while it works. */
+  readonly kind: "report" | "progress";
   readonly run: RunRecord;
   readonly report: RunReport;
   readonly text: string;
@@ -71,6 +74,12 @@ export interface RunReportDelivery {
 export interface RunReportSink {
   readonly mode: SupervisionMode;
   deliver(delivery: RunReportDelivery): void | Promise<void>;
+}
+
+/** A run in the return brief with what happened to it in the period. */
+export interface RunPeriodReport {
+  readonly events: ReadonlyArray<"started" | "stopped" | "closed">;
+  readonly report: RunReport;
 }
 
 const ACTIVE: ReadonlySet<string> = new Set(["working", "blocked"]);
@@ -116,6 +125,16 @@ function assess(run: RunRecord, host: FleetHostNode | undefined, known: readonly
     gone,
     active: nodes.some((n) => ACTIVE.has(n.status)),
   } satisfies Assessment;
+}
+
+function hasActiveBudget(run: RunRecord, now: number): boolean {
+  const { budget } = run;
+  return (
+    budget !== null &&
+    !run.keepaliveStopped &&
+    budget.actionsUsed < budget.maxActions &&
+    budget.expiresAt > now
+  );
 }
 
 function hostOf(status: FleetStatus, run: RunRecord): FleetHostNode | undefined {
@@ -207,6 +226,8 @@ export interface RunReporterOptions {
   readonly inspector: RunInspector | null;
   /** `supervision.runs.settle_seconds`. */
   readonly settleSeconds: number;
+  /** `supervision.runs.progress_minutes`; 0 turns progress updates off. */
+  readonly progressMinutes: number;
   readonly herdrFocusBaseUrl?: string;
   readonly now?: () => number;
 }
@@ -222,11 +243,13 @@ export class RunReporter {
   private readonly options: RunReporterOptions;
   private readonly now: () => number;
   private readonly settleMs: number;
+  private readonly progressMs: number;
 
   constructor(options: RunReporterOptions) {
     this.options = options;
     this.now = options.now ?? Date.now;
     this.settleMs = options.settleSeconds * 1000;
+    this.progressMs = options.progressMinutes * 60_000;
   }
 
   /** True when a Herdr `completed` event belongs to an open run. */
@@ -270,6 +293,60 @@ export class RunReporter {
     return this.compose(run, a, this.stateOf(a));
   }
 
+  /**
+   * Away from the desk, the open run whose member `entry` is stuck with nobody handling it:
+   * `stalled`, `orphaned`, or `blocked` waiting on its supervisor. A stalled member in
+   * `autopilot` is keepalive's while its run has an active budget. Restricted hosts carry no
+   * attention entries.
+   */
+  stuckRun(entry: FleetAttentionEntry, status: FleetStatus, mode: SupervisionMode): string | null {
+    if (mode === "desk") return null;
+    const stuck =
+      entry.class === "stalled" ||
+      entry.class === "orphaned" ||
+      (entry.class === "blocked" && entry.waiting_on === "supervisor");
+    if (!stuck) return null;
+    const { store } = this.options;
+    const now = this.now();
+    for (const run of store.listOpen()) {
+      if (run.host.toLowerCase() !== entry.host.toLowerCase()) continue;
+      const a = assess(run, hostOf(status, run), store.members(run.id));
+      if (!a.reachable || a.restricted || !a.nodes.some((n) => n.id === entry.id)) continue;
+      if (entry.class === "stalled" && mode === "autopilot" && hasActiveBudget(run, now)) {
+        return null;
+      }
+      return run.id;
+    }
+    return null;
+  }
+
+  /**
+   * Brief facts for runs that started, stopped (sent a run report), or closed in
+   * `[since, until)`, with their items' status and criteria now.
+   */
+  async periodReports(
+    status: FleetStatus | null,
+    since: number,
+    until: number,
+  ): Promise<RunPeriodReport[]> {
+    const { store } = this.options;
+    const within = (at: number | null) => at !== null && at >= since && at < until;
+    return Promise.all(
+      store.listChanged(since, until).map(async (run) => {
+        const closed = within(run.closedAt);
+        const events = [
+          ...(within(run.startedAt) ? ["started" as const] : []),
+          ...(within(run.reportedAt) && !closed ? ["stopped" as const] : []),
+          ...(closed ? ["closed" as const] : []),
+        ];
+        const host = status ? hostOf(status, run) : undefined;
+        const a = assess(run, host, store.members(run.id));
+        const state = run.closedAt !== null ? "ended" : this.stateOf(a);
+        return { events, report: await this.compose(run, a, state, false) };
+      }),
+    );
+  }
+
   private stateOf(a: Assessment): RunReport["state"] {
     if (!a.reachable) return "unknown";
     if (a.gone) return "ended";
@@ -298,6 +375,7 @@ export class RunReporter {
       }
       if (a.active) {
         store.markActive(run.id, now);
+        if (a.nodes.some((n) => n.status === "working")) await this.progress(run, a, sink);
         continue;
       }
       // Quiet since the last activity seen, or the latest member status change if later.
@@ -313,6 +391,20 @@ export class RunReporter {
     }
   }
 
+  /**
+   * Away from the desk, a low-urgency update for a working run when its facts changed since
+   * the last update and at least `progress_minutes` passed (since the start for the first).
+   */
+  private async progress(run: RunRecord, a: Assessment, sink: RunReportSink): Promise<void> {
+    if (sink.mode === "desk" || this.progressMs === 0 || a.restricted) return;
+    if (this.now() - (run.progressAt ?? run.startedAt) < this.progressMs) return;
+    const report = await this.compose(run, a, "running", false);
+    const key = JSON.stringify([a.view.rootState, a.view.descendants, a.view.bl, report.items]);
+    if (key === run.progressKey) return;
+    this.options.store.markProgress(run.id, key);
+    await this.deliver(run, a, report, sink, "progress");
+  }
+
   private async send(
     run: RunRecord,
     a: Assessment,
@@ -321,8 +413,19 @@ export class RunReporter {
     handoff: boolean,
   ): Promise<void> {
     const report = await this.compose(run, a, state);
-    const urgency = sink.mode === "desk" ? "low" : "normal";
-    const event = this.reportEvent(run, report, a, urgency);
+    await this.deliver(run, a, report, sink, "report", handoff);
+  }
+
+  private async deliver(
+    run: RunRecord,
+    a: Assessment,
+    report: RunReport,
+    sink: RunReportSink,
+    kind: RunReportDelivery["kind"],
+    handoff = false,
+  ): Promise<void> {
+    const urgency = kind === "progress" || sink.mode === "desk" ? "low" : "normal";
+    const event = this.reportEvent(run, report, a, urgency, kind);
     const focusUrl = buildHerdrFocusUrl(event.herdr, this.options.herdrFocusBaseUrl);
     const card = buildHerdrAlertCard(
       event,
@@ -330,6 +433,7 @@ export class RunReporter {
       { handoff: handoff && !a.restricted },
     );
     await sink.deliver({
+      kind,
       run,
       report,
       text: formatRunReport(report),
@@ -340,12 +444,16 @@ export class RunReporter {
     });
   }
 
-  /** A completion event for the run's root, so the card keeps its labels and handoff actions. */
+  /**
+   * An event for the run's root: a completion for a report, so the card keeps its labels and
+   * handoff actions, or an update for progress.
+   */
   private reportEvent(
     run: RunRecord,
     report: RunReport,
     a: Assessment,
     urgency: "low" | "normal",
+    kind: RunReportDelivery["kind"],
   ): InboxEventRecord {
     const now = this.now();
     const labels: Record<string, string> = {};
@@ -368,9 +476,9 @@ export class RunReporter {
       : (InboxHerdrContextSchema.safeParse({ machine }).data ?? null);
     const cwd = a.restricted ? null : (a.root?.cwd ?? run.cwd);
     return {
-      id: `run_${run.id}_${run.activeAt}`,
+      id: `run_${run.id}_${kind === "progress" ? now : run.activeAt}`,
       client: `herdr:${machine}`,
-      kind: "completed",
+      kind: kind === "progress" ? "update" : "completed",
       urgency,
       project: null,
       herdr,
@@ -388,6 +496,7 @@ export class RunReporter {
     run: RunRecord,
     a: Assessment,
     state: RunReport["state"],
+    checkouts = true,
   ): Promise<RunReport> {
     const now = this.now();
     const base = {
@@ -409,7 +518,7 @@ export class RunReporter {
     const ids = [...new Set([...a.view.bl, ...(launchBl ? [launchBl] : [])])]
       .sort()
       .slice(0, MAX_INSPECTIONS);
-    const [items, checkouts] = await Promise.all([
+    const [items, checkoutFacts] = await Promise.all([
       Promise.all(
         ids.map(async (id): Promise<RunItemFacts> => {
           const repo = a.nodes.find((n) => n.bl === id && n.cwd)?.cwd ?? cwds[0];
@@ -427,7 +536,7 @@ export class RunReporter {
         }),
       ),
       Promise.all(
-        cwds.map(async (cwd): Promise<RunCheckoutFacts> => {
+        (checkouts ? cwds : []).map(async (cwd): Promise<RunCheckoutFacts> => {
           const text = await this.inspect(run.host, "git_inspect", {
             action: "status",
             repository: cwd,
@@ -438,7 +547,7 @@ export class RunReporter {
         }),
       ),
     ]);
-    return { ...base, items, checkouts };
+    return { ...base, items, checkouts: checkoutFacts };
   }
 
   /** Tool text, or null when the host lacks the tool or the call fails. */

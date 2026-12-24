@@ -46,6 +46,12 @@ export interface RunRecord {
   readonly activeAt: number;
   /** `activeAt` of the activity the last run report covered, or null before the first. */
   readonly reportedActiveAt: number | null;
+  /** When the last run report was sent (the run stopped or ended), or null. */
+  readonly reportedAt: number | null;
+  /** When the last progress update was sent, or null. */
+  readonly progressAt: number | null;
+  /** The facts the last progress update carried, compared to skip unchanged updates. */
+  readonly progressKey: string | null;
 }
 
 /** One audited keepalive action (`keepalive:<action>`). */
@@ -79,6 +85,9 @@ interface RunRow {
   keepalive_stopped: string | null;
   active_at: number | null;
   reported_active_at: number | null;
+  reported_at: number | null;
+  progress_at: number | null;
+  progress_key: string | null;
 }
 
 export const START_TOOL = "herdr_agent_start";
@@ -103,6 +112,9 @@ function rowToRecord(row: RunRow): RunRecord {
     keepaliveStopped: row.keepalive_stopped,
     activeAt: row.active_at ?? row.started_at,
     reportedActiveAt: row.reported_active_at,
+    reportedAt: row.reported_at,
+    progressAt: row.progress_at,
+    progressKey: row.progress_key,
   };
 }
 
@@ -223,6 +235,13 @@ export class RunStore {
         ALTER TABLE herdr_runs ADD COLUMN active_at INTEGER;
         ALTER TABLE herdr_runs ADD COLUMN reported_active_at INTEGER;
         UPDATE herdr_runs SET active_at = started_at, reported_active_at = started_at;
+      `);
+    }
+    if (!columns.has("progress_at")) {
+      this.db.exec(`
+        ALTER TABLE herdr_runs ADD COLUMN reported_at INTEGER;
+        ALTER TABLE herdr_runs ADD COLUMN progress_at INTEGER;
+        ALTER TABLE herdr_runs ADD COLUMN progress_key TEXT;
       `);
     }
   }
@@ -370,7 +389,31 @@ export class RunStore {
 
   /** Records that a run report covered the activity up to `activeAt`. */
   markReported(id: string, activeAt: number): void {
-    this.db.prepare("UPDATE herdr_runs SET reported_active_at = ? WHERE id = ?").run(activeAt, id);
+    this.db
+      .prepare("UPDATE herdr_runs SET reported_active_at = ?, reported_at = ? WHERE id = ?")
+      .run(activeAt, this.now(), id);
+  }
+
+  /** Records a sent progress update and the facts it carried. */
+  markProgress(id: string, key: string): void {
+    this.db
+      .prepare("UPDATE herdr_runs SET progress_at = ?, progress_key = ? WHERE id = ?")
+      .run(this.now(), key, id);
+  }
+
+  /** Runs that started, sent a run report, or closed in `[since, until)`, oldest first. */
+  listChanged(since: number, until: number): RunRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM herdr_runs
+            WHERE (started_at >= ?1 AND started_at < ?2)
+               OR (reported_at >= ?1 AND reported_at < ?2)
+               OR (closed_at >= ?1 AND closed_at < ?2)
+            ORDER BY started_at ASC`,
+        )
+        .all(since, until) as RunRow[]
+    ).map(rowToRecord);
   }
 
   /** Reserves one budget unit; false when the run is closed, stopped, expired, or spent. */

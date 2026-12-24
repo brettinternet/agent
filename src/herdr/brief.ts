@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { SupervisionMode } from "../inbox/presence.ts";
 import { redactInboxText } from "../inbox/store.ts";
 import { type Fleet, type FleetNode, type FleetStatus, formatAttentionLine } from "./fleet.ts";
+import type { RunPeriodReport, RunReporter } from "./run-report.ts";
 import { flattenNodes } from "./runs.ts";
 
 export const DEFAULT_BRIEF_MIN_AWAY_MINUTES = 15;
@@ -25,6 +26,8 @@ export interface ReturnBriefResult {
 export interface ReturnBriefOptions {
   readonly db: Database;
   readonly fleet?: Pick<Fleet, "query"> | null;
+  /** Runs that started, stopped, or closed in the period. */
+  readonly runs?: Pick<RunReporter, "periodReports"> | null;
   readonly minAwayMinutes?: number;
   readonly now?: () => number;
 }
@@ -90,12 +93,14 @@ function plural(count: number, word: string): string {
 export class ReturnBrief {
   private readonly db: Database;
   private readonly fleet: Pick<Fleet, "query"> | null;
+  private readonly runs: Pick<RunReporter, "periodReports"> | null;
   private readonly minAwayMs: number;
   private readonly now: () => number;
 
   constructor(options: ReturnBriefOptions) {
     this.db = options.db;
     this.fleet = options.fleet ?? null;
+    this.runs = options.runs ?? null;
     this.minAwayMs = (options.minAwayMinutes ?? DEFAULT_BRIEF_MIN_AWAY_MINUTES) * 60_000;
     this.now = options.now ?? Date.now;
     this.db.exec(`
@@ -337,6 +342,19 @@ export class ReturnBrief {
     }
   }
 
+  private async periodRuns(
+    fleet: FleetStatus | null,
+    since: number,
+    until: number,
+  ): Promise<RunPeriodReport[]> {
+    if (!this.runs) return [];
+    try {
+      return await this.runs.periodReports(fleet, since, until);
+    } catch {
+      return [];
+    }
+  }
+
   /** Composes the brief for `[since, until)`. */
   async compose(since: number, until: number): Promise<ReturnBriefResult> {
     const modes = this.modesCovered(since, until);
@@ -344,6 +362,7 @@ export class ReturnBrief {
     const relayed = this.relayed(since, until);
     const keepalive = this.keepalive(since, until);
     const fleet = await this.fleetStatus();
+    const runs = await this.periodRuns(fleet, since, until);
     const span = until - since;
     const changed = (fleet?.hosts ?? [])
       .flatMap((host) => flattenNodes(host.agents))
@@ -374,6 +393,10 @@ export class ReturnBrief {
         lines.push(`- +${relayed.length - MAX_RELAYED_LINES} more`);
       }
     }
+    if (runs.length > 0) {
+      lines.push("", "**Runs**");
+      lines.push(...runs.map(formatPeriodRun));
+    }
     if (changed.length > 0) {
       lines.push("", "**Agents**");
       lines.push(...formatAgentGroups(changed));
@@ -390,12 +413,13 @@ export class ReturnBrief {
         );
       }
     }
-    const eventful = autoCount + relayed.length + keepaliveCount + changed.length > 0;
+    const eventful = autoCount + relayed.length + keepaliveCount + changed.length + runs.length > 0;
     if (!eventful) lines.push("", "Nothing was decided and no agent changed state.");
 
     const summary = [
       autoCount > 0 ? `${autoCount} decided for you` : null,
       relayed.length > 0 ? `${relayed.length} decided by you` : null,
+      runs.length > 0 ? `${plural(runs.length, "run")} changed` : null,
       changed.length > 0 ? `${plural(changed.length, "agent")} changed` : null,
       attention.length > 0
         ? `${attention.length} need${attention.length === 1 ? "s" : ""} you`
@@ -411,6 +435,22 @@ export class ReturnBrief {
       eventful,
     };
   }
+}
+
+/** One run: what happened in the period, its state now, and each item's status and criteria. */
+function formatPeriodRun({ events, report }: RunPeriodReport): string {
+  const items = report.items.map((item) =>
+    [
+      item.id,
+      item.status ?? "status unknown",
+      item.criteria_total !== null
+        ? `${item.criteria_checked}/${item.criteria_total} criteria`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  return `- ${[code(report.id), events.join(", "), `now ${report.state}`, ...items].join(" · ")}`;
 }
 
 /** Agents grouped by `run` label, then `bl` label; unlabelled groups sort last. */

@@ -61,6 +61,8 @@ const RunsConfigSchema = z
   .object({
     /** Seconds with no member `working` or `blocked` before a run counts as stopped and reports. */
     settle_seconds: z.number().int().min(0).max(86_400).default(120),
+    /** Minimum minutes between progress updates for a working run while away; 0 turns them off. */
+    progress_minutes: z.number().int().min(0).max(1_440).default(30),
   })
   .strict();
 

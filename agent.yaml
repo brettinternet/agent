@@ -174,9 +174,11 @@ supervision:
       you, retry now."
     min_interval_seconds: 600
   # Run reports (docs/fleet.md): a run is stopped once no member is working or blocked for
-  # settle_seconds, and then reports once.
+  # settle_seconds, and then reports once. While away, a working run sends a progress update at
+  # most every progress_minutes when its facts changed (0 turns updates off).
   runs:
     settle_seconds: 120
+    progress_minutes: 30
   # `/dispatch <template> <cwd> [args]` templates; `{args}` is replaced in the prompt. See docs/fleet.md.
   # Example (put real templates in agent.local.yaml):
   #   implement: { host: local, kind: pi, role: worker, prompt: "/skill:backlog-implement {args}" }
