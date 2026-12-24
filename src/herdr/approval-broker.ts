@@ -17,6 +17,18 @@ import {
 } from "../policy/gate.ts";
 
 export const CLAUDE_PERMISSION_TOOL_NAME = "claude_permission_request";
+export const CODEX_PERMISSION_TOOL_NAME = "codex_permission_request";
+
+/** Harness that raised a brokered `PermissionRequest` hook. */
+export type PermissionRequestSource = "claude" | "codex";
+
+const SOURCE_PROFILES: Record<
+  PermissionRequestSource,
+  { readonly toolName: string; readonly label: string; readonly requestIdPrefix: string }
+> = {
+  claude: { toolName: CLAUDE_PERMISSION_TOOL_NAME, label: "Claude", requestIdPrefix: "cpr" },
+  codex: { toolName: CODEX_PERMISSION_TOOL_NAME, label: "Codex", requestIdPrefix: "xpr" },
+};
 export const DEFAULT_BROKER_EXPIRES_IN_SECONDS = 300;
 export const MIN_BROKER_EXPIRES_IN_SECONDS = 15;
 export const MAX_BROKER_EXPIRES_IN_SECONDS = 900;
@@ -38,6 +50,7 @@ export const ClaudePermissionRequestSchema = z.object({
     .max(64)
     .regex(REQUEST_ID_RE, "request_id contains unsupported characters")
     .optional(),
+  source: z.enum(["claude", "codex"]).default("claude"),
   session_id: z.string().trim().min(1).max(128).optional(),
   tool_name: z.string().trim().min(1).max(128),
   tool_input: z.record(z.string(), z.unknown()).default({}),
@@ -109,7 +122,11 @@ export type BrokerOutcome =
     }
   | BrokerWaitOutcome;
 
-export type ClaudeHookOutput =
+/**
+ * `PermissionRequest` hook stdout. Claude Code and Codex CLI share this wire shape;
+ * it never sets Codex's reserved `interrupt`, `updatedInput`, or `updatedPermissions`.
+ */
+export type PermissionHookOutput =
   | Record<string, never>
   | {
       readonly hookSpecificOutput: {
@@ -126,6 +143,7 @@ export interface BrokerRecord {
   readonly actionHash: string;
   readonly sessionId: string;
   readonly client: string;
+  readonly source: PermissionRequestSource;
   readonly machine: string | null;
   readonly agent: string | null;
   readonly paneId: string | null;
@@ -163,6 +181,7 @@ interface RawBrokerRow {
   action_hash: string;
   session_id: string;
   client: string;
+  source: PermissionRequestSource;
   machine: string | null;
   agent: string | null;
   pane_id: string | null;
@@ -256,6 +275,7 @@ function mapRow(row: RawBrokerRow): BrokerRecord {
     actionHash: row.action_hash,
     sessionId: row.session_id,
     client: row.client,
+    source: row.source,
     machine: row.machine,
     agent: row.agent,
     paneId: row.pane_id,
@@ -298,10 +318,11 @@ function rowToTerminalOutcome(row: RawBrokerRow): BrokerTerminalOutcome | null {
 }
 
 /**
- * Formats a broker outcome into Claude Code's `PermissionRequest` hook JSON stdout shape.
- * Returns `{}` for `passthrough` so Claude Code renders its local TUI prompt undisturbed.
+ * Formats a broker outcome into the `PermissionRequest` hook JSON stdout shape shared by
+ * Claude Code and Codex CLI. Returns `{}` for `passthrough`, which both harnesses treat as
+ * "no decision" and fall through to their own local approval prompt.
  */
-export function formatClaudeHookOutput(outcome: BrokerOutcome): ClaudeHookOutput {
+export function formatPermissionHookOutput(outcome: BrokerOutcome): PermissionHookOutput {
   if (outcome.status === "passthrough") {
     return {};
   }
@@ -325,11 +346,13 @@ export function formatClaudeHookOutput(outcome: BrokerOutcome): ClaudeHookOutput
 }
 
 /**
- * Presence-gated, fail-closed approval broker for Claude Code `PermissionRequest` hooks.
+ * Presence-gated, fail-closed approval broker for Claude Code and Codex CLI
+ * `PermissionRequest` hooks.
  *
  * - When the operator is `active` at the desk, returns `passthrough` immediately
  *   without creating any `PolicyGate` approval.
- * - When `away`, creates a content-bound `PolicyGate` approval (`claude_permission_request`),
+ * - When `away`, creates a content-bound `PolicyGate` approval (`claude_permission_request`
+ *   or `codex_permission_request`, by request `source`),
  *   persists broker state in SQLite, and resolves waiters (and optional federated Herdr docs)
  *   when the operator approves/denies via Unharness or when the request expires/cancels.
  */
@@ -381,7 +404,8 @@ export class ClaudeApprovalBroker {
         decision_json TEXT,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
-        resolved_at INTEGER
+        resolved_at INTEGER,
+        source TEXT NOT NULL DEFAULT 'claude'
       );
 
       CREATE INDEX IF NOT EXISTS idx_claude_approval_broker_status_expires
@@ -390,6 +414,14 @@ export class ClaudeApprovalBroker {
       CREATE INDEX IF NOT EXISTS idx_claude_approval_broker_group_status
         ON claude_approval_broker (herdr_group_key, status);
     `);
+    const columns = this.db.prepare("PRAGMA table_info(claude_approval_broker)").all() as Array<{
+      name: string;
+    }>;
+    if (!columns.some((column) => column.name === "source")) {
+      this.db.exec(
+        "ALTER TABLE claude_approval_broker ADD COLUMN source TEXT NOT NULL DEFAULT 'claude'",
+      );
+    }
   }
 
   private isRestrictedHost(machine: string | undefined, client: string): boolean {
@@ -428,7 +460,7 @@ export class ClaudeApprovalBroker {
       approval_id: outcome.approvalId,
       status: outcome.status,
       decision: outcome.decision,
-      hook_output: formatClaudeHookOutput(outcome),
+      hook_output: formatPermissionHookOutput(outcome),
       resolved_at: resolvedAt,
     };
     try {
@@ -443,7 +475,9 @@ export class ClaudeApprovalBroker {
 
   async submit(client: string, rawInput: unknown): Promise<BrokerSubmitResult> {
     const parsed = ClaudePermissionRequestSchema.parse(rawInput);
-    const requestId = parsed.request_id ?? `cpr_${randomUUID().slice(0, 12)}`;
+    const profile = SOURCE_PROFILES[parsed.source];
+    const requestId =
+      parsed.request_id ?? `${profile.requestIdPrefix}_${randomUUID().slice(0, 12)}`;
     const nowMs = this.now();
 
     if (this.presence.getState() === "active") {
@@ -461,6 +495,9 @@ export class ClaudeApprovalBroker {
       .prepare("SELECT * FROM claude_approval_broker WHERE request_id = ?")
       .get(requestId) as RawBrokerRow | null;
     if (existing) {
+      if (existing.source !== parsed.source) {
+        throw new Error(`Approval request ${requestId} belongs to another source`);
+      }
       if (existing.status === "pending" && existing.expires_at > nowMs) {
         return {
           status: "pending",
@@ -494,14 +531,17 @@ export class ClaudeApprovalBroker {
     const redactedInput = redactToolInput(parsed.tool_input);
     const redactedCwd = parsed.cwd ? redactInboxText(parsed.cwd) : undefined;
     const target = paneId ?? agent ?? null;
-    const sourceTag = `claude:${host}`;
+    const sourceTag = `${parsed.source}:${host}`;
 
     const preview = extractPrimaryPreview(redactedInput);
     const rawSummary = preview
-      ? `[${host}] Claude ${parsed.tool_name}: ${preview}`
-      : `[${host}] Claude ${parsed.tool_name}`;
+      ? `[${host}] ${profile.label} ${parsed.tool_name}: ${preview}`
+      : `[${host}] ${profile.label} ${parsed.tool_name}`;
     const summary = trimBounded(redactInboxText(rawSummary), MAX_SUMMARY_CHARS);
-    const title = trimBounded(redactInboxText(`Claude ${parsed.tool_name}`), MAX_TITLE_CHARS);
+    const title = trimBounded(
+      redactInboxText(`${profile.label} ${parsed.tool_name}`),
+      MAX_TITLE_CHARS,
+    );
 
     const provenance: ApprovalProvenance = {
       integrity: "untrusted",
@@ -520,22 +560,16 @@ export class ClaudeApprovalBroker {
       ...(target !== null ? { target } : {}),
     };
 
-    const approval = this.policy.requestApproval(
-      CLAUDE_PERMISSION_TOOL_NAME,
-      approvalArgs,
-      summary,
-      nowMs,
-      {
-        sessionId,
-        herdrGroupKey,
-        presentation: {
-          title,
-          hostBadge: host,
-          warnings: restricted ? ["RESTRICTED"] : [],
-        },
-        provenance,
+    const approval = this.policy.requestApproval(profile.toolName, approvalArgs, summary, nowMs, {
+      sessionId,
+      herdrGroupKey,
+      presentation: {
+        title,
+        hostBadge: host,
+        warnings: restricted ? ["RESTRICTED"] : [],
       },
-    );
+      provenance,
+    });
 
     const expiresAt = Math.min(nowMs + parsed.expires_in_seconds * 1000, approval.expiresAt);
 
@@ -544,9 +578,9 @@ export class ClaudeApprovalBroker {
         `INSERT INTO claude_approval_broker (
            request_id, approval_id, action_hash, session_id, client,
            machine, agent, pane_id, herdr_group_key, tool_name,
-           status, decision_json, created_at, expires_at, resolved_at
+           status, decision_json, created_at, expires_at, resolved_at, source
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL, ?)`,
       )
       .run(
         requestId,
@@ -561,6 +595,7 @@ export class ClaudeApprovalBroker {
         parsed.tool_name,
         nowMs,
         expiresAt,
+        parsed.source,
       );
 
     await this.policy.notifyApprovalRequested(approval);

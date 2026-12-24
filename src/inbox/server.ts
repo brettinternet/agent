@@ -20,7 +20,8 @@ import {
 import {
   type ClaudeApprovalBroker,
   ClaudePermissionRequestSchema,
-  formatClaudeHookOutput,
+  formatPermissionHookOutput,
+  type PermissionRequestSource,
 } from "../herdr/approval-broker.ts";
 import { PiBrokerQuestionRequestSchema, type PiQuestionBroker } from "../herdr/question-broker.ts";
 import {
@@ -1225,7 +1226,13 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, DELETE" });
       }
 
-      if (url.pathname === "/v1/broker/approvals/claude") {
+      const approvalRoute = /^\/v1\/broker\/approvals\/(claude|codex)(?:\/(.*))?$/.exec(
+        url.pathname,
+      );
+      const approvalSource = approvalRoute?.[1] as PermissionRequestSource | undefined;
+      const approvalRequestId = approvalRoute?.[2];
+
+      if (approvalSource && approvalRequestId === undefined) {
         if (!options.approvalBroker) {
           return jsonResponse({ error: "not_found" }, 404);
         }
@@ -1249,7 +1256,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
           return jsonResponse(
             {
               error: "invalid_request",
-              message: `${field}${issue?.message ?? "Invalid Claude PermissionRequest payload"}`,
+              message: `${field}${issue?.message ?? "Invalid PermissionRequest payload"}`,
             },
             400,
           );
@@ -1257,13 +1264,16 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
 
         const isAsync =
           url.searchParams.get("async") === "true" || url.searchParams.get("wait_ms") === "0";
-        const submitted = await options.approvalBroker.submit(client, parsed.data);
+        const submitted = await options.approvalBroker.submit(client, {
+          ...parsed.data,
+          source: approvalSource,
+        });
 
         if (submitted.status === "passthrough") {
           if (isAsync) {
             return jsonResponse({ ok: true, ...submitted }, 200);
           }
-          return jsonResponse(formatClaudeHookOutput(submitted), 200);
+          return jsonResponse(formatPermissionHookOutput(submitted), 200);
         }
 
         if (isAsync) {
@@ -1295,19 +1305,19 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
         if (outcome.status === "aborted") {
           options.approvalBroker.cancel(submitted.requestId, "caller_disconnected");
         }
-        return jsonResponse(formatClaudeHookOutput(outcome), 200);
+        return jsonResponse(formatPermissionHookOutput(outcome), 200);
       }
 
-      if (url.pathname.startsWith("/v1/broker/approvals/claude/")) {
+      if (approvalSource && approvalRequestId !== undefined) {
         if (!options.approvalBroker) {
           return jsonResponse({ error: "not_found" }, 404);
         }
-        const rawId = url.pathname.slice("/v1/broker/approvals/claude/".length);
+        const rawId = approvalRequestId;
         if (!rawId || rawId.includes("/") || !/^[A-Za-z0-9._:-]{1,64}$/.test(rawId)) {
           return jsonResponse({ error: "invalid_request", message: "Invalid request_id" }, 400);
         }
         const existing = options.approvalBroker.get(rawId);
-        if (!existing) {
+        if (!existing || existing.source !== approvalSource) {
           return jsonResponse({ error: "not_found" }, 404);
         }
         if (existing.client !== client) {
@@ -1324,7 +1334,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
               request.signal,
             );
             return jsonResponse(
-              { ok: true, ...outcome, hook_output: formatClaudeHookOutput(outcome) },
+              { ok: true, ...outcome, hook_output: formatPermissionHookOutput(outcome) },
               200,
             );
           }
@@ -1347,7 +1357,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
             return jsonResponse({ error: "not_found" }, 404);
           }
           return jsonResponse(
-            { ok: true, ...cancelled, hook_output: formatClaudeHookOutput(cancelled) },
+            { ok: true, ...cancelled, hook_output: formatPermissionHookOutput(cancelled) },
             200,
           );
         }
