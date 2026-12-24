@@ -735,6 +735,18 @@ export class ClaudeApprovalBroker {
   /**
    * Returns true if a non-expired `pending` broker approval already owns this Herdr target.
    */
+  /** Herdr group keys of every non-expired active request (for `fleet_status`). */
+  listActiveHerdrGroupKeys(nowMs = this.now()): string[] {
+    this.expireDue(nowMs);
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT herdr_group_key FROM claude_approval_broker
+         WHERE herdr_group_key IS NOT NULL AND status = 'pending'`,
+      )
+      .all() as Array<{ herdr_group_key: string }>;
+    return rows.map((row) => row.herdr_group_key);
+  }
+
   hasActiveForHerdrGroupKey(groupKey: string, nowMs = this.now()): boolean {
     const keys = expandHerdrGroupKeyAliases(groupKey);
     if (keys.length === 0) return false;

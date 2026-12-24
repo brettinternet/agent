@@ -179,20 +179,21 @@ extensions:
 Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 `/deny` are Telegram text equivalents to Unharness approval cards):
 
-| Command                                                 | Action                                                                                                   |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `/status`                                               | Model tiers, active provider wait, deep tasks & schedules, context tokens, approvals, Watch/Herdr        |
-| `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                  |
-| `/run [<skill>/<script> [json-input]]`                  | List or run an approved skill script in codemode (zero model tokens; SHA-256 Tier-2 approved)            |
-| `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness) |
-| `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                   |
-| `/usage`                                                | Today & retained USD spend, tokens, prompt-cache hit ratio, caller/model breakdown, and Live Voice time  |
-| `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                           |
-| `/handoff [instructions]`                               | Emit a redacted portable handoff artifact (`application/vnd.unharness.handoff+json`) for another backend |
-| `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                 |
-| `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                               |
-| `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again |
-| `/mode`                                                 | Show the supervision mode, its source (`presence` or `override`), and the expiry                         |
+| Command                                                 | Action                                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `/status`                                               | Model tiers, active provider wait, deep tasks & schedules, context tokens, approvals, Watch/Herdr                        |
+| `/deep <request>`                                       | Spawn a background deep-reasoning worker (`model.deep`)                                                                  |
+| `/run [<skill>/<script> [json-input]]`                  | List or run an approved skill script in codemode (zero model tokens; SHA-256 Tier-2 approved)                            |
+| `/think [level]`                                        | Inspect or set session thinking effort (supported levels for the active model; synced live to Unharness)                 |
+| `/schedules [all \| pause\|resume\|run\|delete <id>]`   | Inspect or manage recurring DST-safe durable schedules                                                                   |
+| `/usage`                                                | Today & retained USD spend, tokens, prompt-cache hit ratio, caller/model breakdown, and Live Voice time                  |
+| `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                                           |
+| `/handoff [instructions]`                               | Emit a redacted portable handoff artifact (`application/vnd.unharness.handoff+json`) for another backend                 |
+| `/fleet [host]`                                         | Tree of coding agents across fleet hosts and what each waits on, with no model call (see [docs/fleet.md](docs/fleet.md)) |
+| `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                                 |
+| `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                                               |
+| `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again                 |
+| `/mode`                                                 | Show the supervision mode, its source (`presence` or `override`), and the expiry                                         |
 
 The supervision mode decides whether coding-agent questions and permission
 requests stay at the desk or relay to the phone. It follows desk presence unless
@@ -298,7 +299,7 @@ cache-stable across turns, while tool groups scope `run_deep_task` workers:
 | `notes`          | `notes_search`, `notes_read_vault`                                                                                                                                                                                                   | `notes_append`†                                                                                                    |
 | `comms`          | `contacts_search`, `mail_list`, `mail_read`, `imessage_recent`                                                                                                                                                                       | `imessage_send`                                                                                                    |
 | `watch`          | `watch_sources`, `watch_inbox`, `watch_followups`                                                                                                                                                                                    | —                                                                                                                  |
-| `herdr`          | `herdr_snapshot` (`labels` filter), `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                                        | `herdr_agent_start` (fleet `labels`, see [docs/fleet.md](docs/fleet.md)), `herdr_agent_prompt`, `herdr_pane_close` |
+| `herdr`          | `herdr_snapshot` (`labels` filter), `fleet_status`, `herdr_read`, `herdr_open`, `herdr_watch`                                                                                                                                        | `herdr_agent_start` (fleet `labels`, see [docs/fleet.md](docs/fleet.md)), `herdr_agent_prompt`, `herdr_pane_close` |
 | `repos`/`system` | `git_inspect`, `host_time`, `system_info`, `tell_notify`, `tell_cancel_alert`, `agent_logs`                                                                                                                                          | `system_action`                                                                                                    |
 | `mcp_<server>`   | Allowlisted read-only tools                                                                                                                                                                                                          | Mutating / unclassified tools (per `delegation` rung & `approve_tools`)                                            |
 

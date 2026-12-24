@@ -521,6 +521,13 @@ export function collectMcpApprovalTools(
   return result;
 }
 
+const MCP_PROVENANCE_PREFIX_RE = /^\[host=[^\n]+\]\n/;
+
+/** Removes the `[host=… server=…]` provenance line the bridge prepends to host-bound output. */
+export function stripMcpProvenance(output: string): string {
+  return output.replace(MCP_PROVENANCE_PREFIX_RE, "").trim();
+}
+
 function formatProvenanceOutput(
   serverName: string,
   host: string | undefined,

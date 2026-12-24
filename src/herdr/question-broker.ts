@@ -1159,6 +1159,18 @@ export class PiQuestionBroker {
     return finalResult;
   }
 
+  /** Herdr group keys of every non-expired active request (for `fleet_status`). */
+  listActiveHerdrGroupKeys(nowMs = this.now()): string[] {
+    this.expireDue(nowMs);
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT herdr_group_key FROM pi_question_broker
+         WHERE herdr_group_key IS NOT NULL AND state IN ('deferred', 'open')`,
+      )
+      .all() as Array<{ herdr_group_key: string }>;
+    return rows.map((row) => row.herdr_group_key);
+  }
+
   /**
    * Returns true if a non-expired `deferred` or `open` broker request already owns this Herdr target.
    */

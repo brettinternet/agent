@@ -88,6 +88,11 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     description: "Clear the mode override and follow desk presence",
   },
   {
+    name: "fleet",
+    description: "Show coding agents as a tree with their work and what they wait on",
+    args_hint: "[host]",
+  },
+  {
     name: "ack",
     description: "Acknowledge active escalation alerts",
     args_hint: "[id|all]",

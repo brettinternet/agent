@@ -3,11 +3,15 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { TrustProfile } from "../config-primitives.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
-import { type McpBridgeHandle, normalizeMcpToolName, resolveMcpToolPolicy } from "../mcp/bridge.ts";
+import {
+  type McpBridgeHandle,
+  normalizeMcpToolName,
+  resolveMcpToolPolicy,
+  stripMcpProvenance,
+} from "../mcp/bridge.ts";
 import type { McpServerConfig } from "../mcp/config.ts";
 
 const STANDUP_TOOL = "standup_report";
-const MCP_PROVENANCE_PREFIX_RE = /^\[host=[^\n]+\]\n/;
 const MAX_ITEMS = 50;
 const MAX_OUTPUT_CHARS = 24_000;
 
@@ -80,7 +84,7 @@ function clipError(error: unknown): string {
 }
 
 function parseStandupOutput(raw: string): z.infer<typeof StandupReportSchema> {
-  const cleaned = raw.replace(MCP_PROVENANCE_PREFIX_RE, "").trim();
+  const cleaned = stripMcpProvenance(raw);
   let json: unknown;
   try {
     json = JSON.parse(cleaned);

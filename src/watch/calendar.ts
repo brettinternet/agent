@@ -6,7 +6,12 @@ import { z } from "zod";
 import type { TrustProfile } from "../config-primitives.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { queryAppleCalendarEvents } from "../macos/tools.ts";
-import { type McpBridgeHandle, normalizeMcpToolName, resolveMcpToolPolicy } from "../mcp/bridge.ts";
+import {
+  type McpBridgeHandle,
+  normalizeMcpToolName,
+  resolveMcpToolPolicy,
+  stripMcpProvenance,
+} from "../mcp/bridge.ts";
 import type { McpServerConfig } from "../mcp/config.ts";
 import {
   applyLabelOverrides,
@@ -55,7 +60,6 @@ const BridgedAppleCalendarEventSchema = z.object({
 });
 
 const BridgedAppleCalendarOutputSchema = z.array(BridgedAppleCalendarEventSchema).max(200);
-const MCP_PROVENANCE_PREFIX_RE = /^\[host=[^\n]+\]\n/;
 const BRIDGED_CALENDAR_LIMIT = 50;
 
 export type WatchPullSource = Pick<WatchPullSourceConfig, "host" | "ssh" | "path">;
@@ -456,7 +460,7 @@ function parseBridgedAppleCalendarOutput(
   stdout: string,
   serverName: string,
 ): z.infer<typeof BridgedAppleCalendarOutputSchema> {
-  const cleaned = stdout.replace(MCP_PROVENANCE_PREFIX_RE, "").trim();
+  const cleaned = stripMcpProvenance(stdout);
   if (!cleaned) return [];
   let raw: unknown;
   try {
