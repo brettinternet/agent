@@ -53,7 +53,7 @@ and the `presence` value passed to inbox skill scripts.
 
 | Mode        | Behavior                                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------------ |
-| `desk`      | The operator manages agents. Brokers pass through to the local prompt and desk dwell applies.    |
+| `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue.    |
 | `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                   |
 | `autopilot` | Relays like `away`. Later items add rule-based approvals and keepalive on top of this mode only. |
 
@@ -65,8 +65,8 @@ The effective mode is the unexpired operator override, otherwise desk presence:
 
 The override is stored in `app.sqlite`, survives a restart, and falls back to
 presence when it expires. A change from `desk` to `away` or `autopilot` promotes
-deferred broker questions and desk-dwell events immediately, exactly as presence
-going `away` does.
+deferred broker questions, desk-dwell events, and held Herdr events immediately,
+exactly as presence going `away` does.
 
 ### Commands
 
@@ -176,3 +176,43 @@ when a blocked node's parent is live.
 An unreachable host is returned as `unreachable` with its error; the other hosts
 still return. Nodes on restricted-trust hosts expose only `id`, `name`, `kind`,
 `status`, and `status_seconds`.
+
+## Attention Queue
+
+`fleet_status` also returns `attention`: the agents that need the operator,
+ranked. `/fleet` prints it above the tree when it is not empty.
+
+The daemon refreshes the queue on every Herdr Inbox event and every
+`supervision.attention.refresh_seconds` (default `120`), so stalls and orphans
+that produce no event are still found. A focused terminal is never in the queue.
+Restricted-trust and unreachable hosts are not tracked.
+
+| Class      | Enters the queue when                                                                                            | Threshold                          |
+| ---------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| `auth`     | Blocked on an `auth` prompt longer than the threshold                                                            | `blocked_stale_seconds` (`600`)    |
+| `error`    | In `error` status                                                                                                | Immediate                          |
+| `orphaned` | Names a parent terminal that is no longer live                                                                   | Immediate                          |
+| `blocked`  | Blocked longer than the threshold, including a child whose live supervisor has not resolved it                   | `blocked_stale_seconds` (`600`)    |
+| `stalled`  | `working` with no turn advance for the threshold                                                                 | `stalled_seconds` (`1800`)         |
+| `done`     | `done` for the threshold after working at least `herdr.auto_watch_done_min_working_seconds`, never focused since | `done_unreviewed_seconds` (`1800`) |
+
+Entries rank `auth` and `error` first, then `orphaned`, `blocked`, `stalled`,
+and `done`, oldest first within a class. `done` counts only work this daemon
+observed, so a terminal already done when first seen is never queued as `done`.
+Each entry carries `id`, `host`, `name`, `class`, `status`, `age_seconds`,
+`waiting_on`, `bl`, and `branch`.
+
+### Desk notices
+
+In `desk` mode a Herdr `blocked` or `completed` event sends nothing on its own:
+`completed` is suppressed and `blocked` is held until the operator leaves the
+desk, when it relays like any `away` event. When an entry enters the queue the
+operator gets one low-urgency notice with a Focus-in-Herdr link and no model
+call. The notice is withdrawn when the entry resolves or its terminal is
+focused. An entry still in the queue is notified again at most every
+`renudge_seconds` (default `3600`) and at most three times in total.
+
+In `away` and `autopilot`, Herdr events relay exactly as before and no attention
+notices are sent; the queue stays available through `fleet_status` and `/fleet`.
+Notice state is stored in `app.sqlite`, so a restart never re-sends a notice
+already delivered.

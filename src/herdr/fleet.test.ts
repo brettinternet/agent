@@ -1,9 +1,21 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { AgentConfigSchema } from "../config.ts";
-import { computeHerdrGroupKey } from "../inbox/store.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentConfigSchema, FleetAttentionConfigSchema } from "../config.ts";
+import { DeskPresenceTracker } from "../inbox/presence.ts";
+import { InboxRouter } from "../inbox/router.ts";
+import { computeHerdrGroupKey, InboxStore } from "../inbox/store.ts";
 import { extractToolResultText } from "../kernel/direct-tools.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { McpServerConfigSchema } from "../mcp/config.ts";
+import {
+  FleetAttention,
+  type FleetAttentionEntry,
+  FleetAttentionMonitor,
+  type FleetAttentionNotice,
+} from "./attention.ts";
 import { HerdrClient } from "./client.ts";
 import { HerdrConfigSchema, herdrExtension } from "./extension.ts";
 import {
@@ -321,5 +333,276 @@ describe("fleet_status tree", () => {
         }),
       ),
     ).toBeNull();
+  });
+});
+
+const ATTENTION = FleetAttentionConfigSchema.parse({});
+
+/** A one-host fleet over a mutable terminal list, with attention tracked in `db`. */
+function attentionFleet(db: Database, clock: { now: number }, agents: () => FleetTerminal[]) {
+  const attention = new FleetAttention(db, ATTENTION, {
+    doneMinWorkingSeconds: 300,
+    now: () => clock.now,
+  });
+  const fleet = createFleet(
+    [{ ...source("local"), snapshot: async () => ({ agents: agents(), live: [] }) }],
+    { now: () => clock.now, attention },
+  );
+  if (!fleet) throw new Error("fleet expected");
+  return { fleet, attention };
+}
+
+function deskMonitor(
+  fleet: NonNullable<ReturnType<typeof createFleet>>,
+  attention: FleetAttention,
+  mode: () => "desk" | "away" | "autopilot" = () => "desk",
+) {
+  const notices: FleetAttentionNotice[] = [];
+  const withdrawn: string[] = [];
+  const monitor = new FleetAttentionMonitor({
+    fleet,
+    attention,
+    mode,
+    herdrFocusBaseUrl: "https://herdr.example.com",
+    notify: (notice) => {
+      notices.push(notice);
+    },
+    withdraw: (tag) => {
+      withdrawn.push(tag);
+    },
+  });
+  return { monitor, notices, withdrawn };
+}
+
+describe("fleet attention queue", () => {
+  it("ranks auth and error, orphaned, blocked by age, stalled, then done at their thresholds", async () => {
+    const db = new Database(":memory:");
+    const A = NOW;
+    const B = A + 1_000;
+    const C = B + 1_800_000;
+    const clock = { now: A };
+    const working = (address: string, turn: number) =>
+      term(address, { status: "working", statusMs: A - 100_000, turn });
+    const finished = (address: string, focused: boolean) =>
+      clock.now === A
+        ? term(address, { status: "working", statusMs: A - 400_000 })
+        : term(address, { status: "done", statusMs: B, focused: clock.now === B && focused });
+    const { fleet } = attentionFleet(db, clock, () => [
+      working("stuck", 3),
+      working("busy", clock.now === C ? 4 : 3),
+      finished("fin", false),
+      finished("seen", true),
+      ...(clock.now === C
+        ? [
+            term("sup", { status: "idle", statusMs: A }),
+            term("child", { status: "blocked", statusMs: C - 900_000, parent: "sup" }),
+            term("blk", { status: "blocked", statusMs: C - 700_000 }),
+            term("watched", { status: "blocked", statusMs: C - 900_000, focused: true }),
+            term("fresh", { status: "blocked", statusMs: C - 100_000 }),
+            term("login", { status: "blocked", blockedKind: "auth", statusMs: C - 650_000 }),
+            term("crash", { status: "error", statusMs: C - 5_000 }),
+            term("lost", { statusMs: C - 10_000, parent: "t99" }),
+          ]
+        : []),
+    ]);
+
+    await fleet.query();
+    clock.now = B;
+    await fleet.query();
+    clock.now = C;
+    const { attention } = await fleet.query();
+    expect(attention?.map((e: FleetAttentionEntry) => [e.name, e.class])).toEqual([
+      ["login", "auth"],
+      ["crash", "error"],
+      ["lost", "orphaned"],
+      ["child", "blocked"],
+      ["blk", "blocked"],
+      ["stuck", "stalled"],
+      ["fin", "done"],
+    ]);
+    expect(attention?.find((e) => e.name === "child")?.waiting_on).toBe("supervisor");
+    expect(formatFleetTree({ attention, hosts: [] })).toMatch(
+      /^\*\*Attention\*\*\n- `login` · local · auth 10m[\s\S]*\n\n\*\*Fleet\*\*/,
+    );
+    db.close();
+  });
+
+  it("at the desk parks blocked events, sends one notice after the threshold, and withdraws it on focus or resolution; away relays as before", async () => {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    const presence = new DeskPresenceTracker({ now: () => clock.now, autoScheduleTimers: false });
+    const store = new InboxStore(db, { now: () => clock.now });
+    let modelCalls = 0;
+    const emitted: string[] = [];
+    const router = new InboxRouter({
+      store,
+      presence,
+      now: () => clock.now,
+      autoScheduleTimers: false,
+      deskAttention: true,
+      config: {
+        sources: {},
+        budget: {
+          max_per_source_per_hour: 10,
+          max_total_per_day: 50,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 8,20 * * *",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+      },
+      triageEvent: async () => {
+        modelCalls += 1;
+        return { ok: true, decision: { action: "ignore", reason: "test" } };
+      },
+      submitAndWait: async () => {
+        modelCalls += 1;
+        return { text: "NO_REPLY" };
+      },
+      emitToEventBus: (alert) => {
+        emitted.push(alert.messageId);
+      },
+    });
+    const agents = new Map<string, FleetTerminal>();
+    const { fleet, attention } = attentionFleet(db, clock, () => [...agents.values()]);
+    const { monitor, notices, withdrawn } = deskMonitor(fleet, attention, () =>
+      presence.getState() === "active" ? "desk" : "away",
+    );
+    const herdrEvent = (kind: "blocked" | "completed", pane: string) =>
+      store.record("herdr:local", {
+        kind,
+        urgency: kind === "blocked" ? "high" : "normal",
+        summary: `Herdr agent "${pane}" is ${kind}`,
+        herdr: { machine: "local", agent: pane, pane_id: pane },
+      }).event;
+    try {
+      presence.report("mac", { state: "active", ttl_seconds: 86_400 });
+      agents.set("t1", term("t1", { status: "blocked", statusMs: NOW }));
+      expect(await router.handleEvent(herdrEvent("blocked", "t1"))).toMatchObject({
+        action: "debounced",
+      });
+      expect(await router.handleEvent(herdrEvent("completed", "t5"))).toEqual({
+        action: "suppressed",
+        reason: "desk_attention",
+      });
+      await monitor.refresh();
+      clock.now = NOW + 599_000;
+      await monitor.refresh();
+      expect(notices).toHaveLength(0);
+
+      clock.now = NOW + 601_000;
+      await monitor.refresh();
+      await monitor.refresh();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.text).toContain(
+        "[Focus in Herdr](https://herdr.example.com/focus/herdr?terminal=t1)",
+      );
+      expect(modelCalls).toBe(0);
+      expect(emitted).toHaveLength(0);
+
+      agents.set("t1", term("t1", { status: "blocked", statusMs: NOW, focused: true }));
+      await monitor.refresh();
+      expect(withdrawn).toEqual([notices[0]?.tag]);
+      // Leaving the pane still blocked does not re-nudge before renudge_seconds.
+      agents.set("t1", term("t1", { status: "blocked", statusMs: NOW }));
+      await monitor.refresh();
+      expect(notices).toHaveLength(1);
+
+      agents.set("t2", term("t2", { status: "blocked", statusMs: clock.now - 700_000 }));
+      await monitor.refresh();
+      expect(notices.map((n) => n.entry.id)).toEqual(["local/t1", "local/t2"]);
+      agents.set("t2", term("t2", { status: "working", statusMs: clock.now }));
+      await monitor.refresh();
+      expect(withdrawn).toEqual([notices[0]?.tag, notices[1]?.tag]);
+
+      presence.report("mac", { state: "away", ttl_seconds: 180 });
+      expect((await router.handleEvent(herdrEvent("blocked", "t3"))).action).toBe("triaged");
+      expect((await router.handleEvent(herdrEvent("completed", "t4"))).action).toBe("triaged");
+      expect(modelCalls).toBe(2);
+      agents.set("t3", term("t3", { status: "blocked", statusMs: clock.now - 700_000 }));
+      await monitor.refresh();
+      expect(notices).toHaveLength(2);
+    } finally {
+      presence.stop();
+      await router.stop();
+      db.close();
+    }
+  });
+
+  it("re-notifies no sooner than renudge_seconds, at most three times, and not again after a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "fleet-attention-"));
+    const path = join(dir, "app.sqlite");
+    const clock = { now: NOW };
+    const agents = () => [term("t1", { status: "blocked", statusMs: NOW - 700_000 })];
+    try {
+      let db = new Database(path);
+      let fleet = attentionFleet(db, clock, agents);
+      let desk = deskMonitor(fleet.fleet, fleet.attention);
+      await desk.monitor.refresh();
+      expect(desk.notices).toHaveLength(1);
+
+      db.close();
+      db = new Database(path);
+      fleet = attentionFleet(db, clock, agents);
+      desk = deskMonitor(fleet.fleet, fleet.attention);
+      await desk.monitor.refresh();
+      expect(desk.notices).toHaveLength(0);
+
+      const renudgeMs = ATTENTION.renudge_seconds * 1000;
+      clock.now = NOW + renudgeMs - 1_000;
+      await desk.monitor.refresh();
+      expect(desk.notices).toHaveLength(0);
+      for (const step of [1_000, renudgeMs, renudgeMs, renudgeMs]) {
+        clock.now += step;
+        await desk.monitor.refresh();
+      }
+      expect(desk.notices).toHaveLength(2);
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a bridged agent working with no turn advance as stalled on a periodic refresh", async () => {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    const payload = JSON.stringify({
+      agents: [
+        {
+          pane_id: "t1",
+          name: "remote",
+          kind: "pi",
+          status: "working",
+          status_ms: NOW - 60_000,
+          turn: 2,
+        },
+      ],
+      panes: [],
+    });
+    const attention = new FleetAttention(db, ATTENTION, {
+      doneMinWorkingSeconds: 300,
+      now: () => clock.now,
+    });
+    const fleet = createFleet(
+      resolveFleetSources({
+        herdr: null,
+        servers: { work_a: bridgedServer },
+        policyDeny: [],
+        hostTrustProfiles: new Map(),
+        mcpBridge: { hasTool: () => true, callTool: async () => payload },
+      }),
+      { now: () => clock.now, attention },
+    );
+    if (!fleet) throw new Error("fleet expected");
+    const { monitor, notices } = deskMonitor(fleet, attention);
+    await monitor.refresh();
+    expect(notices).toHaveLength(0);
+    clock.now += ATTENTION.stalled_seconds * 1000;
+    await monitor.refresh();
+    expect(notices.map((n) => [n.entry.id, n.entry.class])).toEqual([["work_a/t1", "stalled"]]);
+    db.close();
   });
 });

@@ -10,6 +10,7 @@ import {
   stripMcpProvenance,
 } from "../mcp/bridge.ts";
 import type { McpServerConfig } from "../mcp/config.ts";
+import type { FleetAttention, FleetAttentionEntry } from "./attention.ts";
 import {
   type HerdrAgentStatus,
   type HerdrBlockedKind,
@@ -93,6 +94,8 @@ export interface FleetHostNode {
 }
 
 export interface FleetStatus {
+  /** Ranked attention queue; present when the fleet tracks attention. */
+  readonly attention?: FleetAttentionEntry[];
   readonly hosts: FleetHostNode[];
 }
 
@@ -231,6 +234,9 @@ function clipError(error: unknown): string {
 
 export interface Fleet {
   readonly hosts: readonly string[];
+  readonly attention: FleetAttention | null;
+  /** Herdr machine label of a host, for focus links. */
+  machineFor(host: string): string | undefined;
   query(filter?: { readonly host?: string; readonly run?: string }): Promise<FleetStatus>;
   /** Registers a provider of open operator requests (brokers start after the service). */
   addPendingSource(source: () => readonly FleetPendingRequest[]): void;
@@ -239,13 +245,15 @@ export interface Fleet {
 /** Returns null when no fleet host exists, so `fleet_status` is not registered. */
 export function createFleet(
   sources: readonly FleetSource[],
-  options: { readonly now?: () => number } = {},
+  options: { readonly now?: () => number; readonly attention?: FleetAttention } = {},
 ): Fleet | null {
   if (sources.length === 0) return null;
   const pendingSources: Array<() => readonly FleetPendingRequest[]> = [];
   const now = options.now ?? Date.now;
   return {
     hosts: sources.map((s) => s.host),
+    attention: options.attention ?? null,
+    machineFor: (host) => sources.find((s) => s.host === host)?.machine,
     addPendingSource(source) {
       pendingSources.push(source);
     },
@@ -265,7 +273,10 @@ export function createFleet(
           : { source, error: clipError(res.reason) };
       });
       const pending = pendingSources.flatMap((source) => source());
-      return buildFleet(results, pending, { run: filter.run, nowMs: now() });
+      const status = buildFleet(results, pending, { run: filter.run, nowMs: now() });
+      return options.attention
+        ? { attention: options.attention.observe(status), hosts: status.hosts }
+        : status;
     },
   };
 }
@@ -408,7 +419,7 @@ export function resolveFleetSources(options: {
 export function createFleetTool(fleet: Fleet) {
   return defineTool({
     name: "fleet_status",
-    description: `Show every coding agent across fleet hosts (${fleet.hosts.join(", ")}) as one tree: role, status, seconds in status, bl/repo/branch/run labels, and what each waits on (operator_question, operator_approval, auth, supervisor). Unreachable hosts are marked, not fatal. Read-only.`,
+    description: `Show every coding agent across fleet hosts (${fleet.hosts.join(", ")}) as one tree: role, status, seconds in status, bl/repo/branch/run labels, and what each waits on (operator_question, operator_approval, auth, supervisor). \`attention\` ranks agents needing the operator: auth/error, orphaned, stale blocked, stalled, unreviewed done. Unreachable hosts are marked, not fatal. Read-only.`,
     parameters: Type.Object(
       {
         host: Type.Optional(
@@ -439,6 +450,18 @@ function formatAge(seconds: number | null): string | null {
   return `${Math.floor(seconds / 86_400)}d`;
 }
 
+/** One compact line per attention entry, shared by `/fleet` and desk notices. */
+export function formatAttentionLine(entry: FleetAttentionEntry): string {
+  const parts = [
+    `\`${entry.name ?? entry.id}\``,
+    entry.host,
+    `${entry.class} ${formatAge(entry.age_seconds)}`,
+    entry.bl,
+    entry.waiting_on ? `waits on ${entry.waiting_on}` : null,
+  ];
+  return parts.filter((p): p is string => Boolean(p)).join(" · ");
+}
+
 function formatNodeLine(node: FleetNode): string {
   const age = formatAge(node.status_seconds);
   const parts = [
@@ -455,7 +478,13 @@ function formatNodeLine(node: FleetNode): string {
 
 /** Compact Markdown tree for `/fleet`. */
 export function formatFleetTree(status: FleetStatus): string {
-  const lines = ["**Fleet**"];
+  const lines: string[] = [];
+  if (status.attention && status.attention.length > 0) {
+    lines.push("**Attention**");
+    for (const entry of status.attention) lines.push(`- ${formatAttentionLine(entry)}`);
+    lines.push("");
+  }
+  lines.push("**Fleet**");
   for (const host of status.hosts) {
     lines.push("");
     if (host.unreachable) {
