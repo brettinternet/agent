@@ -219,10 +219,32 @@ function renderHerdrFocusFallbackPage(url: URL): Response {
   <a href="${escapeHtml(tellHref)}">Open in Tell</a>
 </main>
 <script nonce="${nonce}">
-  if (/Macintosh|Mac OS X/i.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) <= 1) {
-    window.location.replace(${jsHref});
-    setTimeout(function () { window.close(); }, 400);
-  }
+  (function () {
+    var closed = false;
+    var blurTimer = 0;
+    function closeTab() {
+      if (closed) return;
+      closed = true;
+      if (blurTimer) clearTimeout(blurTimer);
+      window.close();
+    }
+    window.addEventListener("blur", function () {
+      if (closed || blurTimer) return;
+      blurTimer = setTimeout(closeTab, 1200);
+    });
+    window.addEventListener("focus", function () {
+      if (blurTimer) {
+        clearTimeout(blurTimer);
+        blurTimer = 0;
+      }
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) setTimeout(closeTab, 150);
+    });
+    if (/Macintosh|Mac OS X/i.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) <= 1) {
+      window.location.replace(${jsHref});
+    }
+  })();
 </script>
 </body>
 </html>`;

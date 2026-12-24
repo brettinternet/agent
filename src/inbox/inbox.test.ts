@@ -2317,6 +2317,9 @@ describe("Gotify, ntfy, and Pushover inbox HTTP adapters", () => {
       const html = await fallbackRes.text();
       expect(html).toContain("tell://herdr?machine=work-a&amp;terminal=t7");
       expect(html).toContain("window.location.replace(");
+      expect(html).toContain('addEventListener("blur"');
+      expect(html).toContain('addEventListener("focus"');
+      expect(html).toContain('addEventListener("visibilitychange"');
 
       const badRes = await fetch(`${server.url}/focus/herdr?workspace=w1A`);
       expect(badRes.status).toBe(400);
