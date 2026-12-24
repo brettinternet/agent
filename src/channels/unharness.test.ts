@@ -5910,6 +5910,18 @@ describe("UnharnessChannel (USP v0)", () => {
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage("Approval requested for web_fetch."),
+      // Clean follow-up turn in the still-tainted session -> session-scoped untrusted provenance
+      fauxAssistantMessage(
+        [
+          fauxToolCall(
+            "schedule_update",
+            { id: "sched_abc12345", label: "Morning brief", cron: "0 9 * * 1-5" },
+            { id: "tc_sched_upd_1" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("Approval requested for schedule_update."),
       // Clean turn after context reset -> trusted provenance, normal risk
       fauxAssistantMessage(
         [
@@ -6012,7 +6024,9 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(untrustedEvent.provenance).toEqual({
           integrity: "untrusted",
           confidentiality: "private",
+          scope: "turn",
           sources: ["watch_inbox"],
+          turn_sources: ["watch_inbox"],
           untrusted_sources: ["watch_inbox"],
           restricted_sources: [],
         });
@@ -6032,13 +6046,52 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(pendingUntrusted?.provenance).toEqual({
           integrity: "untrusted",
           confidentiality: "private",
+          scope: "turn",
+          sources: ["watch_inbox"],
+          turn_sources: ["watch_inbox"],
+          untrusted_sources: ["watch_inbox"],
+          restricted_sources: [],
+        });
+
+        // Clean follow-up turn in the same tainted session -> scope: "session" (no turn_sources)
+        // and human-readable label in schedule_update title.
+        await stream.waitForFrame((f) => f.event === "run.finished", "first run.finished");
+        const sessionTaintedRes = await fetch(
+          `${enforceChannel.url}/usp/v1/sessions/main/messages`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({
+              idempotency_key: generateUuidV7(),
+              text: "Update Morning brief schedule to 9am weekdays.",
+            }),
+          },
+        );
+        expect(sessionTaintedRes.status).toBe(202);
+
+        const sessionScopeFrame = await stream.waitForFrame(
+          (f) =>
+            f.event === "approval.requested" &&
+            JSON.parse(f.data).approval_id !== untrustedEvent.approval_id,
+          "session-scoped untrusted approval.requested",
+        );
+        const sessionScopeEvent = ApprovalRequestedEventSchema.parse(
+          JSON.parse(sessionScopeFrame.data),
+        );
+        expect(sessionScopeEvent.tool_name).toBe("schedule_update");
+        expect(sessionScopeEvent.title).toBe('Update schedule "Morning brief"');
+        expect(sessionScopeEvent.risk).toBe("high");
+        expect(sessionScopeEvent.provenance).toEqual({
+          integrity: "untrusted",
+          confidentiality: "private",
+          scope: "session",
           sources: ["watch_inbox"],
           untrusted_sources: ["watch_inbox"],
           restricted_sources: [],
         });
 
-        // Wait for the first run to finish, then reset context and trigger a trusted approval.
-        await stream.waitForFrame((f) => f.event === "run.finished", "first run.finished");
+        // Wait for the follow-up run to finish, then reset context and trigger a trusted approval.
+        await stream.waitForFrame((f) => f.event === "run.finished", "second run.finished");
         await enforceService.resetContext("Clean slate", "main");
 
         const cleanMsgRes = await fetch(`${enforceChannel.url}/usp/v1/sessions/main/messages`, {
@@ -6054,7 +6107,8 @@ describe("UnharnessChannel (USP v0)", () => {
         const trustedFrame = await stream.waitForFrame(
           (f) =>
             f.event === "approval.requested" &&
-            JSON.parse(f.data).approval_id !== untrustedEvent.approval_id,
+            JSON.parse(f.data).approval_id !== untrustedEvent.approval_id &&
+            JSON.parse(f.data).approval_id !== sessionScopeEvent.approval_id,
           "trusted approval.requested",
         );
         const trustedEvent = ApprovalRequestedEventSchema.parse(JSON.parse(trustedFrame.data));
@@ -6216,7 +6270,9 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(event.provenance).toEqual({
           integrity: "untrusted",
           confidentiality: "private",
+          scope: "turn",
           sources: ["watch_inbox"],
+          turn_sources: ["watch_inbox"],
           untrusted_sources: ["watch_inbox"],
           restricted_sources: [],
         });

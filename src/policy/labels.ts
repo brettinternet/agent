@@ -4,6 +4,7 @@ import type { McpResolvedToolPolicy } from "../mcp/bridge.ts";
 
 export type IntegrityLabel = "trusted" | "untrusted";
 export type ConfidentialityLabel = "public" | "private" | "restricted";
+export type ApprovalProvenanceScope = "turn" | "session";
 export type ToolSink = "egress" | "mutation";
 export type PolicyLabelMode = "shadow" | "enforce";
 export type PolicyRunMode = "interactive" | "background";
@@ -38,7 +39,9 @@ export interface ContextLabelState extends ContentLabel {
 export interface ApprovalProvenance {
   readonly integrity: IntegrityLabel;
   readonly confidentiality?: ConfidentialityLabel;
+  readonly scope?: ApprovalProvenanceScope;
   readonly sources?: readonly string[];
+  readonly turn_sources?: readonly string[];
   readonly untrusted_sources?: readonly string[];
   readonly restricted_sources?: readonly string[];
 }
@@ -93,6 +96,10 @@ export function isConfidentialityLabel(value: unknown): value is Confidentiality
   return value === "public" || value === "private" || value === "restricted";
 }
 
+export function isApprovalProvenanceScope(value: unknown): value is ApprovalProvenanceScope {
+  return value === "turn" || value === "session";
+}
+
 export function joinIntegrity(a: IntegrityLabel, b: IntegrityLabel): IntegrityLabel {
   return a === "untrusted" || b === "untrusted" ? "untrusted" : "trusted";
 }
@@ -121,12 +128,27 @@ export function hasMutationSink(label: ToolLabel): boolean {
   return Array.isArray(label.sink) ? label.sink.includes("mutation") : label.sink === "mutation";
 }
 
-function appendBoundedUnique(list: readonly string[], item: string | undefined): string[] {
-  const out = [...list];
+/** Inserts or promotes `item` to index 0 (most-recent-first), evicting the oldest entry past the cap. */
+function prependBoundedUnique(list: readonly string[], item: string | undefined): string[] {
   const trimmed = item?.trim();
-  if (!trimmed || out.includes(trimmed)) return out;
-  if (out.length < MAX_PROVENANCE_SOURCES) {
-    out.push(trimmed);
+  if (!trimmed) return [...list];
+  const out = [trimmed, ...list.filter((existing) => existing !== trimmed)];
+  return out.length > MAX_PROVENANCE_SOURCES ? out.slice(0, MAX_PROVENANCE_SOURCES) : out;
+}
+
+/** Concatenates prioritized lists in order, deduplicating while keeping earliest occurrence, up to the cap. */
+function mergeBoundedUniqueLists(...lists: readonly (readonly string[] | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const raw of list) {
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+      if (out.length >= MAX_PROVENANCE_SOURCES) return out;
+    }
   }
   return out;
 }
@@ -140,11 +162,11 @@ export function accumulateContextLabel(
   const confidentiality = joinConfidentiality(current.confidentiality, addition.confidentiality);
   const untrustedSources =
     addition.integrity === "untrusted"
-      ? appendBoundedUnique(current.untrustedSources, source)
+      ? prependBoundedUnique(current.untrustedSources, source)
       : [...current.untrustedSources];
   const restrictedSources =
     addition.confidentiality === "restricted"
-      ? appendBoundedUnique(current.restrictedSources, source)
+      ? prependBoundedUnique(current.restrictedSources, source)
       : [...current.restrictedSources];
   return {
     integrity,
@@ -158,19 +180,11 @@ export function mergeContextLabelStates(
   base: ContextLabelState,
   incoming: ContextLabelState,
 ): ContextLabelState {
-  let untrustedSources = [...base.untrustedSources];
-  for (const s of incoming.untrustedSources) {
-    untrustedSources = appendBoundedUnique(untrustedSources, s);
-  }
-  let restrictedSources = [...base.restrictedSources];
-  for (const s of incoming.restrictedSources) {
-    restrictedSources = appendBoundedUnique(restrictedSources, s);
-  }
   return {
     integrity: joinIntegrity(base.integrity, incoming.integrity),
     confidentiality: joinConfidentiality(base.confidentiality, incoming.confidentiality),
-    untrustedSources,
-    restrictedSources,
+    untrustedSources: mergeBoundedUniqueLists(incoming.untrustedSources, base.untrustedSources),
+    restrictedSources: mergeBoundedUniqueLists(incoming.restrictedSources, base.restrictedSources),
   };
 }
 
@@ -271,21 +285,24 @@ export function applyLabelOverrides(
 /** Derives structured approval provenance from a run's accumulated context labels. */
 export function buildApprovalProvenance(
   contextLabels: ContextLabelState | undefined,
+  options?: { readonly turnUntrustedSources?: readonly string[] },
 ): ApprovalProvenance | undefined {
   if (!contextLabels) return undefined;
   const untrusted_sources = [...contextLabels.untrustedSources];
   const restricted_sources = [...contextLabels.restrictedSources];
-  let sources: string[] = [];
-  for (const source of untrusted_sources) {
-    sources = appendBoundedUnique(sources, source);
-  }
-  for (const source of restricted_sources) {
-    sources = appendBoundedUnique(sources, source);
-  }
+  const turn_sources =
+    contextLabels.integrity === "untrusted" && options?.turnUntrustedSources !== undefined
+      ? mergeBoundedUniqueLists(options.turnUntrustedSources)
+      : undefined;
+  const scope: ApprovalProvenanceScope | undefined =
+    turn_sources !== undefined ? (turn_sources.length > 0 ? "turn" : "session") : undefined;
+  const sources = mergeBoundedUniqueLists(turn_sources, untrusted_sources, restricted_sources);
   return {
     integrity: contextLabels.integrity,
     confidentiality: contextLabels.confidentiality,
+    ...(scope ? { scope } : {}),
     sources,
+    ...(turn_sources && turn_sources.length > 0 ? { turn_sources } : {}),
     untrusted_sources,
     restricted_sources,
   };
@@ -302,41 +319,32 @@ export function mergeApprovalProvenance(
     existing.confidentiality && incoming.confidentiality
       ? joinConfidentiality(existing.confidentiality, incoming.confidentiality)
       : (existing.confidentiality ?? incoming.confidentiality);
-  let sources: string[] = [];
-  for (const source of existing.sources ?? []) {
-    sources = appendBoundedUnique(sources, source);
-  }
-  for (const source of incoming.sources ?? []) {
-    sources = appendBoundedUnique(sources, source);
-  }
+  const scope: ApprovalProvenanceScope | undefined =
+    existing.scope === "turn" || incoming.scope === "turn"
+      ? "turn"
+      : (existing.scope ?? incoming.scope);
+  const hasTurnSources =
+    (existing.turn_sources?.length ?? 0) > 0 || (incoming.turn_sources?.length ?? 0) > 0;
+  const turn_sources = hasTurnSources
+    ? mergeBoundedUniqueLists(incoming.turn_sources, existing.turn_sources)
+    : undefined;
+  const sources = mergeBoundedUniqueLists(turn_sources, incoming.sources, existing.sources);
   const hasUntrusted =
     existing.untrusted_sources !== undefined || incoming.untrusted_sources !== undefined;
-  let untrusted_sources: string[] | undefined;
-  if (hasUntrusted) {
-    untrusted_sources = [];
-    for (const source of existing.untrusted_sources ?? []) {
-      untrusted_sources = appendBoundedUnique(untrusted_sources, source);
-    }
-    for (const source of incoming.untrusted_sources ?? []) {
-      untrusted_sources = appendBoundedUnique(untrusted_sources, source);
-    }
-  }
+  const untrusted_sources = hasUntrusted
+    ? mergeBoundedUniqueLists(incoming.untrusted_sources, existing.untrusted_sources)
+    : undefined;
   const hasRestricted =
     existing.restricted_sources !== undefined || incoming.restricted_sources !== undefined;
-  let restricted_sources: string[] | undefined;
-  if (hasRestricted) {
-    restricted_sources = [];
-    for (const source of existing.restricted_sources ?? []) {
-      restricted_sources = appendBoundedUnique(restricted_sources, source);
-    }
-    for (const source of incoming.restricted_sources ?? []) {
-      restricted_sources = appendBoundedUnique(restricted_sources, source);
-    }
-  }
+  const restricted_sources = hasRestricted
+    ? mergeBoundedUniqueLists(incoming.restricted_sources, existing.restricted_sources)
+    : undefined;
   return {
     integrity: joinIntegrity(existing.integrity, incoming.integrity),
     ...(confidentiality ? { confidentiality } : {}),
+    ...(scope ? { scope } : {}),
     sources,
+    ...(turn_sources && turn_sources.length > 0 ? { turn_sources } : {}),
     ...(untrusted_sources !== undefined ? { untrusted_sources } : {}),
     ...(restricted_sources !== undefined ? { restricted_sources } : {}),
   };

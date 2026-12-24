@@ -13,7 +13,7 @@ import {
   formatVolatileTurnEnvelope,
   type NormalizedClientContext,
 } from "../context.ts";
-import type { PolicyRunMode } from "../policy/gate.ts";
+import type { InboundEventSource, PolicyRunMode, TurnProvenanceInfo } from "../policy/gate.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
 
 export const RUNTIME_SAFETY_INSTRUCTIONS = [
@@ -305,10 +305,55 @@ export function createTurnResolvers(deps: TurnResolverDeps) {
     return parts.length > 0 ? parts.join("\n") : undefined;
   };
 
+  const resolveTurnProvenance = async (
+    // biome-ignore lint/suspicious/noExplicitAny: Pi Durable ToolTask runtime
+    runtime: any,
+    toolContext: typeof BACKGROUND_CONTEXT,
+  ): Promise<TurnProvenanceInfo | undefined> => {
+    const live = await runtime.snapshot(LiveDoc, runtime.conversationId, toolContext);
+    const inputIds = live?.run?.inputs;
+    if (!Array.isArray(inputIds) || inputIds.length === 0) return undefined;
+    const turnKey = inputIds.map(String).join(",");
+    const inboundSources: InboundEventSource[] = [];
+    const seen = new Set<string>();
+    await runtime.commit(
+      // biome-ignore lint/suspicious/noExplicitAny: Pi Durable Tx
+      async (tx: any) => {
+        for (const subId of inputIds) {
+          const sub = await tx.submission(subId);
+          const reqId = typeof sub?.requestId === "string" ? sub.requestId : "";
+          if (!reqId.startsWith("watch:") && !reqId.startsWith("inbox:")) continue;
+          const kind: "watch" | "inbox" = reqId.startsWith("watch:") ? "watch" : "inbox";
+          const entry = sub.entry !== undefined ? await tx.entry(UserEntry, sub.entry) : undefined;
+          const text = extractUserEntryText(entry);
+          const hosts = extractSourceHostsFromTurn(
+            reqId,
+            text,
+            deps.envelopeStore.requestSourceHosts,
+          );
+          const candidates = hosts.length > 0 ? hosts : ["unknown"];
+          for (const host of candidates) {
+            const key = `${kind}:${host.toLowerCase()}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            inboundSources.push({ kind, authenticatedSource: host });
+          }
+        }
+        return undefined;
+      },
+      toolContext,
+    );
+    return {
+      turnKey,
+      ...(inboundSources.length > 0 ? { inboundSources } : {}),
+    };
+  };
+
   return {
     resolveTurnSourceHosts,
     resolveTurnRunMode,
     resolveTurnOperatorInputText,
+    resolveTurnProvenance,
   };
 }
 

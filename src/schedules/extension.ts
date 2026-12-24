@@ -71,6 +71,7 @@ function formatSchedulesApproval(
     }
     case "schedule_update": {
       const id = String(args.id ?? "?");
+      const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : null;
       const fields: string[] = [];
       if (args.label !== undefined) fields.push(`label="${String(args.label)}"`);
       if (typeof args.cron === "string") fields.push(`cron="${args.cron}"`);
@@ -80,8 +81,10 @@ function formatSchedulesApproval(
       if (typeof args.run === "string") fields.push(`run=${args.run}`);
       if (args.goal !== undefined) fields.push(`goal="${String(args.goal).slice(0, 100)}"`);
       return {
-        summary: `Update recurring schedule ${id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`,
-        title: `Update schedule ${trimApprovalText(id, 48)}`,
+        summary: `Update recurring schedule ${label ? `"${label}" (${id})` : id}${fields.length > 0 ? ` (${fields.join(", ")})` : ""}`,
+        title: label
+          ? `Update schedule "${trimApprovalText(label, 64)}"`
+          : `Update schedule ${trimApprovalText(id, 48)}`,
         hostBadge: "local",
         previewArgs: {
           id: args.id,

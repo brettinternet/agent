@@ -41,6 +41,7 @@ import {
   EMPTY_CONTEXT_LABELS,
   evaluateLabelRules,
   type InboundEventSource,
+  isApprovalProvenanceScope,
   isConfidentialityLabel,
   isIntegrityLabel,
   joinContentLabel,
@@ -57,6 +58,7 @@ import {
 
 export type {
   ApprovalProvenance,
+  ApprovalProvenanceScope,
   ConfidentialityLabel,
   ContentLabel,
   ContextLabelState,
@@ -81,11 +83,24 @@ export interface PolicyEvalContext {
   sourceHost?: string;
   sourceHosts?: readonly string[];
   contextLabels?: ContextLabelState;
+  /** Untrusted sources touched in the current turn (when turn provenance tracking is active). */
+  turnUntrustedSources?: readonly string[];
   runMode?: PolicyRunMode;
   operatorInputText?: string;
   operatorSuppliedDestinations?: readonly string[];
   conversationId?: string;
 }
+
+export interface TurnProvenanceInfo {
+  readonly turnKey: string;
+  readonly inboundSources?: readonly InboundEventSource[];
+}
+
+export type TurnProvenanceResolver = (
+  // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
+  runtime: any,
+  context: Context,
+) => Promise<TurnProvenanceInfo | undefined> | TurnProvenanceInfo | undefined;
 
 export type TurnSourceHostsResolver = (
   // biome-ignore lint/suspicious/noExplicitAny: TaskRuntime generic parameters come from Pi Durable's ToolTask hook
@@ -646,13 +661,17 @@ function parseProvenanceJson(raw: string | null | undefined): ApprovalProvenance
     const confidentiality = isConfidentialityLabel(parsed.confidentiality)
       ? parsed.confidentiality
       : undefined;
+    const scope = isApprovalProvenanceScope(parsed.scope) ? parsed.scope : undefined;
     const sources = parseBoundedStringArray(parsed.sources);
+    const turn_sources = parseBoundedStringArray(parsed.turn_sources);
     const untrusted_sources = parseBoundedStringArray(parsed.untrusted_sources);
     const restricted_sources = parseBoundedStringArray(parsed.restricted_sources);
     return {
       integrity: parsed.integrity,
       ...(confidentiality ? { confidentiality } : {}),
+      ...(scope ? { scope } : {}),
       ...(sources !== undefined ? { sources } : {}),
+      ...(turn_sources && turn_sources.length > 0 ? { turn_sources } : {}),
       ...(untrusted_sources !== undefined ? { untrusted_sources } : {}),
       ...(restricted_sources !== undefined ? { restricted_sources } : {}),
     };
@@ -717,6 +736,8 @@ export class PolicyGate {
   private readonly labelMode: PolicyLabelMode;
   private readonly labelOverrides?: PolicyLabelOverrides;
   private readonly contextLabels: ContextLabelStore;
+  private readonly activeTurnKeys = new Map<string, string>();
+  private readonly turnUntrustedSources = new Map<string, { turnKey: string; sources: string[] }>();
   private readonly artifacts?: ArtifactStore;
   private readonly telemetry?: SqliteTelemetryContext;
   private readonly getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
@@ -889,7 +910,44 @@ export class PolicyGate {
   }
 
   clearConversationLabels(conversationId: string | number): void {
-    this.contextLabels.clear(String(conversationId));
+    const key = String(conversationId);
+    this.contextLabels.clear(key);
+    this.activeTurnKeys.delete(key);
+    this.turnUntrustedSources.delete(key);
+  }
+
+  private recordTurnUntrustedSource(conversationId: string, turnKey: string, source: string): void {
+    const trimmed = source.trim();
+    if (!trimmed) return;
+    const current = this.turnUntrustedSources.get(conversationId);
+    const prev = current && current.turnKey === turnKey ? current.sources : [];
+    const next = [trimmed, ...prev.filter((existing) => existing !== trimmed)].slice(0, 16);
+    this.turnUntrustedSources.set(conversationId, { turnKey, sources: next });
+  }
+
+  private getTurnUntrustedSources(conversationId: string, turnInfo: TurnProvenanceInfo): string[] {
+    const current = this.turnUntrustedSources.get(conversationId);
+    const toolSources = current && current.turnKey === turnInfo.turnKey ? current.sources : [];
+    const inboundUntrusted: string[] = [];
+    for (const inbound of turnInfo.inboundSources ?? []) {
+      const { label, sourceTag } = labelForInboundEvent(
+        inbound,
+        this.restrictedHosts,
+        this.labelOverrides,
+      );
+      if (label.integrity === "untrusted" && !inboundUntrusted.includes(sourceTag)) {
+        inboundUntrusted.push(sourceTag);
+      }
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const src of [...toolSources, ...inboundUntrusted]) {
+      if (!seen.has(src)) {
+        seen.add(src);
+        out.push(src);
+      }
+    }
+    return out;
   }
 
   addApprovalListener(listener: ApprovalRequestHandler): () => void {
@@ -1493,8 +1551,37 @@ export class PolicyGate {
       this.mcpToolPolicies,
       this.extensions,
     );
+    let effectiveContextLabels = options.evalContext?.contextLabels;
+    let effectiveTurnUntrusted = options.evalContext?.turnUntrustedSources;
+    if (this.artifacts) {
+      const artifactUntrusted: string[] = [];
+      for (const uri of extractArtifactHandleUris(args)) {
+        const id = parseArtifactHandleUri(uri);
+        if (!id) continue;
+        const record = this.artifacts.get(id);
+        if (!record) continue;
+        const sourceTag = `artifact:${record.id}`;
+        effectiveContextLabels = accumulateContextLabel(
+          effectiveContextLabels ?? EMPTY_CONTEXT_LABELS,
+          { integrity: record.integrity, confidentiality: record.confidentiality },
+          sourceTag,
+        );
+        if (record.integrity === "untrusted") {
+          artifactUntrusted.push(sourceTag);
+        }
+      }
+      if (artifactUntrusted.length > 0) {
+        effectiveTurnUntrusted = [...artifactUntrusted, ...(effectiveTurnUntrusted ?? [])];
+      }
+    }
     const provenance = mergeApprovalProvenance(
-      options.provenance ?? buildApprovalProvenance(options.evalContext?.contextLabels),
+      options.provenance ??
+        buildApprovalProvenance(
+          effectiveContextLabels,
+          effectiveTurnUntrusted !== undefined
+            ? { turnUntrustedSources: effectiveTurnUntrusted }
+            : undefined,
+        ),
       options.presentation?.provenance ?? derived.provenance,
     );
     const presentation: ApprovalPresentation = {
@@ -1803,6 +1890,7 @@ export class PolicyGate {
       resolveSessionId?: TurnSessionIdResolver;
       resolveRunMode?: TurnRunModeResolver;
       resolveOperatorInputText?: TurnOperatorInputResolver;
+      resolveTurnProvenance?: TurnProvenanceResolver;
     } = {},
   ) {
     return hook(ToolTask, {
@@ -1841,12 +1929,25 @@ export class PolicyGate {
         }
         const conversationId =
           runtime?.conversationId !== undefined ? String(runtime.conversationId) : undefined;
+        let turnUntrustedSources: readonly string[] | undefined;
+        if (conversationId && options.resolveTurnProvenance) {
+          try {
+            const turnInfo = await options.resolveTurnProvenance(runtime, context);
+            if (turnInfo) {
+              this.activeTurnKeys.set(conversationId, turnInfo.turnKey);
+              turnUntrustedSources = this.getTurnUntrustedSources(conversationId, turnInfo);
+            }
+          } catch {
+            turnUntrustedSources = undefined;
+          }
+        }
         const contextLabels = conversationId
           ? this.getConversationLabels(conversationId)
           : undefined;
         const evalContext: PolicyEvalContext = {
           ...(sourceHosts?.length ? { sourceHosts } : {}),
           ...(contextLabels ? { contextLabels } : {}),
+          ...(turnUntrustedSources !== undefined ? { turnUntrustedSources } : {}),
           runMode,
           ...(operatorInputText ? { operatorInputText } : {}),
           ...(conversationId ? { conversationId } : {}),
@@ -1856,6 +1957,7 @@ export class PolicyGate {
       afterTool: async (call: ToolCall, result, runtime) => {
         if (runtime?.conversationId === undefined) return undefined;
         const conversationId = String(runtime.conversationId);
+        const turnKey = this.activeTurnKeys.get(conversationId);
         const args = (call.arguments ?? {}) as Record<string, unknown>;
         const resultText = extractResultTextForLabels(result);
         if (call.name === PROPOSE_PLAN_TOOL_NAME && Array.isArray(args.steps)) {
@@ -1864,6 +1966,9 @@ export class PolicyGate {
             const stepArgs = isPlainRecord(rawStep.args) ? rawStep.args : {};
             const { label, sourceTag } = this.getToolLabel(rawStep.tool_name, stepArgs, resultText);
             this.recordContextLabel(conversationId, label, sourceTag);
+            if (turnKey && label.integrity === "untrusted") {
+              this.recordTurnUntrustedSource(conversationId, turnKey, sourceTag);
+            }
           }
           return undefined;
         }
@@ -1904,6 +2009,9 @@ export class PolicyGate {
               { integrity: "untrusted", confidentiality: "public" },
               src,
             );
+            if (turnKey) {
+              this.recordTurnUntrustedSource(conversationId, turnKey, src);
+            }
           }
           for (const src of restrictedSources) {
             this.recordContextLabel(

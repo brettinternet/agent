@@ -99,7 +99,11 @@ function toUspProvenance(
   return {
     integrity: provenance.integrity,
     ...(provenance.confidentiality ? { confidentiality: provenance.confidentiality } : {}),
+    ...(provenance.scope ? { scope: provenance.scope } : {}),
     ...(provenance.sources !== undefined ? { sources: [...provenance.sources] } : {}),
+    ...(provenance.turn_sources !== undefined && provenance.turn_sources.length > 0
+      ? { turn_sources: [...provenance.turn_sources] }
+      : {}),
     ...(provenance.untrusted_sources !== undefined
       ? { untrusted_sources: [...provenance.untrusted_sources] }
       : {}),

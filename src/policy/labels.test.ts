@@ -22,6 +22,7 @@ import {
   hasMutationSink,
   isOperatorSuppliedDestination,
   labelForInboundEvent,
+  mergeApprovalProvenance,
   resolveApprovalRisk,
 } from "./labels.ts";
 
@@ -298,13 +299,13 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
         expect(decision.tier).toBe("approve");
         if (decision.tier === "approve") {
           expect(decision.summary).toContain(
-            "PROVENANCE WARNING: untrusted content in context (sources: mail_read, web_fetch)",
+            "PROVENANCE WARNING: untrusted content in context (sources: web_fetch, mail_read)",
           );
           const approval = gate.requestApproval(tool, args, decision.summary, Date.now(), {
             evalContext: { contextLabels: untrustedCtx },
           });
           expect(approval.warnings).toContain(
-            "PROVENANCE WARNING: untrusted content in context (sources: mail_read, web_fetch)",
+            "PROVENANCE WARNING: untrusted content in context (sources: web_fetch, mail_read)",
           );
         }
       }
@@ -326,7 +327,7 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
           { evalContext: { contextLabels: untrustedCtx } },
         );
         expect(approval.warnings).toContain(
-          "PROVENANCE WARNING: untrusted content in context (sources: mail_read, web_fetch)",
+          "PROVENANCE WARNING: untrusted content in context (sources: web_fetch, mail_read)",
         );
       }
     } finally {
@@ -666,7 +667,9 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
         expect(approvalEvent.data.provenance).toEqual({
           integrity: "untrusted",
           confidentiality: "private",
+          scope: "turn",
           sources: ["watch_inbox"],
+          turn_sources: ["watch_inbox"],
           untrusted_sources: ["watch_inbox"],
           restricted_sources: [],
         });
@@ -1526,6 +1529,44 @@ describe("Adversarial injection, exfiltration, compaction persistence, and reset
       expect(alreadyApproveSpan?.attributes[AGENT_ATTRS.POLICY_ESCALATION_KIND]).toBe(
         "already_approve",
       );
+
+      // MRU eviction keeps newest untrusted sources at index 0 and drops oldest past cap (16).
+      let mruCtx = EMPTY_CONTEXT_LABELS;
+      for (let i = 1; i <= 18; i += 1) {
+        mruCtx = accumulateContextLabel(
+          mruCtx,
+          { integrity: "untrusted", confidentiality: "private" },
+          `src_${i}`,
+        );
+      }
+      expect(mruCtx.untrustedSources).toHaveLength(16);
+      expect(mruCtx.untrustedSources[0]).toBe("src_18");
+      expect(mruCtx.untrustedSources).not.toContain("src_1");
+      expect(mruCtx.untrustedSources).not.toContain("src_2");
+
+      // Re-reading an existing source promotes it to index 0 without growing the cap.
+      mruCtx = accumulateContextLabel(
+        mruCtx,
+        { integrity: "untrusted", confidentiality: "private" },
+        "src_5",
+      );
+      expect(mruCtx.untrustedSources).toHaveLength(16);
+      expect(mruCtx.untrustedSources[0]).toBe("src_5");
+
+      // Scope attribution distinguishes clean turns in a tainted session from current-turn reads.
+      const sessionScope = buildApprovalProvenance(mruCtx, { turnUntrustedSources: [] });
+      expect(sessionScope?.scope).toBe("session");
+      expect(sessionScope?.turn_sources).toBeUndefined();
+      expect(sessionScope?.sources?.[0]).toBe("src_5");
+
+      const turnScope = buildApprovalProvenance(mruCtx, { turnUntrustedSources: ["web_search"] });
+      expect(turnScope?.scope).toBe("turn");
+      expect(turnScope?.turn_sources).toEqual(["web_search"]);
+      expect(turnScope?.sources?.[0]).toBe("web_search");
+
+      const merged = mergeApprovalProvenance(sessionScope, turnScope);
+      expect(merged?.scope).toBe("turn");
+      expect(merged?.turn_sources).toEqual(["web_search"]);
     } finally {
       db.close();
     }

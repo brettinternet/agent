@@ -520,16 +520,20 @@ export async function assembleKernelRuntime(
   };
 
   const envelopeStore = createTurnEnvelopeStore();
-  const { resolveTurnSourceHosts, resolveTurnRunMode, resolveTurnOperatorInputText } =
-    createTurnResolvers({
-      envelopeStore,
-      isDeepWorkerConversation: (conversationId) => deepWorkerConversations.has(conversationId),
-      isScheduleSession: (conversationId) => {
-        if (stores.scheduleConversationRunIds.has(conversationId)) return true;
-        const sid = stores.resolveSessionIdForConversation(conversationId);
-        return stores.sessions.get(sid)?.kind === "schedule";
-      },
-    });
+  const {
+    resolveTurnSourceHosts,
+    resolveTurnRunMode,
+    resolveTurnOperatorInputText,
+    resolveTurnProvenance,
+  } = createTurnResolvers({
+    envelopeStore,
+    isDeepWorkerConversation: (conversationId) => deepWorkerConversations.has(conversationId),
+    isScheduleSession: (conversationId) => {
+      if (stores.scheduleConversationRunIds.has(conversationId)) return true;
+      const sid = stores.resolveSessionIdForConversation(conversationId);
+      return stores.sessions.get(sid)?.kind === "schedule";
+    },
+  });
 
   const telemetryHooks = new TelemetryHookCoordinator({
     telemetry: stores.telemetry,
@@ -871,6 +875,7 @@ export async function assembleKernelRuntime(
           stores.resolveSessionIdForConversation(runtime.conversationId),
         resolveRunMode: resolveTurnRunMode,
         resolveOperatorInputText: resolveTurnOperatorInputText,
+        resolveTurnProvenance,
       }),
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
