@@ -84,6 +84,11 @@ describe("doctor health checks", () => {
           "extensions:",
           "  watch:",
           "    ingest_enabled: true",
+          "supervision:",
+          "  autopilot:",
+          "    rules:",
+          "      - { id: tests, effect: allow, command_prefix: [bun test] }",
+          "      - { id: anything-on-a, effect: allow, machines: [work-a] }",
         ].join("\n"),
       );
       const envPath = join(dir, ".env.local");
@@ -104,6 +109,12 @@ describe("doctor health checks", () => {
       expect(byName.get("model")?.status).toBe("fail");
       expect(byName.get("telegram")?.status).toBe("fail");
       expect(byName.get("watch:ingest")?.status).toBe("fail");
+      expect(byName.get("supervision:autopilot")).toEqual({
+        name: "supervision:autopilot",
+        status: "warn",
+        detail:
+          "allow rule(s) anything-on-a constrain none of tool, command_prefix, or path_within",
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

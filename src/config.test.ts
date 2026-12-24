@@ -109,6 +109,11 @@ describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", 
     expect(baseParsed.policy.labels.mode).toBe("shadow");
     expect(baseParsed.inbox.enabled).toBe(false);
     expect(baseParsed.channels.unharness.port).toBe(4174);
+    expect(baseParsed.supervision.autopilot).toEqual({
+      rules: [],
+      roots: {},
+      max_auto_allows_per_agent_per_hour: 30,
+    });
     expect(
       getExtensionConfig(baseParsed.extensions, memoryExtension).core_files.length,
     ).toBeGreaterThan(0);

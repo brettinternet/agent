@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { type AutopilotConfig, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableSessionEvent } from "../events/types.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
@@ -7,6 +8,7 @@ import { InboxRouter } from "../inbox/router.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import { QuestionStore } from "../questions/store.ts";
+import { AutopilotApprovals } from "./approval-rules.ts";
 import {
   PiBrokerQuestionRequestSchema,
   PiQuestionBroker,
@@ -19,6 +21,7 @@ function createTestHarness(
     defaultDeskDwellSeconds?: number;
     autoScheduleTimers?: boolean;
     writeDoc?: PiQuestionBrokerOptions["writeDoc"];
+    autopilot?: AutopilotConfig;
   } = {},
 ) {
   let currentNow = options.initialNow ?? 1_700_000_000_000;
@@ -54,6 +57,9 @@ function createTestHarness(
     writeDoc: options.writeDoc,
     now,
     autoScheduleTimers: options.autoScheduleTimers ?? false,
+    autopilot: options.autopilot
+      ? new AutopilotApprovals({ db, config: options.autopilot, supervision, now })
+      : undefined,
   });
 
   return { db, questions, events, presence, supervision, broker, emitted, now, advance };
@@ -707,6 +713,83 @@ describe("PiQuestionBroker", () => {
       router.stop();
       h.broker.stop();
       h.db.close();
+    }
+  });
+});
+
+describe("PiQuestionBroker autopilot approvals", () => {
+  const autopilot = (): AutopilotConfig =>
+    AutopilotConfigSchema.parse({
+      rules: [{ id: "tests", effect: "allow", source: "pi", command_prefix: ["bun test"] }],
+      roots: { "work-a": ["/Users/example/dev"] },
+    });
+  const question = {
+    header: "Command guard",
+    question: "Run `bun test`?",
+    options: [{ label: "Allow once" }, { label: "Block" }],
+  };
+  const approval = (over: Record<string, unknown> = {}) => ({
+    kind: "command",
+    command: "bun test src/herdr",
+    cwd: "/Users/example/dev/watch",
+    rule_id: "guard.unknown-command",
+    allow_option: "Allow once",
+    deny_option: "Block",
+    ...over,
+  });
+
+  test("answers a matching single-question approval with allow_option without surfacing it", async () => {
+    const { db, supervision, broker, emitted } = createTestHarness({ autopilot: autopilot() });
+    try {
+      supervision.setOverride("autopilot", 3_600_000);
+      const res = broker.submit("work-a", {
+        request_id: "piq-auto",
+        machine: "work-a",
+        agent: "pi-1",
+        questions: [question],
+        approval: approval(),
+      });
+      expect(res.status).toBe("answered");
+      expect(res.activeQuestionId).toBeNull();
+      const result = await broker.waitForResult("piq-auto", 0);
+      expect(result).toMatchObject({
+        status: "answered",
+        answers: [{ selectedOptions: ["Allow once"], resolvedBy: "rule:tests" }],
+      });
+      expect(emitted.filter((ev) => ev.type === "question.requested")).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test.each([
+    ["no approval", { questions: [question] }],
+    ["more than one question", { questions: [question, question], approval: approval() }],
+  ])("relays a request with %s", (_case, body) => {
+    const { db, supervision, broker, emitted } = createTestHarness({ autopilot: autopilot() });
+    try {
+      supervision.setOverride("autopilot", 3_600_000);
+      const res = broker.submit("work-a", { machine: "work-a", ...body });
+      expect(res.status).toBe("open");
+      expect(emitted.filter((ev) => ev.type === "question.requested")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test.each([
+    ["a command over 4000 characters", approval({ command: `bun test ${"x".repeat(4000)}` })],
+    ["an allow_option naming no option", approval({ allow_option: "Yes" })],
+    ["a deny_option naming no option", approval({ deny_option: "No" })],
+  ])("rejects a request with %s", (_case, body) => {
+    const { db, supervision, broker } = createTestHarness({ autopilot: autopilot() });
+    try {
+      supervision.setOverride("autopilot", 3_600_000);
+      expect(() =>
+        broker.submit("work-a", { machine: "work-a", questions: [question], approval: body }),
+      ).toThrow();
+    } finally {
+      db.close();
     }
   });
 });

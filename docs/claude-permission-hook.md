@@ -12,8 +12,16 @@ normal local TUI prompt without blocking.
   `PolicyGate` approval. Desk `away` creates a content-bound `PolicyGate`
   approval (`claude_permission_request`).
 - **Fail-closed:** Timeouts, aborted waits, expired requests, withdrawn
-  requests, and transport errors return a `deny` decision. The broker never
-  auto-allows.
+  requests, and transport errors return a `deny` decision.
+- **Autopilot rules:** Only in the `autopilot` supervision mode, a request
+  matching a host-configured rule in `supervision.autopilot.rules` returns
+  `allow` or `deny` immediately, resolved by `rule:<id>`, without a `PolicyGate`
+  approval or phone prompt. Anything else relays as in `away`. The rule inputs
+  are `tool_name`, `tool_input` paths and `command`, `cwd`, `machine`, and trust
+  profile; the defaults ship with no rules. See
+  [Autopilot Rules](agent-brokers.md#autopilot-rules). With `?async=true` a
+  rule-resolved request returns `status: "resolved"`, `rule_id`, and
+  `hook_output`.
 - **Redacted & labeled:** Secret patterns and sensitive keys in `tool_input` are
   redacted before persistence or display. Requests from restricted hosts carry
   `RESTRICTED` warnings and `confidentiality: "restricted"` provenance.

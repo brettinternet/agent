@@ -15,6 +15,7 @@ import {
   type PolicyGate,
   resolveApprovalRisk,
 } from "../policy/gate.ts";
+import { type AutopilotApprovals, redactToolInput } from "./approval-rules.ts";
 
 export const CLAUDE_PERMISSION_TOOL_NAME = "claude_permission_request";
 export const CODEX_PERMISSION_TOOL_NAME = "codex_permission_request";
@@ -34,10 +35,7 @@ export const MIN_BROKER_EXPIRES_IN_SECONDS = 15;
 export const MAX_BROKER_EXPIRES_IN_SECONDS = 900;
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]+$/;
-const SECRET_KEY_RE =
-  /^(?:.*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|authorization|token)$/i;
 
-const MAX_REDACT_DEPTH = 8;
 const MAX_SUMMARY_CHARS = 240;
 const MAX_TITLE_CHARS = 120;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -88,6 +86,13 @@ export type BrokerSubmitResult =
       readonly approvalId: string;
       readonly actionHash: string;
       readonly expiresAt: number;
+    }
+  | {
+      /** Resolved by an autopilot rule without a `PolicyGate` approval or operator prompt. */
+      readonly status: "resolved";
+      readonly requestId: string;
+      readonly ruleId: string;
+      readonly outcome: BrokerTerminalOutcome;
     };
 
 export type BrokerTerminalOutcome =
@@ -173,6 +178,8 @@ export interface ClaudeApprovalBrokerOptions {
    */
   readonly emitApprovalRequested?: boolean;
   readonly onApprovalCreated?: (approval: ApprovalRecord) => Promise<void> | void;
+  /** Host-enforced autopilot rules evaluated for every relayed request. */
+  readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
 }
 
 interface RawBrokerRow {
@@ -198,36 +205,6 @@ function trimBounded(raw: string, maxChars: number): string {
   const flat = raw.replace(/\s+/g, " ").trim();
   if (flat.length <= maxChars) return flat;
   return `${flat.slice(0, Math.max(1, maxChars - 1))}…`;
-}
-
-function redactValue(value: unknown, depth = 0): unknown {
-  if (value === null || value === undefined) return value;
-  if (typeof value === "string") {
-    return redactInboxText(value);
-  }
-  if (typeof value !== "object") {
-    return value;
-  }
-  if (depth >= MAX_REDACT_DEPTH) {
-    return Array.isArray(value) ? "[truncated]" : { _truncated: true };
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1));
-  }
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (val === undefined) continue;
-    if (SECRET_KEY_RE.test(key) && typeof val === "string" && val.length > 0) {
-      out[key] = "[REDACTED]";
-    } else {
-      out[key] = redactValue(val, depth + 1);
-    }
-  }
-  return out;
-}
-
-function redactToolInput(input: Record<string, unknown>): Record<string, unknown> {
-  return redactValue(input, 0) as Record<string, unknown>;
 }
 
 function extractPrimaryPreview(toolInput: Record<string, unknown>): string | null {
@@ -368,6 +345,7 @@ export class ClaudeApprovalBroker {
   private readonly defaultSessionId: string;
   private readonly emitApprovalRequested: boolean;
   private readonly onApprovalCreated?: (approval: ApprovalRecord) => Promise<void> | void;
+  private readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
   private readonly waiters = new Map<string, Set<(outcome: BrokerWaitOutcome) => void>>();
 
   constructor(options: ClaudeApprovalBrokerOptions) {
@@ -384,6 +362,7 @@ export class ClaudeApprovalBroker {
     this.defaultSessionId = options.defaultSessionId?.trim() || DEFAULT_SESSION_ID;
     this.emitApprovalRequested = options.emitApprovalRequested ?? false;
     this.onApprovalCreated = options.onApprovalCreated;
+    this.autopilot = options.autopilot;
     this.initSchema();
   }
 
@@ -518,6 +497,17 @@ export class ClaudeApprovalBroker {
     const restricted = this.isRestrictedHost(parsed.machine, normalizedClient);
     const sessionId = parsed.session_id?.trim() || this.defaultSessionId;
 
+    const ruled = this.autopilot?.evaluate({
+      source: parsed.source,
+      tool: parsed.tool_name,
+      toolInput: parsed.tool_input,
+      cwd: parsed.cwd ?? null,
+      machine: host,
+      client: normalizedClient,
+      agent,
+      terminal: paneId,
+    });
+
     const herdrGroupKey = computeHerdrGroupKey(
       machine || agent || paneId
         ? {
@@ -527,6 +517,51 @@ export class ClaudeApprovalBroker {
           }
         : null,
     );
+
+    if (ruled && ruled.effect !== "ask" && ruled.ruleId) {
+      const outcome: BrokerTerminalOutcome =
+        ruled.effect === "allow"
+          ? {
+              status: "approved",
+              requestId,
+              approvalId: `rule:${ruled.ruleId}:${requestId}`,
+              decision: { behavior: "allow" },
+            }
+          : {
+              status: "denied",
+              requestId,
+              approvalId: `rule:${ruled.ruleId}:${requestId}`,
+              decision: { behavior: "deny", message: `Denied by autopilot rule:${ruled.ruleId}` },
+            };
+      this.db
+        .prepare(
+          `INSERT INTO claude_approval_broker (
+             request_id, approval_id, action_hash, session_id, client,
+             machine, agent, pane_id, herdr_group_key, tool_name,
+             status, decision_json, created_at, expires_at, resolved_at, source
+           )
+           VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          requestId,
+          outcome.approvalId,
+          sessionId,
+          normalizedClient,
+          machine,
+          agent,
+          paneId,
+          herdrGroupKey,
+          parsed.tool_name,
+          outcome.status,
+          JSON.stringify(outcome.decision),
+          nowMs,
+          nowMs,
+          nowMs,
+          parsed.source,
+        );
+      this.publishDecisionDoc(outcome, machine, nowMs);
+      return { status: "resolved", requestId, ruleId: ruled.ruleId, outcome };
+    }
 
     const redactedInput = redactToolInput(parsed.tool_input);
     const redactedCwd = parsed.cwd ? redactInboxText(parsed.cwd) : undefined;

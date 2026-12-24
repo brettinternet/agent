@@ -81,7 +81,7 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
   {
     name: "autopilot",
     description: "Put the assistant in charge for a bounded time",
-    args_hint: "<duration>",
+    args_hint: "<duration>|log [n]",
   },
   {
     name: "desk",

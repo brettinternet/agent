@@ -118,6 +118,53 @@ export const FleetAttentionConfigSchema = z
   .strict();
 
 export type FleetAttentionConfig = z.infer<typeof FleetAttentionConfigSchema>;
+const AUTOPILOT_RULE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+export const AutopilotRuleSchema = z
+  .object({
+    id: z.string().regex(AUTOPILOT_RULE_ID_RE, "rule id must match [A-Za-z0-9._-]{1,64}"),
+    effect: z.enum(["allow", "deny"]),
+    source: z.enum(["claude", "pi", "codex"]).optional(),
+    tool: z.string().trim().min(1).max(128).optional(),
+    /** Each entry is one argv prefix written space-separated, e.g. `bun test`. */
+    command_prefix: z.array(z.string().trim().min(1).max(200)).min(1).optional(),
+    path_within: z.literal("cwd").optional(),
+    machines: z.array(z.string().regex(HOST_LABEL_RE, "invalid machine label")).min(1).optional(),
+    repos: z
+      .array(z.string().regex(/^[A-Za-z0-9._-]{1,100}$/, "invalid repo name"))
+      .min(1)
+      .optional(),
+  })
+  .strict();
+
+export type AutopilotRule = z.infer<typeof AutopilotRuleSchema>;
+
+export const DEFAULT_MAX_AUTO_ALLOWS_PER_AGENT_PER_HOUR = 30;
+
+export const AutopilotConfigSchema = z
+  .object({
+    rules: z
+      .array(AutopilotRuleSchema)
+      .default([])
+      .refine((rules) => new Set(rules.map((rule) => rule.id)).size === rules.length, {
+        message: "autopilot rule ids must be unique",
+      }),
+    roots: z
+      .record(
+        z.string().regex(HOST_LABEL_RE, "invalid machine label"),
+        z.array(z.string().startsWith("/", "autopilot roots must be absolute paths")),
+      )
+      .default({}),
+    max_auto_allows_per_agent_per_hour: z
+      .number()
+      .int()
+      .min(0)
+      .max(1000)
+      .default(DEFAULT_MAX_AUTO_ALLOWS_PER_AGENT_PER_HOUR),
+  })
+  .strict();
+
+export type AutopilotConfig = z.infer<typeof AutopilotConfigSchema>;
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -788,6 +835,7 @@ export const AgentConfigSchema = z
             RunTemplateSchema,
           )
           .default({}),
+        autopilot: AutopilotConfigSchema.default(() => AutopilotConfigSchema.parse({})),
       })
       .strict()
       .default(() => ({
@@ -795,6 +843,7 @@ export const AgentConfigSchema = z
         attention: FleetAttentionConfigSchema.parse({}),
         keepalive: KeepaliveConfigSchema.parse({}),
         run_templates: {},
+        autopilot: AutopilotConfigSchema.parse({}),
       })),
     channels: z
       .object({
