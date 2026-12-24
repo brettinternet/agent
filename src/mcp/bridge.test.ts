@@ -972,7 +972,26 @@ serveStdio(() => {
         macos_bridge: true,
         lazy: true,
         command: ["echo"],
-        allow_tools: ["calendar_list", "calendar_create"],
+        allow_tools: [
+          "calendar_list",
+          "calendar_create",
+          "calendar_agenda",
+          "system_info",
+          "system_action",
+          "herdr_read",
+          "herdr_agent_prompt",
+          "tell_notify",
+          "watch_inbox",
+          "git_inspect",
+          "backlog_inspect",
+        ],
+      },
+      remote_watch: {
+        enabled: true,
+        host: "work-a",
+        lazy: true,
+        command: ["echo"],
+        allow_tools: ["herdr_read"],
       },
     };
     const bridge = await openMcpBridge(servers, dir);
@@ -983,6 +1002,39 @@ serveStdio(() => {
       expect(createTool?.description).toContain("batched `events`");
       const params = createTool?.parameters as { properties?: Record<string, unknown> } | undefined;
       expect(params?.properties?.events).toBeDefined();
+
+      // Host-bridge groups beyond macos (system, herdr, tell, watch, repos) also get real schemas.
+      const systemActionTool = bridge.tools.find((t) => t.name === "mcp_mac_host_system_action");
+      expect(systemActionTool?.description).toContain("keep_awake");
+      const sysParams = systemActionTool?.parameters as
+        | { properties?: Record<string, unknown>; additionalProperties?: boolean }
+        | undefined;
+      expect(sysParams?.properties?.action).toBeDefined();
+      expect(sysParams?.properties?.duration_minutes).toBeDefined();
+      expect(sysParams?.additionalProperties).toBe(false);
+
+      for (const [toolName, expectedProp] of [
+        ["mcp_mac_host_system_info", "action"],
+        ["mcp_mac_host_herdr_read", "target"],
+        ["mcp_mac_host_herdr_agent_prompt", "prompt"],
+        ["mcp_mac_host_tell_notify", "body"],
+        ["mcp_mac_host_watch_inbox", "limit"],
+        ["mcp_mac_host_git_inspect", "action"],
+        ["mcp_mac_host_backlog_inspect", "action"],
+        ["mcp_mac_host_calendar_agenda", "date"],
+      ] as const) {
+        const tool = bridge.tools.find((t) => t.name === toolName);
+        const toolParams = tool?.parameters as { properties?: Record<string, unknown> } | undefined;
+        expect(toolParams?.properties?.[expectedProp]).toBeDefined();
+      }
+
+      // Non-macos_bridge lazy servers (e.g. external watch relays) must not receive host-bridge
+      // herdr schemas whose parameter names differ from external relays.
+      const remoteHerdrRead = bridge.tools.find((t) => t.name === "mcp_remote_watch_herdr_read");
+      const remoteParams = remoteHerdrRead?.parameters as
+        | { properties?: Record<string, unknown> }
+        | undefined;
+      expect(remoteParams?.properties?.target).toBeUndefined();
 
       const db = new Database(":memory:");
       const gate = new PolicyGate(
@@ -1011,6 +1063,26 @@ serveStdio(() => {
           1,
         );
         expect(validation.ok).toBe(true);
+
+        // Invalid guessed args fail local validation before approval; valid keep_awake args pass.
+        expect(
+          gate.validatePlanStep(
+            {
+              tool_name: "mcp_mac_host_system_action",
+              args: { action: "caffeinate", minutes: 10 },
+            },
+            1,
+          ).ok,
+        ).toBe(false);
+        expect(
+          gate.validatePlanStep(
+            {
+              tool_name: "mcp_mac_host_system_action",
+              args: { action: "keep_awake", duration_minutes: 10 },
+            },
+            1,
+          ).ok,
+        ).toBe(true);
       } finally {
         db.close();
       }

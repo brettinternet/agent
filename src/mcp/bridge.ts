@@ -24,10 +24,17 @@ import {
 } from "../artifacts/mcp.ts";
 import type { ArtifactRecord, ArtifactStore } from "../artifacts/store.ts";
 import { isBrowserAllowedTool } from "../browser/policy.ts";
+import { createTellTools } from "../channels/tell.ts";
 import { resolveLocalPath, type TrustProfile } from "../config-primitives.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { createHerdrTools } from "../herdr/tools.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { type PolicyLabelOverrides, resolveToolLabel } from "../policy/labels.ts";
+import { createBacklogInspectTools } from "../repos/backlog-inspect.ts";
+import { createGitInspectTools } from "../repos/git-inspect.ts";
+import { createSystemTools } from "../system/tools.ts";
+import { createCalendarAgendaTool } from "../watch/calendar.ts";
+import { createWatchTools } from "../watch/tools.ts";
 import {
   type FetchFn,
   isOAuthCredentialExpiring,
@@ -1274,25 +1281,60 @@ let cachedMacosBridgeDescriptors: ReadonlyMap<string, McpToolDescriptor> | null 
 function getMacosBridgeDescriptors(): ReadonlyMap<string, McpToolDescriptor> {
   if (cachedMacosBridgeDescriptors) return cachedMacosBridgeDescriptors;
   const descriptors = new Map<string, McpToolDescriptor>();
-  for (const tool of createMacosTools({
-    config: {
-      app_name: "Personal Agent",
-      calendar: true,
-      reminders: true,
-      contacts: true,
-      notes: true,
-      mail: true,
-      imessage_read: true,
-      imessage_send: true,
-    },
-    platform: "darwin",
-  })) {
-    descriptors.set(tool.name, {
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.parameters as unknown as Record<string, unknown>,
-    });
-  }
+  const registerDescriptors = (
+    tools: readonly { name: string; description: string; parameters: unknown }[],
+  ) => {
+    for (const tool of tools) {
+      if (descriptors.has(tool.name)) continue;
+      descriptors.set(tool.name, {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.parameters as Record<string, unknown>,
+      });
+    }
+  };
+
+  registerDescriptors(
+    createMacosTools({
+      config: {
+        app_name: "Personal Agent",
+        calendar: true,
+        reminders: true,
+        contacts: true,
+        notes: true,
+        mail: true,
+        imessage_read: true,
+        imessage_send: true,
+      },
+      platform: "darwin",
+    }),
+  );
+  registerDescriptors(
+    createCalendarAgendaTool({
+      macosCalendarEnabled: true,
+      localWatchPath: null,
+      pullSources: [],
+    }),
+  );
+  registerDescriptors(createWatchTools(undefined as never));
+  registerDescriptors(createHerdrTools(undefined as never, undefined as never));
+  registerDescriptors(createTellTools(undefined as never));
+  registerDescriptors(createGitInspectTools(["/"]));
+  registerDescriptors(createBacklogInspectTools(["/"]));
+  registerDescriptors(
+    createSystemTools({
+      config: {
+        enabled: true,
+        outdated_packages: false,
+        allow_actions: true,
+        allowed_launchd_labels: [],
+        disk_paths: [],
+      },
+      rootDir: "/",
+      platform: "darwin",
+    }).tools,
+  );
+
   cachedMacosBridgeDescriptors = descriptors;
   return descriptors;
 }
