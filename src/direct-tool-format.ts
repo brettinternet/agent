@@ -598,7 +598,12 @@ function formatKnownToolJsonReply(
     nonEmptyString(parsed.paneId)
   ) {
     const kind = nonEmptyString(parsed.kind) ?? "agent";
-    const promptSuffix = parsed.prompted === true ? " with initial prompt" : "";
+    const promptSuffix =
+      parsed.prompted === true
+        ? " with initial prompt"
+        : nonEmptyString(parsed.reason)
+          ? `; initial prompt not delivered: ${String(parsed.reason)}`
+          : "";
     return `Started Herdr ${kind} agent **${String(parsed.name)}** in pane \`${String(parsed.paneId)}\`${promptSuffix}.`;
   }
   if (

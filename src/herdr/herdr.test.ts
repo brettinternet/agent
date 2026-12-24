@@ -1422,6 +1422,132 @@ describe("herdr-core backend and security boundaries", () => {
     }
   });
 
+  it("confirms first-prompt delivery from herdr-core state, sends at most once, and keeps undelivered launches live and watched", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-first-prompt-"));
+    const terminals: MockCoreTerminal[] = [];
+    // Per-scenario mock behavior: how the agent reacts to the launch, the send, and polling.
+    let onWait: (term: MockCoreTerminal) => void = () => {};
+    let onSend: (term: MockCoreTerminal) => unknown = (term) => ({
+      turn: term.turn ?? 0,
+      status: "idle",
+      started: false,
+    });
+    let onGetAfterSend: (term: MockCoreTerminal, getsAfterSend: number) => void = () => {};
+    let sendSeen = false;
+    let getsAfterSend = 0;
+    const newest = () => {
+      const term = terminals.at(-1);
+      if (!term) throw new Error("no terminal launched");
+      return term;
+    };
+    const mock = await startMockHerdrCoreServer({
+      terminals,
+      onCall: (method) => {
+        if (method === "terminal.wait") onWait(newest());
+        if (method === "terminal.send") {
+          sendSeen = true;
+          return onSend(newest());
+        }
+        if (method === "terminal.get" && sendSeen) onGetAfterSend(newest(), ++getsAfterSend);
+        return undefined;
+      },
+    });
+    const db = new Database(":memory:");
+    const noopRunner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const client = new HerdrClient(
+      { ...baseHerdrConfig([allowedDir]), allowed_kinds: ["pi", "claude", "codex"] },
+      noopRunner,
+      { socketPath: mock.socketPath, promptConfirmTimeoutMs: 1_200 },
+    );
+    const watcher = new HerdrWatcher(db, client);
+    const startTool = createHerdrTools(client, watcher).find((t) => t.name === "herdr_agent_start");
+    if (!startTool) throw new Error("missing herdr_agent_start");
+    const start = async (name: string, kind: "pi" | "claude" | "codex" = "pi") => {
+      sendSeen = false;
+      getsAfterSend = 0;
+      const callsBefore = mock.calls.length;
+      const res = await startTool.execute(
+        { name, kind, cwd: allowedDir, prompt: "run tests", use_primary_checkout: true } as never,
+        {} as never,
+        {} as never,
+      );
+      const part = res.content?.[0];
+      const result = JSON.parse(part?.type === "text" ? part.text : "{}") as {
+        paneId: string;
+        prompted: boolean;
+        status?: string;
+        blockedKind?: string;
+        reason?: string;
+      };
+      const calls = mock.calls.slice(callsBefore).map((c) => c.method);
+      return { result, calls, sends: calls.filter((m) => m === "terminal.send").length };
+    };
+
+    try {
+      // Accepted: prompted only after a post-send read shows `working`, for every kind.
+      onGetAfterSend = (term, n) => {
+        if (n === 2) term.status = { state: "working", app: term.argv[0] };
+      };
+      for (const kind of ["pi", "claude", "codex"] as const) {
+        const { result, calls, sends } = await start(`ok-${kind}`, kind);
+        expect(result).toMatchObject({ prompted: true, status: "working" });
+        expect(result.reason).toBeUndefined();
+        expect(sends).toBe(1);
+        const sendAt = calls.indexOf("terminal.send");
+        const getsAfter = calls.slice(sendAt + 1).filter((m) => m === "terminal.get");
+        expect(sendAt).toBeGreaterThan(calls.indexOf("terminal.run"));
+        expect(getsAfter.length).toBeGreaterThanOrEqual(2);
+      }
+
+      // A finished turn also confirms delivery.
+      onGetAfterSend = (term) => {
+        term.turn = 1;
+      };
+      expect((await start("ok-turn")).result.prompted).toBe(true);
+
+      // Never accepted within the bounded wait: prompted false, not thrown, terminal live and watched.
+      onGetAfterSend = () => {};
+      const timedOut = await start("slow-agent");
+      expect(timedOut.result).toMatchObject({ prompted: false, status: "idle" });
+      expect(timedOut.result.reason).toContain("not confirmed");
+      expect(timedOut.result.reason).toContain(`herdr_read ${timedOut.result.paneId}`);
+      expect(timedOut.sends).toBe(1);
+      expect(timedOut.calls).not.toContain("terminal.kill");
+      expect(terminals.find((t) => t.address === timedOut.result.paneId)?.state).toBe("live");
+      expect(watcher.list("").map((w) => w.name)).toContain("slow-agent");
+
+      // A failed send is reported once and never retried.
+      onSend = () => {
+        throw new Error("settle timeout");
+      };
+      const failed = await start("send-fails");
+      expect(failed.result.prompted).toBe(false);
+      expect(failed.result.reason).toContain("prompt send failed");
+      expect(failed.sends).toBe(1);
+      expect(watcher.list("").map((w) => w.name)).toContain("send-fails");
+
+      // Blocked at start (for example a folder trust dialog): reported with its kind, no send.
+      onWait = (term) => {
+        term.status = { state: "blocked", kind: "permission", app: term.argv[0] };
+      };
+      const blocked = await start("trust-dialog", "claude");
+      expect(blocked.result).toMatchObject({
+        prompted: false,
+        status: "blocked",
+        blockedKind: "permission",
+      });
+      expect(blocked.result.reason).toContain("herdr_unblock");
+      expect(blocked.sends).toBe(0);
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
   it("applies the fleet label contract on agent start, snapshot filters, and untrusted terminal labels", async () => {
     const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-labels-"));
     const agentTerminal = (

@@ -126,9 +126,22 @@ export async function startMockHerdrCoreServer(options: {
               children: [],
             });
             break;
-          case "terminal.send":
-            reply({ ok: true });
+          case "terminal.send": {
+            // Like herdr-core: refuse a blocked program unless forced; an accepted send
+            // to a live agent turns it `working`.
+            const found = options.terminals.find((t) => t.address === params.terminal);
+            const prior = found?.status?.state ?? null;
+            if (found && prior === "blocked" && params.force !== true) {
+              fail("blocked", "program is blocked");
+              break;
+            }
+            if (found && prior !== "blocked" && found.status) {
+              found.status = { ...found.status, state: "working" };
+              found.status_ms = Date.now();
+            }
+            reply({ turn: found?.turn ?? 0, status: prior, started: found ? true : null });
             break;
+          }
           case "terminal.keys":
             reply({ ok: true });
             break;

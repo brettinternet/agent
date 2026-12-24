@@ -307,6 +307,12 @@ cache-stable across turns, while tool groups scope `run_deep_task` workers:
   `policy.allow_note_folders`, or `policy.allow_calendars` (applies to native
   macOS tools and non-restricted `macos_bridge: true` MCP servers;
   `calendar_delete` is always Tier-2).
+- **Herdr launches (`herdr_agent_start`):** The result reports `prompted: true`
+  only after herdr-core shows the agent went `working` or advanced its turn.
+  Otherwise it returns `prompted: false` with a `reason`, the terminal's
+  `status` (and `blockedKind` when blocked at start, for `herdr_unblock`), and
+  keeps the terminal live and watched. The prompt is sent at most once; read the
+  terminal before sending it again.
 - **Batch plan approvals (`propose_plan`):** Multiple coordinated writes with
   fixed `{ steps: [{ tool_name, args }] }` arguments can be reviewed and
   approved once under the same `SHA-256("propose_plan" || 0x00 || JCS(args))`
