@@ -15,6 +15,7 @@ import type { HostTrustEntry, TrustProfile } from "../config-primitives.ts";
 import type { FollowupStore } from "../followups/store.ts";
 import type { HerdrClient } from "../herdr/client.ts";
 import type { Fleet } from "../herdr/fleet.ts";
+import type { RunStore } from "../herdr/runs.ts";
 import type { HerdrWatcher } from "../herdr/watcher.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import type { McpAuthSummary } from "../mcp/auth.ts";
@@ -108,6 +109,8 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly localWatchPath?: string | null;
   readonly herdr?: { readonly client: HerdrClient; readonly watcher: HerdrWatcher } | null;
   readonly fleet?: Fleet | null;
+  /** Run records written when an approved `herdr_agent_start` carries `labels.run`. */
+  readonly runs?: RunStore | null;
   readonly skills?: SkillCatalog;
   readonly skillScripts?: {
     readonly store: SkillScriptStore;

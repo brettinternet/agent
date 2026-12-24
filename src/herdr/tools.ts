@@ -1,6 +1,7 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { FLEET_LABEL_VALUE_PATTERN, FLEET_ROLES, type HerdrClient, labelsMatch } from "./client.ts";
+import type { RunStore } from "./runs.ts";
 import { DEFAULT_WATCH_STATES, type HerdrWatcher } from "./watcher.ts";
 
 const fleetLabelValue = () => Type.Optional(Type.String({ pattern: FLEET_LABEL_VALUE_PATTERN }));
@@ -18,7 +19,11 @@ const FleetLabelsSchema = (description: string) =>
     { additionalProperties: false, description },
   );
 
-export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
+export function createHerdrTools(
+  client: HerdrClient,
+  watcher: HerdrWatcher,
+  runs?: Pick<RunStore, "recordStart">,
+) {
   const herdrSnapshot = defineTool({
     name: "herdr_snapshot",
     description:
@@ -177,6 +182,19 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
         labels: Type.Optional(
           FleetLabelsSchema("Fleet labels: bl item ID, repo name, branch, role, run ID"),
         ),
+        keepalive: Type.Optional(
+          Type.Object(
+            {
+              max_actions: Type.Integer({ minimum: 1, maximum: 1000 }),
+              hours: Type.Number({ exclusiveMinimum: 0, maximum: 168 }),
+            },
+            {
+              additionalProperties: false,
+              description:
+                "Keepalive budget for the run (requires labels.run), bounded by supervision.keepalive",
+            },
+          ),
+        ),
         watch: Type.Optional(
           Type.Boolean({ description: "Automatically watch this agent for blocked/done alerts" }),
         ),
@@ -202,6 +220,12 @@ export function createHerdrTools(client: HerdrClient, watcher: HerdrWatcher) {
       if (args.watch !== false) {
         watcher.watch([started.name], DEFAULT_WATCH_STATES, args.machine);
       }
+      runs?.recordStart({
+        host: args.machine?.trim() || "local",
+        restricted: client.isRestrictedMachine(args.machine ?? ""),
+        args,
+        result: started,
+      });
       return { content: [{ type: "text", text: JSON.stringify(started) }] };
     },
   });

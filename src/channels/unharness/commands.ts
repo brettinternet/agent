@@ -26,8 +26,8 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
   },
   {
     name: "run",
-    description: "Run an approved skill script in codemode (or list available scripts)",
-    args_hint: "[<skill>/<script> [json-input]]",
+    description: "Run a skill script, or adopt or close a run",
+    args_hint: "[<skill>/<script> [json-input] | adopt <host/terminal> [duration] | close <id>]",
   },
   {
     name: "think",
@@ -91,6 +91,15 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     name: "fleet",
     description: "Show coding agents as a tree with their work and what they wait on",
     args_hint: "[host]",
+  },
+  {
+    name: "dispatch",
+    description: "Propose starting an agent from a run template",
+    args_hint: "<template> <cwd> [args]",
+  },
+  {
+    name: "runs",
+    description: "List open runs with root state, descendants, and keepalive budget",
   },
   {
     name: "ack",

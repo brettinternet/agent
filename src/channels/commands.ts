@@ -6,6 +6,7 @@ import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import { formatHandoffReplyText } from "../handoff.ts";
 import { formatFleetTree } from "../herdr/fleet.ts";
+import { formatRunsList } from "../herdr/runs.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import {
   parseSupervisionDuration,
@@ -560,6 +561,33 @@ export function formatSkillScriptsCommand(scripts: readonly SkillScriptStatusEnt
   return lines.join("\n");
 }
 
+const DISPATCH_USAGE = "Usage: `/dispatch <template> <cwd> [args]`.";
+
+async function handleRunCommand(
+  service: AgentService,
+  sub: "adopt" | "close",
+  target: string,
+  extra: string,
+): Promise<string> {
+  try {
+    if (sub === "close") {
+      if (!target) return "Usage: `/run close <id>`.";
+      return `Closed run \`${service.runs.close(target).id}\`.`;
+    }
+    if (!target)
+      return "Usage: `/run adopt <host/terminal> [duration]` — e.g. `/run adopt local/t7 2h`.";
+    const durationMs = extra ? parseSupervisionDuration(extra) : null;
+    if (extra && durationMs === null) {
+      return "Usage: `/run adopt <host/terminal> [duration]` — e.g. `/run adopt local/t7 2h`.";
+    }
+    const run = await service.runs.adopt(target, durationMs);
+    const budget = run.budget ? ` with ${run.budget.maxActions} keepalive actions` : "";
+    return `Adopted \`${run.host}/${run.root}\` as run \`${run.id}\`${budget}.`;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 export async function handleSlashCommand(
   service: AgentService,
   command: string,
@@ -594,6 +622,10 @@ export async function handleSlashCommand(
     }
     case "run": {
       const trimmed = args.trim();
+      const [sub, target, extra] = trimmed.split(/\s+/);
+      if (sub === "adopt" || sub === "close") {
+        return handleRunCommand(service, sub, target ?? "", extra ?? "");
+      }
       if (!trimmed) {
         return formatSkillScriptsCommand(service.listSkillScripts());
       }
@@ -733,6 +765,21 @@ export async function handleSlashCommand(
       const host = args.trim();
       try {
         return formatFleetTree(await service.fleet.query(host ? { host } : {}));
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }
+    case "runs":
+      try {
+        return formatRunsList(await service.runs.list());
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    case "dispatch": {
+      const match = /^(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/.exec(args.trim());
+      if (!match?.[1] || !match[2]) return DISPATCH_USAGE;
+      try {
+        return await service.runs.dispatch(match[1], match[2], match[3] ?? "", sessionId);
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
       }

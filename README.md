@@ -190,6 +190,9 @@ Slash commands work in both Unharness and Telegram (`/approvals`, `/approve`,
 | `/new [note]` · `/compact [instructions]`               | Start a fresh thread or compact active context                                                                           |
 | `/handoff [instructions]`                               | Emit a redacted portable handoff artifact (`application/vnd.unharness.handoff+json`) for another backend                 |
 | `/fleet [host]`                                         | Tree of coding agents across fleet hosts and what each waits on, with no model call (see [docs/fleet.md](docs/fleet.md)) |
+| `/dispatch <template> <cwd> [args]`                     | Propose an approval-gated agent start from a `supervision.run_templates` entry (see [docs/fleet.md](docs/fleet.md#runs)) |
+| `/runs` · `/run adopt <host/terminal> [duration]`       | List open runs with root state, descendants, and keepalive budget, or record a run for an agent you launched             |
+| `/run close <id>`                                       | Close a run record                                                                                                       |
 | `/approvals` · `/approve <id\|all>` · `/deny <id\|all>` | List or resolve pending Tier-2 approvals                                                                                 |
 | `/ack [id\|all]` · `/stop [all]`                        | Acknowledge Tell escalations / cancel active (or all) runs                                                               |
 | `/away [duration]` · `/autopilot <duration>` · `/desk`  | Override the supervision mode (`desk`, `away`, `autopilot`) for a bounded time, or follow presence again                 |

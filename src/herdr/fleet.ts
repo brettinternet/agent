@@ -103,7 +103,7 @@ export type FleetHostResult =
   | { readonly source: FleetSource; readonly snapshot: FleetHostSnapshot }
   | { readonly source: FleetSource; readonly error: string };
 
-function terminalId(address: string): string {
+export function terminalId(address: string): string {
   return parseHerdrCoreAddress(address)?.terminal ?? address.trim().toLowerCase();
 }
 

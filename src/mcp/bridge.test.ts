@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { InMemoryTaskStore, TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import { z } from "zod";
+import { RunStore } from "../herdr/runs.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { openMcpAuthStore } from "./auth.ts";
 import {
@@ -1015,6 +1016,90 @@ serveStdio(() => {
       }
     } finally {
       await bridge.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+const FAKE_HERDR_HOST = `
+const decoder = new TextDecoder();
+let buf = "";
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "herdr", version: "1.0" } } });
+    } else if (msg.method === "tools/list") {
+      send({ id: msg.id, result: { tools: [{ name: "herdr_agent_start", description: "Start agent", inputSchema: { type: "object", additionalProperties: true } }] } });
+    } else if (msg.method === "tools/call") {
+      const args = msg.params.arguments ?? {};
+      send({ id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ name: args.name, kind: "pi", paneId: "t5", prompted: true }) }] } });
+    }
+  }
+}
+`;
+
+describe("Bridged herdr_agent_start run records", () => {
+  it("stores the run for an approved bridged start and shows and bounds its keepalive budget", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-mcp-runs-"));
+    const scriptPath = join(dir, "fake-herdr.ts");
+    await writeFile(scriptPath, FAKE_HERDR_HOST);
+    const db = new Database(":memory:");
+    const store = new RunStore(db, { now: () => 5_000 });
+    const servers = {
+      far_herdr: {
+        enabled: true,
+        command: [process.execPath, scriptPath],
+        host: "far-box",
+        allow_tools: ["herdr_agent_start"],
+        require_approval: ["herdr_agent_start"],
+        timeout_ms: 5000,
+      },
+    };
+    const bridge = await openMcpBridge(servers, dir, undefined, {
+      onToolResult: (event) => store.recordToolResult(event),
+    });
+    const args = {
+      name: "impl-7",
+      cwd: "/Users/example/dev/agent",
+      prompt: "Implement BL-7",
+      labels: { role: "supervisor", run: "run-far" },
+      keepalive: { max_actions: 3, hours: 1 },
+    };
+    try {
+      const gate = new PolicyGate(
+        db,
+        { approve: [], deny: [] },
+        { mcpServers: servers, keepaliveLimits: { maxActions: 10, maxHours: 4 } },
+      );
+      const decision = gate.evaluate("mcp_far_herdr_herdr_agent_start", args);
+      expect(decision.tier).toBe("approve");
+      expect(decision.tier === "approve" && decision.summary).toContain("keepalive 3 actions/1h");
+      expect(
+        gate.evaluate("mcp_far_herdr_herdr_agent_start", {
+          ...args,
+          keepalive: { max_actions: 3, hours: 9 },
+        }).tier,
+      ).toBe("deny");
+
+      const tool = bridge.tools.find((t) => t.name === "mcp_far_herdr_herdr_agent_start");
+      await tool?.execute(args, {} as never, {} as never);
+      expect(store.get("run-far")).toMatchObject({
+        host: "far_herdr",
+        root: "t5",
+        rootName: "impl-7",
+        role: "supervisor",
+        launchArgs: args,
+        budget: { maxActions: 3, expiresAt: 5_000 + 3_600_000 },
+      });
+    } finally {
+      await bridge.close();
+      db.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

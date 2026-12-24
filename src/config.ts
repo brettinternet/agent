@@ -36,6 +36,27 @@ import { DEFAULT_AUTOPILOT_MAX_HOURS } from "./inbox/presence.ts";
 import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 
+const KeepaliveLimitsSchema = z
+  .object({
+    max_actions: z.number().int().min(1).max(1000).default(20),
+    max_hours: z.number().positive().max(168).default(12),
+  })
+  .strict();
+
+const RunTemplateSchema = z
+  .object({
+    host: z.string().min(1).max(64).default("local"),
+    kind: z.enum(["pi", "claude", "codex"]).optional(),
+    role: z.enum(["supervisor", "worker", "verifier", "reviewer"]),
+    prompt: z
+      .string()
+      .min(1)
+      .max(8000)
+      .refine((p) => p.includes("{args}"), "run template prompt must contain {args}"),
+    use_primary_checkout: z.boolean().optional(),
+  })
+  .strict();
+
 export {
   CONFIDENTIALITY_LABELS,
   ConfidentialityLabelSchema,
@@ -745,11 +766,20 @@ export const AgentConfigSchema = z
       .object({
         autopilot_max_hours: z.number().positive().max(168).default(DEFAULT_AUTOPILOT_MAX_HOURS),
         attention: FleetAttentionConfigSchema.default(() => FleetAttentionConfigSchema.parse({})),
+        keepalive: KeepaliveLimitsSchema.default(() => KeepaliveLimitsSchema.parse({})),
+        run_templates: z
+          .record(
+            z.string().regex(/^[a-z][a-z0-9-]{0,22}$/, "invalid run template name"),
+            RunTemplateSchema,
+          )
+          .default({}),
       })
       .strict()
       .default(() => ({
         autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS,
         attention: FleetAttentionConfigSchema.parse({}),
+        keepalive: KeepaliveLimitsSchema.parse({}),
+        run_templates: {},
       })),
     channels: z
       .object({
