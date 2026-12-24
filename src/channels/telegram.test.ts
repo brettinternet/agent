@@ -1318,4 +1318,59 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("suppresses NO_REPLY replies on interactive messages so approval turns do not send a redundant message", async () => {
+    const db = new Database(":memory:");
+    const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = (async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      const method = url.slice(url.lastIndexOf("/") + 1);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      apiCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 300 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const channel = new TelegramChannel({
+      token: "test-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 0,
+      fetchImpl: fetchMock,
+    });
+
+    try {
+      await channel.handleUpdate(
+        {
+          update_id: 950,
+          message: {
+            message_id: 50,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_000_050,
+            text: "Keep baja awake for 10 minutes",
+          },
+        },
+        {
+          onMessage: async () => ({
+            wait: async () => ({
+              entryId: 10,
+              answerId: 11,
+              text: "NO_REPLY",
+              status: "completed",
+            }),
+          }),
+          onApprovalDecision: async () => "n/a",
+        },
+      );
+      await channel.flushPending();
+      await channel.waitForReplies();
+      expect(apiCalls.filter((c) => c.method === "sendMessage")).toHaveLength(0);
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });

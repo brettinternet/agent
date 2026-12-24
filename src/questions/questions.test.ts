@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AgentConfigSchema } from "../config.ts";
 import { DEEP_WORKER_INSTRUCTIONS } from "../deep-worker.ts";
 import { DEFAULT_SESSION_ID, type DurableSessionEvent } from "../events/types.ts";
@@ -129,7 +129,6 @@ describe("ask_user tool & service integration", () => {
         }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage(fauxText("Asked — waiting for your choice.")),
     ]);
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },
@@ -154,9 +153,12 @@ describe("ask_user tool & service integration", () => {
         if (ev.kind === "durable") durableEvents.push(ev);
       });
 
-      // Tool call returns immediately and ends the turn without blocking.
+      // Tool call terminates the turn immediately without a redundant follow-up LLM call.
       const reply = await service.ask("cli:q1", "Help with my afternoon conflict");
-      expect(reply).toContain("Asked");
+      expect(reply).toBeNull();
+      expect(
+        durableEvents.some((e) => e.type === "message.created" && e.data.role === "assistant"),
+      ).toBe(false);
 
       const open = service.questions.listOpen();
       expect(open).toHaveLength(1);
@@ -206,7 +208,6 @@ describe("ask_user tool & service integration", () => {
         }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage(fauxText("Asked.")),
     ]);
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },
@@ -249,7 +250,6 @@ describe("ask_user tool & service integration", () => {
         }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage(fauxText("Done.")),
     ]);
     const config = AgentConfigSchema.parse({
       channels: { tell: { enabled: false } },

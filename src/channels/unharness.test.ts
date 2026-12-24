@@ -3472,7 +3472,6 @@ describe("UnharnessChannel (USP v0)", () => {
         }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage(fauxText("I sent a question card.")),
       fauxAssistantMessage(fauxText("Great, moving Pat's 1:1 to 15:30.")),
     ]);
 
@@ -3573,9 +3572,9 @@ describe("UnharnessChannel (USP v0)", () => {
       );
       expect(initialBackend[0]?.event).toBe("sessions.snapshot");
 
-      // Trigger a turn that calls `ask_user` and ends immediately without blocking.
+      // Trigger a turn that calls `ask_user` and terminates immediately without a follow-up bubble.
       const askReply = await service.ask("cli:conflict", "Check my 14:00 conflict");
-      expect(askReply).toContain("question card");
+      expect(askReply).toBeNull();
 
       // Backend stream receives `question.requested` and `session.updated` with `open_questions: 1`.
       const afterAskEvents = await readBackendEventsUntil(
@@ -4333,7 +4332,6 @@ describe("UnharnessChannel (USP v0)", () => {
         }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage(fauxText("Asked the user.")),
       fauxAssistantMessage(fauxText("Booked Kyoto.")),
     ]);
     const config = AgentConfigSchema.parse({

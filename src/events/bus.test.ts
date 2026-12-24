@@ -16,6 +16,7 @@ import { InboxStore } from "../inbox/store.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { SessionEventBus } from "./bus.ts";
+import { couldStillBeNoReply } from "./pi-bridge.ts";
 import { DEFAULT_SESSION_ID, type DurableSessionEvent, type SessionEvent } from "./types.ts";
 
 function openTestDb(filePath = ":memory:"): Database {
@@ -642,6 +643,98 @@ describe("AgentService live event bus integration", () => {
       unsub();
       await service.close().catch(() => {});
       await herdrMock.close();
+    }
+  });
+
+  test("suppresses NO_REPLY text/thinking deltas and assistant message after approval block while flushing short prefixes like 'No'", async () => {
+    expect(couldStillBeNoReply("")).toBe(true);
+    expect(couldStillBeNoReply("  \n")).toBe(true);
+    expect(couldStillBeNoReply("No")).toBe(true);
+    expect(couldStillBeNoReply("  no_reply \n")).toBe(true);
+    expect(couldStillBeNoReply("No problem")).toBe(false);
+    expect(couldStillBeNoReply("NO_REPLY!")).toBe(false);
+
+    const dir = await testDirectory();
+    const { models, model } = fake([
+      // Turn 1: approval-gated tool blocked -> model thinks and returns NO_REPLY.
+      fauxAssistantMessage(
+        fauxToolCall("imessage_send", { to: "+15550001111", text: "On my way" }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([
+        fauxThinking("Approval card already shown; staying silent."),
+        fauxText("NO_REPLY"),
+      ]),
+      // Turn 2: legitimate short answer that is a prefix of NO_REPLY.
+      fauxAssistantMessage(fauxText("No")),
+    ]);
+
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({
+        extensions: {
+          macos: {
+            calendar: false,
+            reminders: false,
+            contacts: false,
+            notes: false,
+            imessage_send: true,
+          },
+        },
+        policy: { approve: ["imessage_send"] },
+      }),
+      platform: "darwin",
+    });
+
+    const observed: SessionEvent[] = [];
+    const unsub = service.events.subscribe((ev) => observed.push(ev));
+
+    try {
+      const reply1 = await service.ask("cli:appr-silent", "Text Alex I am on my way");
+      expect(reply1).toBe("NO_REPLY");
+      await service.root.waitForIdle(context);
+
+      await waitFor(() =>
+        observed.find((ev) => ev.kind === "durable" && ev.type === "run.finished"),
+      );
+
+      expect(observed.some((ev) => ev.kind === "durable" && ev.type === "approval.requested")).toBe(
+        true,
+      );
+      expect(
+        observed.some(
+          (ev) => ev.kind === "live" && (ev.type === "text.delta" || ev.type === "thinking.delta"),
+        ),
+      ).toBe(false);
+      expect(
+        observed.some(
+          (ev) =>
+            ev.kind === "durable" && ev.type === "message.created" && ev.data.role === "assistant",
+        ),
+      ).toBe(false);
+
+      // Turn 2: short "No" reply must flush text.delta and emit message.created.
+      observed.length = 0;
+      const reply2 = await service.ask("cli:short-no", "Did that send already?");
+      expect(reply2).toBe("No");
+      await service.root.waitForIdle(context);
+
+      await waitFor(() =>
+        observed.find(
+          (ev) =>
+            ev.kind === "durable" && ev.type === "message.created" && ev.data.role === "assistant",
+        ),
+      );
+      const streamedNo = observed
+        .filter((ev) => ev.kind === "live" && ev.type === "text.delta")
+        .map((ev) => (ev.kind === "live" && ev.type === "text.delta" ? ev.data.delta : ""))
+        .join("");
+      expect(streamedNo).toBe("No");
+    } finally {
+      unsub();
+      await service.close();
     }
   });
 });

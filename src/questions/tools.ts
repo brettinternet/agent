@@ -104,6 +104,7 @@ export function createQuestionTools(
             deduplicated: true,
             herdr_group_key: params.herdr_group_key,
           },
+          control: { terminate: true },
         };
       }
       const expiresAt =
@@ -137,6 +138,7 @@ export function createQuestionTools(
             ? { expires_at: new Date(record.expiresAt).toISOString() }
             : {}),
         },
+        control: { terminate: true },
       };
     },
   });

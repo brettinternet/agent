@@ -1935,7 +1935,7 @@ export class PolicyGate {
     });
     await this.notifyApprovalRequested(pending);
     return {
-      block: `Approval required (${pending.id}): ${pending.summary}. Tell the user an approval request was sent and wait for their confirmation before retrying with the exact same arguments.`,
+      block: `Approval required (${pending.id}): ${pending.summary}. An interactive approval card has already been shown to the user — wait for their confirmation without retrying with altered arguments. Reply with exactly NO_REPLY unless you also have other non-approval findings, tool errors, or questions to report.`,
     };
   }
 

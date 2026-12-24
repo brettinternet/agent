@@ -41,7 +41,7 @@ import {
 import { BlockerEscalator, type UnansweredBlocker } from "./inbox/blocker-escalation.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
-import { buildHerdrFocusUrl, type InboxEventRecord, InboxStore } from "./inbox/store.ts";
+import { buildHerdrFocusUrl, type InboxEventRecord, InboxStore, isNoReply } from "./inbox/store.ts";
 import { BlockerAdvisor, type BlockerInspectionHost, InboxTriageRunner } from "./inbox/triage.ts";
 import { normalizeMcpToolName } from "./mcp/bridge.ts";
 import { getMcpRemoteServers, type McpServerConfig } from "./mcp/config.ts";
@@ -866,7 +866,7 @@ async function main() {
         void service
           .waitForReply(submission)
           .then(async (reply) => {
-            if (reply?.text) {
+            if (reply?.text && !isNoReply(reply.text)) {
               await telegram?.sendText(event.chatId, reply.text, { entryId: reply.answerId });
             }
           })

@@ -31,6 +31,24 @@ import {
   type RunWaitState,
 } from "./types.ts";
 
+const NO_REPLY_TOKEN = "NO_REPLY";
+
+/**
+ * Returns true while streamed assistant text could still complete as a silent
+ * `NO_REPLY` sentinel (allowing leading/trailing whitespace and case variants).
+ * Live `text.delta` emission is held back while this holds so silent turns never
+ * flash `NO_REPLY` or cause layout shift under an approval card.
+ */
+export function couldStillBeNoReply(text: string): boolean {
+  const trimmedStart = text.trimStart().toUpperCase();
+  if (trimmedStart.length === 0) return true;
+  if (NO_REPLY_TOKEN.startsWith(trimmedStart)) return true;
+  return (
+    trimmedStart.startsWith(NO_REPLY_TOKEN) &&
+    trimmedStart.slice(NO_REPLY_TOKEN.length).trim().length === 0
+  );
+}
+
 const PASSIVE_ENTRY_KINDS = new Set([
   "agent.schedule_result",
   "agent.deep_result",
@@ -378,6 +396,7 @@ interface TrackedRun {
   startedAt: number;
   requestIds: string[];
   visualArtifactIds: string[];
+  approvalBlockedInRun?: boolean;
   failedError?: string;
   budgetExceededError?: string;
   stopped?: boolean;
@@ -404,7 +423,17 @@ export async function attachPiEventBridge(
   let activeRun: TrackedRun | null = null;
   let currentMessageId: string | null = null;
   const emittedLengths = new Map<number, number>();
+  let bufferedText = "";
+  let bufferedThinking = "";
+  let textGateOpen = false;
   let runCounter = 0;
+
+  const resetMessageStreamState = () => {
+    emittedLengths.clear();
+    bufferedText = "";
+    bufferedThinking = "";
+    textGateOpen = false;
+  };
 
   // Restore an in-progress run after process restart so resumed waits and completion
   // continue under the original `runId`.
@@ -483,6 +512,43 @@ export async function attachPiEventBridge(
     }
   };
 
+  const flushBufferedThinking = (runId: string, messageId: string) => {
+    if (!bufferedThinking) return;
+    const delta = bufferedThinking;
+    bufferedThinking = "";
+    options.bus.emitLive({ type: "thinking.delta", runId, messageId, delta }, sessionId);
+  };
+
+  const flushBufferedText = (runId: string, messageId: string) => {
+    flushBufferedThinking(runId, messageId);
+    textGateOpen = true;
+    if (!bufferedText) return;
+    const delta = bufferedText;
+    bufferedText = "";
+    options.bus.emitLive({ type: "text.delta", runId, messageId, delta }, sessionId);
+  };
+
+  const emitTextDelta = (runId: string, messageId: string, delta: string) => {
+    if (!delta) return;
+    if (textGateOpen) {
+      options.bus.emitLive({ type: "text.delta", runId, messageId, delta }, sessionId);
+      return;
+    }
+    bufferedText += delta;
+    if (!couldStillBeNoReply(bufferedText)) {
+      flushBufferedText(runId, messageId);
+    }
+  };
+
+  const emitThinkingDelta = (runId: string, messageId: string, delta: string) => {
+    if (!delta) return;
+    if (activeRun?.approvalBlockedInRun && !textGateOpen) {
+      bufferedThinking += delta;
+      return;
+    }
+    options.bus.emitLive({ type: "thinking.delta", runId, messageId, delta }, sessionId);
+  };
+
   const emitBlockDelta = (
     runId: string,
     messageId: string,
@@ -495,14 +561,14 @@ export async function attachPiEventBridge(
       if (block.text.length > prev) {
         const delta = block.text.slice(prev);
         emittedLengths.set(contentIndex, block.text.length);
-        options.bus.emitLive({ type: "text.delta", runId, messageId, delta }, sessionId);
+        emitTextDelta(runId, messageId, delta);
       }
     } else if (block.type === "thinking") {
       const prev = emittedLengths.get(contentIndex) ?? 0;
       if (block.thinking.length > prev) {
         const delta = block.thinking.slice(prev);
         emittedLengths.set(contentIndex, block.thinking.length);
-        options.bus.emitLive({ type: "thinking.delta", runId, messageId, delta }, sessionId);
+        emitThinkingDelta(runId, messageId, delta);
       }
     }
   };
@@ -511,7 +577,7 @@ export async function attachPiEventBridge(
   const ensureMessageId = (): string => {
     if (!currentMessageId) {
       currentMessageId = `msg_${randomUUID().slice(0, 8)}`;
-      emittedLengths.clear();
+      resetMessageStreamState();
     }
     return currentMessageId;
   };
@@ -519,7 +585,7 @@ export async function attachPiEventBridge(
   const handleEvent = async (event: AgentEvent): Promise<void> => {
     switch (event.type) {
       case "snapshot": {
-        emittedLengths.clear();
+        resetMessageStreamState();
         break;
       }
 
@@ -555,7 +621,7 @@ export async function attachPiEventBridge(
           visualArtifactIds: [],
         };
         currentMessageId = null;
-        emittedLengths.clear();
+        resetMessageStreamState();
         options.onRunStart?.(runId);
         options.bus.emitDurable(
           {
@@ -575,7 +641,7 @@ export async function attachPiEventBridge(
         const runId = ensureRunId();
         const messageId = `msg_${randomUUID().slice(0, 8)}`;
         currentMessageId = messageId;
-        emittedLengths.clear();
+        resetMessageStreamState();
         for (const [idx, block] of event.message.content.entries()) {
           emitBlockDelta(runId, messageId, idx, block);
         }
@@ -597,20 +663,14 @@ export async function attachPiEventBridge(
               if (!change.delta) break;
               const prev = emittedLengths.get(change.contentIndex) ?? 0;
               emittedLengths.set(change.contentIndex, prev + change.delta.length);
-              options.bus.emitLive(
-                { type: "text.delta", runId, messageId, delta: change.delta },
-                sessionId,
-              );
+              emitTextDelta(runId, messageId, change.delta);
               break;
             }
             case "thinking_delta": {
               if (!change.delta) break;
               const prev = emittedLengths.get(change.contentIndex) ?? 0;
               emittedLengths.set(change.contentIndex, prev + change.delta.length);
-              options.bus.emitLive(
-                { type: "thinking.delta", runId, messageId, delta: change.delta },
-                sessionId,
-              );
+              emitThinkingDelta(runId, messageId, change.delta);
               break;
             }
             case "message": {
@@ -619,7 +679,10 @@ export async function attachPiEventBridge(
               }
               break;
             }
-            case "toolcall_start":
+            case "toolcall_start": {
+              flushBufferedThinking(runId, messageId);
+              break;
+            }
             case "toolcall_delta":
               break;
           }
@@ -653,7 +716,7 @@ export async function attachPiEventBridge(
               sessionId,
             );
             currentMessageId = null;
-            emittedLengths.clear();
+            resetMessageStreamState();
             break;
           }
           for (const [idx, block] of message.content.entries()) {
@@ -662,10 +725,14 @@ export async function attachPiEventBridge(
 
           const { parts, plainText } = extractAssistantParts(message);
           const origin: MessageOrigin = activeRun?.origin ?? "user";
-          const suppressedProactive = origin === "proactive" && isNoReply(plainText);
+          const suppressedNoReply = isNoReply(plainText);
+
+          if (!suppressedNoReply) {
+            flushBufferedText(runId, messageId);
+          }
 
           // Attach any visual PNG artifacts rendered during this run so clients render them inline.
-          if (activeRun && activeRun.visualArtifactIds.length > 0 && !suppressedProactive) {
+          if (activeRun && activeRun.visualArtifactIds.length > 0 && !suppressedNoReply) {
             const attached = activeRun.visualArtifactIds.splice(0);
             for (const artifactId of attached) {
               if (!parts.some((p) => p.type === "artifact" && p.artifactId === artifactId)) {
@@ -674,7 +741,7 @@ export async function attachPiEventBridge(
             }
           }
 
-          if (!suppressedProactive && parts.length > 0) {
+          if (!suppressedNoReply && parts.length > 0) {
             options.bus.emitDurable(
               {
                 type: "message.created",
@@ -695,7 +762,7 @@ export async function attachPiEventBridge(
           }
 
           currentMessageId = null;
-          emittedLengths.clear();
+          resetMessageStreamState();
           break;
         }
 
@@ -778,7 +845,10 @@ export async function attachPiEventBridge(
         const resultMsg = event.entry?.model?.[0];
         const info = extractToolResultInfo(resultMsg);
         // Approval blocks already emit a dedicated approval.created card; omit redundant harness error rows.
-        if (info.isError && info.text.includes("Approval required (")) break;
+        if (info.isError && info.text.includes("Approval required (")) {
+          if (activeRun) activeRun.approvalBlockedInRun = true;
+          break;
+        }
         let status: "ok" | "error" | "denied" | "canceled";
         if (!event.entry) {
           status = "canceled";
@@ -863,7 +933,7 @@ export async function attachPiEventBridge(
           const finished = activeRun;
           activeRun = null;
           currentMessageId = null;
-          emittedLengths.clear();
+          resetMessageStreamState();
           // If the run produced visual PNG artifacts without a trailing assistant message, attach them now.
           if (finished.visualArtifactIds.length > 0) {
             options.bus.emitDurable(

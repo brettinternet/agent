@@ -11,6 +11,7 @@ import {
   prepareImageAttachment,
 } from "./channels/media.ts";
 import { loadConfig } from "./config.ts";
+import { isNoReply } from "./inbox/store.ts";
 import {
   buildAgentModels,
   resolveCompactionModelSelection,
@@ -127,7 +128,11 @@ async function chat() {
             const reply = await service.ask(`cli:${Date.now()}`, input, "followUp", {
               conversational: true,
             });
-            process.stdout.write(`agent> ${reply || "(no reply)"}\n\n`);
+            if (reply && !isNoReply(reply)) {
+              process.stdout.write(`agent> ${reply}\n\n`);
+            } else if (!reply) {
+              process.stdout.write("agent> (no reply)\n\n");
+            }
           } catch (error) {
             process.stdout.write(
               `Attachment failed: ${error instanceof Error ? error.message : String(error)}\n\n`,
@@ -145,7 +150,11 @@ async function chat() {
       const reply = await service.ask(`cli:${Date.now()}`, line, "followUp", {
         conversational: true,
       });
-      process.stdout.write(`agent> ${reply || "(no reply)"}\n\n`);
+      if (reply && !isNoReply(reply)) {
+        process.stdout.write(`agent> ${reply}\n\n`);
+      } else if (!reply) {
+        process.stdout.write("agent> (no reply)\n\n");
+      }
     }
   } finally {
     rl.close();

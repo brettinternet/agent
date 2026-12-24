@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
+import { isNoReply } from "../inbox/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionRecord } from "../questions/store.ts";
 import {
@@ -952,7 +953,7 @@ export class TelegramChannel implements Channel {
             this.recordMessageEntry(chatId, messageId, reply.entryId);
           }
         }
-        if (reply.text) {
+        if (reply.text && !isNoReply(reply.text)) {
           const dedupKey =
             reply.answerId !== undefined ? `${chatId}:${String(reply.answerId)}` : null;
           if (!dedupKey || !this.sentAnswers.has(dedupKey)) {
