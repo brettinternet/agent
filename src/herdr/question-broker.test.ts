@@ -864,6 +864,49 @@ describe("PiQuestionBroker autopilot approvals", () => {
       expect(surfaced?.prompt).toContain("[Focus in Herdr](https://inbox.example.com/focus/herdr?");
       expect(surfaced?.prompt).toContain("```sh\nrg -l foo\n```");
       expect(surfaced?.prompt).toContain("*Destructive-command checks remain enabled.*");
+
+      // Multiline Command: with internal blank lines stays inside one fenced block, rule id becomes
+      // inline code, and verbose multi-sentence explanation collapses into <details>.
+      const multiSub = broker.submit("pi-client", {
+        request_id: "piq-fmt-multi",
+        machine: localHost,
+        agent: "pi",
+        pane_id: "t6q",
+        questions: [
+          {
+            header: "Shell approval",
+            question: [
+              "Allow unverified shell command?",
+              "Incomplete embedded-code analysis found a destructive pattern",
+              "[heredoc.shell:incomplete-analysis]",
+              "",
+              "Embedded-code analysis did not finish, so the guard fell back to scanning the command text for destructive patterns and found one. Re-running may succeed if the analyser ran out of budget on a loaded machine.",
+              "",
+              "Command:",
+              "python3 -c '",
+              "import sqlite3",
+              "",
+              'conn = sqlite3.connect("/tmp/test.db")',
+              "",
+              "print(conn)'",
+            ].join("\n"),
+            options: [{ label: "Deny" }, { label: "Allow once" }],
+          },
+        ],
+        approval: approval({
+          command: "python3 -c 'print(1)'",
+          allow_option: "Allow once",
+          deny_option: "Deny",
+        }),
+      });
+      const multiSurfaced = multiSub.activeQuestionId
+        ? questions.get(multiSub.activeQuestionId)
+        : null;
+      expect(multiSurfaced?.prompt).toContain("`heredoc.shell:incomplete-analysis`");
+      expect(multiSurfaced?.prompt).toContain("<details><summary>Details</summary>");
+      expect(multiSurfaced?.prompt).toContain(
+        "```sh\npython3 -c '\nimport sqlite3\n\nconn = sqlite3.connect(\"/tmp/test.db\")\n\nprint(conn)'\n```",
+      );
     } finally {
       broker.stop();
       db.close();

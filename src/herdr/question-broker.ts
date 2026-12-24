@@ -358,48 +358,79 @@ function markdownFenceFor(content: string): string {
   return "`".repeat(Math.max(3, maxRun + 1));
 }
 
+const TRAILING_NOTE_RE = /^Destructive-command checks remain enabled\.?$/i;
+const RULE_ID_LINE_RE = /^\[([a-z0-9._-]+:[a-z0-9._-]+)\]$/i;
+
+function formatPreamble(rawBefore: string): string {
+  const paragraphs = rawBefore
+    .split(/\n{2,}/)
+    .map((para) =>
+      para
+        .split("\n")
+        .map((line) => {
+          const ruleMatch = RULE_ID_LINE_RE.exec(line.trim());
+          return ruleMatch?.[1] ? `\`${ruleMatch[1]}\`` : line;
+        })
+        .join("\n")
+        .trim(),
+    )
+    .filter((para) => para.length > 0);
+
+  if (paragraphs.length === 0) return "";
+  if (paragraphs.length === 1) return paragraphs[0] ?? "";
+
+  const lead = paragraphs[0] ?? "";
+  const rest = paragraphs.slice(1);
+  const restText = rest.join("\n\n");
+  if (restText.length >= 180) {
+    return `${lead}\n\n<details><summary>Details</summary>\n\n${restText}\n\n</details>`;
+  }
+  return [lead, ...rest].join("\n\n");
+}
+
 function formatQuestionBody(question: string): string {
   const lines = question.split("\n");
   const cmdLineIndex = lines.findIndex((line) => /^Command:\s*/.test(line));
-  if (cmdLineIndex === -1) return question;
+  if (cmdLineIndex === -1) return formatPreamble(question);
 
-  const before = lines.slice(0, cmdLineIndex).join("\n").trim();
+  const before = formatPreamble(lines.slice(0, cmdLineIndex).join("\n").trim());
   const cmdLine = lines[cmdLineIndex] ?? "";
   const inlineCommand = cmdLine.replace(/^Command:\s*/, "");
 
-  let commandText = inlineCommand;
-  let afterStartIndex = cmdLineIndex + 1;
-  if (!inlineCommand.trim()) {
-    const cmdLines: string[] = [];
-    while (afterStartIndex < lines.length) {
-      const nextLine = lines[afterStartIndex] ?? "";
-      if (
-        nextLine.trim() === "" ||
-        /^Destructive-command checks remain enabled\.?$/i.test(nextLine.trim())
-      ) {
-        break;
-      }
-      cmdLines.push(nextLine);
-      afterStartIndex += 1;
+  // Collect trailing footer notes from the end so internal blank lines inside
+  // multiline commands (e.g. `python3 -c '...'` or heredocs) stay inside one code block.
+  let cmdEndIndex = lines.length;
+  const trailingNotes: string[] = [];
+  while (cmdEndIndex > cmdLineIndex + 1) {
+    const tailLine = (lines[cmdEndIndex - 1] ?? "").trim();
+    if (tailLine === "") {
+      cmdEndIndex -= 1;
+      continue;
     }
-    commandText = cmdLines.join("\n");
+    if (TRAILING_NOTE_RE.test(tailLine)) {
+      trailingNotes.unshift(`*${tailLine}*`);
+      cmdEndIndex -= 1;
+      continue;
+    }
+    break;
   }
 
-  const afterLines = lines
-    .slice(afterStartIndex)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) =>
-      /^Destructive-command checks remain enabled\.?$/i.test(line) ? `*${line}*` : line,
-    );
+  const commandParts: string[] = [];
+  if (inlineCommand.trim().length > 0) {
+    commandParts.push(inlineCommand);
+  }
+  if (cmdEndIndex > cmdLineIndex + 1) {
+    commandParts.push(...lines.slice(cmdLineIndex + 1, cmdEndIndex));
+  }
+  const commandText = commandParts.join("\n").trim();
 
   const sections: string[] = [];
   if (before) sections.push(before);
-  if (commandText.trim()) {
+  if (commandText) {
     const fence = markdownFenceFor(commandText);
-    sections.push(`${fence}sh\n${commandText.trim()}\n${fence}`);
+    sections.push(`${fence}sh\n${commandText}\n${fence}`);
   }
-  if (afterLines.length > 0) sections.push(afterLines.join("\n"));
+  if (trailingNotes.length > 0) sections.push(trailingNotes.join("\n"));
   return sections.join("\n\n");
 }
 
