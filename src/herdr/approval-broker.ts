@@ -12,10 +12,17 @@ import {
 import {
   type ApprovalProvenance,
   type ApprovalRecord,
+  type ApprovalResolveError,
   type PolicyGate,
   resolveApprovalRisk,
 } from "../policy/gate.ts";
-import { type AutopilotApprovals, redactToolInput } from "./approval-rules.ts";
+import type { ApprovalGrant, GrantOffer } from "./approval-grants.ts";
+import {
+  type AutopilotApprovals,
+  decidedBy,
+  deriveGrantOffer,
+  redactToolInput,
+} from "./approval-rules.ts";
 
 export const CLAUDE_PERMISSION_TOOL_NAME = "claude_permission_request";
 export const CODEX_PERMISSION_TOOL_NAME = "codex_permission_request";
@@ -56,6 +63,12 @@ export const ClaudePermissionRequestSchema = z.object({
   machine: z.string().trim().min(1).max(64).optional(),
   agent: z.string().trim().min(1).max(64).optional(),
   pane_id: z.string().trim().min(1).max(80).optional(),
+  /** The requesting agent's Herdr `run` label; scopes a `/grant` to the run. */
+  run: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9._-]{1,64}$/, "run contains unsupported characters")
+    .optional(),
   expires_in_seconds: z
     .number()
     .int()
@@ -88,11 +101,23 @@ export type BrokerSubmitResult =
       readonly expiresAt: number;
     }
   | {
-      /** Resolved by an autopilot rule without a `PolicyGate` approval or operator prompt. */
+      /** Resolved by an autopilot rule or operator grant without a `PolicyGate` approval. */
       readonly status: "resolved";
       readonly requestId: string;
-      readonly ruleId: string;
+      readonly ruleId: string | null;
+      readonly grantId: string | null;
       readonly outcome: BrokerTerminalOutcome;
+    };
+
+/** Result of `/grant <approval-id>`: the approval outcome and the stored grant, if any. */
+export type BrokerGrantResult =
+  | { readonly ok: false; readonly message: string }
+  | {
+      readonly ok: true;
+      readonly outcome: BrokerTerminalOutcome;
+      readonly grant: ApprovalGrant | null;
+      /** Why no grant was stored when `grant` is null. */
+      readonly reason: string | null;
     };
 
 export type BrokerTerminalOutcome =
@@ -178,8 +203,8 @@ export interface ClaudeApprovalBrokerOptions {
    */
   readonly emitApprovalRequested?: boolean;
   readonly onApprovalCreated?: (approval: ApprovalRecord) => Promise<void> | void;
-  /** Host-enforced autopilot rules evaluated for every relayed request. */
-  readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
+  /** Host-enforced autopilot rules and operator grants evaluated for every relayed request. */
+  readonly autopilot?: Pick<AutopilotApprovals, "evaluate" | "createGrant">;
 }
 
 interface RawBrokerRow {
@@ -199,6 +224,18 @@ interface RawBrokerRow {
   created_at: number;
   expires_at: number;
   resolved_at: number | null;
+  grant_offer: string | null;
+}
+
+const GRANT_HINT = " · /grant allows similar for 1h";
+
+function parseGrantOffer(raw: string | null): GrantOffer {
+  if (!raw) return { kind: "none", reason: "the request predates grants" };
+  try {
+    return JSON.parse(raw) as GrantOffer;
+  } catch {
+    return { kind: "none", reason: "the stored grant offer is unreadable" };
+  }
 }
 
 function trimBounded(raw: string, maxChars: number): string {
@@ -345,7 +382,7 @@ export class ClaudeApprovalBroker {
   private readonly defaultSessionId: string;
   private readonly emitApprovalRequested: boolean;
   private readonly onApprovalCreated?: (approval: ApprovalRecord) => Promise<void> | void;
-  private readonly autopilot?: Pick<AutopilotApprovals, "evaluate">;
+  private readonly autopilot?: Pick<AutopilotApprovals, "evaluate" | "createGrant">;
   private readonly waiters = new Map<string, Set<(outcome: BrokerWaitOutcome) => void>>();
 
   constructor(options: ClaudeApprovalBrokerOptions) {
@@ -400,6 +437,9 @@ export class ClaudeApprovalBroker {
       this.db.exec(
         "ALTER TABLE claude_approval_broker ADD COLUMN source TEXT NOT NULL DEFAULT 'claude'",
       );
+    }
+    if (!columns.some((column) => column.name === "grant_offer")) {
+      this.db.exec("ALTER TABLE claude_approval_broker ADD COLUMN grant_offer TEXT");
     }
   }
 
@@ -497,17 +537,6 @@ export class ClaudeApprovalBroker {
     const restricted = this.isRestrictedHost(parsed.machine, normalizedClient);
     const sessionId = parsed.session_id?.trim() || this.defaultSessionId;
 
-    const ruled = this.autopilot?.evaluate({
-      source: parsed.source,
-      tool: parsed.tool_name,
-      toolInput: parsed.tool_input,
-      cwd: parsed.cwd ?? null,
-      machine: host,
-      client: normalizedClient,
-      agent,
-      terminal: paneId,
-    });
-
     const herdrGroupKey = computeHerdrGroupKey(
       machine || agent || paneId
         ? {
@@ -517,21 +546,36 @@ export class ClaudeApprovalBroker {
           }
         : null,
     );
+    const run = parsed.run ?? null;
 
-    if (ruled && ruled.effect !== "ask" && ruled.ruleId) {
+    const ruled = this.autopilot?.evaluate({
+      source: parsed.source,
+      tool: parsed.tool_name,
+      toolInput: parsed.tool_input,
+      cwd: parsed.cwd ?? null,
+      machine: host,
+      client: normalizedClient,
+      agent,
+      terminal: paneId,
+      run,
+      herdrGroupKey,
+    });
+    const decider = ruled ? decidedBy(ruled) : null;
+
+    if (ruled && decider) {
       const outcome: BrokerTerminalOutcome =
         ruled.effect === "allow"
           ? {
               status: "approved",
               requestId,
-              approvalId: `rule:${ruled.ruleId}:${requestId}`,
+              approvalId: `${decider}:${requestId}`,
               decision: { behavior: "allow" },
             }
           : {
               status: "denied",
               requestId,
-              approvalId: `rule:${ruled.ruleId}:${requestId}`,
-              decision: { behavior: "deny", message: `Denied by autopilot rule:${ruled.ruleId}` },
+              approvalId: `${decider}:${requestId}`,
+              decision: { behavior: "deny", message: `Denied by autopilot ${decider}` },
             };
       this.db
         .prepare(
@@ -560,8 +604,24 @@ export class ClaudeApprovalBroker {
           parsed.source,
         );
       this.publishDecisionDoc(outcome, machine, nowMs);
-      return { status: "resolved", requestId, ruleId: ruled.ruleId, outcome };
+      return {
+        status: "resolved",
+        requestId,
+        ruleId: ruled.ruleId,
+        grantId: ruled.grantId ?? null,
+        outcome,
+      };
     }
+
+    const grantOffer = deriveGrantOffer({
+      source: parsed.source,
+      tool: parsed.tool_name,
+      toolInput: parsed.tool_input,
+      machine: host,
+      restricted,
+      run,
+      herdrGroupKey,
+    });
 
     const redactedInput = redactToolInput(parsed.tool_input);
     const redactedCwd = parsed.cwd ? redactInboxText(parsed.cwd) : undefined;
@@ -572,7 +632,8 @@ export class ClaudeApprovalBroker {
     const rawSummary = preview
       ? `[${host}] ${profile.label} ${parsed.tool_name}: ${preview}`
       : `[${host}] ${profile.label} ${parsed.tool_name}`;
-    const summary = trimBounded(redactInboxText(rawSummary), MAX_SUMMARY_CHARS);
+    const hint = grantOffer.kind === "grant" ? GRANT_HINT : "";
+    const summary = `${trimBounded(redactInboxText(rawSummary), MAX_SUMMARY_CHARS - hint.length)}${hint}`;
     const title = trimBounded(
       redactInboxText(`${profile.label} ${parsed.tool_name}`),
       MAX_TITLE_CHARS,
@@ -613,9 +674,9 @@ export class ClaudeApprovalBroker {
         `INSERT INTO claude_approval_broker (
            request_id, approval_id, action_hash, session_id, client,
            machine, agent, pane_id, herdr_group_key, tool_name,
-           status, decision_json, created_at, expires_at, resolved_at, source
+           status, decision_json, created_at, expires_at, resolved_at, source, grant_offer
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL, ?, ?)`,
       )
       .run(
         requestId,
@@ -631,6 +692,7 @@ export class ClaudeApprovalBroker {
         nowMs,
         expiresAt,
         parsed.source,
+        JSON.stringify(grantOffer),
       );
 
     await this.policy.notifyApprovalRequested(approval);
@@ -674,6 +736,63 @@ export class ClaudeApprovalBroker {
       actionHash: approval.actionHash,
       expiresAt,
     };
+  }
+
+  /**
+   * Resolves a brokered approval on the operator's behalf: consumes the `PolicyGate`
+   * approval, emits `approval.resolved`, and settles the waiting hook.
+   */
+  resolveByOperator(
+    approvalId: string,
+    decision: "approved" | "denied",
+  ):
+    | { readonly ok: true; readonly outcome: BrokerTerminalOutcome }
+    | { readonly ok: false; readonly error: ApprovalResolveError } {
+    const nowMs = this.now();
+    const resolved = this.policy.resolveWithResult(approvalId, decision, { now: nowMs });
+    if (!resolved.ok) {
+      if (resolved.error === "expired") this.handleApprovalResolved(approvalId, "expired");
+      return { ok: false, error: resolved.error };
+    }
+    const sessionId = resolved.approval.sessionId || DEFAULT_SESSION_ID;
+    this.events?.emitDurable(
+      {
+        type: "approval.resolved",
+        sessionId,
+        approvalId: resolved.approval.id,
+        decision,
+        resolvedAt: resolved.approval.resolvedAt ?? nowMs,
+      },
+      sessionId,
+    );
+    const outcome = this.handleApprovalResolved(resolved.approval.id, decision);
+    return outcome ? { ok: true, outcome } : { ok: false, error: "not_found" };
+  }
+
+  /**
+   * `/grant <approval-id>`: approves a pending brokered approval and stores the grant derived
+   * from it at submission, or approves once and says why no grant was stored.
+   */
+  grant(approvalId: string, durationMs: number): BrokerGrantResult {
+    this.expireDue();
+    const row = this.db
+      .prepare("SELECT * FROM claude_approval_broker WHERE approval_id = ? AND status = 'pending'")
+      .get(approvalId) as RawBrokerRow | null;
+    if (!row) {
+      return { ok: false, message: `\`${approvalId}\` is not a pending brokered approval.` };
+    }
+    const resolved = this.resolveByOperator(approvalId, "approved");
+    if (!resolved.ok) {
+      return { ok: false, message: `Approval \`${approvalId}\`: ${resolved.error}.` };
+    }
+    const created = this.autopilot?.createGrant(
+      parseGrantOffer(row.grant_offer),
+      approvalId,
+      durationMs,
+    ) ?? { ok: false as const, reason: "autopilot approvals are not configured" };
+    return created.ok
+      ? { ok: true, outcome: resolved.outcome, grant: created.grant, reason: null }
+      : { ok: true, outcome: resolved.outcome, grant: null, reason: created.reason };
   }
 
   handleApprovalResolved(

@@ -42,6 +42,7 @@ function createTestHarness(
         db,
         config: options.autopilot,
         supervision,
+        events,
         resolveTrustProfile: options.resolveTrustProfile,
         now,
       })
@@ -58,7 +59,7 @@ function createTestHarness(
     emitApprovalRequested: options.emitApprovalRequested,
     autopilot,
   });
-  return { db, policy, events, presence, supervision, broker };
+  return { db, policy, events, presence, supervision, broker, autopilot };
 }
 
 const CODEX_RESERVED_DECISION_FIELDS = ["interrupt", "updatedInput", "updatedPermissions"];
@@ -1004,6 +1005,179 @@ describe("ClaudeApprovalBroker autopilot rules", () => {
       expect(listAutopilotAudit(db, 1)[0]).toMatchObject({ effect: "allow", ruleId: "tests" });
     } finally {
       await server.stop();
+      db.close();
+    }
+  });
+});
+
+describe("ClaudeApprovalBroker approval grants", () => {
+  const HOUR = 3_600_000;
+  const START = 1_700_000_000_000;
+  const request = (id: string, command: string, run = "run-1") => ({
+    request_id: id,
+    tool_name: "Bash",
+    tool_input: { command },
+    cwd: "/Users/example/dev/watch",
+    machine: "work-a",
+    agent: "claude-1",
+    pane_id: "work-a/t7",
+    run,
+  });
+  const setup = (
+    options: {
+      rules?: AutopilotConfig["rules"];
+      resolveTrustProfile?: (host: string) => "standard" | "restricted";
+    } = {},
+  ) => {
+    const clock = { now: START };
+    const harness = createTestHarness({
+      now: () => clock.now,
+      resolveTrustProfile: options.resolveTrustProfile,
+      autopilot: AutopilotConfigSchema.parse({
+        rules: options.rules ?? [],
+        roots: { "work-a": ["/Users/example/dev"] },
+      }),
+    });
+    const autopilot = harness.autopilot as AutopilotApprovals;
+    harness.supervision.setOverride("away", null);
+    const status = async (id: string, command: string, run?: string) =>
+      (await harness.broker.submit("work-a", request(id, command, run))).status;
+    const grantFrom = async (id: string, command: string) => {
+      const res = await harness.broker.submit("work-a", request(id, command));
+      if (res.status !== "pending") throw new Error(`expected pending, got ${res.status}`);
+      return { approvalId: res.approvalId, result: harness.broker.grant(res.approvalId, 2 * HOUR) };
+    };
+    return { ...harness, autopilot, clock, status, grantFrom };
+  };
+
+  test("/grant stores a run-scoped grant that allows the same leading argv in away and autopilot and relays another run", async () => {
+    const { db, broker, policy, supervision, autopilot, status, grantFrom } = setup();
+    try {
+      const { approvalId, result } = await grantFrom("first", "git status --short");
+      expect(policy.get(approvalId)?.summary).toContain("/grant");
+      expect(result.ok).toBe(true);
+      if (!result.ok || !result.grant) throw new Error("expected a grant");
+      expect(policy.get(approvalId)?.status).toBe("approved");
+      expect((await broker.waitForDecision("first", 1_000)).decision).toEqual({
+        behavior: "allow",
+      });
+      const grantId = result.grant.id;
+      expect(result.grant).toMatchObject({
+        source: "claude",
+        machine: "work-a",
+        scope: "run:run-1",
+        tool: "Bash",
+        argvPrefix: ["git", "status"],
+        expiresAt: START + 2 * HOUR,
+      });
+
+      expect(await broker.submit("work-a", request("away", "git status src"))).toMatchObject({
+        status: "resolved",
+        ruleId: null,
+        grantId,
+        outcome: { status: "approved", decision: { behavior: "allow" } },
+      });
+      supervision.setOverride("autopilot", HOUR);
+      expect(await broker.submit("work-a", request("auto", "git status"))).toMatchObject({
+        status: "resolved",
+        grantId,
+      });
+      expect(await status("other-run", "git status", "run-2")).toBe("pending");
+      expect(await status("other-argv", "git push")).toBe("pending");
+
+      expect(listAutopilotAudit(db, 10).filter((row) => row.grantId !== null)).toEqual([
+        expect.objectContaining({ mode: "autopilot", effect: "allow", reason: "grant", grantId }),
+        expect.objectContaining({ mode: "away", effect: "allow", reason: "grant", grantId }),
+      ]);
+      expect(autopilot.listGrants()).toEqual([expect.objectContaining({ id: grantId, uses: 2 })]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("/grant on a command that is not one simple command approves once and stores no grant", async () => {
+    const { db, broker, policy, autopilot, grantFrom } = setup();
+    try {
+      const { approvalId, result } = await grantFrom("chain", "git status && git push");
+      expect(policy.get(approvalId)?.summary).not.toContain("/grant");
+      expect(result).toMatchObject({
+        ok: true,
+        grant: null,
+        reason: "the command is not one simple command",
+        outcome: { status: "approved" },
+      });
+      expect((await broker.waitForDecision("chain", 1_000)).decision).toEqual({
+        behavior: "allow",
+      });
+      expect(autopilot.listGrants()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a deny rule, a sensitive path, and a restricted machine override a matching grant", async () => {
+    const trust = { restricted: false };
+    const { db, broker, supervision, autopilot, status, grantFrom } = setup({
+      rules: [{ id: "no-ignored", effect: "deny", command_prefix: ["git status --ignored"] }],
+      resolveTrustProfile: (host) =>
+        trust.restricted && host === "work-a" ? "restricted" : "standard",
+    });
+    try {
+      const { result } = await grantFrom("seed", "git status");
+      expect(result.ok && result.grant !== null).toBe(true);
+      expect(await status("granted", "git status")).toBe("resolved");
+
+      expect(await status("deny-away", "git status --ignored")).toBe("pending");
+      supervision.setOverride("autopilot", HOUR);
+      expect(
+        await broker.submit("work-a", request("deny-auto", "git status --ignored")),
+      ).toMatchObject({
+        status: "resolved",
+        ruleId: "no-ignored",
+        grantId: null,
+        outcome: { status: "denied" },
+      });
+
+      expect(await status("sensitive", "git status .env.local")).toBe("pending");
+
+      trust.restricted = true;
+      expect(await status("restricted", "git status")).toBe("pending");
+      const restricted = await grantFrom("restricted-grant", "git status");
+      expect(restricted.result).toMatchObject({
+        ok: true,
+        grant: null,
+        reason: "the request came from a restricted-trust machine",
+        outcome: { status: "approved" },
+      });
+      expect(autopilot.listGrants()).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a grant stops matching after its expiry, after revoke, and after the mode returns to desk", async () => {
+    const { db, presence, supervision, autopilot, clock, status, grantFrom } = setup();
+    try {
+      await grantFrom("expiring", "bun test");
+      clock.now += 2 * HOUR - 1;
+      expect(await status("before-expiry", "bun test")).toBe("resolved");
+      clock.now += 1;
+      expect(await status("after-expiry", "bun test")).toBe("pending");
+
+      const revoked = await grantFrom("revoked", "bun test");
+      const revokedId = (revoked.result.ok && revoked.result.grant?.id) || "missing";
+      expect(await status("before-revoke", "bun test")).toBe("resolved");
+      expect(autopilot.revokeGrants(revokedId)).toEqual([revokedId]);
+      expect(await status("after-revoke", "bun test")).toBe("pending");
+
+      await grantFrom("desk", "bun test");
+      expect(await status("before-desk", "bun test")).toBe("resolved");
+      presence.report("desk-host", { state: "active", ttl_seconds: 180 });
+      expect(supervision.clearOverride().mode).toBe("desk");
+      supervision.setOverride("away", null);
+      expect(autopilot.listGrants()).toEqual([]);
+      expect(await status("after-desk", "bun test")).toBe("pending");
+    } finally {
       db.close();
     }
   });

@@ -54,7 +54,7 @@ and the `presence` value passed to inbox skill scripts.
 | Mode        | Behavior                                                                                                                                                          |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `desk`      | The operator manages agents. Brokers pass through; Herdr events wait for the attention queue.                                                                     |
-| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram).                                                                                    |
+| `away`      | Requests relay to the phone (Unharness approval and question cards, Telegram), except those an operator [grant](#grants) covers.                                  |
 | `autopilot` | Resolves approvals matching `supervision.autopilot.rules` in host code, relays the rest like `away`, and keeps recorded runs alive (see [Keepalive](#keepalive)). |
 
 ### Effective mode
@@ -72,14 +72,17 @@ exactly as presence going `away` does.
 
 All are handled in Unharness, Telegram, and the CLI chat without a model call.
 
-| Command                 | Effect                                                                                    |
-| ----------------------- | ----------------------------------------------------------------------------------------- |
-| `/away [duration]`      | Override to `away`, for example `/away 30m`. Without a duration it lasts until `/desk`.   |
-| `/autopilot <duration>` | Override to `autopilot`, for example `/autopilot 2h`. Required, at most the maximum.      |
-| `/autopilot log [n]`    | Print the last `n` (default 10) autopilot rule evaluations with redacted input.           |
-| `/desk`                 | Clear any override; the mode follows presence again.                                      |
-| `/mode`                 | Show the mode, its source (`presence` or `override`), and the expiry. `/status` does too. |
-| `/brief`                | Print the [return brief](#return-brief) for the period since the previous brief.          |
+| Command                   | Effect                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------- |
+| `/away [duration]`        | Override to `away`, for example `/away 30m`. Without a duration it lasts until `/desk`.   |
+| `/autopilot <duration>`   | Override to `autopilot`, for example `/autopilot 2h`. Required, at most the maximum.      |
+| `/autopilot log [n]`      | Print the last `n` (default 10) autopilot rule evaluations with redacted input.           |
+| `/grant <id> [dur]`       | Approve a relayed approval and allow similar requests for a while; see [Grants](#grants). |
+| `/grant revoke <id\|all>` | End one grant or every grant.                                                             |
+| `/grants`                 | List active grants with scope, matcher, remaining time, and use count.                    |
+| `/desk`                   | Clear any override; the mode follows presence again.                                      |
+| `/mode`                   | Show the mode, its source (`presence` or `override`), and the expiry. `/status` does too. |
+| `/brief`                  | Print the [return brief](#return-brief) for the period since the previous brief.          |
 
 Durations use hours and minutes: `30m`, `2h`, `1h30m`. `/autopilot` refuses a
 missing duration or one above `supervision.autopilot_max_hours` (default `12`)
@@ -87,6 +90,39 @@ and leaves the mode unchanged.
 
 Rules, per-machine roots, the hourly auto-allow cap, and the audit trail are
 described in [Autopilot Rules](agent-brokers.md#autopilot-rules).
+
+### Grants
+
+`/grant <approval-id> [duration]` approves a pending Claude Code or Codex
+approval relayed by the broker and stores a grant that auto-allows the same
+class of request from the same run or agent until it ends. The duration defaults
+to `1h`; one above `supervision.autopilot.grant_max_hours` (default `8`) is
+refused and nothing is approved. The relayed summary ends with
+`/grant allows similar for 1h` whenever a grant is possible.
+
+The daemon derives the grant from the request by fixed rules:
+
+| Part    | Rule                                                                                                                               |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Scope   | The request's `run` label when present, otherwise its Herdr group key (`herdr:<machine>:<terminal>`), plus its source and machine. |
+| Command | The tool name and the first argv token, plus the second when it does not start with `-`: `git status --short` grants `git status`. |
+| File    | The tool name with `path_within: cwd`: every path must stay inside the later request's own `cwd`.                                  |
+
+The request is approved once and no grant is stored when the command is not one
+simple command (any shell control, expansion, redirection, or leading `VAR=`),
+the tool has neither a command nor a file path, the request has no run label or
+Herdr agent, its input contains a secret, it came from a restricted-trust
+machine, or the mode is `desk`. The reply states the stored scope, matcher, and
+expiry, or why no grant was stored.
+
+Grants apply in `away` and `autopilot`, after the configured rules. A matching
+deny rule still wins (it denies in `autopilot` and relays in `away`), and every
+never-allow condition from [Autopilot Rules](agent-brokers.md#autopilot-rules)
+still relays: restricted machine, `cwd` outside the machine's roots, sensitive
+path, secret, and the hourly auto-allow cap. A grant ends at its expiry, on
+`/grant revoke <id|all>`, or as soon as the mode returns to `desk`. A decision
+made by a grant is audited as `grant:<id>` in `/autopilot log` and counted in
+the grant's uses. Grants never cover the assistant's own Tier-2 tools.
 
 Each change emits a durable `supervision.mode_changed` session event with
 `from`, `to`, `source`, and `expires_at` (epoch ms, or `null`).

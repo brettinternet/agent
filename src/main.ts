@@ -25,8 +25,10 @@ import { ProactiveFeedbackStore } from "./feedback/store.ts";
 import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
-import { ClaudeApprovalBroker, ClaudePermissionRequestSchema } from "./herdr/approval-broker.ts";
-import { AutopilotApprovals } from "./herdr/approval-rules.ts";
+import {
+  type ClaudeApprovalBroker,
+  ClaudePermissionRequestSchema,
+} from "./herdr/approval-broker.ts";
 import { FleetAttentionMonitor } from "./herdr/attention.ts";
 import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
@@ -508,35 +510,18 @@ async function main() {
       : null;
     const herdrClient = service.herdr?.client;
     const defaultBrokerDwellSeconds = config.inbox.sources["herdr:*"]?.desk_dwell_seconds ?? 60;
-    const autopilot = new AutopilotApprovals({
-      db: service.store.appDb,
-      config: config.supervision.autopilot,
-      supervision,
-      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
-    });
     questionBroker = new PiQuestionBroker({
       db: service.store.appDb,
       questions: service.questions,
       presence: supervision,
       events: service.events,
       defaultDeskDwellSeconds: defaultBrokerDwellSeconds,
-      autopilot,
+      autopilot: service.autopilot,
       writeDoc: herdrClient
         ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
         : undefined,
     });
-    approvalBroker = new ClaudeApprovalBroker({
-      db: service.store.appDb,
-      policy: service.policy,
-      presence: supervision,
-      events: service.events,
-      restrictedHosts: collectRestrictedHosts(config),
-      resolveTrustProfile: (host) => resolveHostTrustProfile(config, host),
-      autopilot,
-      writeDoc: herdrClient
-        ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
-        : undefined,
-    });
+    approvalBroker = service.approvalBroker;
     const fleetQuestionBroker = questionBroker;
     const fleetApprovalBroker = approvalBroker;
     service.fleet?.addPendingSource(() => [
@@ -761,28 +746,11 @@ async function main() {
       },
       onApprovalDecision: async (event) => {
         if (event.approvalId !== "all" && approvalBroker?.getByApprovalId(event.approvalId)) {
-          const resolved = service.policy.resolveWithResult(event.approvalId, event.decision);
-          if (!resolved.ok) {
-            if (resolved.error === "expired") {
-              approvalBroker.handleApprovalResolved(event.approvalId, "expired");
-            }
-            return `Approval ${event.approvalId}: ${resolved.error}.`;
-          }
-          const sid = resolved.approval.sessionId || DEFAULT_SESSION_ID;
-          service.events.emitDurable(
-            {
-              type: "approval.resolved",
-              sessionId: sid,
-              approvalId: resolved.approval.id,
-              decision: event.decision,
-              resolvedAt: resolved.approval.resolvedAt ?? Date.now(),
-            },
-            sid,
-          );
-          approvalBroker.handleApprovalResolved(resolved.approval.id, event.decision);
+          const resolved = approvalBroker.resolveByOperator(event.approvalId, event.decision);
+          if (!resolved.ok) return `Approval ${event.approvalId}: ${resolved.error}.`;
           return event.decision === "approved"
-            ? `Allowed Claude Code permission request (${resolved.approval.id}).`
-            : `Denied Claude Code permission request (${resolved.approval.id}).`;
+            ? `Allowed Claude Code permission request (${event.approvalId}).`
+            : `Denied Claude Code permission request (${event.approvalId}).`;
         }
         const res =
           event.approvalId === "all"

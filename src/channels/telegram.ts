@@ -86,6 +86,8 @@ const TELEGRAM_COMMANDS = [
     command: "autopilot",
     description: "Put the assistant in charge for a bounded time (/autopilot 2h)",
   },
+  { command: "grant", description: "Approve and allow similar requests (/grant <id> [2h])" },
+  { command: "grants", description: "Active approval grants with scope, matcher, and uses" },
   { command: "fleet", description: "Tree of coding agents, their work, and what they wait on" },
   { command: "brief", description: "What happened since the last brief" },
   { command: "dispatch", description: "Start an agent from a run template (approval-gated)" },

@@ -31,7 +31,8 @@ export interface ReturnBriefOptions {
 
 interface AuditGroup {
   effect: string;
-  ruleId: string | null;
+  /** `rule:<id>` or `grant:<id>`. */
+  decidedBy: string | null;
   count: number;
   at: number;
   machine: string;
@@ -191,7 +192,7 @@ export class ReturnBrief {
     if (!hasTable(this.db, "autopilot_audit")) return [];
     const rows = this.db
       .prepare(
-        `SELECT at, machine, agent, terminal, tool, input_preview, effect, rule_id
+        `SELECT at, machine, agent, terminal, tool, input_preview, effect, rule_id, grant_id
            FROM autopilot_audit
           WHERE at >= ? AND at < ? AND effect IN ('allow', 'deny')
           ORDER BY id DESC`,
@@ -205,10 +206,16 @@ export class ReturnBrief {
       input_preview: string;
       effect: string;
       rule_id: string | null;
+      grant_id: string | null;
     }>;
     const groups = new Map<string, AuditGroup>();
     for (const row of rows) {
-      const key = `${row.effect}\0${row.rule_id ?? ""}`;
+      const decidedBy = row.grant_id
+        ? `grant:${row.grant_id}`
+        : row.rule_id
+          ? `rule:${row.rule_id}`
+          : null;
+      const key = `${row.effect}\0${decidedBy ?? ""}`;
       const group = groups.get(key);
       if (group) {
         group.count += 1;
@@ -216,7 +223,7 @@ export class ReturnBrief {
       }
       groups.set(key, {
         effect: row.effect,
-        ruleId: row.rule_id,
+        decidedBy,
         count: 1,
         at: row.at,
         machine: row.machine,
@@ -238,7 +245,7 @@ export class ReturnBrief {
         .prepare(
           `SELECT created_at, expires_at, machine, agent, pane_id, tool_name, status
              FROM claude_approval_broker
-            WHERE created_at >= ? AND created_at < ? AND approval_id NOT LIKE 'rule:%'`,
+            WHERE created_at >= ? AND created_at < ? AND approval_id NOT LIKE 'rule:%' AND approval_id NOT LIKE 'grant:%'`,
         )
         .all(since, until) as Array<{
         created_at: number;
@@ -352,7 +359,7 @@ export class ReturnBrief {
       lines.push("", "**Decided for you**");
       for (const g of auto) {
         const origin = [g.machine, g.agent ?? g.terminal].filter(Boolean).join("/");
-        const rule = g.ruleId ? ` ${code(`rule:${g.ruleId}`)}` : "";
+        const rule = g.decidedBy ? ` ${code(g.decidedBy)}` : "";
         lines.push(
           `- ${g.effect}${rule} ×${g.count} · latest ${formatSpan(until - g.at)} ago · ${origin} · ${g.tool}: ${code(g.preview)}`,
         );

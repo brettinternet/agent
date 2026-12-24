@@ -101,7 +101,9 @@ to `local`). Resolving or closing that Herdr pane cancels all `deferred` and
 In the `autopilot` supervision mode (see `docs/fleet.md`), host code resolves
 structured approval requests from both brokers against
 `supervision.autopilot.rules` before relaying them. Outside `autopilot` every
-request takes the normal relay path, and rules have no effect.
+request takes the normal relay path, and rules have no effect, except that
+operator grants from `/grant` also apply in `away` (see
+[Grants](fleet.md#grants)).
 
 ### The `approval` object
 
@@ -199,18 +201,19 @@ and no roots. `task doctor` warns about an allow rule that constrains none of
   must normalise lexically inside `cwd`. Symlinks are not resolved because the
   daemon may not share the agent's filesystem.
 
-Whatever the rules say, these always evaluate to `ask` instead of `allow`: a
-mode other than `autopilot`, a restricted-trust machine or client, a missing
-`cwd` or one outside `supervision.autopilot.roots.<machine>` (a machine with no
-roots never auto-allows), a `cwd`, path, unquoted command argument, or value
-after an `=` in an argument (`--env-file=.env.local`) on the sensitive-path
-list, a tool input in which redaction found a secret, and an agent that already
-received `max_auto_allows_per_agent_per_hour` automatic allows in the last hour.
+Whatever the rules or grants say, these always evaluate to `ask` instead of
+`allow`: `desk`, `away` without a matching grant, a restricted-trust machine or
+client, a missing `cwd` or one outside `supervision.autopilot.roots.<machine>`
+(a machine with no roots never auto-allows), a `cwd`, path, unquoted command
+argument, or value after an `=` in an argument (`--env-file=.env.local`) on the
+sensitive-path list, a tool input in which redaction found a secret, and an
+agent that already received `max_auto_allows_per_agent_per_hour` automatic
+allows in the last hour.
 
 Every evaluation is stored in `autopilot_audit` (30 days) with the time, mode,
-source, machine, agent, terminal, tool, redacted input preview, effect, rule ID,
-and reason. `/autopilot log [n]` prints the most recent rows without a model
-call.
+source, machine, agent, terminal, tool, redacted input preview, effect, rule or
+grant ID, and reason. `/autopilot log [n]` prints the most recent rows without a
+model call.
 
 ## Terminal Result Contract
 

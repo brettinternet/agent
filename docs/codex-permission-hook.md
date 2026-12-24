@@ -147,6 +147,7 @@ BROKER_URL="${AGENT_BROKER_URL:-http://127.0.0.1:8788/v1/broker/approvals/codex}
 BROKER_TOKEN="${AGENT_INBOX_TOKEN:-}"
 MACHINE="${HERDR_MACHINE:-$(hostname -s)}"
 PANE_ID="${HERDR_PANE_ID:-}"
+RUN_LABEL="${HERDR_RUN:-}"
 AGENT_NAME="${HERDR_AGENT:-codex}"
 EXPIRES_IN="${AGENT_BROKER_EXPIRES_SECONDS:-240}"
 
@@ -175,6 +176,7 @@ PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -c \
   --arg machine "$MACHINE" \
   --arg agent "$AGENT_NAME" \
   --arg pane_id "$PANE_ID" \
+  --arg run "$RUN_LABEL" \
   --argjson expires_in "$EXPIRES_IN" '
   {
     source: "codex",
@@ -189,6 +191,7 @@ PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -c \
     expires_in_seconds: $expires_in
   }
   + (if $pane_id != "" then { pane_id: $pane_id } else {} end)
+  + (if $run != "" then { run: $run } else {} end)
   | with_entries(select(.value != null))
 ')" || deny_fail_closed "Failed to build approval request (fail-closed)"
 
@@ -257,6 +260,7 @@ deny_fail_closed "Unsupported AGENT_BROKER_TRANSPORT: ${TRANSPORT} (fail-closed)
 | `AGENT_BROKER_EXPIRES_SECONDS` | `240`                                             | Approval TTL in seconds (`15`–`900`, HTTP wait <= `240`) |
 | `HERDR_MACHINE`                | `hostname -s`                                     | Machine identifier (e.g. `work-a`)                       |
 | `HERDR_PANE_ID`                | _(optional)_                                      | Herdr terminal coordinate (e.g. `work-a/t7`)             |
+| `HERDR_RUN`                    | _(optional)_                                      | The agent's Herdr `run` label; scopes `/grant` to it     |
 
 ## Broker API
 

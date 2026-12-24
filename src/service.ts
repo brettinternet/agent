@@ -26,6 +26,7 @@ import {
   collectRestrictedHosts,
   listHostTrustProfiles,
   loadSoulPrompt,
+  resolveHostTrustProfile,
 } from "./config.ts";
 import { type DeepJobCompleteHandler, type DeepJobRecord, listDeepJobs } from "./deep-worker.ts";
 import type { SessionEventRetentionOptions } from "./events/bus.ts";
@@ -44,6 +45,8 @@ import { FollowupStore } from "./followups/store.ts";
 // reader, and remote MCP). All config selection, status summaries, and domain store/task
 // construction stay inside the owning extension modules.
 import {
+  AutopilotApprovals,
+  ClaudeApprovalBroker,
   createHerdrFleet,
   createHerdrRuns,
   createHerdrRuntime,
@@ -220,6 +223,10 @@ export interface AgentService extends KernelService {
   readonly runs: Runs;
   /** Return brief on coming back to `desk` and `/brief`. */
   readonly brief: ReturnBrief;
+  /** Host-enforced autopilot rules, operator grants (`/grants`), and their audit. */
+  readonly autopilot: AutopilotApprovals;
+  /** Claude Code and Codex `PermissionRequest` broker (`/grant`). */
+  readonly approvalBroker: ClaudeApprovalBroker;
   /** A fleet host's tool for keepalive (in process, federated machine, or bridged); null when absent. */
   hostToolFor(host: string, rawTool: string): HostTool | null;
   /** Runs a keepalive call host-side once PolicyGate `evaluateRunAction` allows it. */
@@ -490,6 +497,29 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           : [],
       ),
   );
+  const resolveTrustProfile = (host: string) => resolveHostTrustProfile(config, host);
+  const autopilot = new AutopilotApprovals({
+    db: stores.store.appDb,
+    config: config.supervision.autopilot,
+    supervision,
+    events: stores.events,
+    resolveTrustProfile,
+    now: nowFn,
+  });
+  const herdrClient = herdr?.client;
+  const approvalBroker = new ClaudeApprovalBroker({
+    db: stores.store.appDb,
+    policy,
+    presence: supervision,
+    events: stores.events,
+    restrictedHosts,
+    resolveTrustProfile,
+    autopilot,
+    now: nowFn,
+    writeDoc: herdrClient
+      ? (key, value, machine) => herdrClient.setDoc(key, value, machine)
+      : undefined,
+  });
 
   const extensionDisposables: Array<() => void> = [];
   const disposeExtensions = () => {
@@ -1302,6 +1332,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     fleet,
     runs,
     brief,
+    autopilot,
+    approvalBroker,
     hostToolFor: (host, rawTool) => {
       const resolved = resolveHostTool(
         config.extensions,
