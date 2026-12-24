@@ -1,8 +1,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { FleetAttentionConfigSchema } from "../config.ts";
 import type { SupervisionMode } from "../inbox/presence.ts";
 import { InboxRouter } from "../inbox/router.ts";
 import { InboxStore } from "../inbox/store.ts";
+import { FleetAttention, FleetAttentionMonitor, type FleetAttentionNotice } from "./attention.ts";
+import { ReturnBrief } from "./brief.ts";
 import { createFleet, createFleetTool, type FleetSource, type FleetTerminal } from "./fleet.ts";
 import {
   type RunInspector,
@@ -15,6 +18,10 @@ import { RunStore } from "./runs.ts";
 const T0 = 1_800_000_000_000;
 const SETTLE_MS = 120_000;
 const WT = "/Users/example/dev/acme/.worktrees/bl-1-feature";
+const MINUTE = 60_000;
+const ATTENTION = FleetAttentionConfigSchema.parse({});
+const criteria = (checked: number) =>
+  `Project: ~/dev/acme\nBL-1: Feature\nStatus: in-progress | Priority: high\n\n## criteria\n${[1, 2, 3].map((n) => `- [${n <= checked ? "x" : " "}] c${n}`).join("\n")}`;
 
 function term(address: string, extra: Partial<FleetTerminal> = {}): FleetTerminal {
   return {
@@ -41,10 +48,13 @@ function handoffLabels(delivery: RunReportDelivery | undefined): string[] {
     .filter((label) => HANDOFF.has(label));
 }
 
-function setup(options: { restricted?: boolean } = {}) {
+function setup(
+  options: { restricted?: boolean; progressMinutes?: number; keepalive?: boolean } = {},
+) {
   const clock = { now: T0 };
   const now = () => clock.now;
   const db = new Database(":memory:");
+  const backlog = { checked: 2 };
   const store = new RunStore(db, { now });
   const agents: FleetTerminal[] = [
     term("t1", {
@@ -53,7 +63,7 @@ function setup(options: { restricted?: boolean } = {}) {
       labels: { role: "supervisor", run: "run-a", bl: "BL-1" },
       cwd: WT,
     }),
-    term("t2", { name: "worker", parent: "t1", status: "working", cwd: WT }),
+    term("t2", { name: "worker", parent: "t1", status: "working", statusMs: T0, cwd: WT }),
   ];
   const host = { agents };
   const source: FleetSource = {
@@ -64,7 +74,8 @@ function setup(options: { restricted?: boolean } = {}) {
       return { agents: host.agents, live: host.agents.map((a) => a.address) };
     },
   };
-  const fleet = createFleet([source], { now });
+  const attention = new FleetAttention(db, ATTENTION, { doneMinWorkingSeconds: 300, now });
+  const fleet = createFleet([source], { now, attention });
   if (!fleet) throw new Error("no fleet");
   const calls: Array<{ tool: RunInspectTool; args: Record<string, unknown> }> = [];
   const inspector: RunInspector = {
@@ -72,15 +83,27 @@ function setup(options: { restricted?: boolean } = {}) {
     async call(_host, tool, args) {
       calls.push({ tool, args });
       return tool === "backlog_inspect"
-        ? "Project: ~/dev/acme\nBL-1: Feature\nStatus: in-progress | Priority: high\n\n## criteria\n- [x] one\n- [ ] two\n- [x] three"
+        ? criteria(backlog.checked)
         : "## bl-1-feature...origin/bl-1-feature [ahead 2]\n M src/a.ts";
     },
   };
-  const reporter = new RunReporter({ store, fleet, inspector, settleSeconds: 120, now });
+  const reporter = new RunReporter({
+    store,
+    fleet,
+    inspector,
+    settleSeconds: 120,
+    progressMinutes: options.progressMinutes ?? 30,
+    now,
+  });
   store.recordStart({
     host: "local",
     restricted: options.restricted ?? false,
-    args: { name: "sup", cwd: WT, labels: { role: "supervisor", run: "run-a", bl: "BL-1" } },
+    args: {
+      name: "sup",
+      cwd: WT,
+      labels: { role: "supervisor", run: "run-a", bl: "BL-1" },
+      ...(options.keepalive ? { keepalive: { max_actions: 5, hours: 4 } } : {}),
+    },
     result: { name: "sup", paneId: "t1", worktreePath: WT },
   });
   const delivered: RunReportDelivery[] = [];
@@ -91,7 +114,34 @@ function setup(options: { restricted?: boolean } = {}) {
       a.address === "t2" ? { ...a, status, statusMs: clock.now } : a,
     );
   };
-  return { clock, db, store, host, fleet, calls, reporter, delivered, observe, worker };
+  const notices: FleetAttentionNotice[] = [];
+  const withdrawn: string[] = [];
+  const monitor = (mode: SupervisionMode) =>
+    new FleetAttentionMonitor({
+      fleet,
+      attention,
+      mode: () => mode,
+      herdrFocusBaseUrl: "https://herdr.example.com",
+      stuckRun: (entry, status, m) => reporter.stuckRun(entry, status, m),
+      notify: (notice) => void notices.push(notice),
+      withdraw: (tag) => void withdrawn.push(tag),
+    });
+  return {
+    clock,
+    db,
+    store,
+    host,
+    fleet,
+    calls,
+    backlog,
+    reporter,
+    delivered,
+    observe,
+    worker,
+    notices,
+    withdrawn,
+    monitor,
+  };
 }
 
 describe("run reports", () => {
@@ -256,6 +306,163 @@ describe("run reports", () => {
     const { runs } = JSON.parse(text) as { runs: unknown[] };
     expect(runs).toEqual([{ ...report }]);
     await expect(reporter.report("run-zz")).rejects.toThrow("Unknown run");
+    db.close();
+  });
+});
+
+describe("run progress and stuck members while away", () => {
+  it("sends a low-urgency, self-replacing update for a working run only after its facts change and progress_minutes pass", async () => {
+    const { clock, db, calls, backlog, delivered, observe } = setup();
+    await observe();
+    clock.now += 29 * MINUTE;
+    await observe();
+    expect(delivered).toHaveLength(0);
+
+    clock.now += MINUTE;
+    await observe();
+    expect(delivered).toHaveLength(1);
+    const [first] = delivered;
+    expect(first).toMatchObject({ kind: "progress", urgency: "low", tag: "fleet:run:run-a" });
+    expect(first?.report).toMatchObject({
+      state: "running",
+      elapsed_seconds: 30 * 60,
+      items: [{ id: "BL-1", status: "in-progress", criteria_checked: 2, criteria_total: 3 }],
+      checkouts: [],
+    });
+    expect(first?.text).toContain("`local/t1` supervisor done · 1 descendant (1 working)");
+    expect(first?.text).toContain("- BL-1 · in-progress · 2/3 criteria");
+    expect(calls.map((c) => c.tool)).toEqual(["backlog_inspect"]);
+
+    // Changed facts wait for progress_minutes since the last update.
+    backlog.checked = 3;
+    clock.now += 29 * MINUTE;
+    await observe();
+    expect(delivered).toHaveLength(1);
+    clock.now += MINUTE;
+    await observe();
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]?.tag).toBe("fleet:run:run-a");
+    expect(delivered[1]?.text).toContain("- BL-1 · in-progress · 3/3 criteria");
+
+    // Unchanged facts send nothing, however long the run works.
+    clock.now += 90 * MINUTE;
+    await observe();
+    expect(delivered).toHaveLength(2);
+    db.close();
+  });
+
+  it("sends no progress update in desk, with progress_minutes 0, or for a restricted host", async () => {
+    for (const [options, mode] of [
+      [{}, "desk"],
+      [{ progressMinutes: 0 }, "away"],
+      [{ progressMinutes: 0 }, "autopilot"],
+      [{ restricted: true }, "away"],
+    ] as const) {
+      const { clock, db, delivered, observe } = setup(options);
+      for (const step of [0, 30, 30, 30]) {
+        clock.now += step * MINUTE;
+        await observe(mode);
+      }
+      expect(delivered).toEqual([]);
+      db.close();
+    }
+  });
+
+  it("in away notices a stalled, orphaned, or supervisor-blocked run member once and withdraws it on resolution, but not an agent outside any run", async () => {
+    const stalledMs = ATTENTION.stalled_seconds * 1000;
+    const blockedMs = ATTENTION.blocked_stale_seconds * 1000;
+    for (const stuck of ["stalled", "orphaned", "blocked"] as const) {
+      const { clock, db, host, notices, withdrawn, monitor } = setup();
+      const away = monitor("away");
+      host.agents = [
+        ...host.agents.map((a) =>
+          a.address === "t2" && stuck === "blocked"
+            ? { ...a, status: "blocked" as const, statusMs: T0 }
+            : a,
+        ),
+        // Working with no turn advance, but not a member of any run.
+        term("t5", { name: "solo", statusMs: T0 }),
+        ...(stuck === "orphaned"
+          ? [term("t3", { name: "lost", parent: "t99", labels: { run: "run-a" }, statusMs: T0 })]
+          : []),
+      ];
+      await away.refresh();
+      clock.now += stuck === "blocked" ? blockedMs : stuck === "stalled" ? stalledMs : 0;
+      await away.refresh();
+      await away.refresh();
+      const member = stuck === "orphaned" ? "local/t3" : "local/t2";
+      expect(notices.map((n) => [n.entry.id, n.entry.class, n.urgency, n.run])).toEqual([
+        [member, stuck, "normal", "run-a"],
+      ]);
+      expect(notices[0]?.text).toContain("Run `run-a`");
+      expect(notices[0]?.text).toContain("[Focus in Herdr](https://herdr.example.com/focus/");
+      if (stuck === "blocked") expect(notices[0]?.entry.waiting_on).toBe("supervisor");
+
+      // Resolution withdraws the notice.
+      host.agents =
+        stuck === "orphaned"
+          ? host.agents.filter((a) => a.address !== "t3")
+          : host.agents.map((a) =>
+              a.address === "t2" ? { ...a, status: "working", statusMs: clock.now, turn: 2 } : a,
+            );
+      await away.refresh();
+      expect(withdrawn).toEqual([notices[0]?.tag]);
+      expect(notices).toHaveLength(1);
+      db.close();
+    }
+  });
+
+  it("in autopilot leaves a stalled member to keepalive while its run has an active budget", async () => {
+    for (const keepalive of [true, false]) {
+      const { clock, db, notices, monitor } = setup({ keepalive });
+      const autopilot = monitor("autopilot");
+      await autopilot.refresh();
+      clock.now += ATTENTION.stalled_seconds * 1000;
+      await autopilot.refresh();
+      expect(notices.map((n) => n.entry.class)).toEqual(keepalive ? [] : ["stalled"]);
+      db.close();
+    }
+  });
+
+  it("sends no stuck notice for a run on a restricted host", async () => {
+    const { clock, db, notices, monitor } = setup({ restricted: true });
+    const away = monitor("away");
+    await away.refresh();
+    clock.now += ATTENTION.stalled_seconds * 1000;
+    await away.refresh();
+    expect(notices).toEqual([]);
+    db.close();
+  });
+
+  it("lists runs that started, stopped, or closed in the brief period with item status and criteria now", async () => {
+    const { clock, db, store, fleet, reporter, observe, worker } = setup();
+    const brief = new ReturnBrief({ db, fleet, runs: reporter, now: () => clock.now });
+    clock.now += 60 * MINUTE;
+    const since = clock.now;
+    store.adopt({
+      id: "run-b",
+      host: "local",
+      root: "t9",
+      rootName: null,
+      kind: "pi",
+      role: null,
+      budget: null,
+    });
+    store.close("run-b", "operator");
+    worker("done");
+    await observe();
+    clock.now += SETTLE_MS;
+    await observe();
+
+    const { text, eventful, summary } = await brief.compose(since, clock.now + 1);
+    expect(eventful).toBe(true);
+    expect(summary).toContain("2 runs changed");
+    expect(text).toContain(
+      "**Runs**\n- `run-a` · stopped · now stopped · BL-1 in-progress 2/3 criteria\n- `run-b` · started, closed · now ended",
+    );
+    // A period in which no run changed lists none.
+    const later = await brief.compose(clock.now + 2, clock.now + 3);
+    expect(later.text).not.toContain("**Runs**");
     db.close();
   });
 });

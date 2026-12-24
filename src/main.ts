@@ -402,6 +402,7 @@ async function main() {
           attention: fleetAttention,
           mode: () => service.supervision.getStatus().mode,
           herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
+          stuckRun: (entry, status, mode) => runReporter?.stuckRun(entry, status, mode) ?? null,
           onStatus: (status) =>
             runReporter?.observe(status, {
               mode: service.supervision.getStatus().mode,
@@ -424,7 +425,7 @@ async function main() {
               messageId: `msg_fleet_attention_${crypto.randomUUID()}`,
               source: "fleet:attention",
               text: notice.text,
-              pushUrgency: "low",
+              pushUrgency: notice.urgency,
               notificationTag: notice.tag,
               ...(notice.focusUrl ? { correlation: { url: notice.focusUrl } } : {}),
             }),
