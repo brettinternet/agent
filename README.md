@@ -313,6 +313,12 @@ cache-stable across turns, while tool groups scope `run_deep_task` workers:
   `status` (and `blockedKind` when blocked at start, for `herdr_unblock`), and
   keeps the terminal live and watched. The prompt is sent at most once; read the
   terminal before sending it again.
+- **Bridged host controls:** A Host MCP Bridge started with `--groups system`
+  serves `system_info` (when `extensions.system.enabled`) and `system_action`
+  (when `allow_actions` is also true) from that host, so the assistant can keep
+  a bridged desk host awake. Bridged `system_action` needs Tier-2 approval with
+  the host badge unless the server's `auto_allow_tools` lists it (see
+  [docs/containers.md](docs/containers.md)).
 - **Batch plan approvals (`propose_plan`):** Multiple coordinated writes with
   fixed `{ steps: [{ tool_name, args }] }` arguments can be reviewed and
   approved once under the same `SHA-256("propose_plan" || 0x00 || JCS(args))`

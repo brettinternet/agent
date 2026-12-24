@@ -30,13 +30,22 @@ import { remindersExtension } from "../reminders-extension.ts";
 import { createBacklogInspectTools } from "../repos/backlog-inspect.ts";
 import { reposExtension } from "../repos/extension.ts";
 import { createGitInspectTools } from "../repos/git-inspect.ts";
+import { systemExtension } from "../system/extension.ts";
+import { createSystemTools, type KeepAwakeHandle, type SystemController } from "../system/tools.ts";
 import { createCalendarAgendaTool } from "../watch/calendar.ts";
 import { calendarExtension } from "../watch/calendar-extension.ts";
 import { watchExtension } from "../watch/extension.ts";
 import { WatchStore } from "../watch/store.ts";
 import { createWatchTools } from "../watch/tools.ts";
 
-export const HOST_BRIDGE_TOOL_GROUPS = ["macos", "herdr", "watch", "tell", "repos"] as const;
+export const HOST_BRIDGE_TOOL_GROUPS = [
+  "macos",
+  "herdr",
+  "watch",
+  "tell",
+  "repos",
+  "system",
+] as const;
 export type HostBridgeToolGroup = (typeof HOST_BRIDGE_TOOL_GROUPS)[number];
 
 const HOST_BRIDGE_GROUP_SET = new Set<string>(HOST_BRIDGE_TOOL_GROUPS);
@@ -96,6 +105,8 @@ export interface HostBridgeOptions {
   platform?: NodeJS.Platform;
   /** Argv-only command runner override (defaults to bunCommandRunner). */
   runner?: CommandRunner;
+  /** Optional `caffeinate` spawner override for `system_action` keep_awake (tests). */
+  spawnKeepAwake?: (durationSeconds: number, onExit: () => void) => KeepAwakeHandle;
   /** Optional pre-opened SQLite database for WatchStore / HerdrWatcher. */
   db?: Database;
   /** Optional SQLite file path for WatchStore / HerdrWatcher (defaults to in-memory). */
@@ -422,8 +433,8 @@ function boundToolContent(
 
 /**
  * Builds a narrow, fail-closed Host MCP Bridge exposing ONLY explicitly allowlisted
- * tool groups (`macos`, `herdr`, `watch`, `tell`, `repos`) while enforcing all host
- * containment invariants locally inside the bridge process.
+ * tool groups (`macos`, `herdr`, `watch`, `tell`, `repos`, `system`) while enforcing all
+ * host containment invariants locally inside the bridge process.
  */
 export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const groups = parseHostBridgeGroups(options.groups);
@@ -548,6 +559,23 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         blBin: reposConfig.backlog_bin,
       }),
     );
+  }
+
+  // `system` serves system_info when extensions.system.enabled, plus system_action only when
+  // allow_actions is also set. keep_awake runs `caffeinate -t <seconds>`, so the assertion stays
+  // bounded even if the bridge exits; close() also stops it.
+  let systemController: SystemController | null = null;
+  const systemConfig = getExtensionConfig(config.extensions, systemExtension);
+  if (selectedGroups.has("system") && systemConfig.enabled) {
+    const systemTools = createSystemTools({
+      config: systemConfig,
+      rootDir,
+      runner,
+      platform,
+      spawnKeepAwake: options.spawnKeepAwake,
+    });
+    systemController = systemTools.controller;
+    candidateTools.push(...systemTools.tools);
   }
 
   const toolMap = new Map<string, AnyHostTool>();
@@ -785,6 +813,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         clearInterval(presenceTimer);
         presenceTimer = null;
       }
+      systemController?.dispose();
       if (herdrWatcher) {
         try {
           herdrWatcher.stop();
