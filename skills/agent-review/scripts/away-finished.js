@@ -57,7 +57,9 @@ const projectRepo =
 const repository = payload.repository || details.repository || details.cwd || projectRepo || "";
 const githubRepo = payload.github_repo || details.github_repo || "";
 const gitRef = payload.ref || details.ref || "";
-const gitBranch = payload.branch || details.branch || "";
+const herdrLabels = (event.herdr && event.herdr.labels) || {};
+const gitBranch = payload.branch || details.branch || herdrLabels.branch || "";
+const workItem = typeof herdrLabels.bl === "string" ? `${herdrLabels.bl} · ` : "";
 
 // 1. Inspect CI first (before untrusted local repo output enters context labels).
 let ciState = "none";
@@ -230,7 +232,7 @@ store("last_check", {
 
 // 3. Notify only when broken (failing CI) or reviewable (non-empty diff and CI not pending).
 if (ciState === "failing") {
-  const label = repository || githubRepo || event.project || "coding agent";
+  const label = workItem + (herdrLabels.repo || repository || githubRepo || event.project || "coding agent");
   return {
     notify: true,
     urgency: "high",
@@ -243,7 +245,7 @@ if (ciState === "failing") {
 }
 
 if (hasDiff && ciState !== "pending") {
-  const label = repository || githubRepo || event.project || "coding agent";
+  const label = workItem + (herdrLabels.repo || repository || githubRepo || event.project || "coding agent");
   const ciNote =
     ciState === "passing" ? `CI passing (${ciPassed} check${ciPassed === 1 ? "" : "s"}).` : "No CI checks configured.";
   return {
