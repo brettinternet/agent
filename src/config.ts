@@ -140,6 +140,7 @@ export const AutopilotRuleSchema = z
 export type AutopilotRule = z.infer<typeof AutopilotRuleSchema>;
 
 export const DEFAULT_MAX_AUTO_ALLOWS_PER_AGENT_PER_HOUR = 30;
+export const DEFAULT_GRANT_MAX_HOURS = 8;
 
 export const AutopilotConfigSchema = z
   .object({
@@ -161,6 +162,8 @@ export const AutopilotConfigSchema = z
       .min(0)
       .max(1000)
       .default(DEFAULT_MAX_AUTO_ALLOWS_PER_AGENT_PER_HOUR),
+    /** Longest `/grant` duration; the default grant lasts 1 hour. */
+    grant_max_hours: z.number().positive().max(168).default(DEFAULT_GRANT_MAX_HOURS),
   })
   .strict();
 

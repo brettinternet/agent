@@ -14,6 +14,8 @@ import { redactInboxText } from "../inbox/store.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { type McpBridgeHandle, normalizeMcpToolName } from "../mcp/bridge.ts";
+import { ClaudeApprovalBroker } from "./approval-broker.ts";
+import { AutopilotApprovals } from "./approval-rules.ts";
 import { FleetAttention } from "./attention.ts";
 import { ReturnBrief } from "./brief.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
@@ -31,7 +33,7 @@ import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher, type WatchAlertHandler } from "./watcher.ts";
 
 export type { Fleet, HerdrClient, HerdrWatcher, HostTool, Runs, WatchAlertHandler };
-export { ReturnBrief, RunStore };
+export { AutopilotApprovals, ClaudeApprovalBroker, ReturnBrief, RunStore };
 
 const HERDR_MACHINE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HerdrTrustProfileSchema = z.enum(["standard", "restricted"]);

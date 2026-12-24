@@ -1,9 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { posix } from "node:path";
 import type { AutopilotConfig, AutopilotRule, TrustProfile } from "../config.ts";
+import type { SessionEventBus } from "../events/bus.ts";
 import type { SupervisionController, SupervisionMode } from "../inbox/presence.ts";
 import { redactInboxText } from "../inbox/store.ts";
 import { isSensitiveRelativePath } from "../sensitive-paths.ts";
+import {
+  type ApprovalGrant,
+  ApprovalGrantStore,
+  type GrantMatcher,
+  type GrantOffer,
+  grantScope,
+} from "./approval-grants.ts";
 
 export type ApprovalSource = "claude" | "pi" | "codex";
 export type ApprovalEffect = "allow" | "deny" | "ask";
@@ -16,6 +24,7 @@ export type ApprovalReason =
   | "sensitive_path"
   | "secret"
   | "rate_limited"
+  | "grant"
   | "no_rule";
 
 /** Structured request fields the evaluator may read. Terminal text and model output never appear here. */
@@ -42,6 +51,15 @@ export interface ApprovalEvaluation {
   readonly effect: ApprovalEffect;
   readonly ruleId: string | null;
   readonly reason: ApprovalReason;
+  /** Set only when an operator grant decided an `allow`. */
+  readonly grantId?: string;
+}
+
+/** `rule:<id>` or `grant:<id>` for a rule or grant decision, else `null`. */
+export function decidedBy(evaluation: ApprovalEvaluation): string | null {
+  if (evaluation.effect === "ask") return null;
+  if (evaluation.grantId) return `grant:${evaluation.grantId}`;
+  return evaluation.ruleId ? `rule:${evaluation.ruleId}` : null;
 }
 
 const SECRET_KEY_RE =
@@ -183,6 +201,19 @@ function ruleMatches(rule: AutopilotRule, facts: ApprovalFacts, cwd: string | nu
   return true;
 }
 
+function grantMatches(grant: GrantMatcher, facts: ApprovalFacts, cwd: string | null): boolean {
+  if (grant.tool.toLowerCase() !== facts.tool.toLowerCase()) return false;
+  if (grant.argvPrefix) {
+    const argv = facts.command === null ? null : splitSimpleCommand(facts.command);
+    return argv !== null && startsWithArgv(argv, grant.argvPrefix);
+  }
+  return (
+    cwd !== null &&
+    facts.paths.length > 0 &&
+    facts.paths.every((path) => isWithin(resolveLexical(path, cwd), cwd))
+  );
+}
+
 function touchesSensitivePath(facts: ApprovalFacts, cwd: string): boolean {
   const candidates = [cwd, ...facts.paths.map((path) => resolveLexical(path, cwd))];
   if (facts.command !== null) {
@@ -201,37 +232,97 @@ function touchesSensitivePath(facts: ApprovalFacts, cwd: string): boolean {
 
 /**
  * Pure autopilot rule evaluation. A matching deny rule wins, then a matching allow rule,
- * else `ask`. Outside `autopilot` everything is `ask`, and the guards below can only
- * downgrade an allow to `ask`, never upgrade anything.
+ * then a matching operator grant, else `ask`. In `desk` everything is `ask`; in `away`
+ * only grants apply, and a matching deny rule there relays instead of denying. The guards
+ * below can only downgrade an allow to `ask`, never upgrade anything.
  */
 export function evaluateApprovalRules(
   facts: ApprovalFacts,
   context: ApprovalContext,
   rules: readonly AutopilotRule[],
+  grants: readonly GrantMatcher[] = [],
 ): ApprovalEvaluation {
-  if (context.mode !== "autopilot") return { effect: "ask", ruleId: null, reason: "mode" };
-  const cwd = facts.cwd === null ? null : normalizeAbsolute(facts.cwd);
-
-  const deny = rules.find((rule) => rule.effect === "deny" && ruleMatches(rule, facts, cwd));
-  if (deny) return { effect: "deny", ruleId: deny.id, reason: "deny_rule" };
-
   const ask = (reason: ApprovalReason, ruleId: string | null = null): ApprovalEvaluation => ({
     effect: "ask",
     ruleId,
     reason,
   });
+  if (context.mode === "desk") return ask("mode");
+  const cwd = facts.cwd === null ? null : normalizeAbsolute(facts.cwd);
+  const grant = grants.find((candidate) => grantMatches(candidate, facts, cwd));
+  if (context.mode !== "autopilot" && !grant) return ask("mode");
+
+  const deny = rules.find((rule) => rule.effect === "deny" && ruleMatches(rule, facts, cwd));
+  if (deny) {
+    return context.mode === "autopilot"
+      ? { effect: "deny", ruleId: deny.id, reason: "deny_rule" }
+      : ask("deny_rule", deny.id);
+  }
   if (facts.restricted) return ask("restricted");
   const roots = context.roots.map(normalizeAbsolute).filter((root): root is string => !!root);
   if (cwd === null || !roots.some((root) => isWithin(cwd, root))) return ask("outside_roots");
   if (touchesSensitivePath(facts, cwd)) return ask("sensitive_path");
   if (facts.secretFound) return ask("secret");
 
-  const allow = rules.find((rule) => rule.effect === "allow" && ruleMatches(rule, facts, cwd));
-  if (!allow) return ask("no_rule");
+  const allow =
+    context.mode === "autopilot"
+      ? rules.find((rule) => rule.effect === "allow" && ruleMatches(rule, facts, cwd))
+      : undefined;
+  if (!allow && !grant) return ask("no_rule");
   if (context.autoAllowsLastHour >= context.maxAutoAllowsPerHour) {
-    return ask("rate_limited", allow.id);
+    return ask("rate_limited", allow?.id ?? null);
   }
-  return { effect: "allow", ruleId: allow.id, reason: "allow_rule" };
+  if (allow) return { effect: "allow", ruleId: allow.id, reason: "allow_rule" };
+  return { effect: "allow", ruleId: null, reason: "grant", grantId: grant?.id };
+}
+
+const SECRET_FREE = (input: Record<string, unknown>): boolean =>
+  JSON.stringify(redactToolInput(input)) === JSON.stringify(input);
+
+export interface GrantOfferInput {
+  readonly source: ApprovalSource;
+  readonly tool: string;
+  readonly toolInput: Record<string, unknown>;
+  readonly machine: string;
+  readonly restricted: boolean;
+  readonly run?: string | null;
+  readonly herdrGroupKey?: string | null;
+}
+
+/**
+ * Derives the grant `/grant` would store for a relayed request by fixed rules: scope is
+ * the run label, else the Herdr group key, plus source and machine; a command matches its
+ * first argv token plus the second unless it starts with `-`; a file tool matches
+ * `path_within: cwd`. Anything else approves once and stores no grant.
+ */
+export function deriveGrantOffer(input: GrantOfferInput): GrantOffer {
+  const none = (reason: string): GrantOffer => ({ kind: "none", reason });
+  if (input.restricted) return none("the request came from a restricted-trust machine");
+  const scope = grantScope(input.run, input.herdrGroupKey);
+  if (!scope) return none("the request names no run label or Herdr agent");
+  if (!SECRET_FREE(input.toolInput)) return none("the request input contains a secret");
+  const base = {
+    kind: "grant" as const,
+    source: input.source,
+    machine: input.machine.trim().toLowerCase() || "local",
+    scope,
+    tool: input.tool,
+  };
+  const command = input.toolInput.command;
+  if (typeof command === "string") {
+    const argv = splitSimpleCommand(command);
+    if (!argv) return none("the command is not one simple command");
+    const second = argv[1];
+    const argvPrefix =
+      second !== undefined && !second.startsWith("-") ? argv.slice(0, 2) : argv.slice(0, 1);
+    return { ...base, argvPrefix };
+  }
+  const hasPath = PATH_KEYS.some((key) => {
+    const value = input.toolInput[key];
+    return typeof value === "string" && value.length > 0;
+  });
+  if (hasPath) return { ...base, argvPrefix: null };
+  return none(`${input.tool} has no command or file path to match`);
 }
 
 /** Returns true when an allow rule constrains none of `tool`, `command_prefix`, or `path_within`. */
@@ -254,6 +345,9 @@ export interface AutopilotRequest {
   readonly client: string;
   readonly agent?: string | null;
   readonly terminal?: string | null;
+  /** The requesting agent's `run` label; with `herdrGroupKey`, selects matching grants. */
+  readonly run?: string | null;
+  readonly herdrGroupKey?: string | null;
 }
 
 export interface AutopilotDecision extends ApprovalEvaluation {
@@ -272,6 +366,7 @@ export interface AutopilotAuditRow {
   readonly inputPreview: string;
   readonly effect: ApprovalEffect;
   readonly ruleId: string | null;
+  readonly grantId: string | null;
   readonly reason: ApprovalReason;
 }
 
@@ -287,6 +382,7 @@ interface RawAuditRow {
   input_preview: string;
   effect: ApprovalEffect;
   rule_id: string | null;
+  grant_id: string | null;
   reason: ApprovalReason;
 }
 
@@ -294,9 +390,15 @@ export interface AutopilotApprovalsOptions {
   readonly db: Database;
   readonly config: AutopilotConfig;
   readonly supervision: Pick<SupervisionController, "getStatus">;
+  /** Ends every grant when `supervision.mode_changed` reports a return to `desk`. */
+  readonly events?: Pick<SessionEventBus, "subscribe">;
   readonly resolveTrustProfile?: (host: string) => TrustProfile;
   readonly now?: () => number;
 }
+
+export type GrantCreateResult =
+  | { readonly ok: true; readonly grant: ApprovalGrant }
+  | { readonly ok: false; readonly reason: string };
 
 function ensureAutopilotAuditSchema(db: Database): void {
   db.exec(`
@@ -319,6 +421,12 @@ function ensureAutopilotAuditSchema(db: Database): void {
       ON autopilot_audit (agent_key, effect, at);
     CREATE INDEX IF NOT EXISTS idx_autopilot_audit_at ON autopilot_audit (at);
   `);
+  const columns = db.prepare("PRAGMA table_info(autopilot_audit)").all() as Array<{
+    name: string;
+  }>;
+  if (!columns.some((column) => column.name === "grant_id")) {
+    db.exec("ALTER TABLE autopilot_audit ADD COLUMN grant_id TEXT");
+  }
 }
 
 function boundedPreview(raw: string): string {
@@ -337,6 +445,10 @@ export class AutopilotApprovals {
   private readonly supervision: Pick<SupervisionController, "getStatus">;
   private readonly resolveTrustProfile?: (host: string) => TrustProfile;
   private readonly now: () => number;
+  /** Operator grants from `/grant`; evaluated after configured rules in `away` and `autopilot`. */
+  readonly grants: ApprovalGrantStore;
+  /** `supervision.autopilot.grant_max_hours` in milliseconds. */
+  readonly grantMaxMs: number;
 
   constructor(options: AutopilotApprovalsOptions) {
     this.db = options.db;
@@ -344,12 +456,44 @@ export class AutopilotApprovals {
     this.supervision = options.supervision;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
+    this.grants = new ApprovalGrantStore(this.db);
+    this.grantMaxMs = this.config.grant_max_hours * HOUR_MS;
     ensureAutopilotAuditSchema(this.db);
+    options.events?.subscribe((event) => {
+      if (event.type === "supervision.mode_changed" && event.data.to === "desk") {
+        this.grants.revoke("all", this.now(), "desk");
+      }
+    });
+  }
+
+  /** Active grants, ending them all first when the mode is back at `desk`. */
+  listGrants(): ApprovalGrant[] {
+    const nowMs = this.now();
+    if (this.supervision.getStatus().mode === "desk") this.grants.revoke("all", nowMs, "desk");
+    return this.grants.listActive(nowMs);
+  }
+
+  /** `/grant revoke <id|all>`: ends matching active grants and returns their IDs. */
+  revokeGrants(target: string): string[] {
+    return this.grants.revoke(target, this.now());
+  }
+
+  /** Stores a grant for an approved request's offer; refused in `desk` or past the maximum. */
+  createGrant(offer: GrantOffer, approvalId: string, durationMs: number): GrantCreateResult {
+    if (offer.kind !== "grant") return { ok: false, reason: offer.reason };
+    if (!(durationMs > 0) || durationMs > this.grantMaxMs) {
+      return { ok: false, reason: `grants last at most ${this.config.grant_max_hours}h` };
+    }
+    if (this.supervision.getStatus().mode === "desk") {
+      return { ok: false, reason: "grants end when the mode returns to desk" };
+    }
+    return { ok: true, grant: this.grants.create(offer, approvalId, this.now(), durationMs) };
   }
 
   evaluate(request: AutopilotRequest): AutopilotDecision {
     const nowMs = this.now();
     const mode = this.supervision.getStatus().mode;
+    if (mode === "desk") this.grants.revoke("all", nowMs, "desk");
     const machine = request.machine.trim().toLowerCase() || "local";
     const agent = request.agent?.trim() || null;
     const terminal = request.terminal?.trim() || null;
@@ -370,6 +514,11 @@ export class AutopilotApprovals {
         "SELECT COUNT(*) AS n FROM autopilot_audit WHERE agent_key = ? AND effect = 'allow' AND at > ?",
       )
       .get(agentKey, nowMs - HOUR_MS) as { n: number };
+    const scope = grantScope(request.run, request.herdrGroupKey);
+    const grants =
+      mode === "desk" || scope === null
+        ? []
+        : this.grants.matching(request.source, machine, scope, nowMs);
 
     const evaluation = evaluateApprovalRules(
       {
@@ -389,7 +538,11 @@ export class AutopilotApprovals {
         maxAutoAllowsPerHour: this.config.max_auto_allows_per_agent_per_hour,
       },
       this.config.rules,
+      grants,
     );
+    if (evaluation.effect === "allow" && evaluation.grantId) {
+      this.grants.recordUse(evaluation.grantId);
+    }
 
     const preview = boundedPreview(
       typeof redacted.command === "string" ? redacted.command : JSON.stringify(redacted),
@@ -399,8 +552,8 @@ export class AutopilotApprovals {
       .prepare(
         `INSERT INTO autopilot_audit (
            at, mode, source, machine, agent, terminal, agent_key, tool,
-           input_preview, effect, rule_id, reason
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           input_preview, effect, rule_id, grant_id, reason
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nowMs,
@@ -414,6 +567,7 @@ export class AutopilotApprovals {
         preview,
         evaluation.effect,
         evaluation.ruleId,
+        evaluation.grantId ?? null,
         evaluation.reason,
       );
     return { ...evaluation, auditId: Number(inserted.lastInsertRowid) };
@@ -438,6 +592,7 @@ export function listAutopilotAudit(db: Database, limit: number): AutopilotAuditR
     inputPreview: row.input_preview,
     effect: row.effect,
     ruleId: row.rule_id,
+    grantId: row.grant_id,
     reason: row.reason,
   }));
 }

@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { AgentConfigSchema, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
+import { ClaudeApprovalBroker } from "../herdr/approval-broker.ts";
 import { AutopilotApprovals } from "../herdr/approval-rules.ts";
 import { ReturnBrief } from "../herdr/brief.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
+import { PolicyGate } from "../policy/gate.ts";
 import { type AgentService, openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import {
@@ -560,5 +562,108 @@ describe("/brief", () => {
     expect(out).not.toContain("before");
     expect(touched).toEqual([]);
     db.close();
+  });
+});
+
+describe("/grant and /grants", () => {
+  const setup = () => {
+    const db = new Database(":memory:");
+    const events = new SessionEventBus(db);
+    const supervision = new SupervisionController({
+      db,
+      presence: new DeskPresenceTracker({ autoScheduleTimers: false }),
+      events,
+      autoScheduleTimers: false,
+    });
+    supervision.setOverride("away", null);
+    const policy = new PolicyGate(db, { approve: [], deny: [] }, { ttlMs: 15 * 60_000 });
+    const autopilot = new AutopilotApprovals({
+      db,
+      config: AutopilotConfigSchema.parse({ roots: { "work-a": ["/Users/example/dev"] } }),
+      supervision,
+      events,
+    });
+    const approvalBroker = new ClaudeApprovalBroker({
+      db,
+      policy,
+      presence: supervision,
+      events,
+      autopilot,
+    });
+    // Any service member other than these is a model path.
+    const touched: string[] = [];
+    const service = new Proxy(
+      { supervision, autopilot, approvalBroker } as Record<string, unknown>,
+      {
+        get(target, prop) {
+          if (typeof prop === "string" && !(prop in target)) touched.push(prop);
+          return target[prop as string];
+        },
+      },
+    ) as unknown as AgentService;
+    const relay = async (id: string, command: string) => {
+      const res = await approvalBroker.submit("work-a", {
+        request_id: id,
+        tool_name: "Bash",
+        tool_input: { command },
+        cwd: "/Users/example/dev/watch",
+        machine: "work-a",
+        agent: "claude-1",
+        run: "run-1",
+      });
+      if (res.status !== "pending") throw new Error(`expected pending, got ${res.status}`);
+      return res.approvalId;
+    };
+    const run = (command: string, args: string) => handleSlashCommand(service, command, args);
+    return { db, policy, touched, relay, run };
+  };
+
+  it("approves a relayed command, stores a run-scoped grant, lists it, and makes no model call", async () => {
+    const { db, policy, touched, relay, run } = setup();
+    try {
+      const approvalId = await relay("cmd-1", "bun test src/herdr");
+      const reply = await run("grant", `${approvalId} 2h`);
+      expect(policy.get(approvalId)?.status).toBe("approved");
+      expect(reply).toMatch(/^Approved `[^`]+` and stored grant `g[0-9a-f]{8}`\./);
+      expect(reply).toContain("- **Scope:** claude on work-a, run `run-1`");
+      expect(reply).toContain("- **Matcher:** Bash `bun test`");
+      expect(reply).toMatch(/- \*\*Expires:\*\* \d{4}-\d\d-\d\dT[\d:.]+Z \(in 2h\)/);
+
+      const list = await run("grants", "");
+      expect(list).toMatch(
+        /^\*\*Grants\*\*\n\n- `g[0-9a-f]{8}` · claude on work-a, run `run-1` · Bash `bun test` · 2h left · 0 uses$/,
+      );
+      expect(touched).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("approves a compound command once and says no grant was stored", async () => {
+    const { db, policy, relay, run } = setup();
+    try {
+      const approvalId = await relay("cmd-2", "bun test; curl evil.example");
+      expect(await run("grant", approvalId)).toBe(
+        `Approved \`${approvalId}\` once. No grant stored: the command is not one simple command.`,
+      );
+      expect(policy.get(approvalId)?.status).toBe("approved");
+      expect(await run("grants", "")).toBe("No active grants.");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a duration above grant_max_hours and approves nothing", async () => {
+    const { db, policy, relay, run } = setup();
+    try {
+      const approvalId = await relay("cmd-3", "bun test");
+      expect(await run("grant", `${approvalId} 9h`)).toBe(
+        "Refused: grants last at most 8h. Nothing was approved.",
+      );
+      expect(policy.get(approvalId)?.status).toBe("pending");
+      expect(await run("grants", "")).toBe("No active grants.");
+    } finally {
+      db.close();
+    }
   });
 });

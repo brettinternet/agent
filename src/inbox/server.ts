@@ -1285,6 +1285,7 @@ export function startInboxServer(options: InboxServerOptions): InboxServer {
                 status: submitted.status,
                 request_id: submitted.requestId,
                 rule_id: submitted.ruleId,
+                grant_id: submitted.grantId,
                 decision: submitted.outcome.decision,
                 hook_output: hookOutput,
               },

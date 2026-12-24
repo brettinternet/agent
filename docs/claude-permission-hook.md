@@ -20,8 +20,11 @@ normal local TUI prompt without blocking.
   are `tool_name`, `tool_input` paths and `command`, `cwd`, `machine`, and trust
   profile; the defaults ship with no rules. See
   [Autopilot Rules](agent-brokers.md#autopilot-rules). With `?async=true` a
-  rule-resolved request returns `status: "resolved"`, `rule_id`, and
-  `hook_output`.
+  rule- or grant-resolved request returns `status: "resolved"`, `rule_id`,
+  `grant_id`, and `hook_output`.
+- **Grants:** in `away` and `autopilot`, a request matching an operator grant
+  from `/grant` (see [Grants](fleet.md#grants)) returns `allow`, resolved by
+  `grant:<id>`.
 - **Redacted & labeled:** Secret patterns and sensitive keys in `tool_input` are
   redacted before persistence or display. Requests from restricted hosts carry
   `RESTRICTED` warnings and `confidentiality: "restricted"` provenance.
@@ -75,6 +78,7 @@ BROKER_URL="${AGENT_BROKER_URL:-http://127.0.0.1:8788/v1/broker/approvals/claude
 BROKER_TOKEN="${AGENT_INBOX_TOKEN:-}"
 MACHINE="${HERDR_MACHINE:-$(hostname -s)}"
 PANE_ID="${HERDR_PANE_ID:-}"
+RUN_LABEL="${HERDR_RUN:-}"
 AGENT_NAME="${HERDR_AGENT:-claude}"
 EXPIRES_IN="${AGENT_BROKER_EXPIRES_SECONDS:-240}"
 
@@ -104,6 +108,7 @@ PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -c \
   --arg machine "$MACHINE" \
   --arg agent "$AGENT_NAME" \
   --arg pane_id "$PANE_ID" \
+  --arg run "$RUN_LABEL" \
   --argjson expires_in "$EXPIRES_IN" '
   {
     request_id: $request_id,
@@ -115,6 +120,7 @@ PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -c \
     expires_in_seconds: $expires_in
   }
   + (if $pane_id != "" then { pane_id: $pane_id } else {} end)
+  + (if $run != "" then { run: $run } else {} end)
   | with_entries(select(.value != null))
 ')"
 
@@ -180,3 +186,4 @@ deny_fail_closed "Unsupported AGENT_BROKER_TRANSPORT: ${TRANSPORT} (fail-closed)
 | `AGENT_BROKER_EXPIRES_SECONDS` | `240`                                              | Approval TTL in seconds (`15`–`900`, HTTP wait <= `240`) |
 | `HERDR_MACHINE`                | `hostname -s`                                      | Machine identifier (e.g. `work-a`)                       |
 | `HERDR_PANE_ID`                | _(optional)_                                       | Herdr terminal coordinate (e.g. `work-a/t7`)             |
+| `HERDR_RUN`                    | _(optional)_                                       | The agent's Herdr `run` label; scopes `/grant` to it     |

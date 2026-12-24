@@ -113,6 +113,7 @@ describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", 
       rules: [],
       roots: {},
       max_auto_allows_per_agent_per_hour: 30,
+      grant_max_hours: 8,
     });
     expect(
       getExtensionConfig(baseParsed.extensions, memoryExtension).core_files.length,

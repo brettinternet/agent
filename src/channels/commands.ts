@@ -6,6 +6,12 @@ import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord } from "../deep-worker.ts";
 import type { RunWaitState } from "../events/types.ts";
 import { formatHandoffReplyText } from "../handoff.ts";
+import {
+  type ApprovalGrant,
+  DEFAULT_GRANT_DURATION_MS,
+  formatGrantMatcher,
+  formatGrantScope,
+} from "../herdr/approval-grants.ts";
 import { type AutopilotAuditRow, listAutopilotAudit } from "../herdr/approval-rules.ts";
 import { formatFleetTree } from "../herdr/fleet.ts";
 import { formatRunsList } from "../herdr/runs.ts";
@@ -99,11 +105,62 @@ export function formatAutopilotLog(rows: readonly AutopilotAuditRow[], now = Dat
   if (rows.length === 0) return "No autopilot decisions recorded.";
   const lines = rows.map((row) => {
     const origin = [row.machine, row.agent ?? row.terminal].filter(Boolean).join("/");
-    const verdict = row.ruleId ? `${row.effect} \`rule:${row.ruleId}\`` : row.effect;
+    const decider = row.grantId ? `grant:${row.grantId}` : row.ruleId ? `rule:${row.ruleId}` : null;
+    const verdict = decider ? `${row.effect} \`${decider}\`` : row.effect;
     const reason = row.effect === "ask" ? ` (${row.reason})` : "";
     return `- ${formatRelativeAge(row.at, now)} · ${verdict}${reason} · ${row.mode} · ${row.source} ${origin} · ${row.tool}: \`${row.inputPreview.replaceAll("`", "'")}\``;
   });
   return ["**Autopilot log**", "", ...lines].join("\n");
+}
+
+function formatGrant(grant: ApprovalGrant, now: number): string {
+  return `\`${grant.id}\` · ${formatGrantScope(grant)} · ${formatGrantMatcher(grant)} · ${formatTimeRemaining(grant.expiresAt, now)} left · ${pluralize(grant.uses, "use")}`;
+}
+
+function formatGrantsList(grants: readonly ApprovalGrant[], now = Date.now()): string {
+  if (grants.length === 0) return "No active grants.";
+  return ["**Grants**", "", ...grants.map((grant) => `- ${formatGrant(grant, now)}`)].join("\n");
+}
+
+const GRANT_USAGE =
+  "Usage: `/grant <approval-id> [duration]` (default 1h) or `/grant revoke <id|all>`.";
+
+/** `/grant <approval-id> [duration]` and `/grant revoke <id|all>`, without a model call. */
+function handleGrantCommand(
+  service: Pick<AgentService, "autopilot" | "approvalBroker">,
+  args: string,
+): string {
+  const [first, second, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+  if (!first || rest.length > 0) return GRANT_USAGE;
+  if (first.toLowerCase() === "revoke") {
+    if (!second) return GRANT_USAGE;
+    const ended = service.autopilot.revokeGrants(second);
+    if (ended.length === 0) {
+      return second.toLowerCase() === "all"
+        ? "No active grants."
+        : `No active grant \`${second}\`.`;
+    }
+    return `Revoked ${pluralize(ended.length, "grant")}: ${ended.map((id) => `\`${id}\``).join(", ")}.`;
+  }
+  const durationMs = second ? parseSupervisionDuration(second) : DEFAULT_GRANT_DURATION_MS;
+  if (durationMs === null) return GRANT_USAGE;
+  if (durationMs > service.autopilot.grantMaxMs) {
+    const maxHours = service.autopilot.grantMaxMs / 3_600_000;
+    return `Refused: grants last at most ${maxHours}h. Nothing was approved.`;
+  }
+  const result = service.approvalBroker.grant(first, durationMs);
+  if (!result.ok) return result.message;
+  if (!result.grant) {
+    return `Approved \`${first}\` once. No grant stored: ${result.reason}.`;
+  }
+  const { grant } = result;
+  return [
+    `Approved \`${first}\` and stored grant \`${grant.id}\`.`,
+    `- **Scope:** ${formatGrantScope(grant)}`,
+    `- **Matcher:** ${formatGrantMatcher(grant)}`,
+    `- **Expires:** ${new Date(grant.expiresAt).toISOString()} (in ${formatTimeRemaining(grant.expiresAt, grant.createdAt)})`,
+    `Revoke with \`/grant revoke ${grant.id}\`.`,
+  ].join("\n");
 }
 
 const AWAY_USAGE =
@@ -786,6 +843,10 @@ export async function handleSlashCommand(
         Date.now(),
         service.store.appDb,
       );
+    case "grant":
+      return handleGrantCommand(service, args);
+    case "grants":
+      return formatGrantsList(service.autopilot.listGrants());
     case "fleet": {
       if (!service.fleet)
         return "No fleet hosts: enable Herdr or bridge a host exposing herdr_snapshot.";

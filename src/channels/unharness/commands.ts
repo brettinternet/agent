@@ -84,6 +84,15 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     args_hint: "<duration>|log [n]",
   },
   {
+    name: "grant",
+    description: "Approve a relayed request and allow similar ones for a bounded time",
+    args_hint: "<approval-id> [duration] | revoke <id|all>",
+  },
+  {
+    name: "grants",
+    description: "List active approval grants",
+  },
+  {
     name: "desk",
     description: "Clear the mode override and follow desk presence",
   },
