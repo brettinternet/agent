@@ -1,10 +1,15 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { SessionEventBus } from "../events/bus.ts";
+import type { DurableEventPayload } from "../events/types.ts";
+import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import {
   formatApprovalsCommand,
   formatCompactNumber,
   formatCost,
   formatStatusCommand,
   formatUsageCommand,
+  handleSupervisionCommand,
 } from "./commands.ts";
 import { markdownToTelegramHtml } from "./telegram-format.ts";
 
@@ -218,5 +223,86 @@ describe("Telegram slash command formatting", () => {
     expect(output).toContain("2m 15s");
     expect(output).toContain("5m 30s");
     expect(output).toContain("openai/websocket");
+  });
+});
+
+describe("Supervision mode commands", () => {
+  function harness() {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    const events = new SessionEventBus(db, { now: () => clock.now });
+    const changes: DurableEventPayload[] = [];
+    events.subscribe((ev) => {
+      if (ev.kind === "durable" && ev.type === "supervision.mode_changed") changes.push(ev.data);
+    });
+    const presence = new DeskPresenceTracker({ now: () => clock.now, autoScheduleTimers: false });
+    presence.report("desk-host", { state: "active", ttl_seconds: 3_600 });
+    const supervision = new SupervisionController({
+      db,
+      presence,
+      events,
+      autopilotMaxHours: 12,
+      now: () => clock.now,
+      autoScheduleTimers: false,
+    });
+    const run = (command: string, args = "") =>
+      handleSupervisionCommand(supervision, command, args, clock.now);
+    return { supervision, changes, run };
+  }
+
+  it("refuses /autopilot without a duration or above the maximum and sets it for 2h", () => {
+    const { supervision, changes, run } = harness();
+    for (const args of ["", "13h", "soon"]) {
+      expect(run("autopilot", args)).toBe(
+        "Usage: `/autopilot <duration>` — e.g. `/autopilot 2h`, at most 12h.",
+      );
+    }
+    expect(supervision.getStatus()).toEqual({ mode: "desk", source: "presence", expiresAt: null });
+    expect(changes).toEqual([]);
+
+    expect(run("autopilot", "2h")).toBe("**Mode:** `autopilot` · override · expires in 2h");
+    expect(supervision.getStatus().mode).toBe("autopilot");
+    expect(changes).toEqual([
+      {
+        type: "supervision.mode_changed",
+        from: "desk",
+        to: "autopilot",
+        source: "override",
+        expires_at: NOW + 2 * 3_600_000,
+      },
+    ]);
+  });
+
+  it("/desk clears an override and /mode and /status show mode, source, and expiry", () => {
+    const { supervision, changes, run } = harness();
+    expect(run("away", "")).toBe("**Mode:** `away` · override · until /desk");
+    expect(run("away", "30m")).toBe("**Mode:** `away` · override · expires in 30m");
+    expect(run("mode")).toBe("**Mode:** `away` · override · expires in 30m");
+    expect(
+      formatStatusCommand(
+        {
+          provider: "faux",
+          modelId: "m",
+          thinkingLevel: "off",
+          supervision: supervision.getStatus(),
+          pendingApprovals: 0,
+          watchHosts: [],
+          herdrWatches: [],
+        },
+        NOW,
+      ),
+    ).toContain("- **Mode:** `away` · override · expires in 30m");
+
+    expect(run("desk")).toBe("**Mode:** `desk` · presence");
+    expect(supervision.getState()).toBe("active");
+    expect(
+      changes.map(
+        (c) => c.type === "supervision.mode_changed" && [c.from, c.to, c.source, c.expires_at],
+      ),
+    ).toEqual([
+      ["desk", "away", "override", null],
+      ["away", "away", "override", NOW + 30 * 60_000],
+      ["away", "desk", "presence", null],
+    ]);
   });
 });

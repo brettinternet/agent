@@ -202,6 +202,13 @@ export type DurableEventPayload =
       markerId: string;
       kind: "context_reset" | "context_compacted";
       label?: string;
+    }
+  | {
+      type: "supervision.mode_changed";
+      from: "desk" | "away" | "autopilot";
+      to: "desk" | "away" | "autopilot";
+      source: "presence" | "override";
+      expires_at: number | null;
     };
 
 export type LiveEventPayload =

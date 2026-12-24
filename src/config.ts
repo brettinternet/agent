@@ -32,6 +32,7 @@ import {
   validateExtensionsCoreConfig,
   validateExtensionsWithHostTrust,
 } from "./extensions/registry.ts";
+import { DEFAULT_AUTOPILOT_MAX_HOURS } from "./inbox/presence.ts";
 import { InboxEventTagSchema } from "./inbox/store.ts";
 import { SUPPORTED_PROVIDERS } from "./models.ts";
 
@@ -726,6 +727,12 @@ export const AgentConfigSchema = z
         hosts: {},
       })),
     inbox: InboxConfigSchema.default(() => InboxConfigSchema.parse({})),
+    supervision: z
+      .object({
+        autopilot_max_hours: z.number().positive().max(168).default(DEFAULT_AUTOPILOT_MAX_HOURS),
+      })
+      .strict()
+      .default({ autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS }),
     channels: z
       .object({
         telegram: z

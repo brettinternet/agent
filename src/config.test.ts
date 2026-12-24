@@ -47,6 +47,7 @@ describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", 
       "models",
       "policy",
       "schema_version",
+      "supervision",
     ]);
 
     // Boundary: src/config.ts must not import any extension or integration module directly.

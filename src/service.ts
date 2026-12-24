@@ -47,6 +47,7 @@ import {
   type HerdrWatcher,
   type WatchAlertHandler,
 } from "./herdr/extension.ts";
+import { DeskPresenceTracker, SupervisionController } from "./inbox/presence.ts";
 import type { ResolveAllApprovalsResult, ResolveApprovalResult } from "./kernel/direct-tools.ts";
 import { createKernelServiceFacade, type KernelService } from "./kernel/facade.ts";
 import {
@@ -196,6 +197,8 @@ export interface AgentService extends KernelService {
   readonly skillScripts: SkillScriptStore;
   readonly tell: TellNotifier;
   readonly herdr: { client: HerdrClient; watcher: HerdrWatcher } | null;
+  /** Effective supervision mode (desk/away/autopilot) shared by every presence consumer. */
+  readonly supervision: SupervisionController;
   listSkillScripts(): SkillScriptStatusEntry[];
   runSkillScript(
     scriptRef: string,
@@ -277,6 +280,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     restrictedHosts,
   });
   const followups = new FollowupStore(stores.store.appDb);
+  const supervision = new SupervisionController({
+    db: stores.store.appDb,
+    presence: new DeskPresenceTracker({ now: nowFn }),
+    events: stores.events,
+    autopilotMaxHours: config.supervision.autopilot_max_hours,
+    now: nowFn,
+  });
   const mcpAuth = openMcpAuthStore(stores.store.path);
   const mcpBridge = await openMcpBridge(
     mcpServers,
@@ -1140,6 +1150,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     onCloseExtra: async () => {
       disposeExtensions();
       herdr?.watcher.stop();
+      supervision.stop();
       await Promise.allSettled([mcpBridge.close(), mcpAuth.close()]);
     },
     shadowConfig,
@@ -1196,6 +1207,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     skillScripts,
     tell,
     herdr,
+    supervision,
     listSkillScripts: () => listSkillScriptStatuses(skills, skillScripts),
     runSkillScript: (scriptRef, opts = {}) => {
       const targetSessionId = opts.sessionId ?? DEFAULT_SESSION_ID;

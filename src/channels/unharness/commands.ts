@@ -70,6 +70,24 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     ],
   },
   {
+    name: "mode",
+    description: "Show the supervision mode, its source, and expiry",
+  },
+  {
+    name: "away",
+    description: "Relay agent requests to your phone",
+    args_hint: "[duration]",
+  },
+  {
+    name: "autopilot",
+    description: "Put the assistant in charge for a bounded time",
+    args_hint: "<duration>",
+  },
+  {
+    name: "desk",
+    description: "Clear the mode override and follow desk presence",
+  },
+  {
     name: "ack",
     description: "Acknowledge active escalation alerts",
     args_hint: "[id|all]",

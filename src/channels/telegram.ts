@@ -79,6 +79,13 @@ const TELEGRAM_COMMANDS = [
   { command: "usage", description: "Token usage and estimated spend" },
   { command: "schedules", description: "List, pause, resume, run, or delete recurring schedules" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
+  { command: "mode", description: "Show supervision mode (desk/away/autopilot)" },
+  { command: "away", description: "Relay agent requests to your phone (/away [30m])" },
+  { command: "desk", description: "Clear the mode override and follow presence" },
+  {
+    command: "autopilot",
+    description: "Put the assistant in charge for a bounded time (/autopilot 2h)",
+  },
   { command: "ack", description: "Acknowledge active escalation alerts (/ack [id|all])" },
   { command: "stop", description: "Abort active run (/stop all includes background tasks)" },
 ] as const;
