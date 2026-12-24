@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import { resolveHostTrustProfile } from "../config.ts";
+import { type FleetAttentionConfig, resolveHostTrustProfile } from "../config.ts";
 import type { TrustProfile } from "../config-primitives.ts";
 import type {
   AgentExtension,
@@ -13,6 +13,7 @@ import type {
 import { redactInboxText } from "../inbox/store.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import type { CommandRunner } from "../macos/runner.ts";
+import { FleetAttention } from "./attention.ts";
 import { HerdrClient, parseTargetMachine } from "./client.ts";
 import { createFleet, createFleetTool, type Fleet, resolveFleetSources } from "./fleet.ts";
 import { createHerdrTools } from "./tools.ts";
@@ -105,16 +106,25 @@ export function createHerdrFleet(
   extensionsConfig: Record<string, unknown>,
   options: Omit<Parameters<typeof resolveFleetSources>[0], "herdr"> & {
     readonly herdr: HerdrRuntime | null;
+    readonly attention?: { readonly db: Database; readonly config: FleetAttentionConfig };
   },
 ): Fleet | null {
   const config = (extensionsConfig.herdr as HerdrConfig | undefined) ?? HerdrConfigSchema.parse({});
+  const { attention, ...sourceOptions } = options;
   return createFleet(
     resolveFleetSources({
-      ...options,
+      ...sourceOptions,
       herdr: options.herdr
         ? { client: options.herdr.client, machines: config.allowed_machines }
         : null,
     }),
+    {
+      attention: attention
+        ? new FleetAttention(attention.db, attention.config, {
+            doneMinWorkingSeconds: config.auto_watch_done_min_working_seconds,
+          })
+        : undefined,
+    },
   );
 }
 

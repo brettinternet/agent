@@ -388,6 +388,13 @@ export interface InboxRouterOptions {
   }) => void | Promise<void>;
   readonly hasActiveHerdrBrokerRequest?: (groupKey: string) => boolean;
   /**
+   * Set when the fleet attention queue owns desk nudges: at the desk, Herdr `blocked` events
+   * are parked until the operator leaves and `completed` events are suppressed.
+   */
+  readonly deskAttention?: boolean;
+  /** Called for every Herdr event so the attention queue refreshes. */
+  readonly onHerdrEvent?: (event: InboxEventRecord) => void;
+  /**
    * Advisory recommendation for screen-level Herdr blockers (question/permission prompts with no
    * broker request, and `error` watch alerts). Runs in isolation; its output is only displayed.
    */
@@ -414,6 +421,8 @@ export class InboxRouter {
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
   private readonly onHerdrResolved?: InboxRouterOptions["onHerdrResolved"];
   private readonly hasActiveHerdrBrokerRequest?: InboxRouterOptions["hasActiveHerdrBrokerRequest"];
+  private readonly deskAttention: boolean;
+  private readonly onHerdrEvent?: InboxRouterOptions["onHerdrEvent"];
   private readonly adviseBlocker?: InboxRouterOptions["adviseBlocker"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
   private readonly now: () => number;
@@ -441,6 +450,8 @@ export class InboxRouter {
     this.emitToEventBus = options.emitToEventBus;
     this.onHerdrResolved = options.onHerdrResolved;
     this.hasActiveHerdrBrokerRequest = options.hasActiveHerdrBrokerRequest;
+    this.deskAttention = options.deskAttention ?? false;
+    this.onHerdrEvent = options.onHerdrEvent;
     this.adviseBlocker = options.adviseBlocker;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
@@ -522,6 +533,8 @@ export class InboxRouter {
   }
 
   private getDebouncedDueAt(event: InboxEventRecord, src: InboxSourceConfig): number {
+    // Parked desk-attention events promote only when the operator leaves the desk.
+    if (event.decisionNote === "desk_attention") return Number.POSITIVE_INFINITY;
     const windowSec =
       event.decisionNote === "desk_dwell" ? src.desk_dwell_seconds : src.flap_debounce_seconds;
     return event.createdAt + windowSec * 1000;
@@ -561,6 +574,13 @@ export class InboxRouter {
    * Routes a newly recorded inbox event deterministically in host code before any LLM call.
    */
   async handleEvent(event: InboxEventRecord): Promise<RouteOutcome> {
+    if (event.herdr && this.onHerdrEvent) {
+      try {
+        this.onHerdrEvent(event);
+      } catch {
+        // Attention refresh must never block routing.
+      }
+    }
     const src = this.resolveSourceConfigForEvent(event);
 
     // 1. Explicit drop mode -> suppress immediately ($0).
@@ -632,6 +652,25 @@ export class InboxRouter {
 
     // 2b. Desk-presence suppression and Herdr blocked desk-dwell ($0 while user is active at desk).
     if (this.getDeskPresence() === "active") {
+      const deskAttentionKey =
+        this.deskAttention && (event.kind === "blocked" || event.kind === "completed")
+          ? computeHerdrGroupKey(event.herdr)
+          : null;
+      if (deskAttentionKey && event.kind === "completed") {
+        this.store.updateDisposition(event.id, "suppressed", {
+          groupKey: deskAttentionKey,
+          decisionNote: "desk_attention",
+          triaged: true,
+        });
+        return { action: "suppressed", reason: "desk_attention" };
+      }
+      if (deskAttentionKey) {
+        this.store.updateDisposition(event.id, "debounced", {
+          groupKey: deskAttentionKey,
+          decisionNote: "desk_attention",
+        });
+        return { action: "debounced", groupKey: deskAttentionKey };
+      }
       if (src.desk_suppress_kinds.includes(event.kind)) {
         this.store.updateDisposition(event.id, "suppressed", {
           decisionNote: "desk_suppressed",
@@ -1244,13 +1283,15 @@ export class InboxRouter {
     const debounced = this.store.listDebounced();
     let promoted = 0;
 
+    const isDeskParked = (note: string | null | undefined) =>
+      note === "desk_dwell" || note === "desk_attention";
     for (const event of debounced) {
-      if (event.decisionNote !== "desk_dwell") continue;
+      if (!isDeskParked(event.decisionNote)) continue;
 
       const latest = this.store.get(event.id);
       if (
         latest?.status !== "debounced" ||
-        latest.decisionNote !== "desk_dwell" ||
+        !isDeskParked(latest.decisionNote) ||
         this.promotingDebounced.has(event.id)
       ) {
         continue;
@@ -1496,7 +1537,7 @@ export class InboxRouter {
       const dueAt = this.getDebouncedDueAt(evt, src);
       if (dueAt <= nowMs) {
         hasExpired = true;
-      } else {
+      } else if (Number.isFinite(dueAt)) {
         this.armDebounceTimer(evt.id, dueAt);
       }
     }

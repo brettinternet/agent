@@ -314,7 +314,7 @@ describe("Supervision mode commands", () => {
 });
 
 describe("/fleet", () => {
-  it("prints the agent tree from host code without a model call", async () => {
+  it("prints the attention queue above the agent tree from host code without a model call", async () => {
     const statusMs = Date.now() - 120_000;
     const mock = await startMockHerdrCoreServer({
       terminals: ["t1", "t2"].map((address) => ({
@@ -328,7 +328,7 @@ describe("/fleet", () => {
           address === "t1"
             ? { state: "working", app: "pi" }
             : { state: "blocked", kind: "auth", app: "pi" },
-        status_ms: statusMs,
+        status_ms: address === "t1" ? statusMs : statusMs - 600_000,
         ...(address === "t2"
           ? { parent: "t1", labels: { role: "worker", bl: "BL-109", branch: "bl-109-fleet" } }
           : {}),
@@ -348,11 +348,14 @@ describe("/fleet", () => {
       const reply = await handleSlashCommand(service, "fleet", "");
       expect(reply).toBe(
         [
+          "**Attention**",
+          "- `worker` · local · auth 12m · BL-109 · waits on auth",
+          "",
           "**Fleet**",
           "",
           "**local**",
           "- `sup` · supervisor · working 2m",
-          "  - `worker` · worker · blocked 2m · BL-109 · `bl-109-fleet` · waits on auth",
+          "  - `worker` · worker · blocked 12m · BL-109 · `bl-109-fleet` · waits on auth",
         ].join("\n"),
       );
       expect(f.provider.state.callCount).toBe(0);

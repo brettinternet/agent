@@ -435,6 +435,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     policyDeny: config.policy.deny,
     hostTrustProfiles,
     mcpBridge,
+    attention: { db: stores.store.appDb, config: config.supervision.attention },
   });
   fleet?.addPendingSource(() =>
     policy

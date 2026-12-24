@@ -152,6 +152,13 @@ inbox:
 supervision:
   # Upper bound for `/autopilot <duration>`; `/away` and `/desk` overrides need no limit.
   autopilot_max_hours: 12
+  # Fleet attention queue (docs/fleet.md). At the desk, one quiet notice per entry once it goes stale.
+  attention:
+    refresh_seconds: 120
+    blocked_stale_seconds: 600
+    done_unreviewed_seconds: 1800
+    stalled_seconds: 1800
+    renudge_seconds: 3600
 
 channels:
   telegram:

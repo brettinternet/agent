@@ -26,6 +26,7 @@ import { followupsExtension } from "./followups/extension.ts";
 import { FollowupRouter } from "./followups/router.ts";
 import { FollowupTriageRunner } from "./followups/triage.ts";
 import { ClaudeApprovalBroker, ClaudePermissionRequestSchema } from "./herdr/approval-broker.ts";
+import { FleetAttentionMonitor } from "./herdr/attention.ts";
 import type { HerdrSubscriptionHandle } from "./herdr/client.ts";
 import { herdrExtension } from "./herdr/extension.ts";
 import { PiBrokerQuestionRequestSchema, PiQuestionBroker } from "./herdr/question-broker.ts";
@@ -385,6 +386,30 @@ async function main() {
     );
     await recordPassive();
   };
+  const fleetAttention = service.fleet?.attention ?? null;
+  const attentionMonitor =
+    service.fleet && fleetAttention
+      ? new FleetAttentionMonitor({
+          fleet: service.fleet,
+          attention: fleetAttention,
+          mode: () => service.supervision.getStatus().mode,
+          herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
+          notify: (notice) =>
+            emitProactiveEventBusAlert({
+              messageId: `msg_fleet_attention_${crypto.randomUUID()}`,
+              source: "fleet:attention",
+              text: notice.text,
+              pushUrgency: "low",
+              notificationTag: notice.tag,
+              ...(notice.focusUrl ? { correlation: { url: notice.focusUrl } } : {}),
+            }),
+          withdraw: (tag) => unharness?.supersedePushTag(tag, "Attention resolved"),
+          onError: (error) =>
+            process.stderr.write(
+              `fleet-attention: ${error instanceof Error ? error.message : String(error)}\n`,
+            ),
+        })
+      : null;
   if (followupsConfig.enabled) {
     const restrictedHosts = collectRestrictedHosts(config);
     const followupTriageRunner = triage
@@ -546,6 +571,8 @@ async function main() {
         return true;
       },
       emitToEventBus: emitProactiveEventBusAlert,
+      deskAttention: attentionMonitor !== null,
+      onHerdrEvent: () => attentionMonitor?.requestRefresh(),
       adviseBlocker: blockerAdvisor ? (event) => blockerAdvisor.advise(event) : undefined,
       hasActiveHerdrBrokerRequest: (groupKey) =>
         Boolean(
@@ -833,6 +860,7 @@ async function main() {
     });
     unharness.start();
   }
+  attentionMonitor?.start();
 
   if (service.herdr && inboxStore && inboxRouter) {
     service.herdr.watcher.setAlertHandler(
@@ -950,6 +978,7 @@ async function main() {
       if (watchPuller) await watchPuller.stop();
       if (watchServer) await watchServer.stop();
       service.herdr?.watcher.stop();
+      await attentionMonitor?.stop();
       brokerDocSub?.close();
       if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();

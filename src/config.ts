@@ -67,9 +67,23 @@ export const CONFIG_V2_TOP_LEVEL_KEYS = new Set<string>([
   "context",
   "policy",
   "inbox",
+  "supervision",
   "channels",
   "extensions",
 ]);
+
+/** `supervision.attention`: fleet attention queue thresholds (docs/fleet.md). */
+export const FleetAttentionConfigSchema = z
+  .object({
+    refresh_seconds: z.number().int().min(10).max(3_600).default(120),
+    blocked_stale_seconds: z.number().int().min(0).max(86_400).default(600),
+    done_unreviewed_seconds: z.number().int().min(0).max(604_800).default(1_800),
+    stalled_seconds: z.number().int().min(60).max(604_800).default(1_800),
+    renudge_seconds: z.number().int().min(60).max(604_800).default(3_600),
+  })
+  .strict();
+
+export type FleetAttentionConfig = z.infer<typeof FleetAttentionConfigSchema>;
 
 const ThinkingSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -730,9 +744,13 @@ export const AgentConfigSchema = z
     supervision: z
       .object({
         autopilot_max_hours: z.number().positive().max(168).default(DEFAULT_AUTOPILOT_MAX_HOURS),
+        attention: FleetAttentionConfigSchema.default(() => FleetAttentionConfigSchema.parse({})),
       })
       .strict()
-      .default({ autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS }),
+      .default(() => ({
+        autopilot_max_hours: DEFAULT_AUTOPILOT_MAX_HOURS,
+        attention: FleetAttentionConfigSchema.parse({}),
+      })),
     channels: z
       .object({
         telegram: z
