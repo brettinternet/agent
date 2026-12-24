@@ -127,6 +127,8 @@ inbox:
   # Fail-closed default: reject Gotify ?token= query auth unless explicitly enabled for legacy clients.
   allow_query_token: false
   # Optional per-client deterministic routing rules keyed by authenticated AGENT_INBOX_TOKENS client name.
+  # Set `escalate_unanswered_seconds` on a source to escalate its Herdr blockers left unanswered away
+  # from the desk through the Tell ladder (requires channels.tell.escalation.enabled).
   sources: {}
   # Persistent proactive LLM wake caps (stored in app.sqlite across restarts).
   budget:

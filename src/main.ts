@@ -35,9 +35,10 @@ import {
   createHerdrInboxRouterHandler,
   withdrawCorrelatedHerdrAttention,
 } from "./herdr/watcher.ts";
+import { BlockerEscalator, type UnansweredBlocker } from "./inbox/blocker-escalation.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
-import { type InboxEventRecord, InboxStore } from "./inbox/store.ts";
+import { buildHerdrFocusUrl, type InboxEventRecord, InboxStore } from "./inbox/store.ts";
 import { BlockerAdvisor, type BlockerInspectionHost, InboxTriageRunner } from "./inbox/triage.ts";
 import { normalizeMcpToolName } from "./mcp/bridge.ts";
 import { getMcpRemoteServers, type McpServerConfig } from "./mcp/config.ts";
@@ -207,6 +208,8 @@ async function main() {
   let approvalBrokerExpiryTimer: ReturnType<typeof setInterval> | null = null;
   let brokerDocSub: HerdrSubscriptionHandle | null = null;
   let followupRouter: FollowupRouter | null = null;
+  let blockerEscalator: BlockerEscalator | null = null;
+  let unsubscribeBlockerEscalator: (() => void) | null = null;
   const onEscalatableWatchAlert = config.channels.tell.escalation.enabled
     ? async (alert: {
         host: string;
@@ -537,8 +540,54 @@ async function main() {
     ]);
     approvalBrokerExpiryTimer = setInterval(() => {
       approvalBroker?.expireDue();
+      questionBroker?.expireDue();
     }, 30_000);
     approvalBrokerExpiryTimer.unref?.();
+    const focusBaseUrl = config.inbox.herdr_focus_base_url;
+    const brokerBlocker = (record: {
+      client: string;
+      herdrGroupKey: string | null;
+      machine: string | null;
+      agent: string | null;
+      paneId: string | null;
+    }): UnansweredBlocker[] =>
+      record.herdrGroupKey
+        ? [
+            {
+              client: record.client,
+              groupKey: record.herdrGroupKey,
+              label: record.agent || record.paneId || "Agent",
+              focusUrl: buildHerdrFocusUrl(
+                { machine: record.machine ?? undefined, pane_id: record.paneId ?? undefined },
+                focusBaseUrl,
+              ),
+            },
+          ]
+        : [];
+    const escalator = new BlockerEscalator({
+      escalation: config.channels.tell.escalation,
+      sources: config.inbox.sources,
+      mode: () => supervision.getStatus().mode,
+      listOpenRequests: () => [
+        ...fleetQuestionBroker.listOpen().flatMap(brokerBlocker),
+        ...fleetApprovalBroker.listPending().flatMap(brokerBlocker),
+      ],
+      schedule: (input) => service.scheduleEscalation(input),
+      listActive: () => service.listEscalations(),
+      acknowledge: (tag) => service.acknowledgeEscalations(tag, "blocker_closed"),
+      onError: (error) =>
+        process.stderr.write(
+          `blocker-escalation: ${error instanceof Error ? error.message : String(error)}\n`,
+        ),
+    });
+    blockerEscalator = escalator;
+    unsubscribeBlockerEscalator = service.events.subscribe((event) => {
+      if (event.type === "supervision.mode_changed") escalator.handleModeChange(event.data.to);
+      else if (event.type.startsWith("question.") || event.type.startsWith("approval.")) {
+        escalator.requestSync();
+      }
+    });
+    escalator.syncRequests();
     inboxRouter = new InboxRouter({
       store: inboxStore,
       config: config.inbox,
@@ -599,6 +648,7 @@ async function main() {
       deskAttention: attentionMonitor !== null,
       onHerdrEvent: () => attentionMonitor?.requestRefresh(),
       adviseBlocker: blockerAdvisor ? (event) => blockerAdvisor.advise(event) : undefined,
+      blockerEscalation: escalator,
       hasActiveHerdrBrokerRequest: (groupKey) =>
         Boolean(
           questionBroker?.hasActiveForHerdrGroupKey(groupKey) ||
@@ -1009,6 +1059,8 @@ async function main() {
       brokerDocSub?.close();
       if (approvalBrokerExpiryTimer) clearInterval(approvalBrokerExpiryTimer);
       questionBroker?.stop();
+      unsubscribeBlockerEscalator?.();
+      blockerEscalator?.stop();
       service.supervision.stop();
       if (inboxServer) await inboxServer.stop();
       if (inboxRouter) await inboxRouter.stop();

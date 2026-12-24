@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { rm } from "node:fs/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AgentConfigSchema } from "../config.ts";
+import { BlockerEscalator, blockerEscalationTag } from "../inbox/blocker-escalation.ts";
 import type { CommandResult, CommandRunner } from "../macos/runner.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
@@ -143,6 +144,57 @@ describe("Durable Pi escalation timers", () => {
         await s2.close();
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("schedules an unanswered away blocker on the durable ladder and cancels it by group key before Tell fires", async () => {
+    const dir = await testDirectory();
+    const recorded = makeRecordingTellRunner();
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { escalation: { enabled: true, high_delay_minutes: 15 } } },
+    });
+    const f = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      config,
+      runner: recorded.runner,
+    });
+    let nowMs = Date.now();
+    const escalator = new BlockerEscalator({
+      escalation: config.channels.tell.escalation,
+      sources: { "work-a": { escalate_unanswered_seconds: 300 } },
+      mode: () => "away",
+      listOpenRequests: () => [],
+      schedule: (input) => service.scheduleEscalation(input),
+      listActive: () => service.listEscalations(),
+      acknowledge: (tag) => service.acknowledgeEscalations(tag, "blocker_closed"),
+      now: () => nowMs,
+      autoScheduleTimers: false,
+    });
+    try {
+      const groupKey = "herdr:work-a:t7";
+      escalator.track({ client: "work-a", groupKey, label: "worker-a" });
+      nowMs += 300_000;
+      expect(await escalator.runDue()).toBe(1);
+      const [open] = await service.listEscalations();
+      expect(open?.priority).toBe("high");
+      expect(open?.status).toBe("open");
+      expect(open?.pushoverTag).toBe(blockerEscalationTag(groupKey));
+
+      escalator.resolve(groupKey);
+      expect(
+        await waitUntil(async () => {
+          const all = await service.listEscalations(true);
+          return all.find((e) => e.id === open?.id)?.status === "acknowledged";
+        }),
+      ).toBe(true);
+      expect(recorded.calls.filter((c) => c.argv[0] === "tell")).toHaveLength(0);
+    } finally {
+      escalator.stop();
+      await service.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

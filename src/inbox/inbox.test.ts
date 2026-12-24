@@ -10,18 +10,26 @@ import {
   PROTOCOL_VERSION_META_KEY,
 } from "@modelcontextprotocol/client";
 import { parseCardArtifact } from "@unharness/protocol";
+import type { ScheduleEscalationInput } from "../channels/escalation.ts";
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
 import { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { ClaudeApprovalBroker } from "../herdr/approval-broker.ts";
 import { HttpMcpClient } from "../mcp/bridge.ts";
 import { McpServerConfigSchema } from "../mcp/config.ts";
+import { PolicyGate } from "../policy/gate.ts";
 import {
   isValidTopicSlug,
   mapGotifyPriority,
   mapNtfyPriority,
   mapPushoverPriority,
 } from "./adapters.ts";
+import {
+  type BlockerEscalationSourceConfig,
+  BlockerEscalator,
+  blockerEscalationTag,
+} from "./blocker-escalation.ts";
 import { DeskPresenceTracker, SupervisionController } from "./presence.ts";
 import { type DirectEventBusAlert, InboxRouter, isInQuietHours } from "./router.ts";
 import { parseInboxTokens, startInboxServer } from "./server.ts";
@@ -3263,6 +3271,233 @@ describe("SupervisionController effective mode", () => {
       third.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("BlockerEscalator unanswered away blockers", () => {
+  type LedgerEntry = ScheduleEscalationInput & { status: "open" | "acknowledged" };
+
+  function harness(
+    options: {
+      start?: number;
+      enabled?: boolean;
+      sources?: Record<string, BlockerEscalationSourceConfig>;
+    } = {},
+  ) {
+    const clock = { now: options.start ?? Date.UTC(2026, 0, 15, 12, 0, 0) };
+    const now = () => clock.now;
+    const db = new Database(":memory:");
+    const events = new SessionEventBus(db, { now });
+    const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+    const supervision = new SupervisionController({
+      db,
+      presence,
+      events,
+      now,
+      autoScheduleTimers: false,
+    });
+    const policy = new PolicyGate(db, { approve: [], deny: [] }, { ttlMs: 15 * 60_000 });
+    const broker = new ClaudeApprovalBroker({ db, policy, presence: supervision, events, now });
+    const ledger: LedgerEntry[] = [];
+    const escalator = new BlockerEscalator({
+      escalation: { enabled: options.enabled ?? true },
+      sources: options.sources ?? { "work-a": { escalate_unanswered_seconds: 300 } },
+      mode: () => supervision.getStatus().mode,
+      listOpenRequests: () =>
+        broker
+          .listPending()
+          .flatMap((r) =>
+            r.herdrGroupKey
+              ? [{ client: r.client, groupKey: r.herdrGroupKey, label: r.agent ?? "agent" }]
+              : [],
+          ),
+      schedule: async (input) => {
+        ledger.push({ ...input, status: "open" });
+      },
+      listActive: async () =>
+        ledger
+          .filter((e) => e.status === "open")
+          .map((e) => ({ pushoverTag: e.pushoverTag ?? "", source: e.source })),
+      acknowledge: async (tag) => {
+        for (const e of ledger) if (e.pushoverTag === tag) e.status = "acknowledged";
+      },
+      now,
+      autoScheduleTimers: false,
+    });
+    const blocker = (target: string) => ({
+      client: "work-a",
+      groupKey: `herdr:work-a:${target}`,
+      label: `worker-${target}`,
+    });
+    const settle = () => Bun.sleep(1);
+    return { clock, db, presence, supervision, broker, ledger, escalator, blocker, settle };
+  }
+
+  it("relays a Herdr blocker away from the desk into exactly one high escalation tagged with its group key", async () => {
+    const h = harness();
+    const store = new InboxStore(h.db, { now: () => h.clock.now });
+    const router = new InboxRouter({
+      store,
+      presence: h.supervision,
+      now: () => h.clock.now,
+      autoScheduleTimers: false,
+      blockerEscalation: h.escalator,
+      config: {
+        sources: {
+          "work-a": {
+            mode: "immediate",
+            min_urgency: "low",
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+        budget: {
+          max_per_source_per_hour: 10,
+          max_total_per_day: 50,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 8 * * *",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+        herdr_focus_base_url: "https://agent.example.com",
+      },
+      triageEvent: async () => ({ ok: true, decision: { action: "ignore", reason: "test" } }),
+      submitAndWait: async () => ({ text: "NO_REPLY" }),
+    });
+    const blocked = (paneId: string) =>
+      store.record("work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Herdr agent is blocked",
+        herdr: { machine: "work-a", agent: "worker-a", pane_id: paneId, status_kind: "auth" },
+      }).event;
+    try {
+      expect(h.supervision.getStatus().mode).toBe("away");
+      await router.handleEvent(blocked("t7"));
+      h.clock.now += 299_000;
+      expect(await h.escalator.runDue()).toBe(0);
+      h.clock.now += 1_000;
+      expect(await h.escalator.runDue()).toBe(1);
+      expect(h.ledger).toHaveLength(1);
+      const [escalation] = h.ledger;
+      expect(escalation?.priority).toBe("high");
+      expect(escalation?.source).toBe("inbox:blocker:herdr:work-a:t7");
+      expect(escalation?.pushoverTag).toBe(blockerEscalationTag("herdr:work-a:t7"));
+      expect(escalation?.body).toContain("https://agent.example.com/focus/herdr?");
+      expect(escalation?.body).toContain("never send passwords");
+
+      // A second blocked event for the same target (bare or machine-prefixed alias) adds nothing.
+      await router.handleEvent(blocked("t7"));
+      await router.handleEvent(blocked("work-a/t7"));
+      h.clock.now += 900_000;
+      expect(await h.escalator.runDue()).toBe(0);
+      expect(h.ledger).toHaveLength(1);
+
+      // Herdr `resolved` cancels it.
+      await router.handleEvent(
+        store.record("work-a", {
+          kind: "resolved",
+          urgency: "low",
+          summary: "Herdr agent resumed",
+          herdr: { machine: "work-a", agent: "worker-a", pane_id: "t7" },
+        }).event,
+      );
+      await h.settle();
+      expect(h.ledger[0]?.status).toBe("acknowledged");
+    } finally {
+      await router.stop();
+      h.presence.stop();
+    }
+  });
+
+  it("cancels the escalation when the brokered request is answered, withdrawn, or expired", async () => {
+    const h = harness();
+    type Submitted = { requestId: string; approvalId: string };
+    const cases: Array<[string, (submitted: Submitted) => void]> = [
+      ["answered", (s) => h.broker.handleApprovalResolved(s.approvalId, "approved")],
+      ["withdrawn", (s) => h.broker.cancel(s.requestId)],
+      [
+        "expired",
+        () => {
+          h.clock.now += 900_000;
+          h.broker.expireDue();
+        },
+      ],
+    ];
+    for (const [name, close] of cases) {
+      const submitted = await h.broker.submit("work-a", {
+        tool_name: "Bash",
+        machine: "work-a",
+        agent: `worker-${name}`,
+        pane_id: name,
+        expires_in_seconds: 900,
+      });
+      if (submitted.status !== "pending") throw new Error("expected a pending approval");
+      h.escalator.syncRequests();
+      h.clock.now += 300_000;
+      expect(await h.escalator.runDue()).toBe(1);
+      const escalation = h.ledger.at(-1);
+      expect(escalation?.source).toBe(`inbox:blocker:herdr:work-a:${name}`);
+      expect(escalation?.status).toBe("open");
+      close(submitted);
+      h.escalator.syncRequests();
+      await h.settle();
+      expect(escalation?.status).toBe("acknowledged");
+    }
+    h.presence.stop();
+  });
+
+  it("cancels open escalations when the operator returns to the desk", async () => {
+    const h = harness();
+    h.escalator.track(h.blocker("t1"));
+    h.clock.now += 300_000;
+    expect(await h.escalator.runDue()).toBe(1);
+    h.presence.report("desk-host", { state: "active", ttl_seconds: 3_600 });
+    h.escalator.handleModeChange(h.supervision.getStatus().mode);
+    await h.settle();
+    expect(h.ledger.map((e) => e.status)).toEqual(["acknowledged"]);
+    // Blockers are not tracked at the desk.
+    h.escalator.track(h.blocker("t2"));
+    h.clock.now += 3_600_000;
+    expect(await h.escalator.runDue()).toBe(0);
+    h.presence.stop();
+  });
+
+  it("starts an escalation that falls inside quiet hours when they end, unless resolved meanwhile", async () => {
+    const h = harness({
+      start: Date.UTC(2026, 0, 15, 21, 58, 0),
+      sources: {
+        "work-a": {
+          escalate_unanswered_seconds: 300,
+          quiet_hours: { start: "22:00", end: "07:00", timezone: "UTC" },
+        },
+      },
+    });
+    h.escalator.track(h.blocker("t1"));
+    h.escalator.track(h.blocker("t2"));
+    h.clock.now += 300_000;
+    expect(await h.escalator.runDue()).toBe(0);
+    h.escalator.resolve("herdr:work-a:t2");
+    h.clock.now = Date.UTC(2026, 0, 16, 6, 59, 0);
+    expect(await h.escalator.runDue()).toBe(0);
+    h.clock.now = Date.UTC(2026, 0, 16, 7, 0, 0);
+    expect(await h.escalator.runDue()).toBe(1);
+    expect(h.ledger.map((e) => e.source)).toEqual(["inbox:blocker:herdr:work-a:t1"]);
+    h.presence.stop();
+  });
+
+  it("schedules nothing without escalate_unanswered_seconds or with Tell escalation disabled", async () => {
+    for (const h of [harness({ sources: { "work-a": {} } }), harness({ enabled: false })]) {
+      h.escalator.track(h.blocker("t1"));
+      h.clock.now += 3_600_000;
+      expect(await h.escalator.runDue()).toBe(0);
+      expect(h.ledger).toHaveLength(0);
+      h.presence.stop();
     }
   });
 });

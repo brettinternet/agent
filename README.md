@@ -550,6 +550,23 @@ for the source as untrusted calibration data, and scheduled digests list recent
 thumbs-down alerts so the assistant can propose `notifications.md` or
 `inbox.sources.<client>` rules.
 
+To escalate coding-agent blockers you miss away from the desk, set
+`inbox.sources.<client>.escalate_unanswered_seconds` (unset by default) with
+`channels.tell.escalation.enabled: true`. A relayed Herdr blocker, or a brokered
+question or approval for one, still open that long outside `desk` mode opens one
+`high` escalation per Herdr target on the Tell ladder (it notifies after
+`high_delay_minutes`). Answering, withdrawing, or expiring the request, the
+Herdr `resolved` event, or returning to the desk cancels it. An escalation due
+inside the source's `quiet_hours` waits until they end. Auth blockers link to
+the terminal and never ask for credentials in chat.
+
+```yaml
+inbox:
+  sources:
+    work-a:
+      escalate_unanswered_seconds: 300
+```
+
 Enable protocol-compatible webhook adapters in `agent.local.yaml` (all disabled
 by default; timing-safe SHA-256 token auth, per-client rate limits, 16 KiB body
 cap, zero secret/payload logging, ntfy emoji tag mapping):
