@@ -56,6 +56,14 @@ const KeepaliveConfigSchema = z
   })
   .strict();
 
+/** `supervision.runs`: run reports (docs/fleet.md). */
+const RunsConfigSchema = z
+  .object({
+    /** Seconds with no member `working` or `blocked` before a run counts as stopped and reports. */
+    settle_seconds: z.number().int().min(0).max(86_400).default(120),
+  })
+  .strict();
+
 const RunTemplateSchema = z
   .object({
     host: z.string().min(1).max(64).default("local"),
@@ -833,6 +841,7 @@ export const AgentConfigSchema = z
         brief_min_away_minutes: z.number().int().min(1).max(1440).default(15),
         attention: FleetAttentionConfigSchema.default(() => FleetAttentionConfigSchema.parse({})),
         keepalive: KeepaliveConfigSchema.default(() => KeepaliveConfigSchema.parse({})),
+        runs: RunsConfigSchema.default(() => RunsConfigSchema.parse({})),
         run_templates: z
           .record(
             z.string().regex(/^[a-z][a-z0-9-]{0,22}$/, "invalid run template name"),
@@ -847,6 +856,7 @@ export const AgentConfigSchema = z
         brief_min_away_minutes: 15,
         attention: FleetAttentionConfigSchema.parse({}),
         keepalive: KeepaliveConfigSchema.parse({}),
+        runs: RunsConfigSchema.parse({}),
         run_templates: {},
         autopilot: AutopilotConfigSchema.parse({}),
       })),

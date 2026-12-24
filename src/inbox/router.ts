@@ -351,6 +351,43 @@ export function buildDoneHandoffActions(event: InboxEventRecord): DoneHandoffAct
   return actions;
 }
 
+/**
+ * Builds an alert card. A Herdr completion card also shows the terminal's work labels and, when
+ * `handoff` is set (never for a restricted host), the done-handoff actions.
+ */
+export function buildHerdrAlertCard(
+  event: InboxEventRecord,
+  options: BuildInboxAlertCardOptions,
+  { handoff }: { readonly handoff: boolean },
+): CardArtifact {
+  const card = buildInboxAlertCard(event, options);
+  if (event.kind !== "completed" || !event.herdr) return card;
+  const labels = normalizeTerminalLabels(event.herdr.labels) ?? {};
+  const labelFields = (
+    [
+      ["Item", labels.bl],
+      ["Repo", labels.repo],
+      ["Branch", labels.branch],
+    ] as const
+  ).flatMap(([label, value]) => (value ? [{ label, value, mono: true }] : []));
+  if (labelFields.length > 0) {
+    const fields = card.blocks.find((block) => block.type === "fields");
+    if (fields?.type === "fields") fields.items.splice(1, 0, ...labelFields);
+    else card.blocks.unshift({ type: "fields", items: labelFields });
+  }
+  const actionsToAdd = handoff ? buildDoneHandoffActions(event) : [];
+  if (actionsToAdd.length === 0) return card;
+  const items: CardAction[] = actionsToAdd.map(({ label, text }) => ({
+    action: "send_message",
+    label,
+    text,
+  }));
+  const actions = card.blocks.findLast((block) => block.type === "actions");
+  if (actions?.type === "actions") actions.items.unshift(...items);
+  else card.blocks.push({ type: "actions", items });
+  return card;
+}
+
 function formatRecommendationAlert(
   event: InboxEventRecord,
   recommendation: BlockerRecommendation,
@@ -471,6 +508,11 @@ export interface InboxRouterOptions {
   /** Called for every Herdr event so the attention queue refreshes. */
   readonly onHerdrEvent?: (event: InboxEventRecord) => void;
   /**
+   * True when a Herdr `completed` event belongs to an open run: the run monitor sends one run
+   * report when the whole run stops, so the event is not delivered on its own.
+   */
+  readonly isRunCompletion?: (event: InboxEventRecord) => boolean;
+  /**
    * Advisory recommendation for screen-level Herdr blockers (question/permission prompts with no
    * broker request, and `error` watch alerts). Runs in isolation; its output is only displayed.
    */
@@ -501,6 +543,7 @@ export class InboxRouter {
   private readonly hasActiveHerdrBrokerRequest?: InboxRouterOptions["hasActiveHerdrBrokerRequest"];
   private readonly deskAttention: boolean;
   private readonly onHerdrEvent?: InboxRouterOptions["onHerdrEvent"];
+  private readonly isRunCompletion?: InboxRouterOptions["isRunCompletion"];
   private readonly adviseBlocker?: InboxRouterOptions["adviseBlocker"];
   private readonly blockerEscalation?: InboxRouterOptions["blockerEscalation"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
@@ -531,6 +574,7 @@ export class InboxRouter {
     this.hasActiveHerdrBrokerRequest = options.hasActiveHerdrBrokerRequest;
     this.deskAttention = options.deskAttention ?? false;
     this.onHerdrEvent = options.onHerdrEvent;
+    this.isRunCompletion = options.isRunCompletion;
     this.adviseBlocker = options.adviseBlocker;
     this.blockerEscalation = options.blockerEscalation;
     this.resolveTrustProfile = options.resolveTrustProfile;
@@ -548,42 +592,14 @@ export class InboxRouter {
       : this.getSourceConfig(host).trust_profile === "restricted";
   }
 
-  /**
-   * Builds an alert card. A Herdr completion card also shows the terminal's work labels and,
-   * unless the event's host is restricted, the done-handoff actions.
-   */
+  /** Builds an alert card; see `buildHerdrAlertCard`. */
   private buildAlertCard(
     event: InboxEventRecord,
     options: BuildInboxAlertCardOptions,
   ): CardArtifact {
-    const card = buildInboxAlertCard(event, options);
-    if (event.kind !== "completed" || !event.herdr) return card;
-    const labels = normalizeTerminalLabels(event.herdr.labels) ?? {};
-    const labelFields = (
-      [
-        ["Item", labels.bl],
-        ["Repo", labels.repo],
-        ["Branch", labels.branch],
-      ] as const
-    ).flatMap(([label, value]) => (value ? [{ label, value, mono: true }] : []));
-    if (labelFields.length > 0) {
-      const fields = card.blocks.find((block) => block.type === "fields");
-      if (fields?.type === "fields") fields.items.splice(1, 0, ...labelFields);
-      else card.blocks.unshift({ type: "fields", items: labelFields });
-    }
-    const handoff = this.isRestrictedHost(this.resolveEventSourceHost(event))
-      ? []
-      : buildDoneHandoffActions(event);
-    if (handoff.length === 0) return card;
-    const items: CardAction[] = handoff.map(({ label, text }) => ({
-      action: "send_message",
-      label,
-      text,
-    }));
-    const actions = card.blocks.findLast((block) => block.type === "actions");
-    if (actions?.type === "actions") actions.items.unshift(...items);
-    else card.blocks.push({ type: "actions", items });
-    return card;
+    return buildHerdrAlertCard(event, options, {
+      handoff: !this.isRestrictedHost(this.resolveEventSourceHost(event)),
+    });
   }
 
   private resolveEventSourceHost(event: InboxEventRecord): string {
@@ -746,6 +762,15 @@ export class InboxRouter {
         triaged: true,
       });
       return { action: "suppressed", reason: "herdr_resolved_noop" };
+    }
+
+    // A member of an open run finished a turn: the run report covers it ($0).
+    if (event.kind === "completed" && event.herdr && this.isRunCompletion?.(event)) {
+      this.store.updateDisposition(event.id, "suppressed", {
+        decisionNote: "run_member",
+        triaged: true,
+      });
+      return { action: "suppressed", reason: "run_member" };
     }
 
     // 1c. Suppress non-auth Herdr `blocked` events when a direct broker (PiQuestionBroker or

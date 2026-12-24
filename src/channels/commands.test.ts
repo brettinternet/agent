@@ -449,6 +449,13 @@ describe("/dispatch, /run, and /runs", () => {
         `\`${proposed.labels.run}\` · \`local/t2\` worker working · no budget`,
       );
       expect(list).toMatch(/`local\/t1` working · BL-9 · budget 20\/20 actions, 1h left · adopted/);
+
+      const report = await run("run", proposed.labels.run);
+      expect(report).toStartWith(`**Run \`${proposed.labels.run}\` running · 0m**`);
+      expect(report).toContain(
+        `- \`${proposed.labels.run}\` · \`local/t2\` worker working · no budget`,
+      );
+      expect(await run("run", "run-00000000")).toBe("Unknown run `run-00000000`.");
       expect(f.provider.state.callCount).toBe(0);
     } finally {
       await service.close();

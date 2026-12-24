@@ -394,6 +394,7 @@ async function main() {
     await recordPassive();
   };
   const fleetAttention = service.fleet?.attention ?? null;
+  const runReporter = service.runReporter;
   const attentionMonitor =
     service.fleet && fleetAttention
       ? new FleetAttentionMonitor({
@@ -401,6 +402,23 @@ async function main() {
           attention: fleetAttention,
           mode: () => service.supervision.getStatus().mode,
           herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
+          onStatus: (status) =>
+            runReporter?.observe(status, {
+              mode: service.supervision.getStatus().mode,
+              deliver: (report) =>
+                emitProactiveEventBusAlert({
+                  messageId: `msg_fleet_run_${crypto.randomUUID()}`,
+                  source: "fleet:run",
+                  text: report.text,
+                  pushUrgency: report.urgency,
+                  notificationTag: report.tag,
+                  card: {
+                    title: report.card.title ?? report.text,
+                    json: JSON.stringify(report.card),
+                  },
+                  ...(report.focusUrl ? { correlation: { url: report.focusUrl } } : {}),
+                }),
+            }),
           notify: (notice) =>
             emitProactiveEventBusAlert({
               messageId: `msg_fleet_attention_${crypto.randomUUID()}`,
@@ -646,6 +664,10 @@ async function main() {
       emitToEventBus: emitProactiveEventBusAlert,
       deskAttention: attentionMonitor !== null,
       onHerdrEvent: () => attentionMonitor?.requestRefresh(),
+      // Run members' completions wait for the run report, which the attention refresh drives.
+      ...(attentionMonitor && runReporter
+        ? { isRunCompletion: (event) => runReporter.isRunCompletion(event) }
+        : {}),
       adviseBlocker: blockerAdvisor ? (event) => blockerAdvisor.advise(event) : undefined,
       blockerEscalation: escalator,
       hasActiveHerdrBrokerRequest: (groupKey) =>

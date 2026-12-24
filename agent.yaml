@@ -173,6 +173,10 @@ supervision:
       "Continue the task you were working on. If a usage limit or quota paused
       you, retry now."
     min_interval_seconds: 600
+  # Run reports (docs/fleet.md): a run is stopped once no member is working or blocked for
+  # settle_seconds, and then reports once.
+  runs:
+    settle_seconds: 120
   # `/dispatch <template> <cwd> [args]` templates; `{args}` is replaced in the prompt. See docs/fleet.md.
   # Example (put real templates in agent.local.yaml):
   #   implement: { host: local, kind: pi, role: worker, prompt: "/skill:backlog-implement {args}" }

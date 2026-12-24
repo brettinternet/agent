@@ -42,6 +42,10 @@ export interface RunRecord {
   readonly closeReason: "gone" | "operator" | null;
   /** Why keepalive stopped for this run (budget spent, expired, failed action), or null. */
   readonly keepaliveStopped: string | null;
+  /** Last time the run monitor saw a member `working` or `blocked` (the start until then). */
+  readonly activeAt: number;
+  /** `activeAt` of the activity the last run report covered, or null before the first. */
+  readonly reportedActiveAt: number | null;
 }
 
 /** One audited keepalive action (`keepalive:<action>`). */
@@ -73,6 +77,8 @@ interface RunRow {
   closed_at: number | null;
   close_reason: "gone" | "operator" | null;
   keepalive_stopped: string | null;
+  active_at: number | null;
+  reported_active_at: number | null;
 }
 
 export const START_TOOL = "herdr_agent_start";
@@ -95,6 +101,8 @@ function rowToRecord(row: RunRow): RunRecord {
     closedAt: row.closed_at,
     closeReason: row.close_reason,
     keepaliveStopped: row.keepalive_stopped,
+    activeAt: row.active_at ?? row.started_at,
+    reportedActiveAt: row.reported_active_at,
   };
 }
 
@@ -104,6 +112,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function generateRunId(): string {
   return `run-${randomBytes(4).toString("hex")}`;
+}
+
+/**
+ * `herdr_agent_start` arguments with `labels.run` set, generating a run ID when absent, so every
+ * approved start is a run whose ID is in the hashed arguments and the terminal's labels.
+ */
+export function assignRunId(
+  args: Record<string, unknown>,
+  generate: () => string = generateRunId,
+): Record<string, unknown> {
+  const labels = isRecord(args.labels) ? args.labels : {};
+  if (typeof labels.run === "string" && labels.run) return args;
+  return { ...args, labels: { ...labels, run: generate() } };
 }
 
 /** Refusal reason for a `keepalive` argument, or null when absent or within limits. */
@@ -196,6 +217,14 @@ export class RunStore {
     if (!columns.has("keepalive_stopped")) {
       this.db.exec("ALTER TABLE herdr_runs ADD COLUMN keepalive_stopped TEXT");
     }
+    if (!columns.has("active_at")) {
+      // Runs recorded before run reports count as already reported until they work again.
+      this.db.exec(`
+        ALTER TABLE herdr_runs ADD COLUMN active_at INTEGER;
+        ALTER TABLE herdr_runs ADD COLUMN reported_active_at INTEGER;
+        UPDATE herdr_runs SET active_at = started_at, reported_active_at = started_at;
+      `);
+    }
   }
 
   /**
@@ -222,8 +251,8 @@ export class RunStore {
     const changes = this.db
       .prepare(
         `INSERT OR IGNORE INTO herdr_runs
-           (id, host, root, root_name, kind, role, cwd, launch_args, started_at, max_actions, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, host, root, root_name, kind, role, cwd, launch_args, started_at, max_actions, expires_at, active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         runId,
@@ -237,6 +266,7 @@ export class RunStore {
         startedAt,
         budget?.maxActions ?? null,
         budget?.expiresAt ?? null,
+        startedAt,
       ).changes;
     return changes === 1 ? this.get(runId) : null;
   }
@@ -280,8 +310,8 @@ export class RunStore {
     this.db
       .prepare(
         `INSERT INTO herdr_runs
-           (id, host, root, root_name, kind, role, started_at, max_actions, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, host, root, root_name, kind, role, started_at, max_actions, expires_at, active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -293,6 +323,7 @@ export class RunStore {
         startedAt,
         input.budget?.maxActions ?? null,
         input.budget ? startedAt + input.budget.durationMs : null,
+        startedAt,
       );
     return this.get(input.id) as RunRecord;
   }
@@ -330,6 +361,16 @@ export class RunStore {
     this.db
       .prepare("UPDATE herdr_runs SET members = ? WHERE id = ?")
       .run(JSON.stringify([...members].sort()), id);
+  }
+
+  /** Records that a member was `working` or `blocked` at `at`. */
+  markActive(id: string, at: number): void {
+    this.db.prepare("UPDATE herdr_runs SET active_at = ? WHERE id = ?").run(at, id);
+  }
+
+  /** Records that a run report covered the activity up to `activeAt`. */
+  markReported(id: string, activeAt: number): void {
+    this.db.prepare("UPDATE herdr_runs SET reported_active_at = ? WHERE id = ?").run(activeAt, id);
   }
 
   /** Reserves one budget unit; false when the run is closed, stopped, expired, or spent. */

@@ -14,6 +14,7 @@ import {
 } from "../herdr/approval-grants.ts";
 import { type AutopilotAuditRow, listAutopilotAudit } from "../herdr/approval-rules.ts";
 import { formatFleetTree } from "../herdr/fleet.ts";
+import { formatRunReport } from "../herdr/run-report.ts";
 import { formatRunsList } from "../herdr/runs.ts";
 import type { WatchEntry } from "../herdr/watcher.ts";
 import {
@@ -706,6 +707,19 @@ export async function handleSlashCommand(
       }
       if (!trimmed) {
         return formatSkillScriptsCommand(service.listSkillScripts());
+      }
+      // `/run <id>`: a single token that is not a `<skill>/<script>` reference.
+      if (
+        sub &&
+        !target &&
+        service.runReporter &&
+        (!sub.includes("/") || service.runs.store.get(sub))
+      ) {
+        try {
+          return formatRunReport(await service.runReporter.report(sub));
+        } catch (error) {
+          return error instanceof Error ? error.message : String(error);
+        }
       }
       const spaceIdx = trimmed.search(/\s/);
       const scriptRef = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);

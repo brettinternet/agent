@@ -18,7 +18,7 @@ import {
 } from "../extensions/registry.ts";
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
-import { checkKeepalive, type KeepaliveLimits, START_TOOL } from "../herdr/runs.ts";
+import { assignRunId, checkKeepalive, type KeepaliveLimits, START_TOOL } from "../herdr/runs.ts";
 import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
 import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
@@ -1178,10 +1178,7 @@ export class PolicyGate {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
     }
 
-    if (
-      rawArgs.keepalive !== undefined &&
-      (toolName === START_TOOL || this.mcpToolPolicies.get(toolName)?.rawToolName === START_TOOL)
-    ) {
+    if (rawArgs.keepalive !== undefined && this.isStartTool(toolName)) {
       const reason = this.keepaliveLimits
         ? checkKeepalive(rawArgs, this.keepaliveLimits)
         : "keepalive is not configured on this host (supervision.keepalive).";
@@ -1880,18 +1877,27 @@ export class PolicyGate {
     return run();
   }
 
+  /** `herdr_agent_start`, in process or through a host MCP bridge. */
+  private isStartTool(toolName: string): boolean {
+    return (
+      toolName === START_TOOL || this.mcpToolPolicies.get(toolName)?.rawToolName === START_TOOL
+    );
+  }
+
   /** Evaluates a tool call for the beforeTool hook (enforcing deny/approve/consume). */
   async checkToolCall(
     call: ToolCall,
     evalContext?: PolicyEvalContext,
     sessionId = "main",
   ): Promise<{ readonly block?: string } | undefined> {
-    const args = (call.arguments ?? {}) as Record<string, unknown>;
+    const callArgs = (call.arguments ?? {}) as Record<string, unknown>;
+    // Every start is a run: the approval (and so the started terminal) carries a run ID.
+    const args = this.isStartTool(call.name) ? assignRunId(callArgs) : callArgs;
     const { decision } = this.evaluateDetailed(call.name, args, evalContext, { sessionId });
     if (decision.tier === "allow") return undefined;
     if (decision.tier === "deny") return { block: decision.reason };
 
-    const granted = this.consumeApproved(call.name, args, Date.now(), sessionId);
+    const granted = this.consumeApproved(call.name, callArgs, Date.now(), sessionId);
     if (granted) return undefined;
 
     let enrichedSummary = decision.summary;
@@ -1939,9 +1945,10 @@ export class PolicyGate {
    */
   async proposeApproval(
     toolName: string,
-    args: Record<string, unknown>,
+    proposedArgs: Record<string, unknown>,
     sessionId = "main",
   ): Promise<{ readonly denied: string } | { readonly approval: ApprovalRecord }> {
+    const args = this.isStartTool(toolName) ? assignRunId(proposedArgs) : proposedArgs;
     const decision = this.evaluate(toolName, args, { runMode: "interactive" }, { sessionId });
     if (decision.tier === "deny") return { denied: decision.reason };
     const summary =

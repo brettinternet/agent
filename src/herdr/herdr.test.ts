@@ -381,6 +381,51 @@ describe("HerdrWatcher socket supervision", () => {
     }
   });
 
+  it("keeps the watch on a run terminal after done, leaves idle to the run report, relays a later blocked turn, and removes it when the terminal exits", async () => {
+    const db = new Database(":memory:");
+    const alerts: WatchAlertEvent[] = [];
+    const mock = await startMockHerdrCoreServer({ terminals: [] });
+    const client = new HerdrClient(baseHerdrConfig([]), undefined, { socketPath: mock.socketPath });
+    const watcher = new HerdrWatcher(db, client, { onAlert: (ev) => void alerts.push(ev) });
+    const agent = (
+      name: string,
+      agent_status: "done" | "working" | "idle" | "blocked",
+      seq: number,
+    ) => ({
+      name,
+      pane_id: name === "impl" ? "t1" : "t2",
+      tab_id: "w1:t1",
+      workspace_id: "w1",
+      agent_status,
+      focused: false,
+      state_change_seq: seq,
+      ...(name === "impl" ? { labels: { run: "run-a" } } : {}),
+    });
+    try {
+      watcher.watch(["impl", "solo"]);
+      await watcher.reconcile([agent("impl", "done", 1), agent("solo", "done", 1)]);
+      expect(alerts.map((a) => `${a.name}:${a.status}`)).toEqual(["impl:done", "solo:done"]);
+      // Only the run terminal stays watched after done.
+      expect(watcher.list().map((w) => w.name)).toEqual(["impl"]);
+
+      await watcher.reconcile([agent("impl", "working", 2)]);
+      await watcher.reconcile([agent("impl", "idle", 3)]);
+      await watcher.reconcile([agent("impl", "blocked", 4)]);
+      expect(alerts.slice(2).map((a) => `${a.name}:${a.status}`)).toEqual(["impl:blocked"]);
+
+      await watcher.reconcile([]);
+      expect(alerts.slice(3).map((a) => `${a.name}:${a.status}`)).toEqual([
+        "impl:resolved",
+        "impl:absent",
+      ]);
+      expect(watcher.list()).toEqual([]);
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+    }
+  });
+
   it("autoWatchBlocked applies local dwell, cancels before dwell on focus, and emits resolved after emit", async () => {
     const db = new Database(":memory:");
     const alerts: WatchAlertEvent[] = [];

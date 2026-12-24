@@ -992,6 +992,16 @@ export class HerdrWatcher {
 
       const seq = live.state_change_seq ?? 0;
       if (entry.lastNotifiedSeq !== null && entry.lastNotifiedSeq === seq) continue;
+      const inRun = Boolean(live.labels?.run?.trim());
+      const markNotified = () =>
+        this.db
+          .prepare("UPDATE herdr_watches SET last_notified_seq = ? WHERE machine = ? AND name = ?")
+          .run(seq, normalizedMachine, entry.name);
+      // A run terminal going idle is covered by the run report, like its `done`.
+      if (inRun && live.agent_status === "idle") {
+        markNotified();
+        continue;
+      }
 
       let tail = "";
       try {
@@ -1005,12 +1015,11 @@ export class HerdrWatcher {
       }
 
       // One-shot clear on done/idle; keep watching on blocked with deduped seq so subsequent done still fires.
-      if (live.agent_status === "done" || live.agent_status === "idle") {
+      // A terminal in a run stays watched until it exits, so later turns still relay.
+      if ((live.agent_status === "done" || live.agent_status === "idle") && !inRun) {
         this.unwatch([entry.name], normalizedMachine);
       } else {
-        this.db
-          .prepare("UPDATE herdr_watches SET last_notified_seq = ? WHERE machine = ? AND name = ?")
-          .run(seq, normalizedMachine, entry.name);
+        markNotified();
         if (live.agent_status === "blocked") {
           this.emittedExplicitBlocked.set(explicitKey, live);
         }
