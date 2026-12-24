@@ -154,6 +154,8 @@ inbox:
 supervision:
   # Upper bound for `/autopilot <duration>`; `/away` and `/desk` overrides need no limit.
   autopilot_max_hours: 12
+  # Return brief on coming back to `desk` after at least this long away (docs/fleet.md).
+  brief_min_away_minutes: 15
   # Fleet attention queue (docs/fleet.md). At the desk, one quiet notice per entry once it goes stale.
   attention:
     refresh_seconds: 120

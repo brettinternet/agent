@@ -7,6 +7,7 @@ import { AgentConfigSchema, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
 import { AutopilotApprovals } from "../herdr/approval-rules.ts";
+import { ReturnBrief } from "../herdr/brief.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { type AgentService, openService } from "../service.ts";
@@ -503,6 +504,60 @@ describe("/autopilot log", () => {
     expect(out).toContain("claude work-a/claude-1 · Bash");
     expect(out).toContain("[REDACTED]");
     expect(out).not.toContain(secret);
+    expect(touched).toEqual([]);
+    db.close();
+  });
+});
+
+describe("/brief", () => {
+  it("returns the brief for the period since the previous brief without a model call", async () => {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    const now = () => clock.now;
+    const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+    const supervision = new SupervisionController({ db, presence, now, autoScheduleTimers: false });
+    supervision.setOverride("autopilot", 3_600_000);
+    const autopilot = new AutopilotApprovals({
+      db,
+      config: AutopilotConfigSchema.parse({
+        rules: [{ id: "tests", effect: "allow", command_prefix: ["bun test"] }],
+        roots: { "work-a": ["/Users/example/dev"] },
+      }),
+      supervision,
+      now,
+    });
+    const decide = (command: string) =>
+      autopilot.evaluate({
+        source: "claude",
+        tool: "Bash",
+        toolInput: { command },
+        cwd: "/Users/example/dev/watch",
+        machine: "work-a",
+        client: "work-a",
+        agent: "claude-1",
+      });
+    const touched: string[] = [];
+    const brief = new ReturnBrief({ db, now });
+    const service = new Proxy({ brief } as Record<string, unknown>, {
+      get(target, prop) {
+        if (typeof prop === "string" && !(prop in target)) touched.push(prop);
+        return target[prop as string];
+      },
+    }) as unknown as AgentService;
+
+    decide("bun test before");
+    clock.now = NOW + 60_000;
+    expect(await handleSlashCommand(service, "brief", "")).toContain("`bun test before`");
+
+    clock.now = NOW + 5 * 60_000;
+    decide("bun test after");
+    clock.now = NOW + 50 * 60_000;
+    const out = await handleSlashCommand(service, "brief", "");
+    expect(out).toStartWith("**Return brief** · last 49m");
+    expect(out).toContain(
+      "- allow `rule:tests` ×1 · latest 45m ago · work-a/claude-1 · Bash: `bun test after`",
+    );
+    expect(out).not.toContain("before");
     expect(touched).toEqual([]);
     db.close();
   });

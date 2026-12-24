@@ -51,6 +51,7 @@ import {
   type HerdrClient,
   type HerdrWatcher,
   type HostTool,
+  ReturnBrief,
   RunStore,
   type Runs,
   resolveHostTool,
@@ -217,6 +218,8 @@ export interface AgentService extends KernelService {
   readonly fleet: Fleet | null;
   /** Run records and `/dispatch`, `/run adopt`, `/runs`, `/run close`. */
   readonly runs: Runs;
+  /** Return brief on coming back to `desk` and `/brief`. */
+  readonly brief: ReturnBrief;
   /** A fleet host's tool for keepalive (in process, federated machine, or bridged); null when absent. */
   hostToolFor(host: string, rawTool: string): HostTool | null;
   /** Runs a keepalive call host-side once PolicyGate `evaluateRunAction` allows it. */
@@ -471,6 +474,12 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if ("denied" in res) throw new Error(res.denied);
       return `Approval required (\`${res.approval.id}\`): ${res.approval.summary}`;
     },
+  });
+  const brief = new ReturnBrief({
+    db: stores.store.appDb,
+    fleet,
+    minAwayMinutes: config.supervision.brief_min_away_minutes,
+    now: nowFn,
   });
   fleet?.addPendingSource(() =>
     policy
@@ -1292,6 +1301,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     fleet,
     runs,
+    brief,
     hostToolFor: (host, rawTool) => {
       const resolved = resolveHostTool(
         config.extensions,

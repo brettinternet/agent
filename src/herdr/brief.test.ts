@@ -1,0 +1,205 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { AutopilotConfigSchema } from "../config.ts";
+import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
+import { PolicyGate } from "../policy/gate.ts";
+import { ClaudeApprovalBroker } from "./approval-broker.ts";
+import { AutopilotApprovals } from "./approval-rules.ts";
+import type { FleetAttentionEntry } from "./attention.ts";
+import { ReturnBrief, type ReturnBriefResult } from "./brief.ts";
+import type { FleetNode, FleetStatus } from "./fleet.ts";
+
+const T0 = 1_700_000_000_000;
+const MIN = 60_000;
+
+function node(name: string, status: FleetNode["status"], seconds: number, labels = {}): FleetNode {
+  return {
+    id: `local/${name}`,
+    name,
+    kind: "pi",
+    status,
+    status_seconds: seconds,
+    children: [],
+    ...labels,
+  };
+}
+
+function harness(fleet: FleetStatus) {
+  const clock = { now: T0 };
+  const now = () => clock.now;
+  const db = new Database(":memory:");
+  const brief = new ReturnBrief({ db, fleet: { query: async () => fleet }, now });
+  const delivered: Array<Promise<ReturnBriefResult | null>> = [];
+  const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+  presence.report("desk", { state: "active", ttl_seconds: 3_600 });
+  const supervision = new SupervisionController({
+    db,
+    presence,
+    now,
+    autoScheduleTimers: false,
+    events: {
+      emitDurable: ((event: { from: "desk"; to: "desk" }) => {
+        delivered.push(brief.handleModeChange(event.from, event.to));
+      }) as never,
+    },
+  });
+  const autopilot = new AutopilotApprovals({
+    db,
+    config: AutopilotConfigSchema.parse({
+      rules: [
+        { id: "tests", effect: "allow", tool: "Bash", command_prefix: ["bun test"] },
+        { id: "no-curl", effect: "deny", command_prefix: ["curl"] },
+      ],
+      roots: { "work-a": ["/Users/example/dev"] },
+    }),
+    supervision,
+    now,
+  });
+  const broker = new ClaudeApprovalBroker({
+    db,
+    policy: new PolicyGate(db, { approve: [], deny: [] }, { ttlMs: 15 * MIN }),
+    presence: supervision,
+    now,
+    autopilot,
+  });
+  const submit = (id: string, command: string, extra = {}) =>
+    broker.submit("work-a", {
+      request_id: id,
+      tool_name: "Bash",
+      tool_input: { command },
+      cwd: "/Users/example/dev/watch",
+      machine: "work-a",
+      agent: "claude-1",
+      ...extra,
+    });
+  /** Returns to the desk at `clock.now` and resolves every brief the mode changes produced. */
+  const returnToDesk = async () => {
+    presence.report("desk", { state: "active", ttl_seconds: 3_600 });
+    supervision.clearOverride();
+    return (await Promise.all(delivered)).filter((b): b is ReturnBriefResult => b !== null);
+  };
+  return { clock, db, brief, supervision, broker, submit, returnToDesk };
+}
+
+const FLEET: FleetStatus = {
+  hosts: [
+    {
+      host: "local",
+      agents: [
+        node("sup", "done", 5 * 60, { run: "run-a", bl: "BL-1" }),
+        node("idle-all-along", "working", 3 * 3_600, { run: "run-a", bl: "BL-1" }),
+        node("worker", "blocked", 60, { run: "run-a", bl: "BL-2" }),
+        node("solo", "error", 30, { bl: "BL-3" }),
+      ],
+    },
+  ],
+};
+
+let fetchSpy: ReturnType<typeof spyOn> | null = null;
+afterEach(() => {
+  fetchSpy?.mockRestore();
+  fetchSpy = null;
+});
+
+describe("ReturnBrief", () => {
+  test("a return to desk after 20 minutes in autopilot delivers one brief with every section", async () => {
+    const h = harness(FLEET);
+    h.supervision.setOverride("autopilot", 60 * MIN);
+    h.clock.now = T0 + MIN;
+    await h.submit("a1", "bun test src/a");
+    await h.submit("a2", "bun test src/b");
+    await h.submit("d1", "curl https://example.com");
+    const asked = await h.submit("r1", "git status");
+    if (asked.status !== "pending") throw new Error("expected a relayed request");
+    h.broker.handleApprovalResolved(asked.approvalId, "approved");
+    h.clock.now = T0 + 2 * MIN;
+    await h.submit("r2", "git log", { expires_in_seconds: 60 });
+
+    h.clock.now = T0 + 20 * MIN;
+    const briefs = await h.returnToDesk();
+
+    expect(briefs).toHaveLength(1);
+    expect(briefs[0]?.text).toBe(
+      [
+        "**Return brief** · last 20m · autopilot",
+        "",
+        "**Decided for you**",
+        "- allow `rule:tests` ×2 · latest 19m ago · work-a/claude-1 · Bash: `bun test src/b`",
+        "- deny `rule:no-curl` ×1 · latest 19m ago · work-a/claude-1 · Bash: `curl https://example.com`",
+        "",
+        "**Decided by you**",
+        "- expired · work-a/claude-1 · `Bash`",
+        "- approved · work-a/claude-1 · `Bash`",
+        "",
+        "**Agents**",
+        "- run `run-a`",
+        "  - BL-1",
+        "    - `sup` · finished",
+        "  - BL-2",
+        "    - `worker` · blocked",
+        "- no run",
+        "  - BL-3",
+        "    - `solo` · error",
+      ].join("\n"),
+    );
+    expect(briefs[0]?.summary).toBe("3 decided for you · 2 decided by you · 3 agents changed");
+    // The brief is delivered once; `/brief` afterwards covers only the time since it.
+    h.clock.now = T0 + 21 * MIN;
+    expect((await h.brief.onDemand()).text).not.toContain("Decided for you");
+  });
+
+  test("sends nothing after less than brief_min_away_minutes away", async () => {
+    const h = harness(FLEET);
+    h.supervision.setOverride("autopilot", 60 * MIN);
+    h.clock.now = T0 + MIN;
+    await h.submit("a1", "bun test src/a");
+    h.clock.now = T0 + 10 * MIN;
+    expect(await h.returnToDesk()).toEqual([]);
+  });
+
+  test("sends nothing after a period with no decisions and no agent state change", async () => {
+    const quiet: FleetStatus = {
+      hosts: [{ host: "local", agents: [node("steady", "working", 3 * 3_600)] }],
+    };
+    const h = harness(quiet);
+    h.supervision.setOverride("away", null);
+    h.clock.now = T0 + 30 * MIN;
+    expect(await h.returnToDesk()).toEqual([]);
+  });
+
+  test("composes without a model or network call and shows a secret only redacted", async () => {
+    fetchSpy = spyOn(globalThis, "fetch");
+    const h = harness({ hosts: [] });
+    const secret = "abcdef1234567890secret";
+    h.supervision.setOverride("autopilot", 60 * MIN);
+    h.clock.now = T0 + MIN;
+    const res = await h.submit("d1", `curl -H "Authorization: Bearer ${secret}" https://x.example`);
+    expect(res.status).toBe("resolved");
+    h.clock.now = T0 + 20 * MIN;
+    const [brief] = await h.returnToDesk();
+    expect(brief?.text).toContain("deny `rule:no-curl` ×1");
+    expect(brief?.text).toContain("[REDACTED]");
+    expect(brief?.text).not.toContain(secret);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  test("lists fleet attention under Needs you only when fleet_status returns it", async () => {
+    const entry: FleetAttentionEntry = {
+      id: "local/worker",
+      host: "local",
+      name: "worker",
+      class: "auth",
+      status: "blocked",
+      age_seconds: 720,
+      waiting_on: "auth",
+      bl: "BL-2",
+      branch: null,
+    };
+    const withAttention = harness({ attention: [entry], hosts: FLEET.hosts });
+    expect((await withAttention.brief.onDemand()).text).toContain(
+      "**Needs you**\n- `worker` · local · auth 12m · BL-2 · waits on auth",
+    );
+    const without = harness(FLEET);
+    expect((await without.brief.onDemand()).text).not.toContain("Needs you");
+  });
+});
