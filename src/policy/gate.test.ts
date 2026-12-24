@@ -3,6 +3,8 @@ import { describe, expect, it } from "bun:test";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { formatApprovalsCommand } from "../channels/commands.ts";
+import { approvalRecordToUspRequest } from "../channels/unharness/streams.ts";
+import type { CommandRunner } from "../macos/runner.ts";
 import { classifyMcpTool } from "../mcp/bridge.ts";
 import {
   type ApprovalRecord,
@@ -810,6 +812,72 @@ describe("PolicyGate 3-tier enforcement", () => {
         text: "On my way",
         to: "+15550199",
       });
+
+      // 1b. macOS imessage_send enriches approval `to` preview with contact name without altering argsJson/actionHash
+      const contactRunner: CommandRunner = {
+        async exec(argv) {
+          const payload = JSON.parse(argv[argv.length - 1] ?? "{}") as { to?: string };
+          if (payload.to === "+15550199") {
+            return { exitCode: 0, stdout: JSON.stringify({ name: "Jane Doe" }), stderr: "" };
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ name: "+1 (555) 010-0" }), stderr: "" };
+        },
+      };
+      const enrichedRequests: ApprovalRecord[] = [];
+      const enrichedDb = new Database(":memory:");
+      const enrichedGate = new PolicyGate(
+        enrichedDb,
+        { deny: [], approve: ["imessage_send"] },
+        {
+          platform: "darwin",
+          runner: contactRunner,
+          onApprovalRequested: (rec) => {
+            enrichedRequests.push(rec);
+          },
+        },
+      );
+      try {
+        await enrichedGate.checkToolCall({
+          type: "toolCall",
+          id: "call_mac_named",
+          name: "imessage_send",
+          arguments: { to: "+15550199", text: "On my way" },
+        });
+        const namedRec = enrichedGate.get(enrichedRequests[0]?.id ?? "");
+        expect(namedRec?.title).toBe("Send iMessage to Jane Doe (+15550199)");
+        expect(namedRec?.summary).toContain("Send iMessage to Jane Doe (+15550199)");
+        expect(namedRec?.actionHash).toBe(
+          hashToolAction("imessage_send", { to: "+15550199", text: "On my way" }),
+        );
+        expect(JSON.parse(namedRec?.argsJson ?? "{}")).toEqual({
+          text: "On my way",
+          to: "+15550199",
+        });
+        expect(JSON.parse(namedRec?.previewJson ?? "{}")).toEqual({
+          text: "On my way",
+          to: "Jane Doe (+15550199)",
+        });
+        if (namedRec) {
+          const uspReq = approvalRecordToUspRequest(namedRec);
+          expect(uspReq.args).toEqual({ text: "On my way", to: "Jane Doe (+15550199)" });
+        }
+
+        // Unknown number whose Messages fullName is just a formatted phone number stays raw handle
+        await enrichedGate.checkToolCall({
+          type: "toolCall",
+          id: "call_mac_unknown",
+          name: "imessage_send",
+          arguments: { to: "+15550100", text: "Hello" },
+        });
+        const unknownRec = enrichedGate.get(enrichedRequests[1]?.id ?? "");
+        expect(unknownRec?.title).toBe("Send iMessage to +15550100");
+        expect(JSON.parse(unknownRec?.previewJson ?? "{}")).toEqual({
+          text: "Hello",
+          to: "+15550100",
+        });
+      } finally {
+        enrichedDb.close();
+      }
 
       // 2. Herdr tool targeting a restricted remote machine
       await gate.checkToolCall({

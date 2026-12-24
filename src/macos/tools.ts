@@ -1056,17 +1056,92 @@ function run(argv) {
 }
 `;
 
+const JXA_FIND_IMESSAGE_ACCOUNT = `
+  const Messages = Application("Messages");
+  const accounts = Messages.accounts();
+  let service = null;
+  for (let i = 0; i < accounts.length; i++) {
+    const account = accounts[i];
+    try {
+      if (account.serviceType() !== "iMessage") continue;
+      if (!service) service = account;
+      try {
+        if (account.enabled()) {
+          service = account;
+          break;
+        }
+      } catch (_) {}
+    } catch (_) {}
+  }
+`;
+
 const JXA_IMESSAGE_SEND = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
-  const Messages = Application("Messages");
-  const service = Messages.services.whose({ serviceType: "iMessage" })[0];
+${JXA_FIND_IMESSAGE_ACCOUNT}
   if (!service) throw new Error("iMessage service unavailable");
   const buddy = service.participants.byName(req.to);
   Messages.send(req.text, { to: buddy });
   return JSON.stringify({ sent: true, to: req.to });
 }
 `;
+
+const JXA_IMESSAGE_LOOKUP = `
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+${JXA_FIND_IMESSAGE_ACCOUNT}
+  if (!service) return "null";
+  const buddy = service.participants.byName(req.to);
+  let fullName = "";
+  try { fullName = String(buddy.fullName() || "").trim(); } catch (_) {}
+  if (!fullName) {
+    try { fullName = String(buddy.name() || "").trim(); } catch (_) {}
+  }
+  return JSON.stringify({ name: fullName || null });
+}
+`;
+
+function isSameHandleAsName(handle: string, name: string): boolean {
+  const normalizedHandle = handle.trim().toLowerCase();
+  const normalizedName = name.trim().toLowerCase();
+  if (!normalizedName || normalizedHandle === normalizedName) return true;
+  if (!normalizedHandle.includes("@") && !/\p{L}/u.test(name)) {
+    const handleDigits = normalizedHandle.replace(/\D/g, "");
+    const nameDigits = normalizedName.replace(/\D/g, "");
+    if (
+      handleDigits.length > 0 &&
+      (handleDigits === nameDigits ||
+        (nameDigits.length >= 7 &&
+          (handleDigits.endsWith(nameDigits) || nameDigits.endsWith(handleDigits))))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Best-effort lookup of a Messages participant's Contacts display name for approval previews. */
+export async function lookupImessageContactName(
+  runner: CommandRunner,
+  to: string,
+  timeoutMs = 3_000,
+): Promise<string | null> {
+  const trimmedTo = to.trim();
+  if (!trimmedTo) return null;
+  try {
+    const res = await runJxa<{ name?: string | null } | null>(
+      runner,
+      JXA_IMESSAGE_LOOKUP,
+      { to: trimmedTo },
+      timeoutMs,
+    );
+    const name = typeof res?.name === "string" ? res.name.trim() : "";
+    if (!name || isSameHandleAsName(trimmedTo, name)) return null;
+    return name;
+  } catch {
+    return null;
+  }
+}
 
 /** Safely reads a Markdown file confined strictly within `vaultDir` (rejects symlinks, traversal, & sensitive paths). */
 export async function readVaultNote(vaultDir: string, relativePath: string): Promise<string> {

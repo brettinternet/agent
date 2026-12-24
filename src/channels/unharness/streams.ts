@@ -119,11 +119,22 @@ export function approvalRecordToUspRequest(
   fallbackProvenance?: ApprovalProvenance,
 ): ApprovalRequest {
   const provenance = record.provenance ?? fallbackProvenance;
+  const rawArgs = parseArgsObject(record.argsJson);
+  const previewArgs = parseArgsObject(record.previewJson);
+  const displayArgs = { ...rawArgs };
+  if (
+    typeof previewArgs.to === "string" &&
+    typeof rawArgs.to === "string" &&
+    previewArgs.to !== rawArgs.to &&
+    previewArgs.to.includes(rawArgs.to)
+  ) {
+    displayArgs.to = previewArgs.to;
+  }
   const request: ApprovalRequest = {
     session_id: record.sessionId || DEFAULT_SESSION_ID,
     approval_id: record.id,
     tool_name: record.toolName,
-    args: parseArgsObject(record.argsJson),
+    args: displayArgs,
     action_hash: record.actionHash,
     title: record.title || record.summary,
     risk: resolveApprovalRisk({

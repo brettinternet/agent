@@ -3,10 +3,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import type { AgentExtension, ApprovalFormatting, DoctorCheck } from "../extensions/types.ts";
+import type {
+  AgentExtension,
+  ApprovalFormatting,
+  DoctorCheck,
+  EnrichApprovalOptions,
+} from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
-import { createMacosTools } from "./tools.ts";
+import { createMacosTools, lookupImessageContactName } from "./tools.ts";
 
 export const CommsConfigSchema = z.object({});
 export type CommsConfig = z.infer<typeof CommsConfigSchema>;
@@ -14,14 +19,30 @@ export type CommsConfig = z.infer<typeof CommsConfigSchema>;
 function formatCommsApproval(
   toolName: string,
   args: Record<string, unknown>,
+  contactName?: string | null,
 ): ApprovalFormatting | null {
   if (toolName !== "imessage_send") return null;
+  const rawTo = String(args.to ?? "?");
+  const toDisplay = contactName ? `${contactName} (${rawTo})` : rawTo;
   return {
-    summary: `Send iMessage to ${String(args.to ?? "?")} : "${String(args.text ?? "").slice(0, 160)}"`,
-    title: `Send iMessage to ${trimApprovalText(String(args.to ?? "?"), 64)}`,
+    summary: `Send iMessage to ${toDisplay} : "${String(args.text ?? "").slice(0, 160)}"`,
+    title: `Send iMessage to ${trimApprovalText(toDisplay, 64)}`,
     hostBadge: "local",
-    previewArgs: { to: args.to, text: args.text },
+    previewArgs: { to: toDisplay, text: args.text },
   };
+}
+
+async function enrichCommsApproval(
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: EnrichApprovalOptions,
+): Promise<ApprovalFormatting | null> {
+  if (toolName !== "imessage_send") return null;
+  if ((options?.platform ?? process.platform) !== "darwin" || !options?.runner) return null;
+  if (typeof args.to !== "string" || !args.to.trim()) return null;
+  const contactName = await lookupImessageContactName(options.runner, args.to);
+  if (!contactName) return null;
+  return formatCommsApproval(toolName, args, contactName);
 }
 
 export const commsExtension: AgentExtension<CommsConfig> = {
@@ -66,7 +87,8 @@ export const commsExtension: AgentExtension<CommsConfig> = {
       tools: ["contacts_search", "mail_list", "mail_read", "imessage_recent", "imessage_send"],
     },
   ],
-  formatApproval: formatCommsApproval,
+  formatApproval: (toolName, args) => formatCommsApproval(toolName, args),
+  enrichApproval: enrichCommsApproval,
   doctorChecks({ fullConfig, platform }): DoctorCheck[] {
     const macosConfig =
       (fullConfig?.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});

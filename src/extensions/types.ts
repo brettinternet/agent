@@ -66,6 +66,11 @@ export interface FormatApprovalOptions {
   readonly restrictedHosts?: ReadonlySet<string>;
 }
 
+export interface EnrichApprovalOptions extends FormatApprovalOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly runner?: CommandRunner;
+}
+
 export type MutationValidation =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
@@ -210,6 +215,12 @@ export interface AgentExtension<TConfig = any> {
     args: Record<string, unknown>,
     options?: FormatApprovalOptions,
   ) => ApprovalFormatting | null;
+  /** Optional best-effort async enrichment of approval presentation (e.g. resolving a contact name). */
+  readonly enrichApproval?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    options?: EnrichApprovalOptions,
+  ) => Promise<ApprovalFormatting | null>;
   /** Optional conditional Tier-1 auto-allow check for an otherwise approval-gated personal tool call. */
   readonly allowMutationWithoutApproval?: (
     toolName: string,

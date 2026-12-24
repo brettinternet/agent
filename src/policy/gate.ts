@@ -19,6 +19,7 @@ import {
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
 import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
+import type { CommandRunner } from "../macos/runner.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 import type { McpServerConfig, McpServerConfigInput } from "../mcp/config.ts";
 import { findRestrictedHostInMemoryArgs } from "../memory/extension.ts";
@@ -741,6 +742,8 @@ export class PolicyGate {
   private readonly artifacts?: ArtifactStore;
   private readonly telemetry?: SqliteTelemetryContext;
   private readonly getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
+  private readonly platform?: NodeJS.Platform;
+  private readonly runner?: CommandRunner;
   private readonly ttlMs: number;
   private readonly tools = new Map<string, PolicyToolValidator>();
   private onRequest?: ApprovalRequestHandler;
@@ -766,6 +769,8 @@ export class PolicyGate {
       artifacts?: ArtifactStore;
       telemetry?: SqliteTelemetryContext;
       getParentSpan?: (conversationId: string) => TraceSpanParentRef | undefined;
+      platform?: NodeJS.Platform;
+      runner?: CommandRunner;
     } = {},
   ) {
     this.db = db;
@@ -776,6 +781,8 @@ export class PolicyGate {
     this.artifacts = options.artifacts;
     this.telemetry = options.telemetry;
     this.getParentSpan = options.getParentSpan;
+    this.platform = options.platform;
+    this.runner = options.runner;
     const existingHerdr = isPlainRecord(options.integrations?.herdr)
       ? options.integrations.herdr
       : undefined;
@@ -1855,9 +1862,38 @@ export class PolicyGate {
     const granted = this.consumeApproved(call.name, args, Date.now(), sessionId);
     if (granted) return undefined;
 
-    const pending = this.requestApproval(call.name, args, decision.summary, Date.now(), {
+    let enrichedSummary = decision.summary;
+    let enrichedPresentation: Partial<ApprovalPresentation> | undefined;
+    const ownerExt = getExtensionForTool(call.name, this.extensions);
+    if (ownerExt?.enrichApproval) {
+      try {
+        const enriched = await ownerExt.enrichApproval(call.name, args, {
+          platform: this.platform,
+          runner: this.runner,
+          restrictedHosts: this.restrictedHosts,
+        });
+        if (enriched) {
+          enrichedSummary = decision.summary.includes("\n")
+            ? `${decision.summary.slice(0, decision.summary.lastIndexOf("\n") + 1)}${enriched.summary}`
+            : enriched.summary;
+          enrichedPresentation = {
+            title: enriched.title ?? enriched.summary,
+            hostBadge: enriched.hostBadge,
+            ...(enriched.previewArgs
+              ? { previewJson: buildBoundedPreview(enriched.previewArgs) }
+              : {}),
+            ...(enriched.provenance ? { provenance: enriched.provenance } : {}),
+          };
+        }
+      } catch {
+        // Best-effort enrichment must never block or fail approval creation.
+      }
+    }
+
+    const pending = this.requestApproval(call.name, args, enrichedSummary, Date.now(), {
       sessionId,
       evalContext,
+      presentation: enrichedPresentation,
     });
     await this.notifyApprovalRequested(pending);
     return {

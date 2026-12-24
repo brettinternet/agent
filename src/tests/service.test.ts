@@ -95,8 +95,15 @@ describe("AgentService core durability, security, and approval gates", () => {
     const sentCommands: string[][] = [];
     const mockRunner: CommandRunner = {
       async exec(argv) {
-        sentCommands.push([...argv]);
-        return { exitCode: 0, stdout: JSON.stringify({ sent: true, to: "+15550199" }), stderr: "" };
+        if (argv.some((arg) => arg.includes("Messages.send"))) {
+          sentCommands.push([...argv]);
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ sent: true, to: "+15550199" }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ name: null }), stderr: "" };
       },
     };
     const config = AgentConfigSchema.parse({
@@ -908,8 +915,11 @@ describe("AgentService core durability, security, and approval gates", () => {
     const sentCommands: string[][] = [];
     const mockRunner: CommandRunner = {
       async exec(argv) {
-        sentCommands.push([...argv]);
-        return { exitCode: 0, stdout: JSON.stringify({ sent: true }), stderr: "" };
+        if (argv.some((arg) => arg.includes("Messages.send"))) {
+          sentCommands.push([...argv]);
+          return { exitCode: 0, stdout: JSON.stringify({ sent: true }), stderr: "" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ name: null }), stderr: "" };
       },
     };
     const config = AgentConfigSchema.parse({

@@ -72,7 +72,7 @@ import type {
   SetThinkingLevelMeta,
   SubmitOptions,
 } from "./kernel/sessions.ts";
-import type { CommandRunner } from "./macos/runner.ts";
+import { bunCommandRunner, type CommandRunner } from "./macos/runner.ts";
 import { openMcpAuthStore } from "./mcp/auth.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
 import { getMcpRemoteServers } from "./mcp/config.ts";
@@ -340,6 +340,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       extensions: runtimeExtensions,
       artifacts: stores.artifacts,
       telemetry: stores.telemetry,
+      platform: options.platform,
+      runner: options.runner ?? bunCommandRunner,
       getParentSpan: (conversationId) => {
         const numeric = Number(conversationId);
         if (!Number.isSafeInteger(numeric)) return undefined;
