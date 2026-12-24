@@ -704,4 +704,109 @@ describe("macOS host tools safety and boundaries", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("searches full attributedBody history past 400 rows, filters by chat/date, and attributes outgoing messages", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-imsg-search-"));
+    const dbPath = join(dir, "chat.db");
+    const makeBlob = (text: string): Buffer => {
+      const bytes = Buffer.from(text, "utf8");
+      return Buffer.concat([
+        Buffer.from([0x04, 0x0b]),
+        Buffer.from("streamtyped"),
+        Buffer.from([0x00, 0x81, 0xe8, 0x03]),
+        Buffer.from("NSAttributedString"),
+        Buffer.from([0x00]),
+        Buffer.from("NSString"),
+        Buffer.from([0x01, 0x94, 0x84, 0x01, 0x2b, bytes.length]),
+        bytes,
+        Buffer.from([0x86, 0x84]),
+      ]);
+    };
+    const appleEpochOffsetMs = Date.UTC(2001, 0, 1);
+    const toAppleNs = (iso: string): number => (Date.parse(iso) - appleEpochOffsetMs) * 1_000_000;
+
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.exec(`
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, display_name TEXT);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE message (
+          ROWID INTEGER PRIMARY KEY,
+          handle_id INTEGER,
+          is_from_me INTEGER,
+          date INTEGER,
+          text TEXT,
+          attributedBody BLOB
+        );
+      `);
+      db.prepare("INSERT INTO handle (ROWID, id) VALUES (1, '+15550101')").run();
+      db.prepare(
+        "INSERT INTO chat (ROWID, chat_identifier, display_name) VALUES (1, '+15550101', ''), (2, 'chat12345', 'Weekend Trip')",
+      ).run();
+
+      // Old target message buried under 500 newer rows (with handle_id=0 outgoing reply in 1:1 chat)
+      const oldDate = toAppleNs("2025-06-15T12:00:00Z");
+      db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text, attributedBody) VALUES (1, 0, 1, ?, NULL, ?)",
+      ).run(oldDate, makeBlob("Confirmation code is DELTA-9042"));
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 1)").run();
+
+      // Group chat message in 2025-09
+      const groupDate = toAppleNs("2025-09-10T18:30:00Z");
+      db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text, attributedBody) VALUES (2, 1, 0, ?, NULL, ?)",
+      ).run(groupDate, makeBlob("Cabin address is 42 Pine Rd"));
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (2, 2)").run();
+
+      // Insert 500 newer noise rows in 2026
+      db.exec("BEGIN");
+      const insMsg = db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text, attributedBody) VALUES (?, 1, 0, ?, NULL, ?)",
+      );
+      const insJoin = db.prepare(
+        "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, ?)",
+      );
+      const baseNs = toAppleNs("2026-01-01T00:00:00Z");
+      const noiseBlob = makeBlob("Daily check-in message");
+      for (let i = 3; i <= 502; i++) {
+        insMsg.run(i, baseNs + i * 60_000_000_000, noiseBlob);
+        insJoin.run(i);
+      }
+      db.exec("COMMIT");
+      db.close();
+
+      // 1. Full-history search finds message #1 past 500 newer rows and resolves outgoing handle from chat
+      const found = queryRecentIMessages(dbPath, { query: "delta-9042", handle: "5550101" });
+      expect(found).toHaveLength(1);
+      expect(found[0]?.id).toBe(1);
+      expect(found[0]?.handle).toBe("+15550101");
+      expect(found[0]?.is_from_me).toBe(true);
+      expect(found[0]?.text).toBe("Confirmation code is DELTA-9042");
+
+      // 2. Binary typedstream header strings must not produce false-positive matches
+      const headerNoise = queryRecentIMessages(dbPath, { query: "NSAttributedString" });
+      expect(headerNoise).toHaveLength(0);
+
+      // 3. Group chat filter by display_name + date range bounds
+      const groupMsgs = queryRecentIMessages(dbPath, {
+        chat: "Weekend Trip",
+        since: "2025-09-01T00:00:00Z",
+        before: "2025-09-30T23:59:59Z",
+      });
+      expect(groupMsgs).toHaveLength(1);
+      expect(groupMsgs[0]?.chat_name).toBe("Weekend Trip");
+      expect(groupMsgs[0]?.text).toBe("Cabin address is 42 Pine Rd");
+
+      // 4. Invalid date bounds fail closed
+      expect(() => queryRecentIMessages(dbPath, { since: "not-a-date" })).toThrow(
+        "Invalid ISO date",
+      );
+      expect(() =>
+        queryRecentIMessages(dbPath, { since: "2026-02-01", before: "2026-01-01" }),
+      ).toThrow("since must be on or before before");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
