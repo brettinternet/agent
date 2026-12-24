@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
-import { formatHerdrBlockedNotificationTag, InboxRouter } from "../inbox/router.ts";
+import {
+  buildDoneHandoffActions,
+  formatHerdrBlockedNotificationTag,
+  InboxRouter,
+} from "../inbox/router.ts";
 import {
   buildHerdrFocusUrl,
   computeHerdrGroupKey,
@@ -258,6 +262,119 @@ describe("HerdrWatcher socket supervision", () => {
       expect(submitted[0]?.prompt).toContain('herdr_pane_id="work-a/t2P"');
       expect(submitted[0]?.prompt).toContain("herdr_read");
       expect(telegramMessages).toEqual(["Checked pane and summarized blocker."]);
+    } finally {
+      await router.stop();
+      db.close();
+    }
+  });
+
+  it("offers Diff, Review, and Follow up on done-handoff cards that stay Tier-2, except on restricted hosts", async () => {
+    const db = new Database(":memory:");
+    const now = () => 1_700_000_000_000;
+    const store = new InboxStore(db, { now });
+    const cards: Array<{
+      blocks: Array<{
+        type: string;
+        items?: Array<{ label: string; value?: string; action?: string; text?: string }>;
+      }>;
+    }> = [];
+    const router = new InboxRouter({
+      store,
+      config: AgentConfigSchema.parse({}).inbox,
+      autoScheduleTimers: false,
+      now,
+      resolveTrustProfile: (host) => (host === "vps" ? "restricted" : "standard"),
+      submitAndWait: async () => ({ text: "NO_REPLY" }),
+      triageEvent: async () => ({
+        ok: true,
+        decision: { action: "notify_now", summary: "Agent finished", reason: "done" },
+      }),
+      emitToEventBus: (alert) => {
+        cards.push(JSON.parse(alert.card?.json ?? "{}"));
+      },
+    });
+    const cwd = "/Users/example/dev/agent/.worktrees/bl-117-handoff";
+    const labels = { bl: "BL-117", repo: "agent", branch: "bl-117-handoff", role: "worker" };
+    const finish = async (machine: string) => {
+      const { client, input } = mapHerdrWatchAlertToInboxEvent(
+        { machine, name: "worker-a", status: "done", paneId: "t7", cwd, labels },
+        now(),
+      );
+      const { event } = store.record(client, input);
+      await router.handleEvent(event);
+      const card = cards.at(-1);
+      const fields = card?.blocks.find((b) => b.type === "fields")?.items ?? [];
+      const actions = card?.blocks.find((b) => b.type === "actions")?.items ?? [];
+      return { event, fields, actions };
+    };
+
+    try {
+      const done = await finish("dev-box");
+      expect(done.fields).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ label: "Item", value: "BL-117" }),
+          expect.objectContaining({ label: "Repo", value: "agent" }),
+          expect.objectContaining({ label: "Branch", value: "bl-117-handoff" }),
+        ]),
+      );
+      const handoff = buildDoneHandoffActions(done.event);
+      expect(done.actions.slice(0, 3)).toEqual(
+        handoff.map(({ label, text }) => ({ action: "send_message", label, text })),
+      );
+      expect(handoff.map((a) => a.label)).toEqual(["Diff", "Review", "Follow up"]);
+      expect(handoff[0]?.text).toContain("git_inspect");
+      expect(handoff[0]?.text).toContain(cwd);
+
+      const review = handoff[1]?.proposal;
+      const followUp = handoff[2]?.proposal;
+      expect(review).toEqual({
+        toolName: "herdr_agent_start",
+        args: {
+          name: "review-bl-117",
+          cwd,
+          use_primary_checkout: true,
+          labels: { bl: "BL-117", repo: "agent", branch: "bl-117-handoff", role: "reviewer" },
+          prompt: expect.stringContaining("bl-117-handoff"),
+          machine: "dev-box",
+        },
+      });
+      expect(handoff[1]?.text).toContain(JSON.stringify(review?.args));
+      expect(followUp).toEqual({
+        toolName: "herdr_agent_prompt",
+        args: { target: "t7", machine: "dev-box" },
+      });
+
+      const gate = new PolicyGate(
+        db,
+        { approve: [...(herdrExtension.defaultApproveTools ?? [])], deny: [], hosts: {} },
+        { extensions: [herdrExtension] },
+      );
+      const calls = [
+        { name: "herdr_agent_start", arguments: review?.args ?? {} },
+        { name: "herdr_agent_prompt", arguments: { ...followUp?.args, prompt: "Rebase on main" } },
+      ];
+      for (const [index, call] of calls.entries()) {
+        const result = await gate.checkToolCall({
+          type: "toolCall",
+          id: `call_${index}`,
+          name: call.name,
+          arguments: JSON.parse(JSON.stringify(call.arguments)),
+        });
+        expect(result?.block).toStartWith("Approval required");
+      }
+      expect(gate.listPending().map((p) => p.toolName)).toEqual([
+        "herdr_agent_start",
+        "herdr_agent_prompt",
+      ]);
+
+      const restricted = await finish("vps");
+      expect(restricted.fields).toEqual(
+        expect.arrayContaining([expect.objectContaining({ label: "Item", value: "BL-117" })]),
+      );
+      expect(restricted.actions.map((a) => a.label)).not.toContain("Review");
+      expect(restricted.actions.filter((a) => a.action === "send_message")).toEqual([
+        expect.objectContaining({ label: "Mute similar" }),
+      ]);
     } finally {
       await router.stop();
       db.close();

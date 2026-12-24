@@ -144,6 +144,23 @@ that proposes the matching `herdr_unblock` call with the event's
 `expected_status_ms` and `expected_turn`. That call still needs the operator's
 Tier-2 approval bound to its action hash.
 
+## Done handoff
+
+A Herdr completion card (from `auto_watch_done` or the
+`agent-review/away-finished` script) shows the terminal's `bl`, `repo`, and
+`branch` labels when present, and offers the next steps as `send_message`
+actions:
+
+| Action    | Sends                                                                                                             |
+| --------- | ----------------------------------------------------------------------------------------------------------------- |
+| Diff      | A request for a read-only `git_inspect` summary of the terminal's `cwd`                                           |
+| Review    | A `herdr_agent_start` proposal with `labels.role = "reviewer"` and `use_primary_checkout: true` in the same `cwd` |
+| Follow up | A request to ask the operator what to tell the agent, then call `herdr_agent_prompt`                              |
+
+Review and Follow up still need Tier-2 approval, and the host enforces its own
+`allowed_roots`. Diff and Review need the terminal's `cwd`. No action is offered
+for a terminal on a restricted-trust host.
+
 ## Fleet Status
 
 `fleet_status` is a read-only tool that returns every coding agent as one tree

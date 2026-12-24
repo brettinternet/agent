@@ -28,3 +28,16 @@ read-only with zero model tokens:
     changes and CI is passing (or no CI repo was specified).
   - Returns `{ notify: false }` when CI is still pending/in-progress or there
     are no reviewable changes and no failures.
+- **Card:** When the finished terminal carries fleet labels, the card shows its
+  `bl` item, `repo`, and `branch`, and the title names the item. It offers three
+  `send_message` actions:
+  - **Diff** asks for a read-only `git_inspect` summary of the branch.
+  - **Review** proposes `herdr_agent_start` with `labels.role = "reviewer"` in
+    the same worktree (`use_primary_checkout: true`); the start needs Tier-2
+    approval.
+  - **Follow up** asks what to tell the finished agent, then sends it with
+    `herdr_agent_prompt`, which needs Tier-2 approval.
+
+  The actions are omitted for a terminal on a restricted-trust host, and the
+  host enforces its own `allowed_roots` when one is taken. Herdr completion
+  cards that do not run this script get the same fields and actions.

@@ -9,6 +9,7 @@ import type {
   TrustProfile,
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
+import { normalizeTerminalLabels } from "../herdr/backend.ts";
 import {
   computeNextRun,
   defaultHostTimezone,
@@ -18,6 +19,7 @@ import {
 import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
+  type BuildInboxAlertCardOptions,
   buildHerdrFocusUrl,
   buildInboxAlertCard,
   classifyFlapTransition,
@@ -275,6 +277,68 @@ function attachRecommendationToCard(
   }
 }
 
+export interface DoneHandoffAction {
+  readonly label: "Diff" | "Review" | "Follow up";
+  /** Message the card action sends to the main session. */
+  readonly text: string;
+  /** The Tier-2 call the message proposes; Follow up still needs the operator's `prompt`. */
+  readonly proposal?: { readonly toolName: string; readonly args: Record<string, unknown> };
+}
+
+/**
+ * Next steps for a finished Herdr agent: a read-only diff summary, a reviewer started in the same
+ * worktree, and a follow-up prompt to the agent. Review and Follow up only propose Tier-2 calls.
+ * Callers omit these for restricted-trust hosts.
+ */
+export function buildDoneHandoffActions(event: InboxEventRecord): DoneHandoffAction[] {
+  const herdr = event.herdr;
+  const target = resolveBlockerTarget(event);
+  if (event.kind !== "completed" || !herdr || !target) return [];
+  const labels = normalizeTerminalLabels(herdr.labels) ?? {};
+  const workLabels = {
+    ...(labels.bl ? { bl: labels.bl } : {}),
+    ...(labels.repo ? { repo: labels.repo } : {}),
+    ...(labels.branch ? { branch: labels.branch } : {}),
+  };
+  const agent = `Herdr agent ${JSON.stringify(target.target)} on ${redactInboxText(event.client)}`;
+  const branch = labels.branch ? ` on branch ${labels.branch}` : "";
+  const actions: DoneHandoffAction[] = [];
+
+  if (target.cwd) {
+    actions.push({
+      label: "Diff",
+      text: `Summarize the changes ${agent} made in ${JSON.stringify(target.cwd)}${branch} with read-only git_inspect (status, diff, and branch_divergence against main). Do not change anything.`,
+    });
+    const machine =
+      herdr.machine && herdr.machine.toLowerCase() !== "local" ? herdr.machine : undefined;
+    const slug = (labels.bl ?? herdr.agent ?? "agent").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    const args = {
+      name: `review-${slug}`.slice(0, 32),
+      cwd: target.cwd,
+      use_primary_checkout: true,
+      labels: { ...workLabels, role: "reviewer" },
+      prompt: `Review the changes${branch || " in this worktree"} against main${labels.bl ? ` for ${labels.bl}` : ""}. Report concrete defects only and do not modify files.`,
+      ...(machine ? { machine } : {}),
+    };
+    actions.push({
+      label: "Review",
+      text: `Call herdr_agent_start on ${redactInboxText(event.client)} with exactly these arguments to start a reviewer in the same worktree (it needs my approval): ${JSON.stringify(args)}`,
+      proposal: { toolName: "herdr_agent_start", args },
+    });
+  }
+
+  const promptArgs = {
+    target: target.target,
+    ...(target.machine ? { machine: target.machine } : {}),
+  };
+  actions.push({
+    label: "Follow up",
+    text: `Ask me what to tell ${agent}, then call herdr_agent_prompt with ${JSON.stringify(promptArgs)} and my reply as prompt (it needs my approval).`,
+    proposal: { toolName: "herdr_agent_prompt", args: promptArgs },
+  });
+  return actions;
+}
+
 function formatRecommendationAlert(
   event: InboxEventRecord,
   recommendation: BlockerRecommendation,
@@ -466,6 +530,44 @@ export class InboxRouter {
     return this.resolveTrustProfile
       ? this.resolveTrustProfile(host) === "restricted"
       : this.getSourceConfig(host).trust_profile === "restricted";
+  }
+
+  /**
+   * Builds an alert card. A Herdr completion card also shows the terminal's work labels and,
+   * unless the event's host is restricted, the done-handoff actions.
+   */
+  private buildAlertCard(
+    event: InboxEventRecord,
+    options: BuildInboxAlertCardOptions,
+  ): CardArtifact {
+    const card = buildInboxAlertCard(event, options);
+    if (event.kind !== "completed" || !event.herdr) return card;
+    const labels = normalizeTerminalLabels(event.herdr.labels) ?? {};
+    const labelFields = (
+      [
+        ["Item", labels.bl],
+        ["Repo", labels.repo],
+        ["Branch", labels.branch],
+      ] as const
+    ).flatMap(([label, value]) => (value ? [{ label, value, mono: true }] : []));
+    if (labelFields.length > 0) {
+      const fields = card.blocks.find((block) => block.type === "fields");
+      if (fields?.type === "fields") fields.items.splice(1, 0, ...labelFields);
+      else card.blocks.unshift({ type: "fields", items: labelFields });
+    }
+    const handoff = this.isRestrictedHost(this.resolveEventSourceHost(event))
+      ? []
+      : buildDoneHandoffActions(event);
+    if (handoff.length === 0) return card;
+    const items: CardAction[] = handoff.map(({ label, text }) => ({
+      action: "send_message",
+      label,
+      text,
+    }));
+    const actions = card.blocks.findLast((block) => block.type === "actions");
+    if (actions?.type === "actions") actions.items.unshift(...items);
+    else card.blocks.push({ type: "actions", items });
+    return card;
   }
 
   private resolveEventSourceHost(event: InboxEventRecord): string {
@@ -823,7 +925,7 @@ export class InboxRouter {
       ...(focusUrl ? [`[Focus in Herdr](${focusUrl})`] : []),
     ];
     const alertText = lines.join("\n");
-    const card = buildInboxAlertCard(event, {
+    const card = this.buildAlertCard(event, {
       mode: "triage",
       titleOverride: `Auth required: ${safeTarget}`,
       bodyOverride: note,
@@ -899,7 +1001,7 @@ export class InboxRouter {
     const focusBaseUrl = this.config.herdr_focus_base_url;
     const { recommendation } = advice;
     const proposal = buildHerdrUnblockProposal(event, recommendation, advice.unblockTool);
-    const card = buildInboxAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
+    const card = this.buildAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
     attachRecommendationToCard(card, recommendation, proposal);
     // The event-bus text is recorded into the main session, so it carries only the
     // recommendation kind; the model's reason stays on the card and the Telegram message.
@@ -999,7 +1101,7 @@ export class InboxRouter {
     if (outcome.notify && outcome.notificationText) {
       const focusBaseUrl = this.config.herdr_focus_base_url;
       const urgency = outcome.notificationUrgency ?? event.urgency;
-      const card = buildInboxAlertCard(event, {
+      const card = this.buildAlertCard(event, {
         mode: "triage",
         ...(outcome.notificationTitle ? { titleOverride: outcome.notificationTitle } : {}),
         bodyOverride: outcome.notificationText,
@@ -1114,7 +1216,7 @@ export class InboxRouter {
         const focusBaseUrl = this.config.herdr_focus_base_url;
         const alertText = formatTriageNotifyAlert(event, decision, focusBaseUrl);
         const urgency = decision.urgency ?? event.urgency;
-        const card = buildInboxAlertCard(event, {
+        const card = this.buildAlertCard(event, {
           mode: "triage",
           summaryOverride: decision.summary,
           urgencyOverride: urgency,
@@ -1197,7 +1299,7 @@ export class InboxRouter {
   private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<void> {
     const focusBaseUrl = this.config.herdr_focus_base_url;
     const alertText = formatFailOpenAlert(event, reason, focusBaseUrl);
-    const card = buildInboxAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
+    const card = this.buildAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
     const safeClient = sanitizeSegment(event.client);
     const herdrKey = event.kind === "blocked" ? computeHerdrGroupKey(event.herdr) : null;
     const tag = herdrKey

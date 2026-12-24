@@ -843,6 +843,12 @@ describe("BL-70: Skill scripts as codemode programs", () => {
         urgency: "normal",
         project: "herdr:local",
         summary: 'Herdr agent "long-worker" is done',
+        herdr: {
+          machine: "local",
+          agent: "long-worker",
+          pane_id: "w1:p3",
+          labels: { bl: "BL-117", repo: "acme-app", branch: "bl-117-handoff" },
+        },
         details: [
           "machine: local",
           "status: done",
@@ -863,6 +869,26 @@ describe("BL-70: Skill scripts as codemode programs", () => {
       expect(alerts[2]?.pushUrgency).toBe("normal");
       expect(alerts[2]?.text).toContain("reviewable changes");
       expect(alerts[2]?.text).toContain("src/watcher.ts");
+      expect(alerts[2]?.card?.title).toBe("Ready for review (BL-117 · acme-app)");
+      const card5 = JSON.parse(alerts[2]?.card?.json ?? "{}") as {
+        blocks: Array<{ type: string; items?: Array<Record<string, unknown>> }>;
+      };
+      const fields5 = card5.blocks.find((b) => b.type === "fields")?.items ?? [];
+      expect(fields5).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ label: "Item", value: "BL-117" }),
+          expect.objectContaining({ label: "Repo", value: "acme-app" }),
+          expect.objectContaining({ label: "Branch", value: "bl-117-handoff" }),
+        ]),
+      );
+      const actions5 = card5.blocks.find((b) => b.type === "actions")?.items ?? [];
+      expect(actions5.slice(0, 3)).toEqual([
+        expect.objectContaining({ action: "send_message", label: "Diff" }),
+        expect.objectContaining({ action: "send_message", label: "Review" }),
+        expect.objectContaining({ action: "send_message", label: "Follow up" }),
+      ]);
+      expect(String(actions5[1]?.text)).toContain('"role":"reviewer"');
+      expect(String(actions5[1]?.text)).toContain(JSON.stringify(repoDir));
 
       // Zero model tokens spent across all 5 runs!
       expect(provider.state.callCount).toBe(0);
