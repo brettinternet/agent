@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
+import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
 
 export const MAX_QUESTION_OPTIONS = 6;
 export const MAX_QUESTION_PROMPT_CHARS = 2_000;
@@ -490,16 +491,17 @@ export class QuestionStore {
    * (e.g. `herdr:local:t7`) and returns the withdrawn records.
    */
   withdrawByHerdrGroupKey(groupKey: string, nowMs = this.now()): QuestionRecord[] {
-    const normalized = groupKey.trim().toLowerCase();
-    if (!normalized) return [];
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return [];
+    const placeholders = keys.map(() => "?").join(", ");
     const tx = this.db.transaction((): QuestionRecord[] => {
       const rows = this.db
         .prepare(
           `SELECT * FROM questions
-           WHERE herdr_group_key = ? AND state = 'open'
+           WHERE herdr_group_key IN (${placeholders}) AND state = 'open'
            ORDER BY created_at ASC, question_id ASC`,
         )
-        .all(normalized) as QuestionRow[];
+        .all(...keys) as QuestionRow[];
 
       if (rows.length === 0) return [];
 

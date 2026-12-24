@@ -369,6 +369,7 @@ export function createBaseKernelTools(deps: {
           options: params.options,
           allowText: params.allowText,
           expiresAt: params.expiresAt,
+          herdrGroupKey: params.herdrGroupKey,
           sessionId: stores.resolveSessionIdForConversation(params.conversationId),
         }),
       { now },

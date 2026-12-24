@@ -490,6 +490,11 @@ async function main() {
         return true;
       },
       emitToEventBus: emitProactiveEventBusAlert,
+      hasActiveHerdrBrokerRequest: (groupKey) =>
+        Boolean(
+          questionBroker?.hasActiveForHerdrGroupKey(groupKey) ||
+            approvalBroker?.hasActiveForHerdrGroupKey(groupKey),
+        ),
       onHerdrResolved: ({ groupKey, event }) => {
         void questionBroker?.cancelByHerdrGroupKey(groupKey, "resolved_at_desk").catch(() => {});
         approvalBroker?.cancelByHerdrGroupKey(groupKey, "resolved_at_desk");

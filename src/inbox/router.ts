@@ -243,6 +243,7 @@ export interface InboxRouterOptions {
     readonly groupKey: string;
     readonly event: InboxEventRecord;
   }) => void | Promise<void>;
+  readonly hasActiveHerdrBrokerRequest?: (groupKey: string) => boolean;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -264,6 +265,7 @@ export class InboxRouter {
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
   private readonly onHerdrResolved?: InboxRouterOptions["onHerdrResolved"];
+  private readonly hasActiveHerdrBrokerRequest?: InboxRouterOptions["hasActiveHerdrBrokerRequest"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
@@ -289,6 +291,7 @@ export class InboxRouter {
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
     this.onHerdrResolved = options.onHerdrResolved;
+    this.hasActiveHerdrBrokerRequest = options.hasActiveHerdrBrokerRequest;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
@@ -456,6 +459,13 @@ export class InboxRouter {
       return { action: "suppressed", reason: "herdr_resolved_noop" };
     }
 
+    // 1c. Suppress non-auth Herdr `blocked` events when a direct broker (PiQuestionBroker or
+    // ClaudeApprovalBroker) already owns an active request for the same Herdr target ($0).
+    const brokerSuppressed = this.suppressIfHerdrBrokerActive(event);
+    if (brokerSuppressed) {
+      return brokerSuppressed;
+    }
+
     // 2. Cooldown deduplication on (client, normalized_summary_hash) ($0).
     if (src.cooldown_seconds > 0) {
       const summaryHash =
@@ -529,10 +539,36 @@ export class InboxRouter {
     return this.routeAfterFlapCheck(event, src);
   }
 
+  private suppressIfHerdrBrokerActive(event: InboxEventRecord): RouteOutcome | null {
+    if (
+      event.kind !== "blocked" ||
+      !event.herdr ||
+      event.herdr.status_kind === "auth" ||
+      !this.hasActiveHerdrBrokerRequest
+    ) {
+      return null;
+    }
+    const herdrKey = computeHerdrGroupKey(event.herdr);
+    if (!herdrKey || !this.hasActiveHerdrBrokerRequest(herdrKey)) {
+      return null;
+    }
+    this.store.updateDisposition(event.id, "suppressed", {
+      groupKey: herdrKey,
+      decisionNote: "herdr_broker_active",
+      triaged: true,
+    });
+    return { action: "suppressed", reason: "herdr_broker_active" };
+  }
+
   private async routeAfterFlapCheck(
     event: InboxEventRecord,
     src: InboxSourceConfig,
   ): Promise<RouteOutcome> {
+    const brokerSuppressed = this.suppressIfHerdrBrokerActive(event);
+    if (brokerSuppressed) {
+      return brokerSuppressed;
+    }
+
     // 4. Minimum urgency threshold -> queue for digest ($0).
     if (URGENCY_RANK[event.urgency] < URGENCY_RANK[src.min_urgency]) {
       this.store.updateDisposition(event.id, "queued", { decisionNote: "below_min_urgency" });

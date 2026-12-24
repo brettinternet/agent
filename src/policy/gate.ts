@@ -19,6 +19,7 @@ import {
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
 import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
+import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { collectMcpToolPolicies, type McpResolvedToolPolicy } from "../mcp/bridge.ts";
 import type { McpServerConfig, McpServerConfigInput } from "../mcp/config.ts";
@@ -1824,25 +1825,26 @@ export class PolicyGate {
    * (e.g. `herdr:local:t7`) and returns the withdrawn records.
    */
   withdrawPendingByHerdrGroupKey(groupKey: string, now = Date.now()): ApprovalRecord[] {
-    const normalized = groupKey.trim().toLowerCase();
-    if (!normalized) return [];
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return [];
+    const placeholders = keys.map(() => "?").join(", ");
     const run = this.db.transaction((): ApprovalRecord[] => {
       this.expireStale(now);
       const rows = this.db
         .prepare(
           `SELECT * FROM approvals
-           WHERE herdr_group_key = ? AND status = 'pending'
+           WHERE herdr_group_key IN (${placeholders}) AND status = 'pending'
            ORDER BY created_at ASC`,
         )
-        .all(normalized) as ApprovalRow[];
+        .all(...keys) as ApprovalRow[];
       if (rows.length === 0) return [];
       this.db
         .prepare(
           `UPDATE approvals
            SET status = 'withdrawn', resolved_at = ?
-           WHERE herdr_group_key = ? AND status = 'pending'`,
+           WHERE herdr_group_key IN (${placeholders}) AND status = 'pending'`,
         )
-        .run(now, normalized);
+        .run(now, ...keys);
       return rows.map((row) => ({ ...rowToApproval(row), status: "withdrawn", resolvedAt: now }));
     });
     return run();

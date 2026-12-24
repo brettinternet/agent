@@ -433,6 +433,30 @@ export function computeHerdrGroupKey(herdr: InboxHerdrContext | null | undefined
   return `herdr:${machine}:${target}`;
 }
 
+/**
+ * Expands a canonical Herdr group key (`herdr:<machine>:<target>`) to include
+ * both bare (`t7`) and machine-prefixed (`<machine>/t7`) terminal aliases so
+ * brokered prompts, watcher events, and `herdr:resolved` withdrawals always correlate.
+ */
+export function expandHerdrGroupKeyAliases(groupKey: string): string[] {
+  const normalized = groupKey.trim().toLowerCase();
+  if (!normalized) return [];
+  const match = /^herdr:([^:]+):(.+)$/.exec(normalized);
+  if (!match) return [normalized];
+  const machine = match[1];
+  const target = match[2];
+  if (!machine || !target) return [normalized];
+  const prefix = `${machine}/`;
+  if (target.startsWith(prefix)) {
+    const bare = target.slice(prefix.length);
+    return bare ? [normalized, `herdr:${machine}:${bare}`] : [normalized];
+  }
+  if (!target.includes("/")) {
+    return [normalized, `herdr:${machine}:${machine}/${target}`];
+  }
+  return [normalized];
+}
+
 export const MAX_DIGEST_FEEDBACK_ITEMS = 5;
 
 export function escapeClosingTag(value: string, tagName: string): string {
@@ -623,13 +647,17 @@ export function formatInboxEventPrompt(
   herdrFocusBaseUrl?: string,
 ): string {
   const focusUrl = buildHerdrFocusUrl(event.herdr, herdrFocusBaseUrl);
+  const herdrGroupKey = computeHerdrGroupKey(event.herdr);
+  const herdrGroupKeyHint = herdrGroupKey
+    ? ` (pass \`herdr_group_key: "${herdrGroupKey}"\` so it auto-withdraws if resolved at the desk)`
+    : "";
   const herdrGuidance = event.herdr
     ? [
         "- This event includes Herdr coordinates (`herdr_machine`, `herdr_agent`, `herdr_pane_id`). When useful to verify progress or diagnose a blocker, inspect the pane with `herdr_read` (omit `machine` for `local`, pass `machine` for remote hosts) before reporting. If follow-up steering is appropriate for an `idle`/`done` agent, propose it or invoke `herdr_agent_prompt` (Tier-2 approval gated).",
         ...(event.kind === "blocked" && event.herdr.status_kind !== "auth"
           ? [
               "- Delegation hierarchy: if this terminal has a live supervisor `parent` agent in `herdr_snapshot` (`working`, `idle`, `done`, or `blocked`), do NOT answer the child behind the parent's back — inspect the parent first and surface/unblock the parent if it is waiting on the operator.",
-              "- Interactive single-click Unharness UI: when escalating a non-auth blocked `herdr-core` prompt, NEVER reply in prose asking the user to type back an option. For multi-choice prompts (2–4 discrete options like `Deny` / `Allow once` / `Allow for this session`), call `ask_user` with those exact options so Unharness renders 1-tap buttons (then apply the chosen option via `herdr_unblock`). For a clear binary approval with one obvious safe action, invoke `herdr_unblock` directly (with exact `expected_status_ms` and `expected_turn` from this event or `herdr_snapshot`) so Unharness renders a 1-click Tier-2 Approve/Deny card.",
+              `- Interactive single-click Unharness UI: when escalating a non-auth blocked \`herdr-core\` prompt, NEVER reply in prose asking the user to type back an option. For multi-choice prompts (2–4 discrete options like \`Deny\` / \`Allow once\` / \`Allow for this session\`), call \`ask_user\` with those exact options${herdrGroupKeyHint} so Unharness renders 1-tap buttons (then apply the chosen option via \`herdr_unblock\`). For a clear binary approval with one obvious safe action, invoke \`herdr_unblock\` directly (with exact \`expected_status_ms\` and \`expected_turn\` from this event or \`herdr_snapshot\`) so Unharness renders a 1-click Tier-2 Approve/Deny card.`,
             ]
           : []),
         ...(event.herdr.status_kind === "auth"

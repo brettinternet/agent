@@ -4,7 +4,11 @@ import { z } from "zod";
 import type { SessionEventBus } from "../events/bus.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { DeskPresenceTracker } from "../inbox/presence.ts";
-import { computeHerdrGroupKey, redactInboxText } from "../inbox/store.ts";
+import {
+  computeHerdrGroupKey,
+  expandHerdrGroupKeyAliases,
+  redactInboxText,
+} from "../inbox/store.ts";
 import {
   MAX_QUESTION_PROMPT_CHARS,
   type QuestionOption,
@@ -1156,22 +1160,41 @@ export class PiQuestionBroker {
   }
 
   /**
+   * Returns true if a non-expired `deferred` or `open` broker request already owns this Herdr target.
+   */
+  hasActiveForHerdrGroupKey(groupKey: string, nowMs = this.now()): boolean {
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return false;
+    this.expireDue(nowMs);
+    const placeholders = keys.map(() => "?").join(", ");
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM pi_question_broker
+         WHERE herdr_group_key IN (${placeholders}) AND state IN ('deferred', 'open')
+         LIMIT 1`,
+      )
+      .get(...keys) as { ok: number } | null;
+    return row !== null;
+  }
+
+  /**
    * Cancels all `deferred` and `open` broker requests correlated to a Herdr group key.
    */
   async cancelByHerdrGroupKey(
     groupKey: string,
     reason?: string,
   ): Promise<PiBrokerCancelledResult[]> {
-    const normalized = groupKey.trim().toLowerCase();
-    if (!normalized) return [];
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return [];
+    const placeholders = keys.map(() => "?").join(", ");
 
     const rows = this.db
       .prepare(
         `SELECT request_id FROM pi_question_broker
-         WHERE herdr_group_key = ? AND state IN ('deferred', 'open')
+         WHERE herdr_group_key IN (${placeholders}) AND state IN ('deferred', 'open')
          ORDER BY created_at ASC, request_id ASC`,
       )
-      .all(normalized) as Array<{ request_id: string }>;
+      .all(...keys) as Array<{ request_id: string }>;
 
     const results: PiBrokerCancelledResult[] = [];
     for (const row of rows) {

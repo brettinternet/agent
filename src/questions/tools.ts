@@ -17,6 +17,7 @@ export interface AskQuestionParams {
   readonly options?: readonly QuestionOption[];
   readonly allowText?: boolean;
   readonly expiresAt?: number | null;
+  readonly herdrGroupKey?: string | null;
   readonly conversationId?: ConversationId;
 }
 
@@ -73,6 +74,13 @@ export function createQuestionTools(
           description: "Optional expiry window in seconds (60s to 7 days). Omit for no expiry.",
         }),
       ),
+      herdr_group_key: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: 160,
+          description: "Optional Herdr key (e.g. 'herdr:local:t7') to auto-withdraw on resolve.",
+        }),
+      ),
     }),
     execute: async (params, api) => {
       const expiresAt =
@@ -84,6 +92,7 @@ export function createQuestionTools(
         options: params.options,
         allowText: params.allow_text,
         expiresAt,
+        herdrGroupKey: params.herdr_group_key,
         conversationId: api?.conversationId,
       });
 

@@ -4,7 +4,11 @@ import { z } from "zod";
 import type { SessionEventBus } from "../events/bus.ts";
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { DeskPresenceTracker } from "../inbox/presence.ts";
-import { computeHerdrGroupKey, redactInboxText } from "../inbox/store.ts";
+import {
+  computeHerdrGroupKey,
+  expandHerdrGroupKeyAliases,
+  redactInboxText,
+} from "../inbox/store.ts";
 import {
   type ApprovalProvenance,
   type ApprovalRecord,
@@ -728,17 +732,36 @@ export class ClaudeApprovalBroker {
     return this.cancelRow(row, message, nowMs);
   }
 
+  /**
+   * Returns true if a non-expired `pending` broker approval already owns this Herdr target.
+   */
+  hasActiveForHerdrGroupKey(groupKey: string, nowMs = this.now()): boolean {
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return false;
+    this.expireDue(nowMs);
+    const placeholders = keys.map(() => "?").join(", ");
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM claude_approval_broker
+         WHERE herdr_group_key IN (${placeholders}) AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(...keys) as { ok: number } | null;
+    return row !== null;
+  }
+
   cancelByHerdrGroupKey(groupKey: string, reason?: string): BrokerTerminalOutcome[] {
-    const normalized = groupKey.trim().toLowerCase();
-    if (!normalized) return [];
+    const keys = expandHerdrGroupKeyAliases(groupKey);
+    if (keys.length === 0) return [];
     const nowMs = this.now();
+    const placeholders = keys.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
         `SELECT * FROM claude_approval_broker
-         WHERE herdr_group_key = ? AND status = 'pending'
+         WHERE herdr_group_key IN (${placeholders}) AND status = 'pending'
          ORDER BY created_at ASC`,
       )
-      .all(normalized) as RawBrokerRow[];
+      .all(...keys) as RawBrokerRow[];
 
     const message = reason?.trim() || "Approval request withdrawn (fail-closed)";
     const outcomes: BrokerTerminalOutcome[] = [];

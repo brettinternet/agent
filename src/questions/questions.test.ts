@@ -192,6 +192,49 @@ describe("ask_user tool & service integration", () => {
     }
   });
 
+  test("ask_user persists herdr_group_key and withdraws across bare/machine-prefixed aliases", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "Allow directory access for t7?",
+          options: [
+            { id: "allow_once", label: "Allow once" },
+            { id: "deny", label: "Deny" },
+          ],
+          herdr_group_key: "herdr:work-a:t7",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxText("Asked.")),
+    ]);
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+      },
+    });
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config,
+    });
+
+    try {
+      await service.ask("cli:q-herdr", "Handle blocked pane");
+      const open = service.questions.listOpen();
+      expect(open).toHaveLength(1);
+      expect(open[0]?.herdrGroupKey).toBe("herdr:work-a:t7");
+
+      const withdrawn = service.questions.withdrawByHerdrGroupKey("herdr:work-a:work-a/t7");
+      expect(withdrawn).toHaveLength(1);
+      expect(service.questions.listOpen()).toHaveLength(0);
+    } finally {
+      await service.close();
+    }
+  });
+
   test("ask_user is in core tools for main session and deep worker instructions forbid asking directly", () => {
     const catalog = buildToolCatalog(["ask_user", "memory_search", "history_read"]);
     expect(catalog.coreTools).toContain("ask_user");

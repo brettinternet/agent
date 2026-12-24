@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableSessionEvent } from "../events/types.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
+import { InboxRouter } from "../inbox/router.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
 import { QuestionStore } from "../questions/store.ts";
@@ -550,6 +551,134 @@ describe("PiQuestionBroker", () => {
       broker.stop();
       await server.stop();
       db.close();
+    }
+  });
+
+  test("InboxRouter suppresses Herdr blocked alerts while PiQuestionBroker owns the pane (including alias and desk-dwell promotion)", async () => {
+    const h = createTestHarness({ defaultDeskDwellSeconds: 60 });
+    const inboxStore = new InboxStore(h.db, { now: h.now });
+    const submittedPrompts: string[] = [];
+    const authAlerts: string[] = [];
+
+    const router = new InboxRouter({
+      store: inboxStore,
+      config: {
+        budget: {
+          max_per_source_per_hour: 10,
+          max_total_per_day: 100,
+          fail_open_high_urgency: true,
+        },
+        digest: {
+          enabled: false,
+          schedule: "0 9 * * *",
+          timezone: "UTC",
+          max_events_per_digest: 50,
+          include_self_resolved: true,
+        },
+        sources: {
+          "herdr:work-a": {
+            mode: "immediate",
+            min_urgency: "low",
+            desk_dwell_seconds: 60,
+            cooldown_seconds: 0,
+            flap_debounce_seconds: 0,
+            batch_window_seconds: 60,
+          },
+        },
+      },
+      presence: h.presence,
+      now: h.now,
+      autoScheduleTimers: false,
+      hasActiveHerdrBrokerRequest: (groupKey) => h.broker.hasActiveForHerdrGroupKey(groupKey),
+      submitAndWait: async (_reqId, prompt) => {
+        submittedPrompts.push(prompt);
+        return { text: "Escalated", answerId: 1 };
+      },
+      emitToEventBus: (alert) => {
+        authAlerts.push(alert.text);
+      },
+    });
+
+    try {
+      // 1. Away: PiQuestionBroker owns herdr:work-a:t78 -> HerdrWatcher blocked with alias work-a/t78 is suppressed.
+      h.presence.report("desk-host", { state: "away", ttl_seconds: 300 });
+      h.broker.submit("pi-client", {
+        request_id: "piq-dedup-1",
+        machine: "work-a",
+        agent: "pi",
+        pane_id: "t78",
+        expires_in_seconds: 60,
+        questions: [
+          {
+            header: "Directory access",
+            question: "Allow directory access?",
+            options: [{ label: "Allow once" }, { label: "Deny" }],
+          },
+        ],
+      });
+
+      const { event: blockedEvt } = inboxStore.record("herdr:work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "pi blocked on directory access",
+        herdr: { machine: "work-a", agent: "pi", pane_id: "work-a/t78", status_kind: "permission" },
+      });
+      const outcome = await router.handleEvent(blockedEvt);
+      expect(outcome).toEqual({ action: "suppressed", reason: "herdr_broker_active" });
+      expect(submittedPrompts).toHaveLength(0);
+
+      // 2. Auth blockers still notify even if a broker request is active.
+      const { event: authEvt } = inboxStore.record("herdr:work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Auth required",
+        herdr: { machine: "work-a", agent: "pi", pane_id: "work-a/t78", status_kind: "auth" },
+      });
+      const authOutcome = await router.handleEvent(authEvt);
+      expect(authOutcome.action).toBe("triaged");
+      expect(authAlerts).toHaveLength(1);
+
+      // 3. Once the broker request expires, a new blocked alert is no longer suppressed.
+      h.advance(61_000);
+      const { event: afterExpiryEvt } = inboxStore.record("herdr:work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Still blocked after broker expiry",
+        herdr: { machine: "work-a", agent: "pi", pane_id: "t78", status_kind: "permission" },
+      });
+      const afterExpiryOutcome = await router.handleEvent(afterExpiryEvt);
+      expect(afterExpiryOutcome.action).toBe("triaged");
+      expect(submittedPrompts).toHaveLength(1);
+
+      // 4. Desk-dwell race: blocked arrives while active (debounced), broker arrives next (deferred),
+      //    then active -> away promotes both -> debounced blocked event suppresses cleanly.
+      h.presence.report("desk-host", { state: "active", ttl_seconds: 300 });
+      const { event: dwellEvt } = inboxStore.record("herdr:work-a", {
+        kind: "blocked",
+        urgency: "high",
+        summary: "Blocked while at desk",
+        herdr: { machine: "work-a", agent: "pi", pane_id: "t79", status_kind: "question" },
+      });
+      const dwellOutcome = await router.handleEvent(dwellEvt);
+      expect(dwellOutcome).toEqual({ action: "debounced", groupKey: "herdr:work-a:t79" });
+
+      h.broker.submit("pi-client", {
+        request_id: "piq-dedup-2",
+        machine: "work-a",
+        agent: "pi",
+        pane_id: "work-a/t79",
+        questions: [{ header: "Choice", question: "Pick one?" }],
+      });
+
+      h.presence.report("desk-host", { state: "away", ttl_seconds: 300 });
+      h.broker.promoteForAway();
+      await router.promoteDeskDwellForAway();
+      expect(submittedPrompts).toHaveLength(1);
+      expect(inboxStore.get(dwellEvt.id)?.decisionNote).toBe("herdr_broker_active");
+    } finally {
+      router.stop();
+      h.broker.stop();
+      h.db.close();
     }
   });
 });
