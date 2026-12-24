@@ -17,6 +17,7 @@ import {
   type ScheduleSpec,
 } from "../schedules/cron.ts";
 import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
+import type { BlockerEscalator } from "./blocker-escalation.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
   type BuildInboxAlertCardOptions,
@@ -127,6 +128,16 @@ export function isInQuietHours(nowMs: number, quietHours: InboxQuietHoursConfig)
   const endMin = parseHhMmToMinutes(quietHours.end);
   if (startMin === endMin) return false;
 
+  const nowMin = localMinuteOfDay(nowMs, quietHours);
+
+  if (startMin < endMin) {
+    return nowMin >= startMin && nowMin < endMin;
+  }
+  // Overnight window (e.g. 22:00 -> 07:00)
+  return nowMin >= startMin || nowMin < endMin;
+}
+
+function localMinuteOfDay(nowMs: number, quietHours: InboxQuietHoursConfig): number {
   const tz = quietHours.timezone?.trim() || defaultHostTimezone();
   const parts = getQuietHoursFormatter(tz).formatToParts(new Date(nowMs));
   let hour = 0;
@@ -135,13 +146,14 @@ export function isInQuietHours(nowMs: number, quietHours: InboxQuietHoursConfig)
     if (part.type === "hour") hour = Number(part.value) % 24;
     else if (part.type === "minute") minute = Number(part.value);
   }
-  const nowMin = hour * 60 + minute;
+  return hour * 60 + minute;
+}
 
-  if (startMin < endMin) {
-    return nowMin >= startMin && nowMin < endMin;
-  }
-  // Overnight window (e.g. 22:00 -> 07:00)
-  return nowMin >= startMin || nowMin < endMin;
+/** Epoch ms of the next `quiet_hours.end` boundary after `nowMs` (callers recheck on arrival). */
+export function quietHoursEndAt(nowMs: number, quietHours: InboxQuietHoursConfig): number {
+  const endMin = parseHhMmToMinutes(quietHours.end);
+  const minutesUntilEnd = (endMin - localMinuteOfDay(nowMs, quietHours) + 1440) % 1440 || 1440;
+  return nowMs - (nowMs % 60_000) + minutesUntilEnd * 60_000;
 }
 
 function sanitizeSegment(raw: string, maxLen = 48): string {
@@ -463,6 +475,8 @@ export interface InboxRouterOptions {
    * broker request, and `error` watch alerts). Runs in isolation; its output is only displayed.
    */
   readonly adviseBlocker?: (event: InboxEventRecord) => Promise<BlockerAdviceOutcome>;
+  /** Escalates relayed Herdr blockers left unanswered away from the desk. */
+  readonly blockerEscalation?: Pick<BlockerEscalator, "track" | "resolve">;
   readonly resolveTrustProfile?: (client: string) => TrustProfile;
   readonly now?: () => number;
   readonly autoScheduleTimers?: boolean;
@@ -488,6 +502,7 @@ export class InboxRouter {
   private readonly deskAttention: boolean;
   private readonly onHerdrEvent?: InboxRouterOptions["onHerdrEvent"];
   private readonly adviseBlocker?: InboxRouterOptions["adviseBlocker"];
+  private readonly blockerEscalation?: InboxRouterOptions["blockerEscalation"];
   private readonly resolveTrustProfile?: InboxRouterOptions["resolveTrustProfile"];
   private readonly now: () => number;
   private readonly autoScheduleTimers: boolean;
@@ -517,6 +532,7 @@ export class InboxRouter {
     this.deskAttention = options.deskAttention ?? false;
     this.onHerdrEvent = options.onHerdrEvent;
     this.adviseBlocker = options.adviseBlocker;
+    this.blockerEscalation = options.blockerEscalation;
     this.resolveTrustProfile = options.resolveTrustProfile;
     this.now = options.now ?? (() => Date.now());
     this.autoScheduleTimers = options.autoScheduleTimers ?? true;
@@ -698,6 +714,7 @@ export class InboxRouter {
     // and withdraws any open Unharness questions/approvals correlated to that Herdr target.
     if (event.kind === "resolved") {
       const herdrKey = computeHerdrGroupKey(event.herdr);
+      if (herdrKey) this.blockerEscalation?.resolve(herdrKey);
       if (herdrKey && this.onHerdrResolved) {
         try {
           await this.onHerdrResolved({ groupKey: herdrKey, event });
@@ -889,6 +906,8 @@ export class InboxRouter {
       return { action: "batched", client: event.client };
     }
 
+    this.trackRelayedBlocker(event);
+
     // 7a. Fail-closed notify-only handling for Herdr authentication prompts:
     // never wake triage/main LLM or invite credential entry through chat/question forwarding.
     if (event.kind === "blocked" && event.herdr?.status_kind === "auth") {
@@ -907,6 +926,19 @@ export class InboxRouter {
 
     // 8. Immediate mode -> enforce persistent proactive LLM wake budget.
     return this.dispatchImmediate(event);
+  }
+
+  private trackRelayedBlocker(event: InboxEventRecord): void {
+    if (!this.blockerEscalation || event.kind !== "blocked") return;
+    const groupKey = computeHerdrGroupKey(event.herdr);
+    if (!groupKey) return;
+    this.blockerEscalation.track({
+      client: event.client,
+      groupKey,
+      label: event.herdr?.agent || event.herdr?.pane_id || event.summary,
+      focusUrl: buildHerdrFocusUrl(event.herdr, this.config.herdr_focus_base_url),
+      auth: event.herdr?.status_kind === "auth",
+    });
   }
 
   private async deliverAuthBlockedNotifyOnly(event: InboxEventRecord): Promise<RouteOutcome> {

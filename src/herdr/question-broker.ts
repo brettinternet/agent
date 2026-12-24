@@ -1171,6 +1171,17 @@ export class PiQuestionBroker {
     return rows.map((row) => row.herdr_group_key);
   }
 
+  /** Surfaced (`open`), non-expired requests, oldest first. */
+  listOpen(nowMs = this.now()): PiBrokerRecord[] {
+    this.expireDue(nowMs);
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM pi_question_broker WHERE state = 'open' ORDER BY created_at ASC, request_id ASC",
+      )
+      .all() as BrokerRow[];
+    return rows.map(rowToRecord);
+  }
+
   /**
    * Returns true if a non-expired `deferred` or `open` broker request already owns this Herdr target.
    */

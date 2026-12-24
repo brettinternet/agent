@@ -425,6 +425,8 @@ export const InboxSourceConfigSchema = z
     desk_suppress_kinds: z.array(InboxSourceKindSchema).max(6).default([]),
     batch_window_seconds: z.number().int().min(1).max(3_600).default(60),
     quiet_hours: InboxQuietHoursSchema.optional(),
+    /** Escalate a relayed Herdr blocker still unanswered this long away from the desk (opt-in). */
+    escalate_unanswered_seconds: z.number().int().min(1).max(86_400).optional(),
     trust_profile: TrustProfileSchema.optional(),
     rules: z.array(InboxSourceRuleSchema).max(64).default([]),
   })
