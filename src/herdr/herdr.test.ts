@@ -1173,6 +1173,102 @@ describe("herdr-core backend and security boundaries", () => {
     }
   });
 
+  it("suppresses autoWatchDone and run-adopted autoWatchBlocked for children overseen by a live supervisor while still surfacing auth and supervisor completions", async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), "agent-hc-sup-done-"));
+    let nowMs = 1_700_000_000_000;
+    const supTerminal: MockCoreTerminal = {
+      address: "t1",
+      name: "sup",
+      argv: ["pi"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "working", app: "pi" },
+      status_ms: nowMs,
+      turn: 1,
+      labels: { role: "supervisor", run: "run-42" },
+    };
+    const childTerminal: MockCoreTerminal = {
+      address: "t2",
+      name: "worker-child",
+      argv: ["pi"],
+      cwd: allowedDir,
+      parent: "t1",
+      state: "live",
+      reported: true,
+      status: { state: "working", app: "pi" },
+      status_ms: nowMs,
+      turn: 1,
+      labels: { role: "worker", run: "run-42" },
+    };
+    const adoptedTerminal: MockCoreTerminal = {
+      address: "t3",
+      name: "adopted-worker",
+      argv: ["claude"],
+      cwd: allowedDir,
+      state: "live",
+      reported: true,
+      status: { state: "blocked", kind: "permission", app: "claude" },
+      status_ms: nowMs,
+      turn: 2,
+      labels: { role: "worker", run: "run-42" },
+    };
+    const terminals: MockCoreTerminal[] = [supTerminal, childTerminal, adoptedTerminal];
+    const mock = await startMockHerdrCoreServer({ terminals });
+    const db = new Database(":memory:");
+    const noopRunner: CommandRunner = {
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "unused", timedOut: false }),
+    };
+    const client = new HerdrClient(baseHerdrConfig([allowedDir]), noopRunner, {
+      socketPath: mock.socketPath,
+    });
+    const watcher = new HerdrWatcher(db, client, {
+      autoWatchBlocked: true,
+      autoWatchDone: true,
+      autoWatchDwellMs: 0,
+      autoWatchDoneMinWorkingMs: 60_000,
+      now: () => nowMs,
+    });
+
+    try {
+      await watcher.start();
+      // Adopted worker blocked on permission is suppressed by live role=supervisor sharing run=run-42.
+      expect(await watcher.reconcile()).toHaveLength(0);
+
+      // Auth blocker still surfaces even under a live supervisor.
+      adoptedTerminal.status = { state: "blocked", kind: "auth", app: "claude" };
+      adoptedTerminal.turn = 3;
+      const authEvents = await watcher.reconcile();
+      expect(authEvents.map((ev) => [ev.paneId, ev.statusKind])).toEqual([["t3", "auth"]]);
+
+      // Child finishes after working past threshold while supervisor is live -> suppressed.
+      nowMs += 120_000;
+      adoptedTerminal.status = { state: "working", app: "claude" };
+      childTerminal.status = { state: "done", app: "pi" };
+      childTerminal.turn = 2;
+      const childDoneEvents = await watcher.reconcile();
+      expect(childDoneEvents.filter((ev) => ev.status === "done")).toHaveLength(0);
+
+      // Supervisor itself finishes after working past threshold -> emitted.
+      supTerminal.status = { state: "done", app: "pi" };
+      supTerminal.turn = 2;
+      const supDoneEvents = await watcher.reconcile();
+      expect(supDoneEvents.map((ev) => [ev.paneId, ev.status])).toEqual([["t1", "done"]]);
+
+      // Once supervisor disappears, adopted worker's permission block surfaces.
+      terminals.splice(0, 1);
+      adoptedTerminal.status = { state: "blocked", kind: "permission", app: "claude" };
+      adoptedTerminal.turn = 4;
+      const orphanedEvents = await watcher.reconcile();
+      expect(orphanedEvents.map((ev) => [ev.paneId, ev.status])).toEqual([["t3", "blocked"]]);
+    } finally {
+      watcher.stop();
+      db.close();
+      await mock.close();
+      await rm(allowedDir, { recursive: true, force: true });
+    }
+  });
+
   it("withdraws correlated open Unharness questions and pending approvals on herdr resolved and handles auth blockers notify-only", async () => {
     const db = new Database(":memory:");
     try {

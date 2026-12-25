@@ -605,4 +605,73 @@ describe("fleet attention queue", () => {
     expect(notices.map((n) => [n.entry.id, n.entry.class])).toEqual([["work_a/t1", "stalled"]]);
     db.close();
   });
+
+  it("at the desk suppresses notices for children overseen by a live supervisor (parent or shared run), while surfacing auth and supervisor failure", async () => {
+    const db = new Database(":memory:");
+    const clock = { now: NOW };
+    let agents: FleetTerminal[] = [
+      term("t1", {
+        name: "sup",
+        status: "working",
+        statusMs: NOW - 10_000,
+        labels: { role: "supervisor", run: "run-1" },
+      }),
+      term("t2", {
+        name: "child-blocked",
+        status: "blocked",
+        statusMs: NOW - 700_000,
+        parent: "t1",
+        labels: { role: "worker", run: "run-1" },
+      }),
+      term("t3", {
+        name: "child-error",
+        status: "error",
+        statusMs: NOW - 10_000,
+        parent: "t1",
+      }),
+      term("t4", {
+        name: "adopted-worker",
+        status: "blocked",
+        statusMs: NOW - 700_000,
+        parent: "t99",
+        labels: { role: "worker", run: "run-1" },
+      }),
+      term("t5", {
+        name: "child-auth",
+        status: "blocked",
+        blockedKind: "auth",
+        statusMs: NOW - 700_000,
+        parent: "t1",
+        labels: { role: "worker", run: "run-1" },
+      }),
+    ];
+    const { fleet, attention } = attentionFleet(db, clock, () => agents);
+    const { monitor, notices, withdrawn } = deskMonitor(fleet, attention);
+
+    await monitor.refresh();
+    // Only interactive auth surfaces while supervisor t1 is live; parent-linked and run-adopted children stay silent.
+    expect(notices.map((n) => [n.entry.name, n.entry.class])).toEqual([["child-auth", "auth"]]);
+
+    // When supervisor t1 enters error, t1 and its children all surface.
+    agents = agents.map((a) => (a.address === "t1" ? { ...a, status: "error" } : a));
+    await monitor.refresh();
+    expect(notices.map((n) => [n.entry.name, n.entry.class])).toEqual([
+      ["child-auth", "auth"],
+      ["sup", "error"],
+      ["child-error", "error"],
+      ["adopted-worker", "orphaned"],
+      ["child-blocked", "blocked"],
+    ]);
+
+    // Once supervisor t1 recovers, previously sent child notices are withdrawn.
+    agents = agents.map((a) => (a.address === "t1" ? { ...a, status: "working" } : a));
+    await monitor.refresh();
+    expect(withdrawn).toEqual([
+      "fleet:attention:local/t3",
+      "fleet:attention:local/t4",
+      "fleet:attention:local/t2",
+      "fleet:attention:local/t1",
+    ]);
+    db.close();
+  });
 });
