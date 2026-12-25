@@ -2,17 +2,41 @@ import { existsSync } from "node:fs";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { resolveLocalPath } from "../config-primitives.ts";
-import type { AgentExtension, ApprovalFormatting, DoctorCheck } from "../extensions/types.ts";
+import type {
+  AgentExtension,
+  ApprovalFormatting,
+  DoctorCheck,
+  MutationValidation,
+} from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
-import { createMacosTools } from "./tools.ts";
+import { createMacosTools, isNotesFolderListed, resolveNotesWrite } from "./tools.ts";
 
-export const NotesConfigSchema = z.object({
-  vault_dir: z.string().default(""),
-  allow_folders: z.array(z.string().min(1)).default([]),
-});
+const NotesFolderListSchema = z.array(z.string().trim().min(1)).default([]);
+
+export const NotesConfigSchema = z
+  .object({
+    vault_dir: z.string().default(""),
+    /** Apple Notes folders the agent may search and read. Empty = no Apple Notes read access. */
+    read_folders: NotesFolderListSchema,
+    /** Apple Notes folders the agent may create/append/replace in. Empty = no Apple Notes write access. */
+    write_folders: NotesFolderListSchema,
+    /** Folder used when `notes_write` omits `folder`. Must be listed in `write_folders`. */
+    default_folder: z.string().trim().default(""),
+  })
+  .superRefine((val, ctx) => {
+    if (val.default_folder && !isNotesFolderListed(val.default_folder, val.write_folders)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["default_folder"],
+        message: `notes.default_folder "${val.default_folder}" must be listed in notes.write_folders`,
+      });
+    }
+  });
 
 export type NotesConfig = z.infer<typeof NotesConfigSchema>;
+
+const DEFAULT_NOTES_CONFIG: NotesConfig = NotesConfigSchema.parse({});
 
 /**
  * Resolves the configured read-only Markdown notes vault directory from
@@ -22,7 +46,7 @@ export function resolveNotesVaultDir(
   rootDir: string,
   extensions: Record<string, unknown>,
 ): string | null {
-  const notesCfg = (extensions.notes as NotesConfig | undefined) ?? NotesConfigSchema.parse({});
+  const notesCfg = (extensions.notes as NotesConfig | undefined) ?? DEFAULT_NOTES_CONFIG;
   return resolveLocalPath(rootDir, notesCfg.vault_dir);
 }
 
@@ -30,15 +54,24 @@ function formatNotesApproval(
   toolName: string,
   args: Record<string, unknown>,
 ): ApprovalFormatting | null {
-  if (toolName !== "notes_append") return null;
+  if (toolName !== "notes_write") return null;
+  const mode = typeof args.mode === "string" ? args.mode : "write";
+  const folder = typeof args.folder === "string" && args.folder.trim() ? args.folder : "(default)";
+  const target =
+    typeof args.title === "string" && args.title.trim()
+      ? `"${args.title}"`
+      : `id ${String(args.id ?? "?")}`;
+  const verb = mode.charAt(0).toUpperCase() + mode.slice(1);
   return {
-    summary: `Append to Apple Note "${String(args.title ?? "?")}" in folder "${String(args.folder ?? "Notes")}"`,
-    title: `Append to Apple Note "${trimApprovalText(String(args.title ?? "?"), 64)}"`,
+    summary: `${verb} Apple Note ${target} in folder "${folder}"`,
+    title: `${verb} Apple Note ${trimApprovalText(target, 64)}`,
     hostBadge: "local",
     previewArgs: {
-      folder: args.folder ?? "Notes",
-      title: args.title,
-      text: args.text ?? args.body,
+      mode,
+      folder,
+      ...(args.title !== undefined ? { title: args.title } : {}),
+      ...(args.id !== undefined ? { id: args.id } : {}),
+      text: args.text,
     },
   };
 }
@@ -48,7 +81,7 @@ export const notesExtension: AgentExtension<NotesConfig> = {
   kind: "builtin",
   configKey: "notes",
   configSchema: NotesConfigSchema,
-  defaultApproveTools: ["notes_append"],
+  defaultApproveTools: ["notes_write"],
   extension(ctx) {
     if (!ctx.fullConfig) {
       return defineExtension({ name: "notes", tools: [] });
@@ -65,6 +98,9 @@ export const notesExtension: AgentExtension<NotesConfig> = {
         config: macosConfig,
         platform: ctx.platform,
         notesVaultDir,
+        notesReadFolders: ctx.config.read_folders,
+        notesWriteFolders: ctx.config.write_folders,
+        notesDefaultFolder: ctx.config.default_folder,
         chatDbPath: ctx.chatDbPath,
         runner: ctx.runner,
         domains: ["notes"],
@@ -73,41 +109,64 @@ export const notesExtension: AgentExtension<NotesConfig> = {
   },
   labels: {
     notes_search: { integrity: "trusted", confidentiality: "private" },
+    notes_read: { integrity: "trusted", confidentiality: "private" },
     notes_read_vault: { integrity: "trusted", confidentiality: "private" },
-    notes_append: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    notes_write: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   },
   toolGroups: [
     {
       id: "notes",
-      summary: "Search Apple Notes, read local Markdown vault notes, append to Apple Notes",
-      tools: ["notes_search", "notes_read_vault", "notes_append"],
+      summary:
+        "Search and read Apple Notes in configured folders, read local Markdown vault notes, create/append/replace Apple Notes",
+      tools: ["notes_search", "notes_read", "notes_read_vault", "notes_write"],
     },
   ],
   formatApproval: formatNotesApproval,
+  validateMutation(toolName, args, ctx): MutationValidation {
+    if (toolName !== "notes_write") return { ok: true };
+    const config = ctx.config ?? DEFAULT_NOTES_CONFIG;
+    const resolved = resolveNotesWrite(args, config.write_folders, config.default_folder);
+    return resolved.ok ? { ok: true } : resolved;
+  },
   allowMutationWithoutApproval(toolName, args, config) {
-    if (toolName !== "notes_append") return false;
-    const folder = typeof args.folder === "string" ? args.folder.trim().toLowerCase() : "";
-    if (!folder) return false;
-    return config.allow_folders.some((entry) => entry.trim().toLowerCase() === folder);
+    if (toolName !== "notes_write") return false;
+    if (args.mode !== "create" && args.mode !== "append") return false;
+    return resolveNotesWrite(args, config.write_folders, config.default_folder).ok;
   },
   statusSummary(config, ctx) {
     const vaultDir = resolveLocalPath(ctx?.rootDir ?? process.cwd(), config.vault_dir);
     return {
       vaultConfigured: Boolean(vaultDir),
-      allowFolders: config.allow_folders,
+      readFolders: config.read_folders,
+      writeFolders: config.write_folders,
+      defaultFolder: config.default_folder,
     };
   },
   doctorChecks({ config, fullConfig, rootDir }): DoctorCheck[] {
     if (!fullConfig) return [];
+    const checks: DoctorCheck[] = [];
+    const macosConfig = fullConfig.extensions.macos as MacosConfig | undefined;
+    if (
+      macosConfig?.notes &&
+      config.read_folders.length === 0 &&
+      config.write_folders.length === 0
+    ) {
+      checks.push({
+        name: "notes:folders",
+        status: "warn",
+        detail:
+          "macos.notes is enabled but notes.read_folders and notes.write_folders are empty; Apple Notes tools are not registered",
+      });
+    }
     const configuredVaultDir = config.vault_dir.trim();
     const vaultDir = resolveNotesVaultDir(rootDir, fullConfig.extensions);
-    if (!vaultDir) return [];
-    return [
-      {
+    if (vaultDir) {
+      checks.push({
         name: "notes:vault",
         status: existsSync(vaultDir) ? "pass" : "warn",
         detail: existsSync(vaultDir) ? `${configuredVaultDir} exists` : `${vaultDir} not found`,
-      },
-    ];
+      });
+    }
+    return checks;
   },
 };

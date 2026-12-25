@@ -198,9 +198,16 @@ extensions:
   notes:
     # Optional read-only Markdown notes vault directory (cross-platform; works on macOS and Linux containers).
     # vault_dir: ../notes
-    # Apple Notes folders where appending does not require approval.
-    allow_folders:
+    # Apple Notes folders the assistant may search and read (matched by folder name, case-insensitive;
+    # nested folders must be listed individually).
+    read_folders:
       - Agent
+    # Apple Notes folders the assistant may create/append/replace in (create/append need no approval;
+    # replace always does). Not implicitly readable; list a folder in both for both.
+    write_folders:
+      - Agent
+    # Folder used when a write omits `folder`. Must be listed in write_folders.
+    default_folder: Agent
 
   macos:
     # Display name for ~/Applications/<app_name>.app in macOS Privacy & Security and Login Items.

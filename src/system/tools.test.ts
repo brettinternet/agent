@@ -364,7 +364,6 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
             deny: ["imessage_send"],
             approve: ["system_action"],
             allowReminderLists: ["Agent"],
-            allowNoteFolders: ["Agent"],
           },
           hostTrustProfiles: [
             { host: "work-a", trustProfile: "standard", sources: ["watch:pull"] },
@@ -461,7 +460,7 @@ describe("system_action guardrails and keep_awake lifecycle", () => {
           },
           context: { maxTokens: 32000, keepRecentTokens: 12000, idleResetHours: 6 },
           memory: { coreFiles: ["notifications.md"], maxCoreChars: 8000 },
-          policy: { deny: [], approve: [], allowReminderLists: [], allowNoteFolders: [] },
+          policy: { deny: [], approve: [], allowReminderLists: [] },
           channels: {
             unharness: true,
             telegram: false,

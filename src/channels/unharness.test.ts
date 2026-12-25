@@ -5302,13 +5302,13 @@ describe("UnharnessChannel (USP v0)", () => {
     const dir = await testDirectory();
     const { models, model } = fake([]);
     const executedCommands: string[] = [];
-    let failNotesAppend = false;
+    let failNotesWrite = false;
 
     const fakeRunner: CommandRunner = {
       exec: async (argv) => {
         const joined = argv.join(" ");
         executedCommands.push(joined);
-        if (failNotesAppend && joined.includes("Append note")) {
+        if (failNotesWrite && joined.includes("Append note")) {
           return { exitCode: 1, stdout: "", stderr: "Notes.app write failed" };
         }
         return {
@@ -5327,6 +5327,7 @@ describe("UnharnessChannel (USP v0)", () => {
         channels: { tell: { enabled: false } },
         extensions: {
           macos: { calendar: false, reminders: true, contacts: false, notes: true },
+          notes: { write_folders: ["Notes"] },
         },
       }),
       runner: fakeRunner,
@@ -5357,8 +5358,8 @@ describe("UnharnessChannel (USP v0)", () => {
           steps: [
             { tool_name: "reminders_add", args: { list: "Work", title: "Send slides" } },
             {
-              tool_name: "notes_append",
-              args: { folder: "Notes", title: "Daily Log", text: "Sent slides" },
+              tool_name: "notes_write",
+              args: { mode: "create", folder: "Notes", title: "Daily Log", text: "Sent slides" },
             },
           ],
         };
@@ -5424,13 +5425,13 @@ describe("UnharnessChannel (USP v0)", () => {
 
         // 2. Partial failure: step 2 fails, step 3 does not run, report lists completed/failed/unrun.
         executedCommands.length = 0;
-        failNotesAppend = true;
+        failNotesWrite = true;
         const partialPlanArgs = {
           steps: [
             { tool_name: "reminders_add", args: { list: "Work", title: "Step 1 ok" } },
             {
-              tool_name: "notes_append",
-              args: { folder: "Notes", title: "Append note", text: "Step 2 fails" },
+              tool_name: "notes_write",
+              args: { mode: "create", folder: "Notes", title: "Append note", text: "Step 2 fails" },
             },
             { tool_name: "reminders_add", args: { list: "Work", title: "Step 3 unrun" } },
           ],

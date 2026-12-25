@@ -194,13 +194,13 @@ the full verification gate.
   STT, media/PDF attachments, inline approval & question buttons, and copyable
   drafts.
 
-| Area                 | Highlights                                                                                                                      |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Core & memory**    | Temporal `memory_items` + weekly `memory.hygiene`, FTS5 `history_recall`, `ask_user`, `create_draft`, `/deep`, schedules        |
-| **macOS & notes**    | Calendar, Reminders, Contacts, Notes, Mail, iMessage (native or bridged), plus cross-platform Markdown vault                    |
-| **Web, Git & MCP**   | `web_search`, SSRF-safe `web_fetch`, `git_inspect`, `skill_read`, stdio/HTTP/SSH MCP with progressive delegation                |
-| **Fleet & Watch**    | `fleet_status`, `herdr_*`, `watch_*` (PQ SSH `mlkem768x25519-sha256` pulls + consumer leases), `tell_notify`                    |
-| **Integrations (8)** | Opt-in & SSRF-hardened: Home Assistant, Homelab, Mealie, SparkyFitness, GitHub, Miniflux, Linkding, Media (Plex/Seerr/Tautulli) |
+| Area                 | Highlights                                                                                                                       |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Core & memory**    | Temporal `memory_items` + weekly `memory.hygiene`, FTS5 `history_recall`, `ask_user`, `create_draft`, `/deep`, schedules         |
+| **macOS & notes**    | Calendar, Reminders, Contacts, folder-scoped Apple Notes, Mail, iMessage (native or bridged), plus cross-platform Markdown vault |
+| **Web, Git & MCP**   | `web_search`, SSRF-safe `web_fetch`, `git_inspect`, `skill_read`, stdio/HTTP/SSH MCP with progressive delegation                 |
+| **Fleet & Watch**    | `fleet_status`, `herdr_*`, `watch_*` (PQ SSH `mlkem768x25519-sha256` pulls + consumer leases), `tell_notify`                     |
+| **Integrations (8)** | Opt-in & SSRF-hardened: Home Assistant, Homelab, Mealie, SparkyFitness, GitHub, Miniflux, Linkding, Media (Plex/Seerr/Tautulli)  |
 
 Multi-host boundaries support `trust_profile: restricted` (strictest-wins across
 Watch, Calendar, Herdr, MCP, and Memory) and cross-host write guards. See

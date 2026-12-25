@@ -105,7 +105,6 @@ export interface ServiceConfigSummary {
     deny: readonly string[];
     approve: readonly string[];
     allowReminderLists?: readonly string[];
-    allowNoteFolders?: readonly string[];
     allowCalendars?: readonly string[];
   };
   hostTrustProfiles?: ReadonlyArray<{
@@ -132,7 +131,12 @@ export interface ServiceConfigSummary {
       notesVault: boolean;
     };
     reminders?: { allowLists: readonly string[] };
-    notes?: { vaultConfigured: boolean; allowFolders: readonly string[] };
+    notes?: {
+      vaultConfigured: boolean;
+      readFolders: readonly string[];
+      writeFolders: readonly string[];
+      defaultFolder: string;
+    };
     calendar?: { allowCalendars: readonly string[] };
     watch: {
       localEnabled: boolean;
@@ -951,8 +955,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
 
   const allowReminderLists =
     summary.policy.allowReminderLists ?? summary.integrations.reminders?.allowLists ?? [];
-  const allowNoteFolders =
-    summary.policy.allowNoteFolders ?? summary.integrations.notes?.allowFolders ?? [];
+  const notesSummary = summary.integrations.notes;
   const allowCalendars =
     summary.policy.allowCalendars ?? summary.integrations.calendar?.allowCalendars ?? [];
 
@@ -968,7 +971,7 @@ export function formatServiceConfig(summary: ServiceConfigSummary): string {
     `Policy deny: ${fmtList(summary.policy.deny)}`,
     `Policy approve: ${fmtList(summary.policy.approve)}`,
     `Auto-allowed reminder lists: ${fmtList(allowReminderLists)}`,
-    `Auto-allowed note folders: ${fmtList(allowNoteFolders)}`,
+    `Apple Notes folders: read=${fmtList(notesSummary?.readFolders ?? [])}, write=${fmtList(notesSummary?.writeFolders ?? [])}, default=${notesSummary?.defaultFolder || "none"}`,
     `Auto-allowed calendars: ${fmtList(allowCalendars)}`,
     `Host trust profiles: ${
       summary.hostTrustProfiles && summary.hostTrustProfiles.length > 0

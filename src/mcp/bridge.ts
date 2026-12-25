@@ -1383,6 +1383,9 @@ export function getMacosBridgeDescriptors(): ReadonlyMap<string, McpToolDescript
         imessage_send: true,
       },
       platform: "darwin",
+      // Placeholder folders so folder-scoped Notes tool descriptors are registered; never executed.
+      notesReadFolders: ["Notes"],
+      notesWriteFolders: ["Notes"],
     }),
   );
   registerDescriptors(

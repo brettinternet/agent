@@ -20,11 +20,17 @@ import { createProposePlanTool, type PlanExecutionReport } from "./plan.ts";
 describe("PolicyGate 3-tier enforcement", () => {
   const basePolicy = {
     deny: ["dangerous_tool"],
-    approve: ["imessage_send", "reminders_add", "notes_append", "calendar_create"],
+    approve: ["imessage_send", "reminders_add", "notes_write", "calendar_create"],
+  };
+  const scratchNotes = {
+    vault_dir: "",
+    read_folders: [],
+    write_folders: ["Scratch"],
+    default_folder: "",
   };
   const baseIntegrations = {
     reminders: { allow_lists: ["Agent", "Watch"] },
-    notes: { allow_folders: ["Scratch"] },
+    notes: scratchNotes,
     calendar: { allow_calendars: ["Personal"] },
   };
 
@@ -44,9 +50,21 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(gate.evaluate("reminders_add", { list: "Personal", title: "Call bank" }).tier).toBe(
         "approve",
       );
-      expect(gate.evaluate("notes_append", { folder: "Scratch", title: "Log" })).toEqual({
+      // notes_write: create/append in write_folders auto-allow; replace always needs Tier-2;
+      // unlisted folders and missing default_folder are denied before approval.
+      const write = (args: Record<string, unknown>) =>
+        gate.evaluate("notes_write", { text: "Entry", ...args });
+      expect(write({ mode: "create", folder: "scratch", title: "Log" })).toEqual({
         tier: "allow",
       });
+      expect(write({ mode: "append", folder: "Scratch", id: "note-1" })).toEqual({
+        tier: "allow",
+      });
+      expect(write({ mode: "replace", folder: "Scratch", id: "note-1" }).tier).toBe("approve");
+      expect(write({ mode: "create", folder: "Private", title: "Log" }).tier).toBe("deny");
+      expect(write({ mode: "replace", folder: "Private", id: "note-1" }).tier).toBe("deny");
+      expect(write({ mode: "create", title: "Log" }).tier).toBe("deny");
+      expect(write({ mode: "append", folder: "Scratch" }).tier).toBe("deny");
 
       const sendArgs = { to: "+15550100", text: "Running 5m late" };
       const pending = gate.requestApproval("imessage_send", sendArgs, "Send iMessage");
@@ -1179,7 +1197,7 @@ describe("PolicyGate 3-tier enforcement", () => {
       const gate = new PolicyGate(db, basePolicy, {
         integrations: {
           reminders: { allow_lists: ["Agent", "Watch"] },
-          notes: { allow_folders: ["Scratch"] },
+          notes: scratchNotes,
           calendar: { allow_calendars: ["Personal", "Side"] },
         },
         mcpServers: {
@@ -1196,7 +1214,7 @@ describe("PolicyGate 3-tier enforcement", () => {
               "calendar_delete",
               "reminders_add",
               "reminders_complete",
-              "notes_append",
+              "notes_write",
               "imessage_send",
             ],
             approve_tools: [
@@ -1205,7 +1223,7 @@ describe("PolicyGate 3-tier enforcement", () => {
               "calendar_delete",
               "reminders_add",
               "reminders_complete",
-              "notes_append",
+              "notes_write",
               "imessage_send",
             ],
           },
@@ -1215,7 +1233,7 @@ describe("PolicyGate 3-tier enforcement", () => {
             macos_bridge: false,
             lazy: true,
             command: ["echo"],
-            allow_tools: ["calendar_create", "reminders_add", "notes_append"],
+            allow_tools: ["calendar_create", "reminders_add", "notes_write"],
           },
         },
       });
@@ -1301,7 +1319,7 @@ describe("PolicyGate 3-tier enforcement", () => {
         }).tier,
       ).toBe("approve");
 
-      // Bridged macOS reminders_add / reminders_complete & notes_append respect allowlists case-insensitively.
+      // Bridged macOS reminders_add / reminders_complete & notes_write respect allowlists case-insensitively.
       expect(
         gate.evaluate("mcp_mac_host_reminders_add", { list: "agent", title: "Buy milk" }),
       ).toEqual({ tier: "allow" });
@@ -1312,14 +1330,24 @@ describe("PolicyGate 3-tier enforcement", () => {
         gate.evaluate("mcp_mac_host_reminders_add", { list: "Work", title: "Escalate" }).tier,
       ).toBe("approve");
       expect(
-        gate.evaluate("mcp_mac_host_notes_append", {
+        gate.evaluate("mcp_mac_host_notes_write", {
+          mode: "create",
           folder: "scratch",
           title: "Log",
           text: "Entry",
         }),
       ).toEqual({ tier: "allow" });
       expect(
-        gate.evaluate("mcp_mac_host_notes_append", {
+        gate.evaluate("mcp_mac_host_notes_write", {
+          mode: "replace",
+          folder: "Scratch",
+          id: "note-1",
+          text: "Entry",
+        }).tier,
+      ).toBe("approve");
+      expect(
+        gate.evaluate("mcp_mac_host_notes_write", {
+          mode: "create",
           folder: "Private",
           title: "Log",
           text: "Entry",
@@ -1335,7 +1363,11 @@ describe("PolicyGate 3-tier enforcement", () => {
         gate.evaluate("mcp_ext_mcp_reminders_add", { list: "Agent", title: "External" }).tier,
       ).toBe("approve");
       expect(
-        gate.evaluate("mcp_ext_mcp_notes_append", { folder: "Scratch", title: "External" }).tier,
+        gate.evaluate("mcp_ext_mcp_notes_write", {
+          mode: "create",
+          folder: "Scratch",
+          title: "External",
+        }).tier,
       ).toBe("approve");
     } finally {
       db.close();
@@ -1349,12 +1381,12 @@ describe("PolicyGate 3-tier enforcement", () => {
         db,
         {
           ...basePolicy,
-          deny: ["mcp_mac_host_notes_append"],
+          deny: ["mcp_mac_host_notes_write"],
         },
         {
           integrations: {
             reminders: { allow_lists: ["Agent"] },
-            notes: { allow_folders: ["Scratch"] },
+            notes: scratchNotes,
             calendar: { allow_calendars: ["Personal"] },
           },
           hostTrustProfiles: new Map([
@@ -1368,7 +1400,7 @@ describe("PolicyGate 3-tier enforcement", () => {
               macos_bridge: true,
               lazy: true,
               command: ["echo"],
-              allow_tools: ["calendar_create", "reminders_add", "notes_append"],
+              allow_tools: ["calendar_create", "reminders_add", "notes_write"],
             },
             mac_restricted: {
               enabled: true,
@@ -1435,7 +1467,8 @@ describe("PolicyGate 3-tier enforcement", () => {
 
       // policy.deny stays hard-denied even with macos_bridge: true and allowlisted folder.
       expect(
-        gate.evaluate("mcp_mac_host_notes_append", {
+        gate.evaluate("mcp_mac_host_notes_write", {
+          mode: "create",
           folder: "Scratch",
           title: "Blocked",
         }).tier,
@@ -1893,19 +1926,24 @@ describe("PolicyGate 3-tier enforcement", () => {
         },
       });
       const stepThreeTool = defineTool({
-        name: "notes_append",
-        description: "Append note",
+        name: "notes_write",
+        description: "Write note",
         parameters: Type.Object(
-          { title: Type.String({ minLength: 1 }), text: Type.String({ minLength: 1 }) },
+          {
+            mode: Type.String(),
+            folder: Type.String(),
+            id: Type.String(),
+            text: Type.String({ minLength: 1 }),
+          },
           { additionalProperties: false },
         ),
         async execute(args) {
-          executionLog.push(`notes_append:${args.title}`);
-          return { content: [{ type: "text", text: `appended:${args.title}` }] };
+          executionLog.push(`notes_write:${args.id}`);
+          return { content: [{ type: "text", text: `replaced:${args.id}` }] };
         },
       });
 
-      const gate = new PolicyGate(db, basePolicy);
+      const gate = new PolicyGate(db, basePolicy, { integrations: baseIntegrations });
       const planTool = createProposePlanTool(gate);
       gate.setTools([stepOneTool, stepTwoTool, stepThreeTool, planTool]);
 
@@ -1913,7 +1951,10 @@ describe("PolicyGate 3-tier enforcement", () => {
         steps: [
           { tool_name: "reminders_add", args: { list: "Work", title: "Step 1" } },
           { tool_name: "imessage_send", args: { to: "+15550100", text: "Step 2" } },
-          { tool_name: "notes_append", args: { title: "Log", text: "Step 3" } },
+          {
+            tool_name: "notes_write",
+            args: { mode: "replace", folder: "Scratch", id: "note-1", text: "Step 3" },
+          },
         ],
       };
 
@@ -1980,7 +2021,7 @@ describe("PolicyGate 3-tier enforcement", () => {
         completed: [
           { step: 1, tool_name: "reminders_add", output: "created:Step 1" },
           { step: 2, tool_name: "imessage_send", output: "sent:+15550100" },
-          { step: 3, tool_name: "notes_append", output: "appended:Log" },
+          { step: 3, tool_name: "notes_write", output: "replaced:note-1" },
         ],
         failed: null,
         unrun: [],
@@ -1988,7 +2029,7 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(executionLog).toEqual([
         "reminders_add:Step 1",
         "imessage_send:+15550100:Step 2",
-        "notes_append:Log",
+        "notes_write:note-1",
       ]);
 
       // 2. Halt at first failure: step 2 throws, step 3 does not run.
@@ -2008,7 +2049,7 @@ describe("PolicyGate 3-tier enforcement", () => {
         total_steps: 3,
         completed: [{ step: 1, tool_name: "reminders_add", output: "created:Step 1" }],
         failed: { step: 2, tool_name: "imessage_send", error: "Messages.app unavailable" },
-        unrun: [{ step: 3, tool_name: "notes_append" }],
+        unrun: [{ step: 3, tool_name: "notes_write" }],
       });
       expect(executionLog).toEqual(["reminders_add:Step 1", "imessage_send:+15550100:Step 2"]);
 
@@ -2032,7 +2073,7 @@ describe("PolicyGate 3-tier enforcement", () => {
       expect(revalReport.failed?.step).toBe(2);
       expect(revalReport.failed?.tool_name).toBe("imessage_send");
       expect(revalReport.failed?.error).toContain('unknown tool "imessage_send"');
-      expect(revalReport.unrun).toEqual([{ step: 3, tool_name: "notes_append" }]);
+      expect(revalReport.unrun).toEqual([{ step: 3, tool_name: "notes_write" }]);
       expect(executionLog).toEqual(["reminders_add:Step 1"]);
     } finally {
       db.close();

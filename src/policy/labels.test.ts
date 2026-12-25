@@ -33,7 +33,7 @@ const BASE_POLICY = {
     "calendar_create",
     "calendar_update",
     "calendar_delete",
-    "notes_append",
+    "notes_write",
     "reminders_add",
     "reminders_complete",
     "propose_plan",
@@ -237,7 +237,20 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
   it("escalates allowlisted writes and propose_plan to Tier-2 with provenance warnings when untrusted content is in context", () => {
     const db = new Database(":memory:");
     try {
-      const gate = new PolicyGate(db, { ...BASE_POLICY, labels: { mode: "enforce" } });
+      const gate = new PolicyGate(
+        db,
+        { ...BASE_POLICY, labels: { mode: "enforce" } },
+        {
+          integrations: {
+            notes: {
+              vault_dir: "",
+              read_folders: [],
+              write_folders: ["Agent"],
+              default_folder: "",
+            },
+          },
+        },
+      );
       gate.setTools([
         {
           name: "reminders_add",
@@ -283,7 +296,7 @@ describe("PolicyGate Rule-of-Two enforcement, shadow mode, and enforce mode", ()
 
       for (const [tool, args] of [
         ["reminders_add", { list: "Agent", title: "Injected task" }],
-        ["notes_append", { folder: "Agent", title: "Log", text: "Injected note" }],
+        ["notes_write", { mode: "create", folder: "Agent", title: "Log", text: "Injected note" }],
         [
           "calendar_create",
           {

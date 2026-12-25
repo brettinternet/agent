@@ -1496,7 +1496,7 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
       span.end();
     };
 
-    recordShadow(day1, "untrusted_mutation_approve", "notes_append", "approve", "allow");
+    recordShadow(day1, "untrusted_mutation_approve", "notes_write", "approve", "allow");
     recordShadow(day2, "untrusted_mutation_approve", "reminders_add", "approve", "allow");
     recordShadow(day3, "untrusted_mutation_approve", "reminders_add", "approve", "allow");
     recordShadow(day3, "untrusted_egress_background_deny", "web_fetch", "deny", "allow");
@@ -1526,13 +1526,13 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
     );
     expect(rangeRes.stdout).toContain("By tool: reminders_add=2, imessage_send=1, web_fetch=1");
     expect(rangeRes.stdout).toContain("By would-be tier: approve=3, deny=1");
-    expect(rangeRes.stdout).not.toContain("notes_append");
+    expect(rangeRes.stdout).not.toContain("notes_write");
 
     // --days 7 ending on 2026-06-15 includes all 5 spans (2026-06-09..2026-06-15)
     const weekRes = runTracesCli(["--dir", dir, "--shadow-summary", "--days", "7"], dir, day3);
     expect(weekRes.exitCode).toBe(0);
     expect(weekRes.stdout).toContain("policy.label.shadow summary (2026-06-09..2026-06-15)");
     expect(weekRes.stdout).toContain("5 would-be escalations (4 escalated, 1 already_approve)");
-    expect(weekRes.stdout).toContain("notes_append");
+    expect(weekRes.stdout).toContain("notes_write");
   });
 });

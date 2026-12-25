@@ -263,20 +263,20 @@ structural boundaries enforce safety:
    passive result entry to the conversation transcript. A prompt injection
    cannot alter recipients or message bodies after approval. Explicit personal
    allowlists (`extensions.reminders.allow_lists`,
-   `extensions.notes.allow_folders`, `extensions.calendar.allow_calendars`)
-   optionally promote matching writes to Tier 1 for native macOS tools and
-   explicitly configured non-restricted `macos_bridge: true` MCP servers
-   (without weakening cross-host warnings or `restricted` host rules).
-   Coordinated multi-step writes can be batched under `propose_plan`
-   (`{ steps: [{ tool_name, args }] }`), which uses the same single-use
-   `action_hash`, validates every step up front through `PolicyGate` (rejecting
-   denied, unknown, malformed, or nested `propose_plan` steps before prompting),
-   revalidates each step at execution, and halts at the first failure with a
-   report of completed, failed, and unrun steps. Approvals also persist and emit
-   structured `provenance` (`integrity`, `confidentiality`, `sources`) derived
-   from the run's information-flow context labels on `approval.requested` and
-   `GET /usp/v1/attention`, and any approval raised with
-   `integrity: "untrusted"` in context is elevated to `risk: "high"`.
+   `extensions.notes.write_folders` for `notes_write` create/append only,
+   `extensions.calendar.allow_calendars`) optionally promote matching writes to
+   Tier 1 for native macOS tools and explicitly configured non-restricted
+   `macos_bridge: true` MCP servers (without weakening cross-host warnings or
+   `restricted` host rules). Coordinated multi-step writes can be batched under
+   `propose_plan` (`{ steps: [{ tool_name, args }] }`), which uses the same
+   single-use `action_hash`, validates every step up front through `PolicyGate`
+   (rejecting denied, unknown, malformed, or nested `propose_plan` steps before
+   prompting), revalidates each step at execution, and halts at the first
+   failure with a report of completed, failed, and unrun steps. Approvals also
+   persist and emit structured `provenance` (`integrity`, `confidentiality`,
+   `sources`) derived from the run's information-flow context labels on
+   `approval.requested` and `GET /usp/v1/attention`, and any approval raised
+   with `integrity: "untrusted"` in context is elevated to `risk: "high"`.
 3. **Fail-closed channel & ingest auth:** Telegram drops all senders not listed
    in `TELEGRAM_ALLOWED_USERS`. Watch ingest authenticates per-host bearer
    tokens (`WATCH_INGEST_TOKENS`, binding `payload.host` via SHA-256
@@ -319,9 +319,18 @@ structural boundaries enforce safety:
 5. **Vault & skill path confinement:** `notes_search` and `notes_read_vault`
    enforce `O_NOFOLLOW` confinement, reject symlinks or relative paths escaping
    `extensions.notes.vault_dir`, and block sensitive paths (`.env*`, `.ssh`,
-   `.state`, `agent.local.yaml`, `SOUL.local.md`, keys/certs). `skill_read`
-   (`src/skills/loader.ts`) fails closed to skill directory names explicitly
-   listed in `extensions.skills.allow`.
+   `.state`, `agent.local.yaml`, `SOUL.local.md`, keys/certs). Apple Notes
+   access is folder-scoped: `notes_search` and `notes_read` (bounded full text
+   by note id) only enumerate folders in `extensions.notes.read_folders`, and
+   `notes_write` (create, append by id, replace by id) only targets
+   `extensions.notes.write_folders` (`default_folder` when omitted). Folder
+   names match case-insensitively by the folder's own name (nested folders are
+   listed individually). Host code rejects unlisted folders before approval or
+   JXA, and the fixed JXA scripts re-check each id-targeted note's container
+   folder. Password-protected notes are skipped; append/replace refuse notes
+   with attachments or shared notes; `replace` always requires Tier-2 approval.
+   `skill_read` (`src/skills/loader.ts`) fails closed to skill directory names
+   explicitly listed in `extensions.skills.allow`.
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git
