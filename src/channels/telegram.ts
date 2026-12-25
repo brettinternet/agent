@@ -77,7 +77,7 @@ const TELEGRAM_COMMANDS = [
   { command: "new", description: "Start a fresh conversation thread" },
   { command: "handoff", description: "Create a portable handoff artifact from this thread" },
   { command: "compact", description: "Summarize older turns to shrink active context" },
-  { command: "usage", description: "Token usage and estimated spend" },
+  { command: "usage", description: "Spend, budgets, and usage (today, 7d, 30d)" },
   { command: "schedules", description: "List, pause, resume, run, or delete recurring schedules" },
   { command: "approvals", description: "List pending Tier-2 tool approvals" },
   { command: "mode", description: "Show supervision mode (desk/away/autopilot)" },

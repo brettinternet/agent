@@ -56,7 +56,13 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
   },
   {
     name: "usage",
-    description: "Show token usage and estimated spend",
+    description: "Show spend, budgets, and usage by caller, model, session, and tool",
+    args_hint: "[today|7d|30d]",
+    args: [
+      { value: "today", label: "Today" },
+      { value: "7d", label: "7 days" },
+      { value: "30d", label: "30 days" },
+    ],
   },
   {
     name: "schedules",

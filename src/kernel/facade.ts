@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { Conversation, Harness, ModelRef, UserInput } from "@earendil-works/pi-durable";
+import type { UsageSummaryResponse } from "@unharness/protocol";
 import type { ArtifactStore } from "../artifacts/store.ts";
 import type { ContextStats } from "../context.ts";
 import type { DeepJobRecord, EnqueueDeepJobInput } from "../deep-worker.ts";
@@ -48,6 +49,7 @@ export interface KernelService {
   readonly shadow?: ShadowRunner;
   registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
   getRunTrace(sessionId: string, runId: string): UspRunTraceResponse | null;
+  getUsageSummary(days: number): UsageSummaryResponse;
   readonly soulPrompt: string;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly model: ModelRef;
@@ -155,6 +157,7 @@ export function createKernelServiceFacade(input: KernelServiceFacadeInput): Kern
     ...(runtime.shadow ? { shadow: runtime.shadow } : {}),
     registerPendingSpanParent: runtime.registerPendingSpanParent,
     getRunTrace: runtime.getRunTrace,
+    getUsageSummary: runtime.getUsageSummary,
     soulPrompt: input.soulPrompt,
     restrictedHosts: input.restrictedHosts,
     model: input.model,

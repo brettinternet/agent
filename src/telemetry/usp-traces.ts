@@ -116,13 +116,15 @@ export function buildRestrictedMatchers(
     }
   }
 
+  // `-` and `_` delimit like any other separator, so `work-a-status` and
+  // `work_a_disk` still name the restricted `work-a`; only alphanumerics extend a token.
   for (const token of tokens) {
     const escaped = escapeRegex(token);
-    hostMatchers.push(new RegExp(`(^|[^a-z0-9_-])${escaped}($|[^a-z0-9_-])`, "i"));
+    hostMatchers.push(new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, "i"));
     const underscored = escapeRegex(token.replace(/-/g, "_"));
     hostMatchers.push(new RegExp(`\\bmcp_${underscored}_`, "i"));
     if (underscored !== escaped) {
-      hostMatchers.push(new RegExp(`(^|[^a-z0-9_])${underscored}($|[^a-z0-9_])`, "i"));
+      hostMatchers.push(new RegExp(`(^|[^a-z0-9])${underscored}($|[^a-z0-9])`, "i"));
     }
   }
 

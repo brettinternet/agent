@@ -15,7 +15,7 @@ import type {
 } from "@unharness/live-voice";
 import { IdempotencyStore, UspSessionHub } from "@unharness/protocol/server";
 import { runTracesCli } from "../../scripts/traces.ts";
-import { formatUsageCommand, handleSlashCommand } from "../channels/commands.ts";
+import { formatCost, formatUsageCommand, handleSlashCommand } from "../channels/commands.ts";
 import { UnharnessLiveVoiceManager } from "../channels/unharness/live-voice.ts";
 import type { UspSessionRuntime } from "../channels/unharness/streams.ts";
 import { AgentConfigSchema } from "../config.ts";
@@ -34,6 +34,19 @@ import {
 } from "./conventions.ts";
 import { exportOtlpJsonl, renderTraceTree } from "./export.ts";
 import { SqliteTelemetryContext } from "./sqlite-adapter.ts";
+import { buildUsageSummary } from "./usage-summary.ts";
+
+function summarizeLedger(db: Database) {
+  return buildUsageSummary({
+    db,
+    days: 1,
+    retentionDays: 30,
+    nowMs: Date.now(),
+    sessions: new Map(),
+    redactor: { restrictedHosts: new Set() },
+    budgets: [],
+  });
+}
 
 function makeUsage(overrides: Partial<Usage> = {}): Usage {
   const input = overrides.input ?? 1_000;
@@ -168,9 +181,15 @@ describe("SqliteTelemetryContext (@earendil-works/pi-telemetry conformance)", ()
     expect(spans.map((s) => s.name)).toEqual(["first.root", "first.child", "second.root"]);
     expect(spans[2]?.endSequence ?? 0).toBeGreaterThan(spans[0]?.endSequence ?? 0);
 
-    const summary = t2.getSpendLedgerSummary();
-    expect(summary.totalCostUsd).toBeCloseTo(0.05, 6);
-    expect(summary.totalTokens.cacheHitRatio).toBeCloseTo(0.75, 4);
+    const totals = summarizeLedger(db2).totals ?? {};
+    expect(totals.cost_usd ?? 0).toBeCloseTo(0.05, 6);
+    expect(
+      computeCacheHitRatio(
+        totals.input_tokens ?? 0,
+        totals.cache_read_tokens ?? 0,
+        totals.cache_write_tokens ?? 0,
+      ),
+    ).toBeCloseTo(0.75, 4);
     db2.close();
   });
 });
@@ -349,6 +368,11 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
           }),
         );
       },
+      // 6. Isolated schedule run (billed to main)
+      () => {
+        clock += 10;
+        return fauxAssistantMessage("Nightly check: all green.");
+      },
     ]);
 
     const wrappedModels = wrapModelsWithUsage(f.models, [
@@ -397,6 +421,15 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
           cacheRead: 0,
           cacheWrite: 0,
           cost: { input: 0.0005, output: 0.0005, cacheRead: 0, cacheWrite: 0, total: 0.001 },
+        }),
+      },
+      {
+        usage: makeUsage({
+          input: 300,
+          output: 40,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cost: { input: 0.002, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.004 },
         }),
       },
     ]);
@@ -651,17 +684,115 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(triageSpan).toBeDefined();
       expect(triageSpan?.costUsd).toBeCloseTo(0.001, 6);
 
+      // 6. Isolated schedule run, attributed to main by resolveConversationMeta
+      const schedule = await service.createSchedule({
+        id: "nightly_check",
+        label: "Nightly check",
+        goal: "Check telemetry health.",
+        schedule: { kind: "interval", everyMinutes: 1_440 },
+        quietIfNothing: false,
+      });
+      const scheduleRun = await service.runScheduleNow(schedule.id);
+      await service.harness.waitForTask(scheduleRun.taskId, BACKGROUND_CONTEXT);
+
+      // Shared usage summary: ledger sections equal spend_ledger; session rows plus `other`
+      // add up to trace_spans; budgets match SpendGuard.
+      const day = "2026-06-15";
+      const db = service.store.appDb;
+      const summary = service.getUsageSummary(1);
+      expect([summary.from, summary.to]).toEqual([day, day]);
+      const group = (dimension: string) =>
+        summary.groups?.find((g) => g.dimension === dimension)?.rows ?? [];
+      const ledgerTotal = db
+        .query(
+          "SELECT SUM(cost_usd) AS cost, SUM(input_tokens) AS input, SUM(requests) AS requests FROM spend_ledger WHERE utc_day = ?1",
+        )
+        .get(day) as { cost: number; input: number; requests: number };
+      expect(summary.totals?.cost_usd).toBeCloseTo(ledgerTotal.cost, 9);
+      expect(summary.totals?.input_tokens).toBe(ledgerTotal.input);
+      expect(summary.totals?.requests).toBe(ledgerTotal.requests);
+      expect(summary.days?.[0]?.cost_usd).toBeCloseTo(ledgerTotal.cost, 9);
+      const ledgerBy = (keyExpr: string) =>
+        (
+          db
+            .query(
+              `SELECT ${keyExpr} AS key, SUM(cost_usd) AS cost, SUM(input_tokens) AS input, SUM(duration_seconds) AS seconds
+               FROM spend_ledger WHERE utc_day = ?1 AND ${keyExpr} != '' GROUP BY key ORDER BY key`,
+            )
+            .all(day) as Array<{ key: string; cost: number; input: number; seconds: number }>
+        ).map((r) => [r.key, Number(r.cost.toFixed(9)), r.input, r.seconds]);
+      const groupRows = (dimension: string) =>
+        group(dimension)
+          .map((r) => [
+            r.key,
+            Number((r.cost_usd ?? 0).toFixed(9)),
+            r.input_tokens,
+            r.duration_seconds ?? 0,
+          ])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+      expect(groupRows("caller")).toEqual(ledgerBy("caller"));
+      expect(groupRows("model")).toEqual(
+        ledgerBy(
+          "CASE WHEN provider != '' AND model != '' THEN provider || '/' || model ELSE provider || model END",
+        ),
+      );
+
+      const spanTotal = db
+        .query(
+          "SELECT SUM(cost_usd) AS cost, SUM(input_tokens) AS input FROM trace_spans WHERE utc_day = ?1",
+        )
+        .get(day) as { cost: number; input: number };
+      const sessionRows = group("session");
+      expect(sessionRows.reduce((sum, r) => sum + (r.cost_usd ?? 0), 0)).toBeCloseTo(
+        spanTotal.cost,
+        9,
+      );
+      expect(sessionRows.reduce((sum, r) => sum + (r.input_tokens ?? 0), 0)).toBe(spanTotal.input);
+      expect(sessionRows.map((r) => r.key).sort()).toEqual(["main", "other"]);
+      const mainRow = sessionRows.find((r) => r.key === "main");
+      expect(mainRow?.label).toBe(service.getSession("main")?.title);
+      // main = its turns (0.0054 + 0.0065), deep worker (0.031), Live Voice turn (0.0034),
+      // compaction (0.002), and the isolated schedule (0.004); triage (0.001) has no session.
+      expect(mainRow?.cost_usd).toBeCloseTo(0.0523, 9);
+      expect(sessionRows.find((r) => r.key === "other")?.cost_usd).toBeCloseTo(0.001, 9);
+      const toolRows = group("tool");
+      expect(toolRows.find((r) => r.key === "memory_search")?.calls).toBe(1);
+      expect(toolRows.find((r) => r.key === "mcp_demo_ping")?.p95_ms).toBeGreaterThanOrEqual(0);
+
+      const budgets = new Map(summary.budgets?.map((b) => [b.key, b]));
+      const dailyUsd = budgets.get("daily_usd");
+      expect(dailyUsd?.limit).toBe(service.spendGuard.getBudgets().daily_usd);
+      expect(dailyUsd?.used).toBeCloseTo(
+        (dailyUsd?.limit ?? 0) - (service.spendGuard.getRemainingDailyBudgetUsd() ?? 0),
+        6,
+      );
+      expect(dailyUsd?.resets_at).toBe("2026-06-16T00:00:00.000Z");
+      const liveVoice = budgets.get("live_voice_daily_minutes");
+      expect(liveVoice?.limit).toBe(service.spendGuard.getBudgets().live_voice_daily_minutes * 60);
+      expect(liveVoice?.used).toBe(service.liveVoiceUsage.getDailySeconds(clock));
+
       // Verify /usage reads from spend_ledger with spend, tokens, and prompt-cache hit ratio
       const usageReply = await handleSlashCommand(service, "usage", "", "main");
       expect(usageReply).toBeTruthy();
       expect(usageReply).toContain("**Usage**");
-      expect(usageReply).toContain("Prompt cache hit");
+      expect(usageReply).toContain("% hit)");
       expect(usageReply).toContain("**By caller**");
       expect(usageReply).toContain("`main`");
       expect(usageReply).toContain("`deep_worker`");
       expect(usageReply).toContain("`compaction`");
       expect(usageReply).toContain("`triage`");
       expect(usageReply).toContain("`live_voice`");
+      expect(usageReply).toContain("2026-06-09 → 2026-06-15 UTC");
+      expect(usageReply).toContain("**By session**\n");
+      expect(await handleSlashCommand(service, "usage", "today", "main")).toStartWith(
+        `**Usage** — **${formatCost(ledgerTotal.cost)}** · 2026-06-15 UTC`,
+      );
+      expect(await handleSlashCommand(service, "usage", "30d", "main")).toContain(
+        "2026-05-17 → 2026-06-15 UTC",
+      );
+      expect(await handleSlashCommand(service, "usage", "90d", "main")).toBe(
+        "Usage: `/usage [today|7d|30d]` (default `7d`).",
+      );
 
       // Verify `scripts/traces.ts` CLI tree rendering and OTLP JSONL export
       const treeRes = runTracesCli(["--dir", dir, "--last", "10"]);
@@ -770,6 +901,183 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
     } finally {
       await service.close();
     }
+  });
+});
+
+describe("Usage summary", () => {
+  const nowMs = Date.UTC(2026, 11, 25, 12, 0, 0);
+
+  it("collapses restricted tool names and labels and folds unlisted or sessionless spans into other", () => {
+    const db = new Database(":memory:");
+    const telemetry = new SqliteTelemetryContext(db, () => nowMs);
+    const span = (attributes: Record<string, string | number | boolean>) =>
+      telemetry.openSpan({ name: "gen_ai.execute_tool", attributes }).end();
+    const tool = (name: string) =>
+      span({ [GEN_AI_ATTRS.OPERATION_NAME]: "execute_tool", [GEN_AI_ATTRS.TOOL_NAME]: name });
+    const chat = (sessionId: string | null, costUsd: number) =>
+      span({
+        [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+        [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: 100,
+        [AGENT_ATTRS.COST_USD]: costUsd,
+        ...(sessionId ? { [AGENT_ATTRS.SESSION_ID]: sessionId } : {}),
+      });
+    tool("memory_search");
+    tool("mcp_work_a_exec");
+    tool("mcp_work_a_list");
+    tool("read_/srv/private/notes");
+    // Hyphen- and underscore-delimited names still name the restricted host.
+    tool("work-a-status");
+    tool("work_a_disk");
+    tool("work-ab");
+    telemetry.recordLedgerUsage({ caller: "main", provider: "work-a", model: "m", costUsd: 0.1 });
+    telemetry.recordLedgerUsage({
+      caller: "main",
+      provider: "work-a-ollama",
+      model: "llama3",
+      costUsd: 0.2,
+    });
+    chat("main", 0.01);
+    chat("s_disk", 0.03);
+    chat("s_work", 0.02);
+    chat("s_deleted", 0.04);
+    chat(null, 0.08);
+
+    const summary = buildUsageSummary({
+      db,
+      days: 1,
+      retentionDays: 30,
+      nowMs,
+      sessions: new Map([
+        ["main", "Main"],
+        ["s_work", "Debug work-a disk"],
+        ["s_disk", "work-a-disk cleanup"],
+      ]),
+      redactor: {
+        restrictedHosts: new Set(["work-a"]),
+        restrictedMcpServers: new Set(["work-a"]),
+        restrictedReadRoots: ["/srv/private"],
+      },
+      budgets: [],
+    });
+
+    const json = JSON.stringify(summary.groups);
+    expect(json).not.toMatch(/work[-_]a(?![a-z0-9])|\/srv\/private/i);
+    const rows = (dimension: string) =>
+      summary.groups?.find((g) => g.dimension === dimension)?.rows ?? [];
+    expect(rows("tool")).toEqual([
+      { key: "restricted.tool", calls: 5, errors: 0, p50_ms: 0, p95_ms: 0 },
+      { key: "memory_search", calls: 1, errors: 0, p50_ms: 0, p95_ms: 0 },
+      { key: "work-ab", calls: 1, errors: 0, p50_ms: 0, p95_ms: 0 },
+    ]);
+    expect(rows("model").map((r) => r.key)).toEqual(["restricted"]);
+    expect(rows("model")[0]?.cost_usd).toBeCloseTo(0.3, 9);
+    const sessions = rows("session");
+    expect(sessions.map((r) => [r.key, r.label, r.cost_usd])).toEqual([
+      ["other", undefined, 0.12],
+      ["s_disk", undefined, 0.03],
+      ["s_work", undefined, 0.02],
+      ["main", "Main", 0.01],
+    ]);
+
+    // Span groups report their own `from` when spans cover fewer days than the ledger.
+    telemetry.recordLedgerUsage({ caller: "main", costUsd: 0.5, nowMs: nowMs - 2 * 86_400_000 });
+    const wider = buildUsageSummary({
+      db,
+      days: 3,
+      retentionDays: 30,
+      nowMs,
+      sessions: new Map(),
+      redactor: { restrictedHosts: new Set() },
+      budgets: [],
+    });
+    expect(wider.from).toBe("2026-12-23");
+    expect(wider.groups?.map((g) => [g.dimension, g.from])).toEqual([
+      ["caller", undefined],
+      ["model", undefined],
+      ["session", "2026-12-25"],
+      ["tool", "2026-12-25"],
+    ]);
+    db.close();
+  });
+
+  it("builds a 30-day summary at the retention cap (50,000 spans, 10,000 ledger rows) in under 100 ms", async () => {
+    const dir = await testDirectory();
+    const db = new Database(join(dir, "app.sqlite"), { create: true });
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    new SqliteTelemetryContext(db, () => nowMs);
+    const dayKey = (i: number) => new Date(nowMs - i * 86_400_000).toISOString().slice(0, 10);
+    const insertSpan = db.prepare(
+      `INSERT INTO trace_spans (trace_id, span_id, name, caller, session_id, operation, model, tool_name,
+         started_at, ended_at, duration_ms, settled, status, input_tokens, output_tokens,
+         cache_read_tokens, cost_usd, attributes_json, utc_day)
+       VALUES (?1, ?2, ?3, 'main', ?4, ?5, ?6, ?7, ?8, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
+    );
+    const insertLedger = db.prepare(
+      `INSERT INTO spend_ledger (utc_day, caller, provider, model, requests, input_tokens,
+         output_tokens, cost_usd, updated_at) VALUES (?1, ?2, 'p', ?3, 1, 100, 10, 0.01, ?4)`,
+    );
+    db.transaction(() => {
+      for (let i = 0; i < 50_000; i += 1) {
+        const isTool = i % 2 === 0;
+        const attrs = JSON.stringify({
+          "gen_ai.operation.name": isTool ? "execute_tool" : "chat",
+          "agent.session.id": `s_${i % 40}`,
+          "agent.caller": "main",
+          "agent.run.id": `run_${i % 5_000}`,
+        });
+        insertSpan.run(
+          `t${i % 5_000}`,
+          `span_${i}`,
+          isTool ? "gen_ai.execute_tool" : "gen_ai.chat",
+          i % 41 === 0 ? null : `s_${i % 40}`,
+          isTool ? "execute_tool" : "chat",
+          isTool ? null : `model_${i % 6}`,
+          isTool ? `tool_${i % 60}` : null,
+          nowMs - (i % 30) * 86_400_000,
+          i % 997,
+          i % 23 === 0 ? "error" : "ok",
+          isTool ? 0 : 1_200,
+          isTool ? 0 : 150,
+          isTool ? 0 : 4_000,
+          isTool ? 0 : 0.004,
+          attrs,
+          dayKey(i % 30),
+        );
+      }
+      for (let i = 0; i < 10_000; i += 1) {
+        insertLedger.run(dayKey(i % 30), `caller_${i % 10}`, `model_${Math.floor(i / 30)}`, nowMs);
+      }
+    })();
+
+    const input = {
+      db,
+      days: 30,
+      retentionDays: 30,
+      nowMs,
+      sessions: new Map(Array.from({ length: 40 }, (_, i) => [`s_${i}`, `Session ${i}`])),
+      redactor: { restrictedHosts: new Set(["work-a"]) },
+      budgets: [],
+    };
+    buildUsageSummary(input);
+    const timings: number[] = [];
+    let summary = buildUsageSummary(input);
+    for (let run = 0; run < 5; run += 1) {
+      const started = performance.now();
+      summary = buildUsageSummary(input);
+      timings.push(performance.now() - started);
+    }
+    timings.sort((a, b) => a - b);
+    const median = timings[2] ?? Number.POSITIVE_INFINITY;
+    console.log(
+      `usage summary 30d @ 50,000 spans / 10,000 ledger rows: median ${median.toFixed(1)} ms, max ${(timings[4] ?? 0).toFixed(1)} ms`,
+    );
+    expect(summary.days?.length).toBe(30);
+    expect(summary.totals?.requests).toBe(10_000);
+    const model = summary.groups?.find((g) => g.dimension === "model");
+    expect(model?.rows.length).toBe(50);
+    expect(model?.truncated).toBe(true);
+    expect(median).toBeLessThan(100);
+    db.close();
   });
 });
 
@@ -1014,12 +1322,8 @@ describe("SpendGuard circuit breakers (status: budget_exceeded, zero retries)", 
       cacheWriteTokens: 0,
       costUsd: 0.012,
     });
-    const usageText = formatUsageCommand(
-      { models: {}, tools: {} },
-      undefined,
-      telemetry.getSpendLedgerSummary(),
-    );
-    expect(usageText).toContain("Prompt cache hit `75.0%`");
+    const usageText = formatUsageCommand(summarizeLedger(db));
+    expect(usageText).toContain("(75.0% hit)");
     expect(usageText).toContain("$0.01");
     db.close();
   });

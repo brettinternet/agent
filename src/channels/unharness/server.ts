@@ -40,6 +40,8 @@ import {
   type StopResponse,
   UpdateSessionRequestSchema,
   type UpdateSessionResponse,
+  USAGE_SUMMARY_DAYS_DEFAULT,
+  USAGE_SUMMARY_DAYS_MAX,
   USP_BASE_PATH,
   USP_PROTOCOL_VERSION,
 } from "@unharness/protocol";
@@ -1755,6 +1757,15 @@ export class UnharnessChannel {
       );
     }
 
+    if (method === "GET" && subPath === "/usage") {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "read",
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleUsageSummary(url);
+    }
+
     if (method === "POST" && subPath === "/approvals/resolve") {
       const auth = await this.devices.authenticateRequest(request, {
         requiredScope: "approve",
@@ -1940,6 +1951,7 @@ export class UnharnessChannel {
         message_resolution: this.messageResolutionEnabled,
         artifacts: true,
         run_traces: true,
+        usage_summary: true,
         voice_stt: this.isVoiceSttEnabled(),
         live_voice: this.getLiveVoiceCapability() ?? false,
         push:
@@ -1963,6 +1975,21 @@ export class UnharnessChannel {
       sessionId,
       runId,
     );
+  }
+
+  private handleUsageSummary(url: URL): Response {
+    const values = url.searchParams.getAll("days");
+    let days = USAGE_SUMMARY_DAYS_DEFAULT;
+    if (values.length > 0) {
+      const raw = values[0] ?? "";
+      days = /^\d{1,3}$/.test(raw) ? Number(raw) : Number.NaN;
+      if (values.length > 1 || !(days >= 1 && days <= USAGE_SUMMARY_DAYS_MAX)) {
+        return problemResponse(400, "invalid_request", {
+          detail: `days must be one integer from 1 to ${USAGE_SUMMARY_DAYS_MAX}`,
+        });
+      }
+    }
+    return jsonResponse(this.service.getUsageSummary(days), 200);
   }
 
   private async handleArtifact(request: Request, artifactId: string): Promise<Response> {

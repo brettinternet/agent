@@ -209,19 +209,19 @@ options and secret env vars.
 
 ## Commands
 
-| Command                                                | Action                                                                          |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `/status` · `/usage`                                   | Models, provider waits, tasks, approvals, Watch/Herdr · USD spend & cache ratio |
-| `/deep <request>` · `/think [level]`                   | Spawn deep-reasoning worker · inspect or change session thinking effort         |
-| `/run [<skill>/<script> [json]]`                       | List or run a SHA-256-approved codemode skill script (zero model tokens)        |
-| `/schedules [all \| pause\|resume\|run\|delete id]`    | Inspect or control recurring DST-safe durable schedules                         |
-| `/new [note]` · `/compact` · `/handoff`                | New thread · compact context · emit redacted portable handoff artifact          |
-| `/fleet [host]` · `/dispatch <tpl> <cwd>`              | Coding-agent tree (no model call) · propose approval-gated agent launch         |
-| `/runs` · `/run adopt <target>` · `/run close <id>`    | Track, adopt, or close supervised coding-agent runs                             |
-| `/away [dur]` · `/autopilot <dur>` · `/desk` · `/mode` | Override supervision mode or return to presence tracking                        |
-| `/grant <id> [dur]` · `/grants` · `/autopilot log`     | Approve & scope similar agent requests · inspect grants & autopilot decisions   |
-| `/brief`                                               | Catch up on autopilot decisions and agent changes since the last brief          |
-| `/approvals` · `/approve` · `/deny` · `/ack` · `/stop` | Manage pending approvals, Tell escalations, or active runs                      |
+| Command                                                | Action                                                                         |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `/status` · `/usage [today\|7d\|30d]`                  | Models, provider waits, tasks, approvals, Watch/Herdr · spend, budgets, groups |
+| `/deep <request>` · `/think [level]`                   | Spawn deep-reasoning worker · inspect or change session thinking effort        |
+| `/run [<skill>/<script> [json]]`                       | List or run a SHA-256-approved codemode skill script (zero model tokens)       |
+| `/schedules [all \| pause\|resume\|run\|delete id]`    | Inspect or control recurring DST-safe durable schedules                        |
+| `/new [note]` · `/compact` · `/handoff`                | New thread · compact context · emit redacted portable handoff artifact         |
+| `/fleet [host]` · `/dispatch <tpl> <cwd>`              | Coding-agent tree (no model call) · propose approval-gated agent launch        |
+| `/runs` · `/run adopt <target>` · `/run close <id>`    | Track, adopt, or close supervised coding-agent runs                            |
+| `/away [dur]` · `/autopilot <dur>` · `/desk` · `/mode` | Override supervision mode or return to presence tracking                       |
+| `/grant <id> [dur]` · `/grants` · `/autopilot log`     | Approve & scope similar agent requests · inspect grants & autopilot decisions  |
+| `/brief`                                               | Catch up on autopilot decisions and agent changes since the last brief         |
+| `/approvals` · `/approve` · `/deny` · `/ack` · `/stop` | Manage pending approvals, Tell escalations, or active runs                     |
 
 ## Documentation
 

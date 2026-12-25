@@ -104,47 +104,66 @@ describe("Telegram slash command formatting", () => {
     );
   });
 
-  it("renders /usage sorted by spend with total cost, cache, reasoning, and tool usage", () => {
+  it("renders /usage from the usage summary with totals, budgets, groups, tool latency, and Live Voice time", () => {
     const md = formatUsageCommand({
-      models: {
-        "openrouter/openai/gpt-4o-mini": {
-          input: 45_200,
-          output: 3_100,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 48_300,
-          cost: { input: 0.03, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.04 },
-        },
-        "openrouter/anthropic/claude-sonnet-4": {
-          input: 123_500,
-          output: 7_900,
-          cacheRead: 456_800,
-          cacheWrite: 12_000,
-          reasoning: 4_200,
-          totalTokens: 600_200,
-          cost: { input: 0.2, output: 0.1, cacheRead: 0.05, cacheWrite: 0.03, total: 0.38 },
-        },
+      from: "2026-12-19",
+      to: "2026-12-25",
+      totals: {
+        input_tokens: 123_500,
+        output_tokens: 7_900,
+        cache_read_tokens: 456_800,
+        cache_write_tokens: 12_000,
+        cost_usd: 0.43,
+        requests: 12,
       },
-      tools: {
-        web_search: {
-          input: 2_100,
-          output: 480,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 2_580,
-          cost: { input: 0.005, output: 0.005, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+      budgets: [
+        { key: "daily_usd", unit: "usd", used: 0.4, limit: 5 },
+        { key: "live_voice_daily_minutes", unit: "seconds", used: 135, limit: 3_600 },
+      ],
+      days: [
+        { date: "2026-12-19", cost_usd: 0.05 },
+        { date: "2026-12-20" },
+        { date: "2026-12-25", cost_usd: 0.38 },
+      ],
+      groups: [
+        {
+          dimension: "model",
+          rows: [
+            { key: "openrouter/anthropic/claude-sonnet-4", cost_usd: 0.38, input_tokens: 123_500 },
+            { key: "openrouter/openai/gpt-4o-mini", cost_usd: 0.05, input_tokens: 45_200 },
+            { key: "openai/websocket", duration_seconds: 330 },
+          ],
+          truncated: false,
         },
-      },
+        {
+          dimension: "session",
+          from: "2026-12-21",
+          rows: [{ key: "s_1", session_id: "s_1", label: "Trip plan", cost_usd: 0.1 }],
+          truncated: false,
+        },
+        {
+          dimension: "tool",
+          rows: [{ key: "web_search", calls: 3, errors: 1, p50_ms: 120, p95_ms: 900 }],
+          truncated: false,
+        },
+      ],
     });
 
     const html = markdownToTelegramHtml(md);
-    expect(html).toContain("<b>Usage</b> — <b>$0.43</b> total");
-    expect(html.indexOf("claude-sonnet-4")).toBeLessThan(html.indexOf("gpt-4o-mini"));
+    expect(html).toContain("<b>Usage</b> — <b>$0.43</b> · 2026-12-19 → 2026-12-25 UTC");
     expect(html).toContain(
-      "In <code>123.5k</code> · Out <code>7.9k</code> (<code>4.2k</code> reasoning) · Cache <code>456.8k</code> read / <code>12k</code> write",
+      "In <code>123.5k</code> · Out <code>7.9k</code> · Cache <code>456.8k</code> read / <code>12k</code> write (77.1% hit) · 12 requests",
     );
-    expect(html).toContain("<b>Tool usage</b>");
-    expect(html).toContain("• <code>web_search</code> — <b>$0.01</b>");
+    expect(html).toContain("• <code>daily_usd</code> — <b>$0.40</b> / $5.00");
+    expect(html).toContain("• <code>live_voice_daily_minutes</code> — <b>2m 15s</b> / 1h 0m 0s");
+    expect(html).toContain("• 2026-12-25 — <b>$0.38</b>");
+    expect(html).not.toContain("2026-12-20");
+    expect(html.indexOf("claude-sonnet-4")).toBeLessThan(html.indexOf("gpt-4o-mini"));
+    expect(html).toContain("• <code>openai/websocket</code> — <code>5m 30s</code>");
+    expect(html).toContain("<b>By session</b> (since 2026-12-21)");
+    expect(html).toContain("• <code>Trip plan</code> — <b>$0.10</b>");
+    expect(html).toContain("• <code>web_search</code> — 3 calls · 1 error · p50 120ms · p95 900ms");
+    expect(html).not.toContain("more");
   });
 
   it("renders /approvals with tap-to-copy IDs and remaining expiry time", () => {
@@ -219,22 +238,6 @@ describe("Telegram slash command formatting", () => {
     );
     expect(multiMd).toContain("`/approve all`");
     expect(multiMd).toContain("`/deny all`");
-  });
-
-  it("formatUsageCommand includes Live Voice call time even without model usage", () => {
-    const output = formatUsageCommand(
-      { models: {}, tools: {} },
-      {
-        todaySeconds: 135,
-        totalSeconds: 330,
-        totalCalls: 2,
-        byProvider: [{ provider: "openai", transport: "websocket", seconds: 330, calls: 2 }],
-      },
-    );
-    expect(output).toContain("**Live Voice**");
-    expect(output).toContain("2m 15s");
-    expect(output).toContain("5m 30s");
-    expect(output).toContain("openai/websocket");
   });
 });
 

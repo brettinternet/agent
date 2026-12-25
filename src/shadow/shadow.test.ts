@@ -330,11 +330,12 @@ describe("BL-82 Shadow-run candidate models", () => {
       expect(statuses).toEqual(["budget_exceeded", "completed"]);
 
       // Verify spend_ledger attributes shadow spend under caller="shadow" separately from "main".
-      const ledger = service.telemetry.getSpendLedgerSummary();
-      const shadowBucket = ledger.byCaller.find((b) => b.key === "shadow");
-      const mainBucket = ledger.byCaller.find((b) => b.key === "main");
-      expect(shadowBucket?.costUsd ?? 0).toBeGreaterThanOrEqual(0.01);
-      expect(mainBucket?.costUsd ?? 0).toBeGreaterThanOrEqual(0.01);
+      const callers =
+        service.getUsageSummary(1).groups?.find((g) => g.dimension === "caller")?.rows ?? [];
+      const shadowBucket = callers.find((b) => b.key === "shadow");
+      const mainBucket = callers.find((b) => b.key === "main");
+      expect(shadowBucket?.cost_usd ?? 0).toBeGreaterThanOrEqual(0.01);
+      expect(mainBucket?.cost_usd ?? 0).toBeGreaterThanOrEqual(0.01);
     } finally {
       await service.close();
     }
