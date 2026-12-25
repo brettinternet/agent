@@ -265,6 +265,12 @@ export interface AgentService extends KernelService {
   resumeSchedule(id: string): Promise<ScheduleRecord>;
   deleteSchedule(id: string): Promise<ScheduleRecord>;
   runScheduleNow(id: string): ReturnType<typeof runScheduleNow>;
+  /** Extension config, platform, and command runner for operator-only host commands such as `/note`. */
+  readonly hostContext: {
+    readonly extensions: Record<string, unknown>;
+    readonly platform: NodeJS.Platform;
+    readonly runner: CommandRunner;
+  };
 }
 
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
@@ -1466,5 +1472,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     resumeSchedule: (id) => resumeSchedule(runtime.root, scheduleTask, id, scheduleMutationOptions),
     deleteSchedule: (id) => deleteSchedule(runtime.root, id, scheduleMutationOptions),
     runScheduleNow: (id) => runScheduleNow(runtime.root, scheduleTask, id),
+    hostContext: {
+      extensions: config.extensions,
+      platform,
+      runner: options.runner ?? bunCommandRunner,
+    },
   };
 }

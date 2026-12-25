@@ -11,6 +11,7 @@ import { AutopilotApprovals } from "../herdr/approval-rules.ts";
 import { ReturnBrief } from "../herdr/brief.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
+import type { CommandRunner } from "../macos/runner.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { type AgentService, openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
@@ -675,5 +676,98 @@ describe("/grant and /grants", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("/note", () => {
+  async function withNoteService(
+    options: { platform?: NodeJS.Platform; macosNotes?: boolean; defaultFolder?: string },
+    body: (
+      run: (args: string) => Promise<string | null>,
+      creates: Record<string, unknown>[],
+      modelCalls: () => number,
+    ) => Promise<void>,
+  ) {
+    const creates: Record<string, unknown>[] = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        const payload = JSON.parse(argv[6] ?? "{}") as Record<string, unknown>;
+        if (argv[0] !== "/usr/bin/osascript" || payload.mode !== "create") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        creates.push(payload);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: "x-1",
+            folder: payload.folder,
+            title: payload.title,
+            created: true,
+          }),
+          stderr: "",
+        };
+      },
+    };
+    const dir = await testDirectory();
+    const f = fake();
+    const service = await openService({
+      directory: dir,
+      buildModels: () => f.models,
+      model: f.model,
+      platform: options.platform ?? "darwin",
+      runner,
+      config: AgentConfigSchema.parse({
+        extensions: {
+          macos: { notes: options.macosNotes ?? true },
+          notes: { write_folders: ["Inbox"], default_folder: options.defaultFolder ?? "Inbox" },
+        },
+      }),
+    });
+    try {
+      await body(
+        (args) => handleSlashCommand(service, "note", args),
+        creates,
+        () => f.provider.state.callCount,
+      );
+    } finally {
+      await service.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("creates a new note in default_folder with the first line as title, without a model turn", async () => {
+    await withNoteService({}, async (run, creates, modelCalls) => {
+      expect(await run("Packing list\nsocks\ncharger")).toBe('Noted in Inbox: "Packing list"');
+      const long = "a".repeat(250);
+      expect(await run(long)).toBe(`Noted in Inbox: "${"a".repeat(200)}"`);
+      expect(creates).toEqual([
+        { mode: "create", folder: "Inbox", title: "Packing list", text: "socks\ncharger" },
+        { mode: "create", folder: "Inbox", title: "a".repeat(200), text: long },
+      ]);
+      expect(modelCalls()).toBe(0);
+    });
+  });
+
+  it("returns a one-line message and creates nothing when args or config are missing", async () => {
+    await withNoteService({}, async (run, creates) => {
+      expect(await run("   ")).toBe("Usage: /note <text>");
+      expect(creates).toHaveLength(0);
+    });
+    await withNoteService({ platform: "linux" }, async (run, creates) => {
+      expect(await run("hello")).toBe("/note requires macOS (Apple Notes).");
+      expect(creates).toHaveLength(0);
+    });
+    await withNoteService({ macosNotes: false }, async (run, creates) => {
+      expect(await run("hello")).toBe(
+        "Apple Notes is disabled: set extensions.macos.notes to true.",
+      );
+      expect(creates).toHaveLength(0);
+    });
+    await withNoteService({ defaultFolder: "" }, async (run, creates) => {
+      expect(await run("hello")).toBe(
+        "No default Notes folder: set extensions.notes.default_folder.",
+      );
+      expect(creates).toHaveLength(0);
+    });
   });
 });

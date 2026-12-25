@@ -216,6 +216,7 @@ options and secret env vars.
 | `/run [<skill>/<script> [json]]`                       | List or run a SHA-256-approved codemode skill script (zero model tokens)       |
 | `/schedules [all \| pause\|resume\|run\|delete id]`    | Inspect or control recurring DST-safe durable schedules                        |
 | `/new [note]` · `/compact` · `/handoff`                | New thread · compact context · emit redacted portable handoff artifact         |
+| `/note <text>`                                         | New Apple Note in `extensions.notes.default_folder` (first line = title)       |
 | `/fleet [host]` · `/dispatch <tpl> <cwd>`              | Coding-agent tree (no model call) · propose approval-gated agent launch        |
 | `/runs` · `/run adopt <target>` · `/run close <id>`    | Track, adopt, or close supervised coding-agent runs                            |
 | `/away [dur]` · `/autopilot <dur>` · `/desk` · `/mode` | Override supervision mode or return to presence tracking                       |

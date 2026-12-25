@@ -329,8 +329,11 @@ structural boundaries enforce safety:
    JXA, and the fixed JXA scripts re-check each id-targeted note's container
    folder. Password-protected notes are skipped; append/replace refuse notes
    with attachments or shared notes; `replace` always requires Tier-2 approval.
-   `skill_read` (`src/skills/loader.ts`) fails closed to skill directory names
-   explicitly listed in `extensions.skills.allow`.
+   The operator-only `/note <text>` host command reuses the same create path to
+   add a new note in `default_folder` without a model turn; model output,
+   schedules, and inbound content cannot reach it. `skill_read`
+   (`src/skills/loader.ts`) fails closed to skill directory names explicitly
+   listed in `extensions.skills.allow`.
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git
