@@ -10,7 +10,13 @@ import type {
 } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
-import { createMacosTools, isNotesFolderListed, resolveNotesWrite } from "./tools.ts";
+import type { CommandRunner } from "./runner.ts";
+import {
+  createAppleNote,
+  createMacosTools,
+  isNotesFolderListed,
+  resolveNotesWrite,
+} from "./tools.ts";
 
 const NotesFolderListSchema = z.array(z.string().trim().min(1)).default([]);
 
@@ -48,6 +54,50 @@ export function resolveNotesVaultDir(
 ): string | null {
   const notesCfg = (extensions.notes as NotesConfig | undefined) ?? DEFAULT_NOTES_CONFIG;
   return resolveLocalPath(rootDir, notesCfg.vault_dir);
+}
+
+const NOTE_TITLE_MAX_CHARS = 200;
+
+/**
+ * `/note <text>`: creates a new Apple Note in `extensions.notes.default_folder` without a model
+ * turn. Returns the one-line reply; never echoes the body. Note text is private: do not log it.
+ */
+export async function captureAppleNote(
+  input: {
+    extensions: Record<string, unknown>;
+    platform: NodeJS.Platform;
+    runner: CommandRunner;
+  },
+  text: string,
+): Promise<string> {
+  const trimmed = text.trim();
+  if (!trimmed) return "Usage: /note <text>";
+  if (input.platform !== "darwin") return "/note requires macOS (Apple Notes).";
+  const macos = (input.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
+  if (!macos.notes) return "Apple Notes is disabled: set extensions.macos.notes to true.";
+  const notes = (input.extensions.notes as NotesConfig | undefined) ?? DEFAULT_NOTES_CONFIG;
+  if (!notes.default_folder) return "No default Notes folder: set extensions.notes.default_folder.";
+  const [firstLine = "", ...rest] = trimmed.split(/\r?\n/);
+  const line = firstLine.trim();
+  const title = line.slice(0, NOTE_TITLE_MAX_CHARS);
+  // Keep a truncated first line whole in the body so nothing typed is lost.
+  const body = [...(line.length > title.length ? [line] : []), ...rest].join("\n").trim();
+  const target = resolveNotesWrite(
+    { mode: "create", title },
+    notes.write_folders,
+    notes.default_folder,
+  );
+  if (!target.ok) return target.reason;
+  try {
+    const created = await createAppleNote(input.runner, {
+      folder: target.folder,
+      title,
+      text: body,
+    });
+    return `Noted in ${created.folder}: "${created.title}"`;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 function formatNotesApproval(

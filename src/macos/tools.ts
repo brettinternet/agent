@@ -1747,6 +1747,24 @@ export function resolveNotesWrite(
   return { ok: true, folder };
 }
 
+export interface AppleNoteCreated {
+  id: string;
+  folder: string;
+  title: string;
+  created: true;
+}
+
+/**
+ * Creates a new Apple Note in `folder`, which the caller has already resolved against
+ * `write_folders`. Backs `notes_write` mode `create` and the `/note` command.
+ */
+export function createAppleNote(
+  runner: CommandRunner,
+  note: { folder: string; title: string; text: string },
+): Promise<AppleNoteCreated> {
+  return runJxa<AppleNoteCreated>(runner, JXA_NOTES_WRITE, { mode: "create", ...note });
+}
+
 export type MacosToolDomain = "host_time" | "calendar" | "reminders" | "notes" | "comms";
 
 export interface MacosToolsOptions {
@@ -2479,12 +2497,19 @@ export function createMacosTools(options: MacosToolsOptions) {
           async execute(args) {
             const target = resolveNotesWrite(args, writeFolders, defaultFolder);
             if (!target.ok) throw new Error(target.reason);
-            const res = await runJxa(runner, JXA_NOTES_WRITE, {
-              mode: args.mode,
-              folder: target.folder,
-              ...(args.mode === "create" ? { title: args.title } : { id: args.id }),
-              text: args.text,
-            });
+            const res =
+              args.mode === "create"
+                ? await createAppleNote(runner, {
+                    folder: target.folder,
+                    title: args.title ?? "",
+                    text: args.text,
+                  })
+                : await runJxa(runner, JXA_NOTES_WRITE, {
+                    mode: args.mode,
+                    folder: target.folder,
+                    id: args.id,
+                    text: args.text,
+                  });
             return { content: [{ type: "text", text: JSON.stringify(res) }] };
           },
         }),

@@ -771,6 +771,8 @@ export async function handleSlashCommand(
         ? `Started a fresh thread with note: ${note}`
         : "Started a fresh thread. Earlier messages stay searchable via history recall and durable memory.";
     }
+    case "note":
+      return service.captureNote(args);
     case "handoff": {
       const instructions = args.trim();
       const result = await service.createHandoff({

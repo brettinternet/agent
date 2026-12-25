@@ -87,6 +87,7 @@ import type {
   SetThinkingLevelMeta,
   SubmitOptions,
 } from "./kernel/sessions.ts";
+import { captureAppleNote } from "./macos/notes-extension.ts";
 import { bunCommandRunner, type CommandRunner } from "./macos/runner.ts";
 import { openMcpAuthStore } from "./mcp/auth.ts";
 import { collectMcpApprovalTools, openMcpBridge, resolveMcpToolPolicy } from "./mcp/bridge.ts";
@@ -265,6 +266,8 @@ export interface AgentService extends KernelService {
   resumeSchedule(id: string): Promise<ScheduleRecord>;
   deleteSchedule(id: string): Promise<ScheduleRecord>;
   runScheduleNow(id: string): ReturnType<typeof runScheduleNow>;
+  /** `/note <text>`: operator-only Apple Notes capture in `default_folder`; returns the reply line. */
+  captureNote(text: string): Promise<string>;
 }
 
 export async function openService(options: OpenServiceOptions): Promise<AgentService> {
@@ -1466,5 +1469,10 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     resumeSchedule: (id) => resumeSchedule(runtime.root, scheduleTask, id, scheduleMutationOptions),
     deleteSchedule: (id) => deleteSchedule(runtime.root, id, scheduleMutationOptions),
     runScheduleNow: (id) => runScheduleNow(runtime.root, scheduleTask, id),
+    captureNote: (text) =>
+      captureAppleNote(
+        { extensions: config.extensions, platform, runner: options.runner ?? bunCommandRunner },
+        text,
+      ),
   };
 }

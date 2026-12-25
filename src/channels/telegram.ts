@@ -74,6 +74,7 @@ const TELEGRAM_COMMANDS = [
     command: "think",
     description: "Show or change root thinking effort (off/minimal/low/medium/high)",
   },
+  { command: "note", description: "Save an Apple Note to the default folder (/note <text>)" },
   { command: "new", description: "Start a fresh conversation thread" },
   { command: "handoff", description: "Create a portable handoff artifact from this thread" },
   { command: "compact", description: "Summarize older turns to shrink active context" },

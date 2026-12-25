@@ -40,6 +40,11 @@ export const UNHARNESS_COMMANDS: readonly CommandInfo[] = [
     })),
   },
   {
+    name: "note",
+    description: "Save an Apple Note to the default folder",
+    args_hint: "<text>",
+  },
+  {
     name: "new",
     description: "Start a fresh conversation thread",
     args_hint: "[handoff note]",
