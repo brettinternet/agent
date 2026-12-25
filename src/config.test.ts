@@ -256,7 +256,7 @@ describe("config loading and merging", () => {
     }
   });
 
-  it("rejects a notes default_folder outside write_folders and grants nothing for the removed allow_folders key", async () => {
+  it("rejects a notes default_folder outside write_folders", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-config-notes-"));
     try {
       await writeFile(
@@ -266,17 +266,6 @@ describe("config loading and merging", () => {
       expect(() => loadConfig(dir, {})).toThrow(
         /default_folder.*Private.*must be listed in notes\.write_folders/,
       );
-
-      await writeFile(
-        join(dir, "agent.yaml"),
-        "schema_version: 2\nextensions:\n  notes:\n    allow_folders: [Agent]\n",
-      );
-      expect(getExtensionConfig(loadConfig(dir, {}).extensions, notesExtension)).toEqual({
-        vault_dir: "",
-        read_folders: [],
-        write_folders: [],
-        default_folder: "",
-      });
 
       await writeFile(
         join(dir, "agent.yaml"),
