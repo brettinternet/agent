@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { chmod, lstat, mkdir, realpath, unlink } from "node:fs/promises";
 import net from "node:net";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { defineTool } from "@earendil-works/pi-durable";
 import { createTellTools, TellNotifier } from "../channels/tell.ts";
@@ -23,6 +23,7 @@ import {
 } from "../herdr/watcher.ts";
 import { macosExtension } from "../macos/extension.ts";
 import { notesExtension, resolveNotesVaultDir } from "../macos/notes-extension.ts";
+import { NOTES_INDEX_FILE, NotesIndex } from "../macos/notes-index.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { buildPolicyLabelOverrides } from "../policy/labels.ts";
@@ -483,6 +484,13 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     db = ownedDb;
   }
 
+  // Shares the agent's owner-only Notes index file when the bridge state DB lives in the state dir.
+  const bridgeStateDbPath = options.stateDbPath?.trim();
+  const notesIndex =
+    bridgeStateDbPath && bridgeStateDbPath !== ":memory:"
+      ? new NotesIndex(join(dirname(bridgeStateDbPath), NOTES_INDEX_FILE))
+      : undefined;
+
   const candidateTools: AnyHostTool[] = [];
 
   if (selectedGroups.has("macos")) {
@@ -500,6 +508,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         notesReadFolders: notesCfg.read_folders,
         notesWriteFolders: notesCfg.write_folders,
         notesDefaultFolder: notesCfg.default_folder,
+        notesIndex,
         chatDbPath: options.chatDbPath,
         runner,
       }),
@@ -818,6 +827,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         presenceTimer = null;
       }
       systemController?.dispose();
+      notesIndex?.close();
       if (herdrWatcher) {
         try {
           herdrWatcher.stop();

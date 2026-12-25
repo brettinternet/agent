@@ -83,6 +83,8 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   readonly config: TConfig;
   readonly fullConfig?: AgentConfig;
   readonly rootDir?: string;
+  /** Owner-only state directory (`.state/`) for extension-private files. */
+  readonly stateDir?: string;
   readonly env?: Record<string, string | undefined>;
   readonly platform?: NodeJS.Platform;
   readonly runner?: CommandRunner;

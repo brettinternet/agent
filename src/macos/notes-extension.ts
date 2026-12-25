@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { resolveLocalPath } from "../config-primitives.ts";
@@ -10,13 +11,14 @@ import type {
 } from "../extensions/types.ts";
 import { trimApprovalText } from "../integrations/helpers.ts";
 import { type MacosConfig, MacosConfigSchema } from "./extension.ts";
-import type { CommandRunner } from "./runner.ts";
 import {
-  createAppleNote,
-  createMacosTools,
+  inspectNotesIndex,
   isNotesFolderListed,
-  resolveNotesWrite,
-} from "./tools.ts";
+  NOTES_INDEX_FILE,
+  NotesIndex,
+} from "./notes-index.ts";
+import type { CommandRunner } from "./runner.ts";
+import { createAppleNote, createMacosTools, resolveNotesWrite } from "./tools.ts";
 
 const NotesFolderListSchema = z.array(z.string().trim().min(1)).default([]);
 
@@ -67,6 +69,8 @@ export async function captureAppleNote(
     extensions: Record<string, unknown>;
     platform: NodeJS.Platform;
     runner: CommandRunner;
+    /** State directory holding the Notes FTS5 index; the new note is upserted when readable. */
+    stateDir?: string;
   },
   text: string,
 ): Promise<string> {
@@ -88,15 +92,22 @@ export async function captureAppleNote(
     notes.default_folder,
   );
   if (!target.ok) return target.reason;
+  // Lazy: the index file is only opened when the created note's folder is readable.
+  const notesIndex =
+    input.stateDir && notes.read_folders.length > 0
+      ? new NotesIndex(join(input.stateDir, NOTES_INDEX_FILE))
+      : null;
   try {
-    const created = await createAppleNote(input.runner, {
-      folder: target.folder,
-      title,
-      text: body,
-    });
+    const created = await createAppleNote(
+      input.runner,
+      { folder: target.folder, title, text: body },
+      notesIndex ? { notesIndex, readFolders: notes.read_folders } : undefined,
+    );
     return `Noted in ${created.folder}: "${created.title}"`;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
+  } finally {
+    notesIndex?.close();
   }
 }
 
@@ -126,6 +137,34 @@ function formatNotesApproval(
   };
 }
 
+function notesIndexCheck(path: string): DoctorCheck {
+  try {
+    const info = inspectNotesIndex(path);
+    if (!info.present) {
+      return {
+        name: "notes:index",
+        status: "info",
+        detail: "Apple Notes index not built yet (created on first notes_search)",
+      };
+    }
+    const age =
+      info.lastSyncMs === null
+        ? "never synced"
+        : `last sync ${Math.max(0, Math.round((Date.now() - info.lastSyncMs) / 60_000))}m ago`;
+    return {
+      name: "notes:index",
+      status: "pass",
+      detail: `${info.rows} notes indexed, ${age}`,
+    };
+  } catch (err) {
+    return {
+      name: "notes:index",
+      status: "warn",
+      detail: `Apple Notes index unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 export const notesExtension: AgentExtension<NotesConfig> = {
   id: "notes",
   kind: "builtin",
@@ -142,6 +181,16 @@ export const notesExtension: AgentExtension<NotesConfig> = {
       ctx.notesVaultDir !== undefined
         ? ctx.notesVaultDir
         : resolveLocalPath(ctx.rootDir ?? process.cwd(), ctx.config.vault_dir);
+    const indexPath = ctx.stateDir ? join(ctx.stateDir, NOTES_INDEX_FILE) : null;
+    const appleRead =
+      macosConfig.notes &&
+      ctx.config.read_folders.length > 0 &&
+      (ctx.platform ?? process.platform) === "darwin";
+    // With Apple Notes reads off there is no next sync to purge private rows, so drop the mirror.
+    if (indexPath && !appleRead) rmSync(indexPath, { force: true });
+    // Opened lazily on first use, so no file exists until Apple Notes search or write runs.
+    const notesIndex = new NotesIndex(indexPath ?? ":memory:");
+    ctx.onDispose?.(() => notesIndex.close());
     return defineExtension({
       name: "notes",
       tools: createMacosTools({
@@ -151,6 +200,7 @@ export const notesExtension: AgentExtension<NotesConfig> = {
         notesReadFolders: ctx.config.read_folders,
         notesWriteFolders: ctx.config.write_folders,
         notesDefaultFolder: ctx.config.default_folder,
+        notesIndex,
         chatDbPath: ctx.chatDbPath,
         runner: ctx.runner,
         domains: ["notes"],
@@ -192,7 +242,7 @@ export const notesExtension: AgentExtension<NotesConfig> = {
       defaultFolder: config.default_folder,
     };
   },
-  doctorChecks({ config, fullConfig, rootDir }): DoctorCheck[] {
+  doctorChecks({ config, fullConfig, rootDir, stateDir, platform }): DoctorCheck[] {
     if (!fullConfig) return [];
     const checks: DoctorCheck[] = [];
     const macosConfig = fullConfig.extensions.macos as MacosConfig | undefined;
@@ -207,6 +257,14 @@ export const notesExtension: AgentExtension<NotesConfig> = {
         detail:
           "macos.notes is enabled but notes.read_folders and notes.write_folders are empty; Apple Notes tools are not registered",
       });
+    }
+    if (
+      macosConfig?.notes &&
+      config.read_folders.length > 0 &&
+      (platform ?? process.platform) === "darwin" &&
+      stateDir
+    ) {
+      checks.push(notesIndexCheck(join(stateDir, NOTES_INDEX_FILE)));
     }
     const configuredVaultDir = config.vault_dir.trim();
     const vaultDir = resolveNotesVaultDir(rootDir, fullConfig.extensions);

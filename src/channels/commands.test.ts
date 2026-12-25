@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { AutopilotApprovals } from "../herdr/approval-rules.ts";
 import { ReturnBrief } from "../herdr/brief.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
+import { NOTES_INDEX_FILE, NotesIndex } from "../macos/notes-index.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { type AgentService, openService } from "../service.ts";
@@ -681,11 +683,17 @@ describe("/grant and /grants", () => {
 
 describe("/note", () => {
   async function withNoteService(
-    options: { platform?: NodeJS.Platform; macosNotes?: boolean; defaultFolder?: string },
+    options: {
+      platform?: NodeJS.Platform;
+      macosNotes?: boolean;
+      defaultFolder?: string;
+      readFolders?: string[];
+    },
     body: (
       run: (args: string) => Promise<string | null>,
       creates: Record<string, unknown>[],
       modelCalls: () => number,
+      stateDir: string,
     ) => Promise<void>,
   ) {
     const creates: Record<string, unknown>[] = [];
@@ -703,6 +711,7 @@ describe("/note", () => {
             folder: payload.folder,
             title: payload.title,
             created: true,
+            index: { modified: "2026-01-02T03:04:05.000Z", text: payload.text },
           }),
           stderr: "",
         };
@@ -719,7 +728,11 @@ describe("/note", () => {
       config: AgentConfigSchema.parse({
         extensions: {
           macos: { notes: options.macosNotes ?? true },
-          notes: { write_folders: ["Inbox"], default_folder: options.defaultFolder ?? "Inbox" },
+          notes: {
+            write_folders: ["Inbox"],
+            default_folder: options.defaultFolder ?? "Inbox",
+            read_folders: options.readFolders ?? [],
+          },
         },
       }),
     });
@@ -728,6 +741,7 @@ describe("/note", () => {
         (args) => handleSlashCommand(service, "note", args),
         creates,
         () => f.provider.state.callCount,
+        dir,
       );
     } finally {
       await service.close();
@@ -741,10 +755,32 @@ describe("/note", () => {
       const long = "a".repeat(250);
       expect(await run(long)).toBe(`Noted in Inbox: "${"a".repeat(200)}"`);
       expect(creates).toEqual([
-        { mode: "create", folder: "Inbox", title: "Packing list", text: "socks\ncharger" },
-        { mode: "create", folder: "Inbox", title: "a".repeat(200), text: long },
+        {
+          mode: "create",
+          folder: "Inbox",
+          title: "Packing list",
+          text: "socks\ncharger",
+          maxChars: 16_000,
+        },
+        { mode: "create", folder: "Inbox", title: "a".repeat(200), text: long, maxChars: 16_000 },
       ]);
       expect(modelCalls()).toBe(0);
+    });
+  });
+
+  it("upserts the created note into the Notes index only when its folder is readable", async () => {
+    await withNoteService({ readFolders: ["inbox"] }, async (run, _creates, _modelCalls, dir) => {
+      expect(await run("Packing list\nsocks")).toBe('Noted in Inbox: "Packing list"');
+      const index = new NotesIndex(join(dir, NOTES_INDEX_FILE));
+      try {
+        expect(index.search("socks", ["Inbox"], 10).map((hit) => hit.id)).toEqual(["x-1"]);
+      } finally {
+        index.close();
+      }
+    });
+    await withNoteService({ readFolders: ["Archive"] }, async (run, _creates, _modelCalls, dir) => {
+      expect(await run("hello")).toBe('Noted in Inbox: "hello"');
+      expect(existsSync(join(dir, NOTES_INDEX_FILE))).toBe(false);
     });
   });
 
