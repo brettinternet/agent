@@ -621,6 +621,7 @@ export class UnharnessStreamBridge {
           {
             message_id: event.data.messageId,
             state: event.data.state,
+            ...(event.data.snoozeUntil ? { snooze_until: event.data.snoozeUntil } : {}),
             ...(event.data.updatedBy ? { updated_by: event.data.updatedBy } : {}),
           },
           durableOpts,

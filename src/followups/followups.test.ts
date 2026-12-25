@@ -59,7 +59,8 @@ describe("FollowupStore & FollowupRouter", () => {
     const db = new Database(":memory:");
     const store = new FollowupStore(db);
     let nowMs = Date.parse("2026-11-25T16:00:00.000Z");
-    const alerts: Array<{ source: string; text: string; pushUrgency: string }> = [];
+    const alerts: DirectEventBusAlert[] = [];
+    const telegramTexts: string[] = [];
     let triageCalls = 0;
 
     const router = new FollowupRouter({
@@ -77,7 +78,11 @@ describe("FollowupStore & FollowupRouter", () => {
       now: () => nowMs,
       autoScheduleTimers: false,
       emitToEventBus: (alert) => {
-        alerts.push({ source: alert.source, text: alert.text, pushUrgency: alert.pushUrgency });
+        alerts.push(alert);
+      },
+      deliverToTelegram: async (text) => {
+        telegramTexts.push(text);
+        return true;
       },
       triageCandidate: async (_host, candidate) => {
         triageCalls++;
@@ -139,8 +144,13 @@ describe("FollowupStore & FollowupRouter", () => {
 
     const digest1 = await router.flushDigest(nowMs);
     expect(digest1).toEqual({ count: 2, delivered: true });
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0]?.text).toContain("Reply to Alex about Saturday dinner");
+    expect(alerts).toHaveLength(2);
+    expect(alerts.some((a) => a.text.includes("Reply to Alex about Saturday dinner"))).toBe(true);
+    expect(
+      alerts.every((a) => a.card !== undefined && a.correlation?.followupId !== undefined),
+    ).toBe(true);
+    expect(telegramTexts).toHaveLength(1);
+    expect(telegramTexts[0]).toContain("Reply to Alex about Saturday dinner");
 
     // Flushing 2 hours later skips already-notified items
     nowMs += 2 * 3_600_000;
@@ -256,8 +266,8 @@ describe("FollowupStore & FollowupRouter", () => {
     nowMs += 13 * 3_600_000;
     const wokeDigest = await router.flushDigest(nowMs);
     expect(wokeDigest).toEqual({ count: 2, delivered: true });
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0]).toContain(created.id);
+    expect(alerts).toHaveLength(2);
+    expect(alerts.some((text) => text.includes(created.id))).toBe(true);
 
     await dismissTool.execute(
       { id: created.id, reason: "handled offline" } as never,
@@ -411,11 +421,22 @@ describe("FollowupStore & FollowupRouter", () => {
       const actionsBlock = parsedCard.blocks.find((b) => b.type === "actions");
       expect(actionsBlock?.type).toBe("actions");
       if (actionsBlock?.type === "actions") {
-        expect(actionsBlock.items[0]).toMatchObject({
-          action: "open_url",
-          label: "Open",
-          url: "https://github.com/acme/app/pull/7",
-        });
+        expect(actionsBlock.items).toEqual([
+          {
+            action: "open_url",
+            label: "Open",
+            url: "https://github.com/acme/app/pull/7",
+          },
+          { action: "resolve", label: "Done", state: "done" },
+          { action: "resolve", label: "Snooze 1d", state: "snoozed", snooze_seconds: 86_400 },
+          {
+            action: "resolve",
+            label: "Snooze 3d",
+            state: "snoozed",
+            snooze_seconds: 259_200,
+            placement: "overflow",
+          },
+        ]);
       }
     } finally {
       db.close();

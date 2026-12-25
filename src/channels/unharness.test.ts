@@ -3063,6 +3063,25 @@ describe("UnharnessChannel (USP v0)", () => {
         (await putResolution(channel1, fullToken, alertMsgId, { state: "archived" })).status,
       ).toBe(400);
       expect(
+        (await putResolution(channel1, fullToken, alertMsgId, { state: "snoozed" })).status,
+      ).toBe(400);
+      expect(
+        (
+          await putResolution(channel1, fullToken, alertMsgId, {
+            state: "snoozed",
+            snooze_until: "2020-01-01T00:00:00.000Z",
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await putResolution(channel1, fullToken, alertMsgId, {
+            state: "snoozed",
+            snooze_until: new Date(Date.now() + 31 * 86_400_000).toISOString(),
+          })
+        ).status,
+      ).toBe(400);
+      expect(
         (await putResolution(channel1, fullToken, "msg_res_user", { state: "done" })).status,
       ).toBe(409);
       expect(
@@ -3149,6 +3168,48 @@ describe("UnharnessChannel (USP v0)", () => {
         "github:acme/web#42",
       );
       expect(inboxStore2.listQueuedForDigest(20).length).toBe(1);
+
+      // Snooze the re-opened follow-up via PUT .../resolution (zero LLM calls), verify snooze state,
+      // then undo snooze back to open and verify resurface eligibility.
+      const snoozeUntil = new Date(Date.now() + 86_400_000).toISOString();
+      const snoozeRes = await putResolution(channel2, token, alertMsgId, {
+        state: "snoozed",
+        snooze_until: snoozeUntil,
+      });
+      expect(snoozeRes.status).toBe(200);
+      expect(await snoozeRes.json()).toMatchObject({
+        message_id: alertMsgId,
+        state: "snoozed",
+        snooze_until: snoozeUntil,
+      });
+      const snoozedFollowup = service2.followups
+        .list({ status: "snoozed" })
+        .find((f) => f.anchorKey === "github:acme/web#42");
+      expect(snoozedFollowup).toMatchObject({
+        status: "snoozed",
+        snoozedUntil: Date.parse(snoozeUntil),
+        notifyCount: 0,
+        lastNotifiedAt: null,
+      });
+      expect(resolutionStore2.get(alertMsgId)).toMatchObject({
+        state: "snoozed",
+        snoozeUntil,
+      });
+
+      const undoSnoozeRes = await putResolution(channel2, token, alertMsgId, { state: null });
+      expect(undoSnoozeRes.status).toBe(200);
+      expect(service2.followups.list({ status: "open" }).map((f) => f.anchorKey)).toContain(
+        "github:acme/web#42",
+      );
+      expect(resolutionStore2.get(alertMsgId)).toMatchObject({
+        state: null,
+        snoozeUntil: null,
+      });
+      expect(
+        service2.events
+          .replay(DEFAULT_SESSION_ID, 0, 500)
+          .events.some((ev) => ev.data.type === "run.started"),
+      ).toBe(false);
     } finally {
       await channel2.stop();
       await service2.close();

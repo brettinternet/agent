@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { extractInboxCorrelation } from "./store.ts";
 
-export type MessageResolutionStateValue = "done";
+export type MessageResolutionStateValue = "done" | "snoozed";
 
 export interface ProactiveResolutionRecord {
   readonly messageId: string;
   readonly sessionId: string;
   readonly state: MessageResolutionStateValue | null;
+  readonly snoozeUntil: string | null;
   readonly origin: string | null;
   readonly source: string | null;
   readonly inboxClient: string | null;
@@ -35,6 +36,7 @@ export interface SetResolutionInput {
   readonly messageId: string;
   readonly sessionId: string;
   readonly state: MessageResolutionStateValue | null;
+  readonly snoozeUntil?: string | null;
   readonly origin?: string | null;
   readonly source?: string | null;
   readonly inboxClient?: string | null;
@@ -50,6 +52,7 @@ interface RawResolutionRow {
   message_id: string;
   session_id: string;
   state: string | null;
+  snooze_until: string | null;
   origin: string | null;
   source: string | null;
   inbox_client: string | null;
@@ -76,10 +79,13 @@ function parseStringArray(raw: string | null): string[] {
 }
 
 function mapRow(row: RawResolutionRow): ProactiveResolutionRecord {
+  const state: MessageResolutionStateValue | null =
+    row.state === "done" || row.state === "snoozed" ? row.state : null;
   return {
     messageId: row.message_id,
     sessionId: row.session_id,
-    state: row.state === "done" ? "done" : null,
+    state,
+    snoozeUntil: state === "snoozed" ? row.snooze_until : null,
     origin: row.origin,
     source: row.source,
     inboxClient: row.inbox_client,
@@ -118,6 +124,7 @@ export class ProactiveResolutionStore {
         message_id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
         state TEXT,
+        snooze_until TEXT,
         origin TEXT,
         source TEXT,
         inbox_client TEXT,
@@ -138,6 +145,12 @@ export class ProactiveResolutionStore {
         ON proactive_message_resolutions(inbox_event_id)
         WHERE inbox_event_id IS NOT NULL;
     `);
+    const cols = this.db
+      .query<{ name: string }, []>("PRAGMA table_info(proactive_message_resolutions)")
+      .all();
+    if (!cols.some((c) => c.name === "snooze_until")) {
+      this.db.exec("ALTER TABLE proactive_message_resolutions ADD COLUMN snooze_until TEXT");
+    }
   }
 
   get(messageId: string): ProactiveResolutionRecord | null {
@@ -169,10 +182,10 @@ export class ProactiveResolutionStore {
     this.db
       .query(
         `INSERT INTO proactive_message_resolutions (
-          message_id, session_id, state, origin, source,
+          message_id, session_id, state, snooze_until, origin, source,
           inbox_client, inbox_event_id, followup_id, anchor_key, url,
           dismissed_followup_ids_json, updated_by, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
           origin = COALESCE(excluded.origin, proactive_message_resolutions.origin),
           source = COALESCE(excluded.source, proactive_message_resolutions.source),
@@ -186,6 +199,7 @@ export class ProactiveResolutionStore {
         input.messageId,
         input.sessionId,
         existing?.state ?? null,
+        existing?.snoozeUntil ?? null,
         origin,
         source,
         inboxClient,
@@ -205,6 +219,7 @@ export class ProactiveResolutionStore {
         messageId: input.messageId,
         sessionId: input.sessionId,
         state: existing?.state ?? null,
+        snoozeUntil: existing?.snoozeUntil ?? null,
         origin,
         source,
         inboxClient,
@@ -241,19 +256,22 @@ export class ProactiveResolutionStore {
         : input.state === null
           ? []
           : [...(existing?.dismissedFollowupIds ?? [])];
+    const snoozeUntil =
+      input.state === "snoozed" ? cleanStr(input.snoozeUntil ?? existing?.snoozeUntil, 64) : null;
     const dismissedJson = dismissedIds.length > 0 ? JSON.stringify(dismissedIds) : null;
     const updatedBy = cleanStr(input.updatedBy, 128);
 
     this.db
       .query(
         `INSERT INTO proactive_message_resolutions (
-          message_id, session_id, state, origin, source,
+          message_id, session_id, state, snooze_until, origin, source,
           inbox_client, inbox_event_id, followup_id, anchor_key, url,
           dismissed_followup_ids_json, updated_by, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
           session_id = excluded.session_id,
           state = excluded.state,
+          snooze_until = excluded.snooze_until,
           origin = COALESCE(excluded.origin, proactive_message_resolutions.origin),
           source = COALESCE(excluded.source, proactive_message_resolutions.source),
           inbox_client = COALESCE(excluded.inbox_client, proactive_message_resolutions.inbox_client),
@@ -269,6 +287,7 @@ export class ProactiveResolutionStore {
         input.messageId,
         input.sessionId,
         input.state,
+        snoozeUntil,
         origin,
         source,
         inboxClient,
@@ -285,6 +304,7 @@ export class ProactiveResolutionStore {
       messageId: input.messageId,
       sessionId: input.sessionId,
       state: input.state,
+      snoozeUntil,
       origin,
       source,
       inboxClient,

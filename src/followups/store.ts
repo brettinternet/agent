@@ -617,7 +617,8 @@ export class FollowupStore {
     this.db
       .prepare(
         `UPDATE followups
-         SET status = 'snoozed', snoozed_until = ?, resolved_at = NULL, resolved_reason = NULL, updated_at = ?
+         SET status = 'snoozed', snoozed_until = ?, last_notified_at = NULL, notify_count = 0,
+             resolved_at = NULL, resolved_reason = NULL, updated_at = ?
          WHERE id = ?`,
       )
       .run(untilMs, now, existing.id);
@@ -638,12 +639,7 @@ export class FollowupStore {
     return this.get(existing.id);
   }
 
-  /**
-   * Dismisses matching `open` or `snoozed` follow-ups correlated to a proactive card
-   * (by `followupId`, `(host, anchorKey)` / `anchorKey`, or normalized `url`) with
-   * `resolved_reason = "marked done by user"`. Zero LLM calls.
-   */
-  dismissByCorrelation(match: FollowupCorrelationMatch, now = Date.now()): FollowupRecord[] {
+  private findOpenOrSnoozedCorrelatedIds(match: FollowupCorrelationMatch): Set<string> {
     const matchedIds = new Set<string>();
     const followupId = match.followupId?.trim();
     if (followupId) {
@@ -685,7 +681,16 @@ export class FollowupStore {
         }
       }
     }
+    return matchedIds;
+  }
 
+  /**
+   * Dismisses matching `open` or `snoozed` follow-ups correlated to a proactive card
+   * (by `followupId`, `(host, anchorKey)` / `anchorKey`, or normalized `url`) with
+   * `resolved_reason = "marked done by user"`. Zero LLM calls.
+   */
+  dismissByCorrelation(match: FollowupCorrelationMatch, now = Date.now()): FollowupRecord[] {
+    const matchedIds = this.findOpenOrSnoozedCorrelatedIds(match);
     if (matchedIds.size === 0) return [];
     const updateStmt = this.db.prepare(
       `UPDATE followups
@@ -707,9 +712,41 @@ export class FollowupStore {
   }
 
   /**
+   * Snoozes matching `open` or `snoozed` follow-ups correlated to a proactive card until
+   * `untilMs`, clearing `last_notified_at`/`notify_count` so they reliably resurface once due.
+   * Zero LLM calls.
+   */
+  snoozeByCorrelation(
+    match: FollowupCorrelationMatch,
+    untilMs: number,
+    now = Date.now(),
+  ): FollowupRecord[] {
+    const matchedIds = this.findOpenOrSnoozedCorrelatedIds(match);
+    if (matchedIds.size === 0) return [];
+    const updateStmt = this.db.prepare(
+      `UPDATE followups
+       SET status = 'snoozed', snoozed_until = ?, last_notified_at = NULL, notify_count = 0,
+           resolved_at = NULL, resolved_reason = NULL, updated_at = ?
+       WHERE id = ? AND status IN ('open', 'snoozed')`,
+    );
+    const updated: FollowupRecord[] = [];
+    const tx = this.db.transaction(() => {
+      for (const id of matchedIds) {
+        const res = updateStmt.run(untilMs, now, id);
+        if (res.changes > 0) {
+          const rec = this.get(id);
+          if (rec) updated.push(rec);
+        }
+      }
+    });
+    tx();
+    return updated;
+  }
+
+  /**
    * Re-opens follow-ups ONLY if they were dismissed by the user Done action
-   * (`status = 'dismissed' AND resolved_reason = 'marked done by user'`),
-   * never overriding deterministic `followup_sync` resolutions.
+   * (`status = 'dismissed' AND resolved_reason = 'marked done by user'`) or snoozed
+   * (`status = 'snoozed'`), never overriding deterministic `followup_sync` resolutions.
    */
   reopenByCorrelation(match: FollowupCorrelationMatch, now = Date.now()): FollowupRecord[] {
     const candidateIds = new Set<string>();
@@ -730,12 +767,16 @@ export class FollowupStore {
           host
             ? this.db
                 .prepare(
-                  "SELECT id FROM followups WHERE host = ? AND anchor_key = ? AND status = 'dismissed' AND resolved_reason = ?",
+                  `SELECT id FROM followups
+                   WHERE host = ? AND anchor_key = ?
+                     AND ((status = 'dismissed' AND resolved_reason = ?) OR status = 'snoozed')`,
                 )
                 .all(host, anchorKey, USER_DONE_RESOLVED_REASON)
             : this.db
                 .prepare(
-                  "SELECT id FROM followups WHERE anchor_key = ? AND status = 'dismissed' AND resolved_reason = ?",
+                  `SELECT id FROM followups
+                   WHERE anchor_key = ?
+                     AND ((status = 'dismissed' AND resolved_reason = ?) OR status = 'snoozed')`,
                 )
                 .all(anchorKey, USER_DONE_RESOLVED_REASON)
         ) as Array<{ id: string }>;
@@ -745,7 +786,9 @@ export class FollowupStore {
       if (normUrl) {
         const urlRows = this.db
           .prepare(
-            "SELECT id, url FROM followups WHERE url IS NOT NULL AND status = 'dismissed' AND resolved_reason = ?",
+            `SELECT id, url FROM followups
+             WHERE url IS NOT NULL
+               AND ((status = 'dismissed' AND resolved_reason = ?) OR status = 'snoozed')`,
           )
           .all(USER_DONE_RESOLVED_REASON) as Array<{ id: string; url: string | null }>;
         for (const row of urlRows) {
@@ -760,7 +803,7 @@ export class FollowupStore {
     const reopenStmt = this.db.prepare(
       `UPDATE followups
        SET status = 'open', snoozed_until = NULL, resolved_at = NULL, resolved_reason = NULL, updated_at = ?
-       WHERE id = ? AND status = 'dismissed' AND resolved_reason = ?`,
+       WHERE id = ? AND ((status = 'dismissed' AND resolved_reason = ?) OR status = 'snoozed')`,
     );
     const reopened: FollowupRecord[] = [];
     const tx = this.db.transaction(() => {

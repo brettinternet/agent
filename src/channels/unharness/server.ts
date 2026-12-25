@@ -9,6 +9,7 @@ import {
   type ArchiveSessionResponse,
   attachmentMimeToArtifactKind,
   type BusyMode,
+  CARD_MAX_SNOOZE_SECONDS,
   type CommandInfo,
   CreateSessionRequestSchema,
   type CreateSessionResponse,
@@ -2861,12 +2862,85 @@ export class UnharnessChannel {
       });
     }
 
-    const { state } = parsed.data;
+    const { state, snooze_until } = parsed.data;
     const now = this.now();
     const meta = this.streams.assistantMessageMeta.get(messageId);
     const existing = this.resolutionStore.get(messageId);
     const source = existing?.source ?? meta?.source ?? null;
     const origin = existing?.origin ?? meta?.origin ?? null;
+
+    if (state === "snoozed") {
+      const untilMs = snooze_until ? Date.parse(snooze_until) : Number.NaN;
+      if (
+        !snooze_until ||
+        !Number.isFinite(untilMs) ||
+        untilMs <= now ||
+        untilMs > now + CARD_MAX_SNOOZE_SECONDS * 1_000
+      ) {
+        return problemResponse(400, "invalid_request", {
+          detail: `snooze_until must be a valid future ISO-8601 timestamp within ${CARD_MAX_SNOOZE_SECONDS} seconds`,
+        });
+      }
+      const preStored = this.resolutionStore.setResolution({
+        messageId,
+        sessionId,
+        state: "snoozed",
+        snoozeUntil: snooze_until,
+        origin,
+        source,
+        updatedBy: deviceId,
+      });
+      const snoozed = this.service.followups.snoozeByCorrelation(
+        {
+          followupId: preStored.followupId,
+          host: preStored.inboxClient,
+          anchorKey: preStored.anchorKey,
+          url: preStored.url,
+        },
+        untilMs,
+        now,
+      );
+      const affectedIds = [
+        ...new Set([...(existing?.dismissedFollowupIds ?? []), ...snoozed.map((item) => item.id)]),
+      ];
+      const stored = this.resolutionStore.setResolution({
+        messageId,
+        sessionId,
+        state: "snoozed",
+        snoozeUntil: snooze_until,
+        origin,
+        source,
+        dismissedFollowupIds: affectedIds,
+        updatedBy: deviceId,
+      });
+      this.service.events.emitDurable(
+        {
+          type: "message.resolution",
+          messageId,
+          state: "snoozed",
+          snoozeUntil: snooze_until,
+          updatedBy: deviceId,
+        },
+        sessionId,
+      );
+      void this.service
+        .recordProactiveAlert({
+          messageId: `${messageId}:snoozed:${stored.updatedAt}`,
+          source: source ?? "proactive",
+          title: `Snoozed (${messageId})`,
+          body: `User snoozed proactive alert ${messageId} until ${snooze_until}.`,
+          timestamp: stored.updatedAt,
+        })
+        .catch(() => {});
+
+      const response: MessageResolutionResponse = {
+        message_id: messageId,
+        state: "snoozed",
+        snooze_until,
+        updated_at: new Date(stored.updatedAt).toISOString(),
+      };
+      return jsonResponse(response, 200);
+    }
 
     let dismissedFollowupIds: string[] = [];
     if (state === "done") {

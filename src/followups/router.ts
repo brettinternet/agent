@@ -26,6 +26,8 @@ import { type FollowupTriageOutcome, resolveDecisionUrgency } from "./triage.ts"
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const HOUR_MS = 3_600_000;
+const FOLLOWUP_SNOOZE_1D_SECONDS = 24 * 3_600;
+const FOLLOWUP_SNOOZE_3D_SECONDS = 3 * 24 * 3_600;
 
 export interface FollowupsDigestConfig {
   readonly enabled: boolean;
@@ -102,7 +104,7 @@ export function formatImmediateFollowupAlert(item: FollowupRecord, now: number):
   return `**Follow-up (${item.sourceKind}/${item.channel}, ${age})** \`${item.id}\`\n${summary}`;
 }
 
-/** Builds a structured Unharness `CardArtifact` (`version: 1`) for an immediate `notify_now` follow-up alert. */
+/** Builds a structured Unharness `CardArtifact` (`version: 1`) for a proactive follow-up alert or digest item. */
 export function buildFollowupAlertCard(item: FollowupRecord, now: number): CardArtifact {
   const age = formatAge(now - item.lastActivityAt);
   const title = redactInboxText(item.summary).trim().slice(0, 300) || `Follow-up ${item.id}`;
@@ -123,11 +125,28 @@ export function buildFollowupAlertCard(item: FollowupRecord, now: number): CardA
     blocks.push({ type: "callout", tone: "neutral", text: bounded });
   }
 
+  const actions: CardAction[] = [];
   const safeUrl = item.url ? parseSafeCardUrl(item.url) : null;
   if (safeUrl) {
-    const actions: CardAction[] = [{ action: "open_url", label: "Open", url: safeUrl.href }];
-    blocks.push({ type: "actions", items: actions });
+    actions.push({ action: "open_url", label: "Open", url: safeUrl.href });
   }
+  actions.push(
+    { action: "resolve", label: "Done", state: "done" },
+    {
+      action: "resolve",
+      label: "Snooze 1d",
+      state: "snoozed",
+      snooze_seconds: FOLLOWUP_SNOOZE_1D_SECONDS,
+    },
+    {
+      action: "resolve",
+      label: "Snooze 3d",
+      state: "snoozed",
+      snooze_seconds: FOLLOWUP_SNOOZE_3D_SECONDS,
+      placement: "overflow",
+    },
+  );
+  blocks.push({ type: "actions", items: actions });
 
   return {
     version: 1,
@@ -359,19 +378,53 @@ export class FollowupRouter {
         return { count: 0, delivered: false };
       }
 
-      const text = formatFollowupDigest(due, now);
-      const hasHigh = due.some((d) => d.urgency === "high");
-      const delivered = await this.deliverAlert({
-        source: "followups:digest",
-        text,
-        pushUrgency: hasHigh ? "high" : "normal",
-        notificationTag: "followups:digest",
-      });
-      if (delivered) {
-        this.store.markNotified(
-          due.map((d) => d.id),
-          now,
-        );
+      let delivered = false;
+      const notifiedIds = new Set<string>();
+
+      if (this.emitToEventBus) {
+        for (const item of due) {
+          const card = buildFollowupAlertCard(item, now);
+          try {
+            await this.emitToEventBus({
+              messageId: `msg_fup_${randomBytes(5).toString("hex")}`,
+              source: "followups:digest",
+              text: formatImmediateFollowupAlert(item, now),
+              pushUrgency: item.urgency,
+              notificationTag: "followups:digest",
+              card: {
+                title: card.title ?? "Follow-up",
+                json: JSON.stringify(card),
+              },
+              correlation: {
+                inboxClient: item.host,
+                followupId: item.id,
+                anchorKey: item.anchorKey,
+                ...(item.url ? { url: item.url } : {}),
+              },
+            });
+            delivered = true;
+            notifiedIds.add(item.id);
+          } catch {
+            // Best-effort delivery; try remaining items and channels.
+          }
+        }
+      }
+
+      if (this.deliverToTelegram) {
+        const text = formatFollowupDigest(due, now);
+        try {
+          const sent = await this.deliverToTelegram(text);
+          if (sent) {
+            delivered = true;
+            for (const item of due) notifiedIds.add(item.id);
+          }
+        } catch {
+          // Best-effort delivery.
+        }
+      }
+
+      if (notifiedIds.size > 0) {
+        this.store.markNotified([...notifiedIds], now);
       }
       return { count: due.length, delivered };
     } finally {

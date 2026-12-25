@@ -97,7 +97,8 @@ export type DurableEventPayload =
   | {
       type: "message.resolution";
       messageId: string;
-      state: "done" | null;
+      state: "done" | "snoozed" | null;
+      snoozeUntil?: string;
       updatedBy?: string;
     }
   | {
