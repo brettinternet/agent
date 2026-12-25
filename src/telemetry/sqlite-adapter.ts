@@ -11,7 +11,7 @@ import {
   type TelemetryContext,
   type TelemetrySpan,
 } from "@earendil-works/pi-telemetry";
-import { AGENT_ATTRS, computeCacheHitRatio, GEN_AI_ATTRS, utcDayKey } from "./conventions.ts";
+import { AGENT_ATTRS, GEN_AI_ATTRS, utcDayKey } from "./conventions.ts";
 
 export interface StoredTraceSpan {
   readonly id: number;
@@ -81,43 +81,6 @@ export interface SpendLedgerEntryInput {
   readonly costUsd?: number;
   readonly durationSeconds?: number;
   readonly nowMs?: number;
-}
-
-export interface SpendLedgerBucketSummary {
-  readonly key: string;
-  readonly requests: number;
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly cacheWriteTokens: number;
-  readonly reasoningTokens: number;
-  readonly costUsd: number;
-  readonly durationSeconds: number;
-  readonly cacheHitRatio: number | null;
-}
-
-export interface SpendLedgerSummary {
-  readonly todayUtcDay: string;
-  readonly todayCostUsd: number;
-  readonly totalCostUsd: number;
-  readonly todayTokens: {
-    readonly input: number;
-    readonly output: number;
-    readonly cacheRead: number;
-    readonly cacheWrite: number;
-    readonly reasoning: number;
-    readonly cacheHitRatio: number | null;
-  };
-  readonly totalTokens: {
-    readonly input: number;
-    readonly output: number;
-    readonly cacheRead: number;
-    readonly cacheWrite: number;
-    readonly reasoning: number;
-    readonly cacheHitRatio: number | null;
-  };
-  readonly byCaller: readonly SpendLedgerBucketSummary[];
-  readonly byModel: readonly SpendLedgerBucketSummary[];
 }
 
 export interface TelemetryRetentionPolicy {
@@ -427,6 +390,12 @@ export class SqliteTelemetryContext implements TelemetryContext {
       CREATE INDEX IF NOT EXISTS idx_trace_spans_utc_day ON trace_spans (utc_day, id);
       CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_id ON trace_spans (trace_id, id);
       CREATE INDEX IF NOT EXISTS idx_trace_spans_parent_id ON trace_spans (parent_id);
+      -- Covers the usage summary's session and tool sections so a 30-day read at the
+      -- span cap scans index pages only.
+      CREATE INDEX IF NOT EXISTS idx_trace_spans_usage ON trace_spans (
+        utc_day, operation, session_id, tool_name, status, duration_ms,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+      );
 
       CREATE TABLE IF NOT EXISTS spend_ledger (
         utc_day TEXT NOT NULL,
@@ -1091,163 +1060,14 @@ export class SqliteTelemetryContext implements TelemetryContext {
     return Number(row?.total ?? 0);
   }
 
-  /** Reads aggregated spend, tokens, and prompt-cache hit ratio from `spend_ledger`. */
-  getSpendLedgerSummary(nowMs = this.now()): SpendLedgerSummary {
-    const todayUtcDay = utcDayKey(nowMs);
-
-    const todayRow = this.db
+  /** Returns `duration_seconds` recorded in `spend_ledger` for one caller on a UTC day. */
+  getDailyDurationSeconds(utcDay: string, caller: string): number {
+    const row = this.db
       .query(
-        `SELECT
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
-         FROM spend_ledger
-         WHERE utc_day = ?1`,
+        "SELECT COALESCE(SUM(duration_seconds), 0) AS total FROM spend_ledger WHERE utc_day = ?1 AND caller = ?2",
       )
-      .get(todayUtcDay) as {
-      cost_usd: number;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      reasoning_tokens: number;
-    } | null;
-
-    const totalRow = this.db
-      .query(
-        `SELECT
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
-         FROM spend_ledger`,
-      )
-      .get() as {
-      cost_usd: number;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      reasoning_tokens: number;
-    } | null;
-
-    const callerRows = this.db
-      .query(
-        `SELECT
-          caller AS key,
-          COALESCE(SUM(requests), 0) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(duration_seconds), 0) AS duration_seconds
-         FROM spend_ledger
-         GROUP BY caller
-         ORDER BY cost_usd DESC, input_tokens DESC, key ASC`,
-      )
-      .all() as Array<{
-      key: string;
-      requests: number;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      reasoning_tokens: number;
-      cost_usd: number;
-      duration_seconds: number;
-    }>;
-
-    const modelRows = this.db
-      .query(
-        `SELECT
-          CASE
-            WHEN provider != '' AND model != '' THEN provider || '/' || model
-            WHEN model != '' THEN model
-            ELSE provider
-          END AS key,
-          COALESCE(SUM(requests), 0) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COALESCE(SUM(duration_seconds), 0) AS duration_seconds
-         FROM spend_ledger
-         WHERE provider != '' OR model != ''
-         GROUP BY key
-         ORDER BY cost_usd DESC, input_tokens DESC, key ASC`,
-      )
-      .all() as Array<{
-      key: string;
-      requests: number;
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      reasoning_tokens: number;
-      cost_usd: number;
-      duration_seconds: number;
-    }>;
-
-    const mapBucket = (row: (typeof callerRows)[number]): SpendLedgerBucketSummary => {
-      const inputTokens = Number(row.input_tokens ?? 0);
-      const outputTokens = Number(row.output_tokens ?? 0);
-      const cacheReadTokens = Number(row.cache_read_tokens ?? 0);
-      const cacheWriteTokens = Number(row.cache_write_tokens ?? 0);
-      const reasoningTokens = Number(row.reasoning_tokens ?? 0);
-      return {
-        key: row.key,
-        requests: Number(row.requests ?? 0),
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        reasoningTokens,
-        costUsd: Number(row.cost_usd ?? 0),
-        durationSeconds: Number(row.duration_seconds ?? 0),
-        cacheHitRatio: computeCacheHitRatio(inputTokens, cacheReadTokens, cacheWriteTokens),
-      };
-    };
-
-    const tIn = Number(todayRow?.input_tokens ?? 0);
-    const tCr = Number(todayRow?.cache_read_tokens ?? 0);
-    const tCw = Number(todayRow?.cache_write_tokens ?? 0);
-
-    const aIn = Number(totalRow?.input_tokens ?? 0);
-    const aCr = Number(totalRow?.cache_read_tokens ?? 0);
-    const aCw = Number(totalRow?.cache_write_tokens ?? 0);
-
-    return {
-      todayUtcDay,
-      todayCostUsd: Number(todayRow?.cost_usd ?? 0),
-      totalCostUsd: Number(totalRow?.cost_usd ?? 0),
-      todayTokens: {
-        input: tIn,
-        output: Number(todayRow?.output_tokens ?? 0),
-        cacheRead: tCr,
-        cacheWrite: tCw,
-        reasoning: Number(todayRow?.reasoning_tokens ?? 0),
-        cacheHitRatio: computeCacheHitRatio(tIn, tCr, tCw),
-      },
-      totalTokens: {
-        input: aIn,
-        output: Number(totalRow?.output_tokens ?? 0),
-        cacheRead: aCr,
-        cacheWrite: aCw,
-        reasoning: Number(totalRow?.reasoning_tokens ?? 0),
-        cacheHitRatio: computeCacheHitRatio(aIn, aCr, aCw),
-      },
-      byCaller: callerRows.map(mapBucket),
-      byModel: modelRows.map(mapBucket),
-    };
+      .get(utcDay, caller) as { total: number } | null;
+    return Number(row?.total ?? 0);
   }
 
   /**

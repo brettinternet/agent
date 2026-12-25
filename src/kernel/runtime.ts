@@ -17,6 +17,7 @@ import {
   type ToolRegistration,
   type UserInput,
 } from "@earendil-works/pi-durable";
+import type { UsageSummaryResponse } from "@unharness/protocol";
 import { createDraftTools, type DraftSender } from "../artifacts/draft-tool.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "../artifacts/store.ts";
 import { createCompactionHook } from "../compaction.ts";
@@ -57,6 +58,7 @@ import type { PerMillionTokenRates, TelemetryCaller } from "../telemetry/convent
 import { TelemetryHookCoordinator } from "../telemetry/hooks.ts";
 import { SpendGuard } from "../telemetry/spend-guard.ts";
 import { SqliteTelemetryContext, type TraceSpanParentRef } from "../telemetry/sqlite-adapter.ts";
+import { buildUsageSummary } from "../telemetry/usage-summary.ts";
 import {
   buildUspRunTraceResponse,
   computeRunUsageFromSpans,
@@ -477,6 +479,8 @@ export interface KernelRuntime {
   listDeepJobs(sessionId?: string): Promise<DeepJobRecord[]>;
   registerPendingSpanParent(sessionId: string, parent: TraceSpanParentRef): void;
   getRunTrace(sessionId: string, runId: string): UspRunTraceResponse | null;
+  /** Backend-wide usage summary for the last `days` UTC days; shared by USP and `/usage`. */
+  getUsageSummary(days: number): UsageSummaryResponse;
   getSessionArtifactLabels(sessionId: string, extra?: ContentLabel): ContentLabel;
   close(): Promise<void>;
 }
@@ -1182,6 +1186,24 @@ export async function assembleKernelRuntime(
           fallbackThinkingLevel: sessionManager.getThinkingLevel(sessionId),
           budgetRemainingUsd: stores.spendGuard.getRemainingDailyBudgetUsd(),
           nowMs: nowFn(),
+        });
+      },
+      getUsageSummary: (days: number) => {
+        const nowMs = nowFn();
+        return buildUsageSummary({
+          db: stores.store.appDb,
+          days,
+          retentionDays: config.budgets.telemetry.retention_days,
+          nowMs,
+          sessions: new Map(
+            stores.sessions.list({ includeArchived: true }).map((s) => [s.id, s.title]),
+          ),
+          redactor: {
+            restrictedHosts: options.restrictedHosts,
+            restrictedMcpServers: options.restrictedMcpServers,
+            restrictedReadRoots: options.restrictedReadRoots,
+          },
+          budgets: stores.spendGuard.getDailyBudgetUsage(nowMs),
         });
       },
       getSessionArtifactLabels,

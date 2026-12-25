@@ -760,8 +760,8 @@ describe("Live Voice integration (BL-50)", () => {
 
       // Call time must appear in `/usage`.
       const usageReply = await handleSlashCommand(service, "usage", "");
-      expect(usageReply).toContain("**Live Voice**");
-      expect(usageReply).toContain("1m 5s");
+      expect(usageReply).toContain("- `live_voice` — `1m 5s`");
+      expect(usageReply).toContain("- `live_voice_daily_minutes` — **1m 5s** / 1h 0m 0s");
 
       // 2. Advance to the next UTC day -> budget resets, verify disconnect timeout & SIGTERM drain.
       nowMs += 24 * 60 * 60 * 1000;

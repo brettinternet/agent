@@ -303,6 +303,19 @@ describe("UnharnessChannel (USP v0)", () => {
             unsubscribe();
           }
         },
+        emitUsageRuns: async (_sessionId, usages) => {
+          for (const usage of usages) {
+            service.telemetry.recordLedgerUsage({
+              caller: "main",
+              provider: "conformance",
+              model: usage.model_id ?? "",
+              requests: 1,
+              inputTokens: usage.input_tokens ?? 0,
+              outputTokens: usage.output_tokens ?? 0,
+              costUsd: usage.cost_usd ?? 0,
+            });
+          }
+        },
       });
 
       const failed = report.checks.filter((c) => c.status === "fail");
@@ -319,12 +332,18 @@ describe("UnharnessChannel (USP v0)", () => {
         "session_options.capability_gating",
         "session_options.contract",
         "wait_status.wait_lifecycle",
+        "usage_summary.capability_gating",
+        "usage_summary.contract",
+        "usage_summary.totals_and_truncation",
+        "usage_summary.unknown_dimension",
       ]) {
         const check = report.checks.find((c) => c.id === id);
         expect(check?.status).toBe("pass");
       }
       const optionsCheck = report.checks.find((c) => c.id === "session_options.contract");
       expect(optionsCheck?.detail).toContain("full-list PUT & live multi-device sync passed");
+      const usageCheck = report.checks.find((c) => c.id === "usage_summary.contract");
+      expect(usageCheck?.detail).toContain("send-only=403, read-only=200");
       // Only loopback TLS and optional unadvertised capabilities are skipped.
       const skipped = report.checks.filter((c) => c.status === "skip");
       expect(skipped.map((c) => c.id)).toEqual([

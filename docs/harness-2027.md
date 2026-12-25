@@ -137,8 +137,20 @@ packages provide.
 - **CLI:**
   `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N | --shadow-summary | --export jsonl`
   (OTLP-compatible JSONL, plus `--shadow-summary` to summarize
-  `policy.label.shadow` spans by rule, tool, and would-be tier). `/usage` reads
-  `spend_ledger`.
+  `policy.label.shadow` spans by rule, tool, and would-be tier).
+- **Usage summary (`BL-132`):** one read-only module
+  (`src/telemetry/usage-summary.ts`) builds a backend-wide summary for a UTC-day
+  window. Totals, the per-day series, and the `caller` and `model` groups come
+  from `spend_ledger`; the `session` and `tool` groups (cost and tokens per
+  session; calls, errors, `p50_ms`, `p95_ms` per tool) come from `trace_spans`
+  through a covering index; `budgets` report `daily_usd` and
+  `live_voice_daily_minutes` from `SpendGuard` with the next UTC reset. Spans
+  with no session and sessions that are no longer listed fold into one `other`
+  row, restricted tool, host, MCP server, and path names collapse, and span
+  groups carry their own `from` when span retention covers fewer days than the
+  ledger. `GET /usp/v1/usage?days=N` (`capabilities.usage_summary`, read scope)
+  and `/usage [today|7d|30d]` serve the same summary; a 30-day read at the
+  retention cap stays well under 100 ms.
 
 Span attributes are bounded and secret-free: never raw arguments, outputs,
 prompts, or tokens. There is no collector, daemon, or external database.
@@ -739,6 +751,8 @@ output read during execution cannot change what was approved.
 - **Run traces:** `capabilities.run_traces` and
   `GET /usp/v1/sessions/:id/runs/:runId/trace` serve redacted spans, and
   `run.finished` carries enriched `RunUsage` (`../unharness` `UNH-90`).
+- **Usage summary:** `capabilities.usage_summary` and `GET /usp/v1/usage` serve
+  the §4 summary to Unharness (`../unharness` `UNH-105`, `BL-132`).
 - **Handoff:** `/handoff` writes an `application/vnd.unharness.handoff+json`
   artifact (goal, summary, constraints, references, `(#N)` anchors, open
   questions) and a session created with a handoff payload starts from it

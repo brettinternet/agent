@@ -45,6 +45,15 @@ export function stripBudgetExceededPrefix(text: string): string {
   return text.slice(BUDGET_EXCEEDED_PREFIX.length).trim();
 }
 
+export interface DailyBudgetUsage {
+  readonly key: "daily_usd" | "live_voice_daily_minutes";
+  readonly unit: "usd" | "seconds";
+  readonly used: number;
+  readonly limit: number;
+  /** Next UTC midnight (ISO 8601). */
+  readonly resets_at: string;
+}
+
 export class BudgetExceededError extends Error {
   readonly code = "budget_exceeded" as const;
   readonly trip: BudgetTrip;
@@ -155,6 +164,35 @@ export class SpendGuard {
 
   getBudgets(): SpendGuardBudgets {
     return this.budgets;
+  }
+
+  /**
+   * Today's use against each bounded UTC-day budget, from the same figures the
+   * guard enforces. Unbounded (`0`) budgets are omitted.
+   */
+  getDailyBudgetUsage(nowMs = this.now()): DailyBudgetUsage[] {
+    const utcDay = utcDayKey(nowMs);
+    const resetsAt = new Date(Date.parse(`${utcDay}T00:00:00Z`) + 86_400_000).toISOString();
+    const usage: DailyBudgetUsage[] = [];
+    if (this.budgets.daily_usd > 0) {
+      usage.push({
+        key: "daily_usd",
+        unit: "usd",
+        used: this.getScopedDailySpendUsd(utcDay),
+        limit: this.budgets.daily_usd,
+        resets_at: resetsAt,
+      });
+    }
+    if (this.budgets.live_voice_daily_minutes > 0) {
+      usage.push({
+        key: "live_voice_daily_minutes",
+        unit: "seconds",
+        used: this.telemetry.getDailyDurationSeconds(utcDay, "live_voice"),
+        limit: this.budgets.live_voice_daily_minutes * 60,
+        resets_at: resetsAt,
+      });
+    }
+    return usage;
   }
 
   /** Returns remaining UTC-day USD budget when `daily_usd > 0`, or `undefined` if unbounded. */
