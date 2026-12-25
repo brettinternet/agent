@@ -348,7 +348,7 @@ extensions:
         - calendar_delete
         - reminders_add
         - reminders_complete
-        - notes_append
+        - notes_write
         # Low-risk stateful host tool (non-read by default; opted into Tier-1 below)
         - herdr_watch
         # Mutating host tools (fail closed to Tier-2 approval)
@@ -428,10 +428,11 @@ fail-closed policy gates:
 - **Personal write allowlists:** `PolicyGate` evaluates
   `extensions.calendar.allow_calendars` (`calendar_create`, `calendar_update`),
   `extensions.reminders.allow_lists` (`reminders_add`, `reminders_complete`),
-  and `extensions.notes.allow_folders` (`notes_append`) for that bridge's write
-  tools. `calendar_delete`, non-bridge MCP servers, non-allowlisted targets,
-  cross-host mutation warnings, `restricted` hosts, delegation rungs
-  (`observe`/`prepare`), and `policy.deny` remain strictly enforced.
+  and `extensions.notes.write_folders` (`notes_write` create/append; replace
+  always requires approval) for that bridge's write tools. `calendar_delete`,
+  non-bridge MCP servers, non-allowlisted targets, cross-host mutation warnings,
+  `restricted` hosts, delegation rungs (`observe`/`prepare`), and `policy.deny`
+  remain strictly enforced.
 
 For one-shot local testing without the LaunchAgent daemon, direct stdio mode
 remains available:

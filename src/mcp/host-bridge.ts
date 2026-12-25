@@ -22,7 +22,7 @@ import {
   type WatchAlertHandler,
 } from "../herdr/watcher.ts";
 import { macosExtension } from "../macos/extension.ts";
-import { resolveNotesVaultDir } from "../macos/notes-extension.ts";
+import { notesExtension, resolveNotesVaultDir } from "../macos/notes-extension.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { buildPolicyLabelOverrides } from "../policy/labels.ts";
@@ -487,6 +487,7 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
 
   if (selectedGroups.has("macos")) {
     const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
+    const notesCfg = getExtensionConfig(config.extensions, notesExtension);
     const remindersCfg = getExtensionConfig(config.extensions, remindersExtension);
     const calendarCfg = getExtensionConfig(config.extensions, calendarExtension);
     candidateTools.push(
@@ -496,6 +497,9 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
         allowReminderLists: remindersCfg.allow_lists,
         allowCalendars: calendarCfg.allow_calendars,
         notesVaultDir,
+        notesReadFolders: notesCfg.read_folders,
+        notesWriteFolders: notesCfg.write_folders,
+        notesDefaultFolder: notesCfg.default_folder,
         chatDbPath: options.chatDbPath,
         runner,
       }),

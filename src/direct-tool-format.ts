@@ -482,8 +482,9 @@ function formatKnownToolJsonReply(
   if (toolName === "reminders_complete" && parsed.completed === true) {
     return `Completed reminder ${String(parsed.id ?? "?")} in **${String(parsed.list ?? "default")}**.`;
   }
-  if (toolName === "notes_append" && parsed.title) {
-    return `Updated Apple Note **${String(parsed.title)}** in **${String(parsed.folder ?? "Notes")}**.`;
+  if (toolName === "notes_write" && (parsed.created === true || parsed.updated === true)) {
+    const verb = parsed.created === true ? "Created" : "Updated";
+    return `${verb} Apple Note **${String(parsed.title ?? "?")}** in **${String(parsed.folder ?? "?")}**.`;
   }
   if (toolName === "schedule_create" && parsed.created === true) {
     const nextIso =

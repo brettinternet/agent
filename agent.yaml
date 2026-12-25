@@ -78,7 +78,7 @@ policy:
     - calendar_create
     - calendar_update
     - calendar_delete
-    - notes_append
+    - notes_write
     - reminders_add
     - reminders_complete
     - herdr_agent_start
@@ -356,8 +356,13 @@ extensions:
   notes:
     # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
     vault_dir: ""
-    # Apple Notes folders where the assistant may append without asking.
-    allow_folders: []
+    # Apple Notes folders the assistant may search and read. Empty = no Apple Notes read access.
+    read_folders: []
+    # Apple Notes folders the assistant may create/append/replace in. Empty = no Apple Notes write access.
+    # create and append run without approval; replace always requires approval.
+    write_folders: []
+    # Folder used when a write omits `folder`. Must be listed in write_folders.
+    default_folder: ""
 
   macos:
     # Display name for ~/Applications/<app_name>.app used to identify the launchd service in macOS Privacy & Security.

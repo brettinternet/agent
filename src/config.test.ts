@@ -256,6 +256,32 @@ describe("config loading and merging", () => {
     }
   });
 
+  it("rejects a notes default_folder outside write_folders", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-notes-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  notes:\n    write_folders: [Agent]\n    default_folder: Private\n",
+      );
+      expect(() => loadConfig(dir, {})).toThrow(
+        /default_folder.*Private.*must be listed in notes\.write_folders/,
+      );
+
+      await writeFile(
+        join(dir, "agent.yaml"),
+        "schema_version: 2\nextensions:\n  notes:\n    read_folders: [Agent]\n    write_folders: [' Agent ']\n    default_folder: agent\n",
+      );
+      const notesCfg = getExtensionConfig(loadConfig(dir, {}).extensions, notesExtension);
+      expect(notesCfg).toMatchObject({
+        read_folders: ["Agent"],
+        write_folders: ["Agent"],
+        default_folder: "agent",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("deepMerge does not mutate inputs", () => {
     const base = { a: { x: 1, y: 2 }, list: [1, 2] };
     const over = { a: { y: 3 }, list: [9] };

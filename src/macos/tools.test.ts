@@ -904,3 +904,224 @@ describe("macOS host tools safety and boundaries", () => {
     }
   });
 });
+
+interface FakeNote {
+  id: string;
+  name: string;
+  html: string;
+  text: string;
+  folder: FakeFolder;
+  locked?: boolean;
+  shared?: boolean;
+  attachments?: number;
+}
+interface FakeFolder {
+  name: string;
+  notes: FakeNote[];
+}
+
+/**
+ * Runs the real Notes JXA scripts against an in-memory Notes object model so the
+ * folder, password, shared, and attachment checks inside the scripts are exercised.
+ */
+function createFakeNotes(folders: FakeFolder[]) {
+  let nextId = 100;
+  const all = () => folders.flatMap((f) => f.notes);
+  const wrapNote = (n: FakeNote | undefined) => ({
+    exists: () => Boolean(n),
+    id: () => n?.id,
+    name: () => n?.name,
+    container: () => (n ? { name: () => n.folder.name } : null),
+    modificationDate: () => new Date("2026-01-02T03:04:05Z"),
+    passwordProtected: () => Boolean(n?.locked),
+    shared: () => Boolean(n?.shared),
+    attachments: () => new Array(n?.attachments ?? 0),
+    plaintext: () => n?.text,
+    get body() {
+      return () => n?.html;
+    },
+    set body(html: unknown) {
+      if (n) n.html = String(html);
+    },
+  });
+  const collection = (folder: FakeFolder) => ({
+    id: () => folder.notes.map((n) => n.id),
+    name: () => folder.notes.map((n) => n.name),
+    modificationDate: () => folder.notes.map(() => new Date("2026-01-02T03:04:05Z")),
+    passwordProtected: () => folder.notes.map((n) => Boolean(n.locked)),
+    byId: (id: string) => wrapNote(folder.notes.find((n) => n.id === id)),
+    push: (created: {
+      props: { name: string; body: string };
+      id?: () => string;
+      name?: () => string;
+    }) => {
+      const note: FakeNote = {
+        id: `note-${nextId++}`,
+        name: created.props.name,
+        html: created.props.body,
+        text: "",
+        folder,
+      };
+      folder.notes.push(note);
+      created.id = () => note.id;
+      created.name = () => note.name;
+    },
+  });
+  const app = {
+    folders: () => folders.map((f) => ({ name: () => f.name, notes: collection(f) })),
+    notes: { byId: (id: string) => wrapNote(all().find((n) => n.id === id)) },
+    Note: (props: { name: string; body: string }) => ({ props }),
+  };
+  const calls: unknown[] = [];
+  const runner: CommandRunner = {
+    async exec(argv) {
+      const payload = JSON.parse(argv[6] ?? "{}");
+      calls.push(payload);
+      try {
+        const run = new Function("Application", `${argv[4]}\nreturn run;`)(() => app) as (
+          args: string[],
+        ) => string;
+        return { exitCode: 0, stdout: run([argv[6] ?? "{}"]), stderr: "" };
+      } catch (err) {
+        return { exitCode: 1, stdout: "", stderr: (err as Error).message };
+      }
+    },
+  };
+  return { runner, calls };
+}
+
+describe("Apple Notes folder scoping", () => {
+  const macosConfig = {
+    app_name: "Personal Agent",
+    calendar: false,
+    reminders: false,
+    contacts: false,
+    notes: true,
+    mail: false,
+    imessage_read: false,
+    imessage_send: false,
+  };
+  const text = (res: { content?: Array<{ type: string; text?: string }> }) =>
+    JSON.parse(res.content?.[0]?.text ?? "null");
+
+  it("registers no Apple Notes tools when both folder lists are empty", () => {
+    const tools = createMacosTools({ config: macosConfig, platform: "darwin", domains: ["notes"] });
+    expect(tools.map((t) => t.name)).toEqual([]);
+  });
+
+  it("scopes search, read, and write to configured folders inside host code and the JXA scripts", async () => {
+    const agent: FakeFolder = { name: "Agent", notes: [] };
+    const priv: FakeFolder = { name: "Private", notes: [] };
+    const inboxA: FakeFolder = { name: "Inbox", notes: [] };
+    const inboxB: FakeFolder = { name: "Inbox", notes: [] };
+    agent.notes.push(
+      {
+        id: "n1",
+        name: "Plan",
+        html: "<div><h1>Plan</h1></div>",
+        text: `Plan ${"x".repeat(20_000)}`,
+        folder: agent,
+      },
+      { id: "n2", name: "Locked plan", html: "", text: "Plan secret", folder: agent, locked: true },
+      {
+        id: "n4",
+        name: "Plan photo",
+        html: "<div>img</div>",
+        text: "Plan photo",
+        folder: agent,
+        attachments: 1,
+      },
+      {
+        id: "n5",
+        name: "Plan shared",
+        html: "<div>s</div>",
+        text: "Plan shared",
+        folder: agent,
+        shared: true,
+      },
+    );
+    priv.notes.push({
+      id: "n3",
+      name: "Plan private",
+      html: "",
+      text: "Plan private",
+      folder: priv,
+    });
+    const { runner, calls } = createFakeNotes([agent, priv, inboxA, inboxB]);
+    const tools = createMacosTools({
+      config: macosConfig,
+      platform: "darwin",
+      domains: ["notes"],
+      runner,
+      notesReadFolders: [" agent "],
+      notesWriteFolders: ["Agent", "Inbox"],
+      notesDefaultFolder: "Agent",
+    });
+    expect(tools.map((t) => t.name)).toEqual(["notes_search", "notes_read", "notes_write"]);
+    const tool = (name: string) => {
+      const found = tools.find((t) => t.name === name);
+      if (!found) throw new Error(`missing ${name}`);
+      return (args: Record<string, unknown>) =>
+        found.execute(args as never, {} as never, {} as never);
+    };
+    const search = tool("notes_search");
+    const read = tool("notes_read");
+    const write = tool("notes_write");
+
+    // Search: only readable folders, password-protected notes skipped, unlisted folder rejected before JXA.
+    const found = text(await search({ query: "plan", source: "apple" }));
+    expect(calls.at(-1)).toEqual({ query: "plan", folders: [" agent "], limit: 10 });
+    expect(found.apple.map((n: { id: string }) => n.id)).toEqual(["n1", "n4", "n5"]);
+    expect(found.apple[0]).toMatchObject({ folder: "Agent", title: "Plan" });
+    const callsBefore = calls.length;
+    await expect(search({ query: "plan", folder: "Private" })).rejects.toThrow(/not readable/);
+    expect(calls.length).toBe(callsBefore);
+
+    // Read: bounded full text by id; notes outside read_folders and locked notes fail.
+    const note = text(await read({ id: "n1" }));
+    expect(note).toMatchObject({ id: "n1", folder: "Agent", title: "Plan", truncated: true });
+    expect(note.text).toHaveLength(16_000);
+    await expect(read({ id: "n3" })).rejects.toThrow(/not found in readable folders/);
+    await expect(read({ id: "n2" })).rejects.toThrow(/password-protected/);
+
+    // Write: unlisted folder rejected before JXA.
+    const writeCallsBefore = calls.length;
+    await expect(
+      write({ mode: "create", folder: "Private", title: "X", text: "y" }),
+    ).rejects.toThrow(/not writable/);
+    await expect(
+      write({ mode: "replace", folder: "Private", id: "n3", text: "y" }),
+    ).rejects.toThrow(/not writable/);
+    expect(calls.length).toBe(writeCallsBefore);
+
+    // create defaults to default_folder and returns the new id; ambiguous folder names fail.
+    const created = text(await write({ mode: "create", title: "Log <1>", text: "a & b" }));
+    expect(created).toMatchObject({ folder: "Agent", title: "Log <1>", created: true });
+    expect(agent.notes.at(-1)?.html).toBe("<div><h1>Log &lt;1&gt;</h1></div><div>a &amp; b</div>");
+    await expect(write({ mode: "create", folder: "inbox", title: "X", text: "y" })).rejects.toThrow(
+      /Ambiguous Notes folder/,
+    );
+
+    // append / replace by id, with container re-checked inside the script.
+    await write({ mode: "append", id: "n1", text: "<b>next</b>\nline" });
+    expect(agent.notes[0]?.html).toBe(
+      "<div><h1>Plan</h1></div><br>&lt;b&gt;next&lt;/b&gt;<br>line",
+    );
+    const replaced = text(
+      await write({ mode: "replace", folder: "Agent", id: "n1", text: "fresh" }),
+    );
+    expect(replaced).toEqual({ id: "n1", folder: "Agent", title: "Plan", updated: true });
+    expect(agent.notes[0]?.html).toBe("<div><h1>Plan</h1></div><div>fresh</div>");
+    await expect(write({ mode: "append", folder: "Inbox", id: "n1", text: "y" })).rejects.toThrow(
+      /Note not found in folder/,
+    );
+
+    // Refuse password-protected, attachment-bearing, and shared notes.
+    await expect(write({ mode: "append", id: "n2", text: "y" })).rejects.toThrow(
+      /password-protected/,
+    );
+    await expect(write({ mode: "replace", id: "n4", text: "y" })).rejects.toThrow(/attachments/);
+    await expect(write({ mode: "append", id: "n5", text: "y" })).rejects.toThrow(/shared note/);
+    expect(agent.notes.find((n) => n.id === "n4")?.html).toBe("<div>img</div>");
+  });
+});

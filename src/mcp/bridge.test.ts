@@ -596,7 +596,7 @@ describe("MCP host bridge tool classification and policy", () => {
       "calendar_delete",
       "reminders_add",
       "reminders_complete",
-      "notes_append",
+      "notes_write",
       "imessage_send",
       "create_snapshot",
       "set_time",
