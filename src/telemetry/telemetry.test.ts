@@ -925,8 +925,19 @@ describe("Usage summary", () => {
     tool("mcp_work_a_exec");
     tool("mcp_work_a_list");
     tool("read_/srv/private/notes");
+    // Hyphen- and underscore-delimited names still name the restricted host.
+    tool("work-a-status");
+    tool("work_a_disk");
+    tool("work-ab");
     telemetry.recordLedgerUsage({ caller: "main", provider: "work-a", model: "m", costUsd: 0.1 });
+    telemetry.recordLedgerUsage({
+      caller: "main",
+      provider: "work-a-ollama",
+      model: "llama3",
+      costUsd: 0.2,
+    });
     chat("main", 0.01);
+    chat("s_disk", 0.03);
     chat("s_work", 0.02);
     chat("s_deleted", 0.04);
     chat(null, 0.08);
@@ -939,6 +950,7 @@ describe("Usage summary", () => {
       sessions: new Map([
         ["main", "Main"],
         ["s_work", "Debug work-a disk"],
+        ["s_disk", "work-a-disk cleanup"],
       ]),
       redactor: {
         restrictedHosts: new Set(["work-a"]),
@@ -949,17 +961,20 @@ describe("Usage summary", () => {
     });
 
     const json = JSON.stringify(summary.groups);
-    expect(json).not.toMatch(/work[-_]a|\/srv\/private/i);
+    expect(json).not.toMatch(/work[-_]a(?![a-z0-9])|\/srv\/private/i);
     const rows = (dimension: string) =>
       summary.groups?.find((g) => g.dimension === dimension)?.rows ?? [];
     expect(rows("tool")).toEqual([
-      { key: "restricted.tool", calls: 3, errors: 0, p50_ms: 0, p95_ms: 0 },
+      { key: "restricted.tool", calls: 5, errors: 0, p50_ms: 0, p95_ms: 0 },
       { key: "memory_search", calls: 1, errors: 0, p50_ms: 0, p95_ms: 0 },
+      { key: "work-ab", calls: 1, errors: 0, p50_ms: 0, p95_ms: 0 },
     ]);
     expect(rows("model").map((r) => r.key)).toEqual(["restricted"]);
+    expect(rows("model")[0]?.cost_usd).toBeCloseTo(0.3, 9);
     const sessions = rows("session");
     expect(sessions.map((r) => [r.key, r.label, r.cost_usd])).toEqual([
       ["other", undefined, 0.12],
+      ["s_disk", undefined, 0.03],
       ["s_work", undefined, 0.02],
       ["main", "Main", 0.01],
     ]);
