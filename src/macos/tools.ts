@@ -7,10 +7,22 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { isSensitivePathInRoot, isSensitiveRelativePath } from "../repos/sensitive-paths.ts";
 import type { MacosConfig } from "./extension.ts";
+import {
+  type IndexedNote,
+  isNotesFolderListed,
+  NotesIndex,
+  type NotesListing,
+  type NotesSource,
+} from "./notes-index.ts";
 import { bunCommandRunner, type CommandRunner, runJxa } from "./runner.ts";
 
 const MAX_VAULT_FILE_BYTES = 64 * 1024;
 const NOTES_READ_MAX_CHARS = 16_000;
+const NOTES_SYNC_JXA_TIMEOUT_MS = 120_000;
+const NOTES_LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const NOTES_FETCH_BATCH = 200;
+// Up to 3 UTF-8 bytes per UTF-16 unit, plus JSON framing.
+const NOTES_FETCH_MAX_OUTPUT_BYTES = NOTES_FETCH_BATCH * NOTES_READ_MAX_CHARS * 3 + 64 * 1024;
 const APPLE_EPOCH_OFFSET_MS = Date.UTC(2001, 0, 1);
 const CALENDAR_JXA_TIMEOUT_MS = 45_000;
 
@@ -1097,16 +1109,15 @@ const JXA_NOTES_HELPERS = `
   const iso = (d) => (d ? d.toISOString() : null);
 `;
 
-const JXA_NOTES_SEARCH = `
+// Metadata only, via bulk property access per readable folder (no per-note Apple Events).
+const JXA_NOTES_LIST = `
 function run(argv) {
   ${JXA_NOTES_HELPERS}
   const req = JSON.parse(argv[0]);
-  const q = req.query.toLowerCase();
   const allowed = allowedSet(req.folders);
   const app = Application("Notes");
   const out = [];
   for (const f of app.folders()) {
-    if (out.length >= req.limit) break;
     const folder = String(f.name() || "");
     if (!allowed[norm(folder)]) continue;
     const notes = f.notes;
@@ -1116,17 +1127,42 @@ function run(argv) {
     const locked = notes.passwordProtected();
     for (let i = 0; i < ids.length; i++) {
       if (locked[i]) continue;
-      const title = String(titles[i] || "");
-      const body = String(notes.byId(ids[i]).plaintext() || "");
-      if (q && !(title.toLowerCase().includes(q) || body.toLowerCase().includes(q))) continue;
-      out.push({
-        id: String(ids[i]),
-        folder,
-        title,
-        modified: iso(modified[i]),
-        snippet: body.replace(/\\s+/g, " ").trim().slice(0, 300),
-      });
-      if (out.length >= req.limit) break;
+      out.push({ id: String(ids[i]), folder, title: String(titles[i] || ""), modified: iso(modified[i]) });
+    }
+  }
+  return JSON.stringify(out);
+}
+`;
+
+// Plaintext for a batch of listed ids. One bulk plaintext() read per readable folder is far
+// cheaper than per-note Apple Events; only the requested ids are returned.
+const JXA_NOTES_FETCH = `
+function run(argv) {
+  ${JXA_NOTES_HELPERS}
+  const req = JSON.parse(argv[0]);
+  const allowed = allowedSet(req.folders);
+  const wanted = {};
+  for (const id of req.ids) wanted[id] = true;
+  const app = Application("Notes");
+  const out = [];
+  for (const f of app.folders()) {
+    if (!allowed[norm(f.name())]) continue;
+    const notes = f.notes;
+    const ids = notes.id();
+    if (!ids.some((id) => wanted[id])) continue;
+    const locked = notes.passwordProtected();
+    let texts = null;
+    try {
+      texts = notes.plaintext();
+      // Discard the bulk read if the folder changed between calls, so no text lands on the wrong id.
+      if (String(notes.id()) !== String(ids)) texts = null;
+    } catch (_) {}
+    for (let i = 0; i < ids.length; i++) {
+      if (!wanted[ids[i]] || locked[i]) continue;
+      try {
+        const text = texts ? texts[i] : notes.byId(ids[i]).plaintext();
+        out.push({ id: String(ids[i]), text: String(text || "").slice(0, req.maxChars) });
+      } catch (_) {}
     }
   }
   return JSON.stringify(out);
@@ -1163,6 +1199,13 @@ function run(argv) {
   ${JXA_NOTES_HELPERS}
   const req = JSON.parse(argv[0]);
   const app = Application("Notes");
+  const indexed = (n) => {
+    try {
+      return { modified: iso(n.modificationDate()), text: String(n.plaintext() || "").slice(0, req.maxChars) };
+    } catch (_) {
+      return null;
+    }
+  };
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\\n/g, "<br>");
   const target = norm(req.folder);
   if (req.mode === "create") {
@@ -1172,7 +1215,7 @@ function run(argv) {
     const folder = matches[0];
     const created = app.Note({ name: req.title, body: "<div><h1>" + esc(req.title) + "</h1></div><div>" + esc(req.text) + "</div>" });
     folder.notes.push(created);
-    return JSON.stringify({ id: String(created.id()), folder: String(folder.name() || ""), title: String(created.name() || ""), created: true });
+    return JSON.stringify({ id: String(created.id()), folder: String(folder.name() || ""), title: String(created.name() || ""), created: true, index: indexed(created) });
   }
   const note = app.notes.byId(req.id);
   const notFound = "Note not found in folder " + req.folder + ": " + req.id;
@@ -1189,7 +1232,7 @@ function run(argv) {
   } else {
     note.body = "<div><h1>" + esc(title) + "</h1></div><div>" + esc(req.text) + "</div>";
   }
-  return JSON.stringify({ id: String(note.id()), folder: folderName, title, updated: true });
+  return JSON.stringify({ id: String(note.id()), folder: folderName, title, updated: true, index: indexed(note) });
 }
 `;
 
@@ -1711,12 +1754,6 @@ export function queryRecentIMessages(
   }
 }
 
-/** Apple Notes folders match case-insensitively after trimming, by the folder's own name. */
-export function isNotesFolderListed(name: string, folders: readonly string[]): boolean {
-  const needle = name.trim().toLowerCase();
-  return needle.length > 0 && folders.some((entry) => entry.trim().toLowerCase() === needle);
-}
-
 /**
  * Validates `notes_write` args and resolves the target folder (`folder` or `default_folder`)
  * against `write_folders`. Shared by the tool and the policy gate so bad calls never reach approval.
@@ -1761,8 +1798,43 @@ export interface AppleNoteCreated {
 export function createAppleNote(
   runner: CommandRunner,
   note: { folder: string; title: string; text: string },
+  index?: NotesIndexTarget,
 ): Promise<AppleNoteCreated> {
-  return runJxa<AppleNoteCreated>(runner, JXA_NOTES_WRITE, { mode: "create", ...note });
+  return writeAppleNote(runner, { mode: "create", ...note }, index) as Promise<AppleNoteCreated>;
+}
+
+/** Index to upsert a written note into; skipped when its folder is not in `readFolders`. */
+export interface NotesIndexTarget {
+  notesIndex: NotesIndex;
+  readFolders: readonly string[];
+}
+
+/**
+ * Runs `JXA_NOTES_WRITE` (folder already resolved against `write_folders`) and upserts the
+ * written note into the index. An index failure never fails the write; the next sync catches up.
+ */
+async function writeAppleNote(
+  runner: CommandRunner,
+  request: { mode: "create" | "append" | "replace"; folder: string; text: string } & (
+    | { title: string }
+    | { id: string }
+  ),
+  index?: NotesIndexTarget,
+): Promise<{ id: string; folder: string; title: string }> {
+  const { index: indexed, ...res } = await runJxa<{
+    id: string;
+    folder: string;
+    title: string;
+    index?: Pick<IndexedNote, "modified" | "text"> | null;
+  }>(runner, JXA_NOTES_WRITE, { ...request, maxChars: NOTES_READ_MAX_CHARS });
+  if (index && indexed) {
+    try {
+      index.notesIndex.upsert({ ...res, ...indexed }, index.readFolders);
+    } catch {
+      // The note was written; the next sync picks it up.
+    }
+  }
+  return res;
 }
 
 export type MacosToolDomain = "host_time" | "calendar" | "reminders" | "notes" | "comms";
@@ -1779,6 +1851,8 @@ export interface MacosToolsOptions {
   notesWriteFolders?: readonly string[];
   /** Folder used when `notes_write` omits `folder`. */
   notesDefaultFolder?: string;
+  /** FTS5 mirror backing `notes_search` (defaults to an in-memory index). */
+  notesIndex?: NotesIndex;
   chatDbPath?: string;
   runner?: CommandRunner;
   /** Optional subset of macOS tool domains to register (defaults to all domains). */
@@ -2389,6 +2463,35 @@ export function createMacosTools(options: MacosToolsOptions) {
     const defaultFolder = options.notesDefaultFolder ?? "";
     const appleRead = cfg.notes && readFolders.length > 0;
     const appleWrite = cfg.notes && writeFolders.length > 0;
+    const notesIndex = appleRead ? (options.notesIndex ?? new NotesIndex()) : null;
+    const notesSource: NotesSource = {
+      list: (folders) =>
+        runJxa<NotesListing[]>(
+          runner,
+          JXA_NOTES_LIST,
+          { folders },
+          NOTES_SYNC_JXA_TIMEOUT_MS,
+          NOTES_LIST_MAX_OUTPUT_BYTES,
+        ),
+      async fetch(ids, folders) {
+        const out: Array<{ id: string; text: string }> = [];
+        for (let i = 0; i < ids.length; i += NOTES_FETCH_BATCH) {
+          const batch = await runJxa<Array<{ id: string; text: string }>>(
+            runner,
+            JXA_NOTES_FETCH,
+            {
+              folders,
+              ids: ids.slice(i, i + NOTES_FETCH_BATCH),
+              maxChars: NOTES_READ_MAX_CHARS,
+            },
+            NOTES_SYNC_JXA_TIMEOUT_MS,
+            NOTES_FETCH_MAX_OUTPUT_BYTES,
+          );
+          out.push(...batch);
+        }
+        return out;
+      },
+    };
     const assertReadable = (folder: string) => {
       if (!isNotesFolderListed(folder, readFolders)) {
         throw new Error(
@@ -2417,13 +2520,28 @@ export function createMacosTools(options: MacosToolsOptions) {
             const source = args.source ?? "all";
             const limit = args.limit ?? 10;
             if (args.folder !== undefined) assertReadable(args.folder);
-            const result: { apple?: unknown[]; vault?: unknown[] } = {};
-            if ((source === "all" || source === "apple") && appleRead) {
-              result.apple = await runJxa<unknown[]>(runner, JXA_NOTES_SEARCH, {
-                query: args.query,
-                folders: args.folder !== undefined ? [args.folder] : readFolders,
+            const result: {
+              apple?: unknown[];
+              vault?: unknown[];
+              stale?: true;
+              last_sync?: string;
+              sync_error?: string;
+            } = {};
+            if ((source === "all" || source === "apple") && notesIndex) {
+              try {
+                await notesIndex.refresh(readFolders, notesSource);
+              } catch (err) {
+                const lastSync = notesIndex.lastSyncMs();
+                if (lastSync === null) throw err;
+                result.stale = true;
+                result.last_sync = new Date(lastSync).toISOString();
+                result.sync_error = err instanceof Error ? err.message : String(err);
+              }
+              result.apple = notesIndex.search(
+                args.query,
+                args.folder !== undefined ? [args.folder] : readFolders,
                 limit,
-              });
+              );
             }
             if ((source === "all" || source === "vault") && vaultDir) {
               result.vault = await searchVaultNotes(vaultDir, args.query, limit);
@@ -2497,19 +2615,16 @@ export function createMacosTools(options: MacosToolsOptions) {
           async execute(args) {
             const target = resolveNotesWrite(args, writeFolders, defaultFolder);
             if (!target.ok) throw new Error(target.reason);
-            const res =
-              args.mode === "create"
-                ? await createAppleNote(runner, {
-                    folder: target.folder,
-                    title: args.title ?? "",
-                    text: args.text,
-                  })
-                : await runJxa(runner, JXA_NOTES_WRITE, {
-                    mode: args.mode,
-                    folder: target.folder,
-                    id: args.id,
-                    text: args.text,
-                  });
+            const res = await writeAppleNote(
+              runner,
+              {
+                mode: args.mode,
+                folder: target.folder,
+                ...(args.mode === "create" ? { title: args.title ?? "" } : { id: args.id ?? "" }),
+                text: args.text,
+              },
+              notesIndex ? { notesIndex, readFolders } : undefined,
+            );
             return { content: [{ type: "text", text: JSON.stringify(res) }] };
           },
         }),

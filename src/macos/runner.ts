@@ -152,10 +152,11 @@ export async function runJxa<T>(
   script: string,
   payload: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxOutputBytes?: number,
 ): Promise<T> {
   const result = await runner.exec(
     ["/usr/bin/osascript", "-l", "JavaScript", "-e", script, "--", JSON.stringify(payload)],
-    { timeoutMs },
+    { timeoutMs, ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}) },
   );
   if (result.exitCode !== 0) {
     const detail = result.stderr.trim().slice(0, 300) || `exit ${result.exitCode}`;

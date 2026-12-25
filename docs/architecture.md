@@ -331,9 +331,20 @@ structural boundaries enforce safety:
    with attachments or shared notes; `replace` always requires Tier-2 approval.
    The operator-only `/note <text>` host command reuses the same create path to
    add a new note in `default_folder` without a model turn; model output,
-   schedules, and inbound content cannot reach it. `skill_read`
-   (`src/skills/loader.ts`) fails closed to skill directory names explicitly
-   listed in `extensions.skills.allow`.
+   schedules, and inbound content cannot reach it. `notes_search` ranks Apple
+   results (bm25 with snippets) from a local SQLite FTS5 mirror,
+   `.state/notes-index.sqlite` (owner-only `0600`, created on first use only on
+   macOS with `read_folders` set, excluded from backups, never copied to
+   worktrees, never logged). A search re-syncs when the last sync is over 60
+   seconds old: one bulk metadata listing of `read_folders`, then plaintext only
+   for new or modified notes; deleted notes and folders removed from
+   `read_folders` are purged (the file is deleted at startup when Apple Notes
+   reads are disabled). `notes_write` and `/note` upsert readable notes
+   directly. A failed refresh errors, or returns `stale: true` with `last_sync`
+   when an earlier sync exists. `notes_read` always reads live by id. Doctor's
+   `notes:index` reports only presence, row count, and last sync age.
+   `skill_read` (`src/skills/loader.ts`) fails closed to skill directory names
+   explicitly listed in `extensions.skills.allow`.
 6. **Herdr capability containment:** Herdr supervision targets an explicit
    session (never inherited `HERDR_*` env), confines layouts and agent launches
    to canonical `allowed_roots`, defaults spawned coding agents to isolated git

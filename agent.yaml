@@ -357,6 +357,7 @@ extensions:
     # Optional read-only Markdown notes vault directory (works on macOS and Linux containers, e.g. ../notes or /app/notes).
     vault_dir: ""
     # Apple Notes folders the assistant may search and read. Empty = no Apple Notes read access.
+    # Searches use an owner-only FTS5 mirror of these folders at .state/notes-index.sqlite.
     read_folders: []
     # Apple Notes folders the assistant may create/append/replace in. Empty = no Apple Notes write access.
     # create and append run without approval; replace always requires approval.

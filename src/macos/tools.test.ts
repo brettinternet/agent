@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NotesIndex } from "./notes-index.ts";
 import type { CommandRunner } from "./runner.ts";
 import {
   createMacosTools,
@@ -911,6 +912,7 @@ interface FakeNote {
   html: string;
   text: string;
   folder: FakeFolder;
+  modified?: string;
   locked?: boolean;
   shared?: boolean;
   attachments?: number;
@@ -926,13 +928,15 @@ interface FakeFolder {
  */
 function createFakeNotes(folders: FakeFolder[]) {
   let nextId = 100;
+  let failing = false;
   const all = () => folders.flatMap((f) => f.notes);
+  const modified = (n: FakeNote | undefined) => new Date(n?.modified ?? "2026-01-02T03:04:05Z");
   const wrapNote = (n: FakeNote | undefined) => ({
     exists: () => Boolean(n),
     id: () => n?.id,
     name: () => n?.name,
     container: () => (n ? { name: () => n.folder.name } : null),
-    modificationDate: () => new Date("2026-01-02T03:04:05Z"),
+    modificationDate: () => modified(n),
     passwordProtected: () => Boolean(n?.locked),
     shared: () => Boolean(n?.shared),
     attachments: () => new Array(n?.attachments ?? 0),
@@ -947,24 +951,20 @@ function createFakeNotes(folders: FakeFolder[]) {
   const collection = (folder: FakeFolder) => ({
     id: () => folder.notes.map((n) => n.id),
     name: () => folder.notes.map((n) => n.name),
-    modificationDate: () => folder.notes.map(() => new Date("2026-01-02T03:04:05Z")),
+    modificationDate: () => folder.notes.map(modified),
     passwordProtected: () => folder.notes.map((n) => Boolean(n.locked)),
+    plaintext: () => folder.notes.map((n) => n.text),
     byId: (id: string) => wrapNote(folder.notes.find((n) => n.id === id)),
-    push: (created: {
-      props: { name: string; body: string };
-      id?: () => string;
-      name?: () => string;
-    }) => {
+    push: (created: { props: { name: string; body: string } } & Record<string, unknown>) => {
       const note: FakeNote = {
         id: `note-${nextId++}`,
         name: created.props.name,
         html: created.props.body,
-        text: "",
+        text: created.props.body.replace(/<[^>]+>/g, " "),
         folder,
       };
       folder.notes.push(note);
-      created.id = () => note.id;
-      created.name = () => note.name;
+      Object.assign(created, wrapNote(note));
     },
   });
   const app = {
@@ -977,6 +977,7 @@ function createFakeNotes(folders: FakeFolder[]) {
     async exec(argv) {
       const payload = JSON.parse(argv[6] ?? "{}");
       calls.push(payload);
+      if (failing) return { exitCode: 1, stdout: "", stderr: "Notes got an error: not allowed" };
       try {
         const run = new Function("Application", `${argv[4]}\nreturn run;`)(() => app) as (
           args: string[],
@@ -987,7 +988,13 @@ function createFakeNotes(folders: FakeFolder[]) {
       }
     },
   };
-  return { runner, calls };
+  return {
+    runner,
+    calls,
+    setFailing: (value: boolean) => {
+      failing = value;
+    },
+  };
 }
 
 describe("Apple Notes folder scoping", () => {
@@ -1070,9 +1077,13 @@ describe("Apple Notes folder scoping", () => {
 
     // Search: only readable folders, password-protected notes skipped, unlisted folder rejected before JXA.
     const found = text(await search({ query: "plan", source: "apple" }));
-    expect(calls.at(-1)).toEqual({ query: "plan", folders: [" agent "], limit: 10 });
-    expect(found.apple.map((n: { id: string }) => n.id)).toEqual(["n1", "n4", "n5"]);
-    expect(found.apple[0]).toMatchObject({ folder: "Agent", title: "Plan" });
+    expect(calls[0]).toEqual({ folders: [" agent "] });
+    expect(found.apple.map((n: { id: string }) => n.id).sort()).toEqual(["n1", "n4", "n5"]);
+    expect(found.apple.find((n: { id: string }) => n.id === "n1")).toMatchObject({
+      folder: "Agent",
+      title: "Plan",
+      modified: "2026-01-02T03:04:05.000Z",
+    });
     const callsBefore = calls.length;
     await expect(search({ query: "plan", folder: "Private" })).rejects.toThrow(/not readable/);
     expect(calls.length).toBe(callsBefore);
@@ -1123,5 +1134,121 @@ describe("Apple Notes folder scoping", () => {
     await expect(write({ mode: "replace", id: "n4", text: "y" })).rejects.toThrow(/attachments/);
     await expect(write({ mode: "append", id: "n5", text: "y" })).rejects.toThrow(/shared note/);
     expect(agent.notes.find((n) => n.id === "n4")?.html).toBe("<div>img</div>");
+  });
+
+  it("serves search from the FTS5 index, re-fetching only changed notes and purging removed ones", async () => {
+    const agent: FakeFolder = { name: "Agent", notes: [] };
+    const other: FakeFolder = { name: "Other", notes: [] };
+    agent.notes.push(
+      { id: "a1", name: "Groceries", html: "", text: "apples and pears", folder: agent },
+      { id: "a2", name: "Trip", html: "", text: "pack the tent", folder: agent },
+    );
+    other.notes.push({ id: "o1", name: "Recipe", html: "", text: "apples crumble", folder: other });
+    const fake = createFakeNotes([agent, other]);
+    let now = 1_000_000;
+    const index = new NotesIndex(":memory:", () => now);
+    const toolsFor = (readFolders: string[]) => {
+      const tools = createMacosTools({
+        config: macosConfig,
+        platform: "darwin",
+        domains: ["notes"],
+        runner: fake.runner,
+        notesReadFolders: readFolders,
+        notesWriteFolders: ["Agent"],
+        notesIndex: index,
+      });
+      return (name: string, args: Record<string, unknown>) => {
+        const found = tools.find((t) => t.name === name);
+        if (!found) throw new Error(`missing ${name}`);
+        return found.execute(args as never, {} as never, {} as never).then(text);
+      };
+    };
+    const fetchedIds = (from: number) =>
+      fake.calls.slice(from).flatMap((c) => (c as { ids?: string[] }).ids ?? []);
+    const ids = (res: { apple: Array<{ id: string }> }) => res.apple.map((n) => n.id).sort();
+    let call = toolsFor(["Agent", "Other"]);
+
+    // Cold: one metadata listing plus one plaintext fetch for every note; bm25-ranked hits with snippets.
+    const cold = await call("notes_search", { query: "apples" });
+    expect(fake.calls).toHaveLength(2);
+    expect(fetchedIds(0).sort()).toEqual(["a1", "a2", "o1"]);
+    expect(ids(cold)).toEqual(["a1", "o1"]);
+    expect(cold.apple[0]).toEqual({
+      id: expect.any(String),
+      folder: expect.any(String),
+      title: expect.any(String),
+      modified: "2026-01-02T03:04:05.000Z",
+      snippet: expect.stringContaining("apples"),
+    });
+    expect(ids(await call("notes_search", { query: "apples", folder: "other" }))).toEqual(["o1"]);
+
+    // Warm: no Apple Events at all.
+    expect(ids(await call("notes_search", { query: "tent" }))).toEqual(["a2"]);
+    expect(fake.calls).toHaveLength(2);
+
+    // Quote/operator input is escaped through the shared FTS helper instead of breaking MATCH.
+    expect(ids(await call("notes_search", { query: '"apples* AND (pears^' }))).toEqual(["a1"]);
+    expect(ids(await call("notes_search", { query: 'NEAR("' }))).toEqual([]);
+
+    // After the sync window: only the modified note is re-fetched; deleted notes are purged.
+    now += 61_000;
+    const before = fake.calls.length;
+    const a2 = agent.notes[1] as FakeNote;
+    a2.text = "pack the stove";
+    a2.modified = "2026-02-01T00:00:00Z";
+    agent.notes.shift();
+    expect(ids(await call("notes_search", { query: "stove" }))).toEqual(["a2"]);
+    expect(fetchedIds(before)).toEqual(["a2"]);
+    expect(ids(await call("notes_search", { query: "pears" }))).toEqual([]);
+    expect(ids(await call("notes_search", { query: "tent" }))).toEqual([]);
+
+    // notes_write upserts the written note without a resync.
+    const created = await call("notes_write", {
+      mode: "create",
+      folder: "Agent",
+      title: "Packing",
+      text: "lantern",
+    });
+    expect(created).toEqual({
+      id: expect.any(String),
+      folder: "Agent",
+      title: "Packing",
+      created: true,
+    });
+    const afterWrite = fake.calls.length;
+    expect(ids(await call("notes_search", { query: "lantern" }))).toEqual([created.id]);
+    expect(fake.calls.length).toBe(afterWrite);
+
+    // Removing a folder from read_folders purges its rows on the next sync, even inside the window.
+    call = toolsFor(["Agent"]);
+    expect(ids(await call("notes_search", { query: "" }))).toEqual(["a2", created.id].sort());
+    expect(fake.calls.length).toBe(afterWrite + 1);
+    // Re-adding the folder re-fetches its note, proving the rows were deleted rather than hidden.
+    const readd = fake.calls.length;
+    await toolsFor(["Agent", "Other"])("notes_search", { query: "" });
+    expect(fetchedIds(readd)).toEqual(["o1"]);
+    call = toolsFor(["Agent"]);
+    await call("notes_search", { query: "" });
+
+    // A failed refresh is reported: stale results with the last sync time, or an error before any sync.
+    now += 61_000;
+    fake.setFailing(true);
+    const stale = await call("notes_search", { query: "stove" });
+    expect(stale).toMatchObject({
+      stale: true,
+      last_sync: new Date(now - 61_000).toISOString(),
+      sync_error: expect.stringContaining("not allowed"),
+    });
+    expect(ids(stale)).toEqual(["a2"]);
+    const neverSynced = createMacosTools({
+      config: macosConfig,
+      platform: "darwin",
+      domains: ["notes"],
+      runner: fake.runner,
+      notesReadFolders: ["Agent"],
+    }).find((t) => t.name === "notes_search");
+    await expect(
+      neverSynced?.execute({ query: "stove" } as never, {} as never, {} as never),
+    ).rejects.toThrow(/not allowed/);
   });
 });
