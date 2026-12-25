@@ -27,6 +27,7 @@ import {
   type SupervisionController,
   type SupervisionStatus,
 } from "../inbox/presence.ts";
+import { captureAppleNote } from "../macos/notes-extension.ts";
 import { isThinkingLevel } from "../models.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import { formatScheduleSpec } from "../schedules/cron.ts";
@@ -772,7 +773,7 @@ export async function handleSlashCommand(
         : "Started a fresh thread. Earlier messages stay searchable via history recall and durable memory.";
     }
     case "note":
-      return service.captureNote(args);
+      return captureAppleNote(service.hostContext, args);
     case "handoff": {
       const instructions = args.trim();
       const result = await service.createHandoff({
