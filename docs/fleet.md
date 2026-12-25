@@ -272,10 +272,13 @@ In `desk` mode a Herdr `blocked` or `completed` event sends nothing on its own
 (a run member's stop is covered by the [run report](#run-report)): `completed`
 is suppressed and `blocked` is held until the operator leaves the desk, when it
 relays like any `away` event. When an entry enters the queue the operator gets
-one low-urgency notice with a Focus-in-Herdr link and no model call. The notice
-is withdrawn when the entry resolves or its terminal is focused. An entry still
-in the queue is notified again at most every `renudge_seconds` (default `3600`)
-and at most three times in total.
+one low-urgency notice with a Focus-in-Herdr link and no model call — except for
+children overseen by a live non-`error` supervisor (via `parent` or a shared
+`run` label with a live `role=supervisor` on the same host), which stay silent
+unless blocked on `auth` or once their supervisor exits or errors. The notice is
+withdrawn when the entry resolves, becomes supervised, or its terminal is
+focused. An entry still in the queue is notified again at most every
+`renudge_seconds` (default `3600`) and at most three times in total.
 
 In `away` and `autopilot`, Herdr events relay exactly as before and only
 [stuck notices](#stuck-notices) are sent; the queue stays available through
@@ -298,7 +301,7 @@ brief, whichever is later.
 | Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ...        |
 | Runs              | Runs that started, stopped, or closed in the period, with their `bl` items' status and criteria now |
 | Agents            | Agents whose state changed in the period, grouped by `run` then `bl`, with their state now          |
-| Needs you         | The `fleet_status` attention queue, when it is not empty                                            |
+| Needs you         | Unsupervised (and `auth`) `fleet_status` attention entries, when not empty                          |
 | Keepalive actions | Keepalive actions in the period by action, when any                                                 |
 
 The brief is composed from stored records and one fleet snapshot with no model

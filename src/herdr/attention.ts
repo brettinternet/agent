@@ -14,6 +14,14 @@ import {
 /** Desktop notices per queue entry, including the first. */
 export const MAX_ATTENTION_NOTICES = 3;
 
+/** Agent states in which a supervisor terminal is considered live and able to handle children. */
+export const LIVE_SUPERVISOR_STATES: ReadonlySet<string> = new Set([
+  "working",
+  "idle",
+  "done",
+  "blocked",
+]);
+
 export type FleetAttentionClass = "auth" | "error" | "orphaned" | "blocked" | "stalled" | "done";
 
 const CLASS_RANK: Record<FleetAttentionClass, number> = {
@@ -69,6 +77,36 @@ function walk(nodes: readonly FleetNode[], visit: (node: FleetNode) => void): vo
 /** Hosts whose nodes carry full detail (reachable and not restricted). */
 function trackedHosts(status: FleetStatus): FleetStatus["hosts"] {
   return status.hosts.filter((h) => !h.unreachable && !h.restricted);
+}
+
+/**
+ * Returns IDs of fleet nodes overseen by a live supervisor on the same host: either nested under a
+ * live parent in the fleet tree, or (when not itself a supervisor) sharing a `run` label with a
+ * live `role=supervisor` node on that host.
+ */
+export function supervisedNodeIds(status: FleetStatus): Set<string> {
+  const supervised = new Set<string>();
+  for (const host of trackedHosts(status)) {
+    const liveSupervisorRuns = new Set<string>();
+    walk(host.agents, (node) => {
+      if (node.role === "supervisor" && node.run && LIVE_SUPERVISOR_STATES.has(node.status)) {
+        liveSupervisorRuns.add(node.run);
+      }
+    });
+    const visit = (nodes: readonly FleetNode[], parent: FleetNode | null): void => {
+      for (const node of nodes) {
+        const parentSupervising = parent !== null && LIVE_SUPERVISOR_STATES.has(parent.status);
+        const runSupervising =
+          node.role !== "supervisor" && Boolean(node.run && liveSupervisorRuns.has(node.run));
+        if (parentSupervising || runSupervising) {
+          supervised.add(node.id);
+        }
+        visit(node.children, node);
+      }
+    };
+    visit(host.agents, null);
+  }
+  return supervised;
 }
 
 /**
@@ -263,7 +301,15 @@ export class FleetAttention {
     const tx = this.db.transaction(() => {
       for (const entry of entries) {
         const row = this.get(entry.id);
-        if (!row || row.notices >= MAX_ATTENTION_NOTICES || !notifiable(entry)) continue;
+        if (!row) continue;
+        if (!notifiable(entry)) {
+          if (row.outstanding) {
+            toWithdraw.push(attentionNoticeTag(row.id));
+            update.run(row.notices, row.last_notified_ms, 0, row.id);
+          }
+          continue;
+        }
+        if (row.notices >= MAX_ATTENTION_NOTICES) continue;
         const due =
           row.last_notified_ms === null ||
           nowMs - row.last_notified_ms >= this.config.renudge_seconds * 1000;
@@ -379,9 +425,10 @@ export class FleetAttentionMonitor {
     const { fleet, attention } = this.options;
     const status = await fleet.query();
     const mode = this.options.mode();
+    const supervised = supervisedNodeIds(status);
     const runs = new Map<string, string>();
     const notifiable = (entry: FleetAttentionEntry): boolean => {
-      if (mode === "desk") return true;
+      if (mode === "desk") return entry.class === "auth" || !supervised.has(entry.id);
       const run = this.options.stuckRun?.(entry, status, mode) ?? null;
       if (run) runs.set(entry.id, run);
       return run !== null;

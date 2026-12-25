@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SupervisionMode } from "../inbox/presence.ts";
 import { redactInboxText } from "../inbox/store.ts";
+import { supervisedNodeIds } from "./attention.ts";
 import { type Fleet, type FleetNode, type FleetStatus, formatAttentionLine } from "./fleet.ts";
 import type { RunPeriodReport, RunReporter } from "./run-report.ts";
 import { flattenNodes } from "./runs.ts";
@@ -367,7 +368,10 @@ export class ReturnBrief {
     const changed = (fleet?.hosts ?? [])
       .flatMap((host) => flattenNodes(host.agents))
       .filter((node) => node.status_seconds !== null && node.status_seconds * 1000 <= span);
-    const attention = fleet?.attention ?? [];
+    const supervised = fleet ? supervisedNodeIds(fleet) : new Set<string>();
+    const attention = (fleet?.attention ?? []).filter(
+      (entry) => entry.class === "auth" || !supervised.has(entry.id),
+    );
     const autoCount = auto.reduce((sum, g) => sum + g.count, 0);
     const keepaliveCount = keepalive.reduce((sum, g) => sum + g.count, 0);
 

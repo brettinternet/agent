@@ -9,6 +9,7 @@ import {
 } from "../inbox/store.ts";
 import type { PolicyGate } from "../policy/gate.ts";
 import type { QuestionStore } from "../questions/store.ts";
+import { LIVE_SUPERVISOR_STATES } from "./attention.ts";
 import {
   assertValidWatchName,
   type HerdrAgentInfo,
@@ -127,16 +128,30 @@ function extractAgentAlertMetadata(
   };
 }
 
-const LIVE_SUPERVISOR_STATES: ReadonlySet<string> = new Set(["working", "idle", "done", "blocked"]);
-
-function hasLiveSupervisorParent(
+function hasLiveSupervisor(
   agent: HerdrAgentInfo,
   liveByPane: ReadonlyMap<string, HerdrAgentInfo>,
 ): boolean {
   const parentAddr = agent.parent?.trim();
-  if (!parentAddr) return false;
-  const parent = liveByPane.get(parentAddr);
-  return parent !== undefined && LIVE_SUPERVISOR_STATES.has(parent.agent_status);
+  if (parentAddr) {
+    const parent = liveByPane.get(parentAddr);
+    if (parent !== undefined && LIVE_SUPERVISOR_STATES.has(parent.agent_status)) {
+      return true;
+    }
+  }
+  const run = agent.labels?.run?.trim();
+  if (!run || agent.labels?.role === "supervisor") return false;
+  for (const candidate of liveByPane.values()) {
+    if (candidate.pane_id === agent.pane_id) continue;
+    if (
+      candidate.labels?.role === "supervisor" &&
+      candidate.labels?.run?.trim() === run &&
+      LIVE_SUPERVISOR_STATES.has(candidate.agent_status)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -708,7 +723,7 @@ export class HerdrWatcher {
       const isBlockedUnfocused =
         live.agent_status === "blocked" &&
         (!this.ignoreFocused || !live.focused) &&
-        !hasLiveSupervisorParent(live, liveByPane);
+        (live.status_kind === "auth" || !hasLiveSupervisor(live, liveByPane));
       const seq = live.state_change_seq ?? 0;
 
       if (isBlockedUnfocused) {
@@ -824,7 +839,8 @@ export class HerdrWatcher {
       }
 
       if (live.agent_status === "done") {
-        const isDoneUnfocused = !this.ignoreFocused || !live.focused;
+        const isDoneUnfocused =
+          (!this.ignoreFocused || !live.focused) && !hasLiveSupervisor(live, liveByPane);
         const seq = live.state_change_seq ?? 0;
 
         if (!isDoneUnfocused) {
