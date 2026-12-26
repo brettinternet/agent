@@ -496,7 +496,13 @@ extensions:
   mcp_browser:
     type: mcp_remote
     url: http://browser.internal:8931/mcp
-    allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]
+    allow_tools:
+      [
+        browser_navigate,
+        browser_snapshot,
+        browser_take_screenshot,
+        browser_wait_for,
+      ]
 ```
 
 - `loadConfig()` fails closed on a v1 file with a message that points to a
@@ -637,9 +643,9 @@ boundary is the deployment:
   refuses loopback, RFC 1918, link-local and metadata (`169.254/16`,
   `fe80::/10`), carrier-grade NAT (`100.64/10`), IPv4-mapped IPv6, tailnet, and
   `.local` destinations, on every hop including redirects.
-- Only navigate, snapshot, and screenshot are allowlisted. Script evaluation,
-  code execution, upload, network inspection, and cookie tools are denied by
-  name.
+- Only navigate, snapshot, screenshot, and wait_for are allowlisted. Script
+  evaluation, code execution, upload, network inspection, and cookie tools are
+  denied by name.
 - Results are `untrusted` and `public`, and a browser call is an egress sink
   under §9.
 

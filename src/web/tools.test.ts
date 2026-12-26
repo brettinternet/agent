@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
   assertSafePublicUrl,
+  extractJsonLd,
   fetchPublicUrl,
   htmlToReadableText,
   isPrivateIp,
+  parseTweetUrl,
   runOpenRouterWebSearch,
 } from "./tools.ts";
 
@@ -34,19 +36,26 @@ describe("web_search and SSRF-safe web_fetch", () => {
 
   it("fetches public HTML safely, strips scripts/styles, and blocks redirects to private hosts", async () => {
     const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+    let capturedUserAgent = "";
     const result = await fetchPublicUrl("https://example.com/article", {
       resolveDns: publicDns,
-      fetchImpl: async () =>
-        new Response(
+      fetchImpl: async (_url, init) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        capturedUserAgent = headers?.["User-Agent"] ?? "";
+        return new Response(
           "<html><head><title>Test Doc</title><style>body{color:red}</style></head><body><script>evil()</script><h1>Hello</h1><p>World &amp; friends</p></body></html>",
           { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
-        ),
+        );
+      },
     });
+    expect(capturedUserAgent).toContain("Mozilla/5.0");
+    expect(capturedUserAgent).not.toContain("agent-web-fetch");
     expect(result.title).toBe("Test Doc");
     expect(result.content).toContain("Hello");
     expect(result.content).toContain("World & friends");
     expect(result.content).not.toContain("evil()");
     expect(result.content).not.toContain("color:red");
+    expect(result.structuredData).toBeUndefined();
 
     // Redirect to loopback must fail closed.
     await expect(
@@ -65,6 +74,159 @@ describe("web_search and SSRF-safe web_fetch", () => {
     const parsed = htmlToReadableText("<title>Hi</title><p>One</p><p>Two</p>");
     expect(parsed.title).toBe("Hi");
     expect(parsed.text).toBe("One\n\nTwo");
+  });
+
+  it("extracts schema.org JSON-LD product availability before stripping scripts and prunes bulky reviews", async () => {
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+    const html = [
+      "<html><head><title>Widget 3000</title>",
+      '<script type="application/ld+json">{bad json</script>',
+      `<script id="ld" type="application/ld+json; charset=utf-8">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          { "@type": "BreadcrumbList", itemListElement: [{ name: "Home" }] },
+          {
+            "@type": "Product",
+            name: "Widget 3000",
+            sku: "W-3000",
+            offers: {
+              "@type": "Offer",
+              price: "199.99",
+              priceCurrency: "USD",
+              availability: "https://schema.org/InStock",
+            },
+            review: Array.from({ length: 40 }, (_, i) => ({
+              "@type": "Review",
+              reviewBody: `Long review body ${i} `.repeat(10),
+            })),
+          },
+        ],
+      })}</script>`,
+      "</head><body><p>Loading price...</p></body></html>",
+    ].join("");
+
+    const extracted = extractJsonLd(html, 1_500);
+    expect(extracted.length).toBeGreaterThanOrEqual(1);
+    const product = extracted[0] as Record<string, unknown>;
+    expect(product["@type"]).toBe("Product");
+    expect(product.offers).toEqual({
+      "@type": "Offer",
+      price: "199.99",
+      priceCurrency: "USD",
+      availability: "https://schema.org/InStock",
+    });
+    expect(product.review).toBeUndefined();
+
+    const fetched = await fetchPublicUrl("https://shop.example.com/widget", {
+      resolveDns: publicDns,
+      fetchImpl: async () =>
+        new Response(html, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+    });
+    expect(fetched.content).toBe("Loading price...");
+    expect(fetched.structuredData?.[0]).toMatchObject({
+      "@type": "Product",
+      sku: "W-3000",
+    });
+  });
+
+  it("parses X/Twitter status URLs, fetches via FxTwitter JSON, and falls back to X oEmbed", async () => {
+    expect(parseTweetUrl(new URL("https://x.com/acme/status/1234567890/photo/1"))).toEqual({
+      screenName: "acme",
+      tweetId: "1234567890",
+      canonicalUrl: "https://x.com/acme/status/1234567890",
+    });
+    expect(parseTweetUrl(new URL("https://mobile.twitter.com/i/web/status/98765"))).toEqual({
+      screenName: "i",
+      tweetId: "98765",
+      canonicalUrl: "https://x.com/i/status/98765",
+    });
+    expect(parseTweetUrl(new URL("https://x.com/acme"))).toBeNull();
+
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+
+    // 1. Primary path: api.fxtwitter.com JSON
+    const fxCalls: string[] = [];
+    const fxResult = await fetchPublicUrl("https://x.com/acme/status/1234567890", {
+      resolveDns: publicDns,
+      fetchImpl: async (url) => {
+        fxCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            tweet: {
+              id: "1234567890",
+              url: "https://x.com/acme/status/1234567890",
+              text: "Back in stock now!",
+              created_at: "Sat Dec 26 08:00:00 +0000 2026",
+              author: { name: "Acme", screen_name: "acme" },
+              likes: 42,
+              retweets: 7,
+              quote: {
+                author: { screen_name: "other" },
+                text: "Waiting for restock",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(fxCalls).toEqual(["https://api.fxtwitter.com/acme/status/1234567890"]);
+    expect(fxResult.source).toBe("fxtwitter");
+    expect(fxResult.title).toBe("Post by Acme (@acme)");
+    expect(fxResult.content).toContain("Back in stock now!");
+    expect(fxResult.content).toContain("Quoted @other: Waiting for restock");
+    expect(fxResult.structuredData?.[0]).toMatchObject({
+      id: "1234567890",
+      text: "Back in stock now!",
+    });
+
+    // 2. Fallback path: FxTwitter fails -> publish.x.com/oembed succeeds
+    const fallbackCalls: string[] = [];
+    const oembedResult = await fetchPublicUrl("https://twitter.com/acme/status/1234567890", {
+      resolveDns: publicDns,
+      fetchImpl: async (url) => {
+        fallbackCalls.push(url);
+        if (url.startsWith("https://api.fxtwitter.com/")) {
+          return new Response("upstream error", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            url: "https://x.com/acme/status/1234567890",
+            author_name: "Acme",
+            author_url: "https://x.com/acme",
+            html: "<blockquote><p>Fallback oEmbed post text</p>&mdash; Acme (@acme)</blockquote>",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(fallbackCalls).toEqual([
+      "https://api.fxtwitter.com/acme/status/1234567890",
+      "https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2Facme%2Fstatus%2F1234567890&omit_script=true",
+    ]);
+    expect(oembedResult.source).toBe("oembed");
+    expect(oembedResult.title).toBe("Post by Acme");
+    expect(oembedResult.content).toContain("Fallback oEmbed post text");
+
+    // 3. SSRF protection still applies to upstream tweet endpoints (private DNS never fetches)
+    let fetchedPrivateUpstream = false;
+    await expect(
+      fetchPublicUrl("https://x.com/acme/status/1234567890", {
+        resolveDns: async (host) =>
+          host === "x.com"
+            ? [{ address: "127.0.0.1", family: 4 }]
+            : [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async () => {
+          fetchedPrivateUpstream = true;
+          return new Response("should not happen", { status: 200 });
+        },
+      }),
+    ).rejects.toThrow(/private/);
+    expect(fetchedPrivateUpstream).toBe(false);
   });
 
   it("runs OpenRouter Perplexity web search and deduplicates citations", async () => {

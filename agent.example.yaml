@@ -406,5 +406,5 @@ extensions:
   #   browser: true
   #   url: http://playwright-browser:8931/mcp
   #   allow_insecure_local: true
-  #   allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot]
+  #   allow_tools: [browser_navigate, browser_snapshot, browser_take_screenshot, browser_wait_for]
   #   timeout_ms: 30000

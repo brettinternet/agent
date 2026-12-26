@@ -2134,10 +2134,10 @@ enforced by the deployment topology and the agent's policy gate:
   `browser_navigate` call so pages never share cookies or storage across
   navigations.
 - **Strict tool surface:** `McpServerConfigSchema` and `PolicyGate` allow only
-  `browser_navigate`, `browser_snapshot`, and `browser_take_screenshot` on
-  `browser: true` servers. Script evaluation (`browser_evaluate`,
-  `browser_run_code`), file upload, network inspection, cookie/storage, and
-  form-filling tools stay denied by name.
+  `browser_navigate`, `browser_snapshot`, `browser_take_screenshot`, and
+  `browser_wait_for` on `browser: true` servers. Script evaluation
+  (`browser_evaluate`, `browser_run_code`), file upload, network inspection,
+  cookie/storage, and form-filling tools stay denied by name.
 - **Information-flow labels & artifact handles:** every browser result is
   labeled `untrusted` and `public`, persisted as an `artifact://<id>` handle
   (screenshots as `image/*`, page snapshots/extracts as `text/plain`), and every
@@ -2237,6 +2237,7 @@ extensions:
       - browser_navigate
       - browser_snapshot
       - browser_take_screenshot
+      - browser_wait_for
     timeout_ms: 30000
 ```
 
@@ -2251,7 +2252,8 @@ task doctor
 
 `task doctor` fails `browser:<name>` if any private target is reachable from
 inside the Playwright MCP sidecar or if any tool outside `browser_navigate`,
-`browser_snapshot`, and `browser_take_screenshot` is allowlisted.
+`browser_snapshot`, `browser_take_screenshot`, and `browser_wait_for` is
+allowlisted.
 
 ## Day-2 operations
 

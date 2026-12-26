@@ -408,6 +408,7 @@ export const STATIC_TOOL_LABELS: Readonly<Record<string, ToolLabel>> = {
   browser_navigate: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
   browser_snapshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
   browser_take_screenshot: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
+  browser_wait_for: { integrity: "untrusted", confidentiality: "public", sink: "egress" },
 
   // Kernel primitives (tool loading, questions, drafts, handoffs, deep worker, batch plans)
   query_tools: { integrity: "untrusted", confidentiality: "private" },

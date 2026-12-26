@@ -148,7 +148,7 @@ describe("browser Playwright MCP sidecar integration", () => {
       }
 
       if (body.method === "tools/list") {
-        // Real Playwright MCP advertises many tools; the agent must expose ONLY the 3 allowlisted ones.
+        // Real Playwright MCP advertises many tools; the agent must expose ONLY the 4 allowlisted ones.
         const advertised = [
           ...BROWSER_ALLOWED_TOOLS,
           "browser_evaluate",
@@ -245,6 +245,23 @@ describe("browser Playwright MCP sidecar integration", () => {
           );
           return;
         }
+
+        if (toolName === "browser_wait_for") {
+          res.writeHead(200, {
+            "content-type": "application/json",
+            ...(sid ? { "mcp-session-id": sid } : {}),
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [{ type: "text", text: `Waited in ${sid}` }],
+              },
+            }),
+          );
+          return;
+        }
       }
 
       res.writeHead(404);
@@ -326,6 +343,7 @@ describe("browser Playwright MCP sidecar integration", () => {
       allow_tools: [...BROWSER_ALLOWED_TOOLS],
     });
     expect(resolveMcpToolPolicy("browser", cfg, "browser_navigate").tier).toBe("allow");
+    expect(resolveMcpToolPolicy("browser", cfg, "browser_wait_for").tier).toBe("allow");
     expect(resolveMcpToolPolicy("browser", cfg, "browser_evaluate").tier).toBe("deny");
     expect(resolveMcpToolPolicy("browser", cfg, "browser_cookies").tier).toBe("deny");
   });
@@ -349,12 +367,13 @@ describe("browser Playwright MCP sidecar integration", () => {
     });
 
     try {
-      // Only the 3 allowlisted tools are exposed (denied tools advertised by Playwright MCP are stripped).
+      // Only the 4 allowlisted tools are exposed (denied tools advertised by Playwright MCP are stripped).
       const toolNames = bridge.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
         "mcp_browser_browser_navigate",
         "mcp_browser_browser_snapshot",
         "mcp_browser_browser_take_screenshot",
+        "mcp_browser_browser_wait_for",
       ]);
       expect(bridge.hasTool("browser", "browser_evaluate")).toBe(false);
       expect(bridge.hasTool("browser", "browser_cookies")).toBe(false);
@@ -411,8 +430,9 @@ describe("browser Playwright MCP sidecar integration", () => {
       const navTool = bridge.tools.find((t) => t.name === "mcp_browser_browser_navigate");
       const snapTool = bridge.tools.find((t) => t.name === "mcp_browser_browser_snapshot");
       const shotTool = bridge.tools.find((t) => t.name === "mcp_browser_browser_take_screenshot");
-      if (!navTool || !snapTool || !shotTool) {
-        throw new Error("expected all 3 allowlisted browser tools to be registered");
+      const waitTool = bridge.tools.find((t) => t.name === "mcp_browser_browser_wait_for");
+      if (!navTool || !snapTool || !shotTool || !waitTool) {
+        throw new Error("expected all 4 allowlisted browser tools to be registered");
       }
       const ctx = { abortSignal: new AbortController().signal, value: () => undefined } as never;
 
@@ -440,7 +460,19 @@ describe("browser Playwright MCP sidecar integration", () => {
       expect(storedExtract?.integrity).toBe("untrusted");
       expect(storedExtract?.confidentiality).toBe("public");
 
-      // Snapshot & screenshot reuse the current isolated context and also return untrusted/public artifact handles.
+      // Wait, snapshot, and screenshot reuse the current isolated context and return untrusted/public artifact handles.
+      const sessionsAfterNav = createdSessions.length;
+      const waitResult = await waitTool.execute({ time: 1 }, {} as never, ctx);
+      const waitHandles =
+        (
+          waitResult.details as {
+            artifactHandles?: Array<{ labels: { integrity: string; confidentiality: string } }>;
+          }
+        )?.artifactHandles ?? [];
+      expect(waitHandles.length).toBe(1);
+      expect(waitHandles[0]?.labels).toEqual({ integrity: "untrusted", confidentiality: "public" });
+      expect(createdSessions.length).toBe(sessionsAfterNav);
+
       const snapResult = await snapTool.execute({}, {} as never, ctx);
       const snapHandles =
         (

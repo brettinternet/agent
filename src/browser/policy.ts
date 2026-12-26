@@ -1,7 +1,7 @@
 /**
  * Browser verification sidecar policy constants and helpers (docs/harness-2027.md §10.3).
  *
- * Only navigate, snapshot, and screenshot are allowlisted. Script evaluation, code execution,
+ * Only navigate, snapshot, screenshot, and wait_for are allowlisted. Script evaluation, code execution,
  * file upload, network inspection, cookie/storage, and form-filling tools stay denied by name.
  */
 
@@ -9,6 +9,7 @@ export const BROWSER_ALLOWED_TOOLS = [
   "browser_navigate",
   "browser_snapshot",
   "browser_take_screenshot",
+  "browser_wait_for",
 ] as const;
 
 export type BrowserAllowedTool = (typeof BROWSER_ALLOWED_TOOLS)[number];
@@ -36,7 +37,6 @@ export const BROWSER_DENIED_TOOLS = [
   "browser_install",
   "browser_pdf_save",
   "browser_tabs",
-  "browser_wait_for",
   "browser_hover",
   "browser_navigate_back",
   "browser_close",
@@ -45,7 +45,7 @@ export const BROWSER_DENIED_TOOLS = [
 
 const BROWSER_ALLOWED_SET = new Set<string>(BROWSER_ALLOWED_TOOLS);
 
-/** Returns true iff `rawToolName` is one of the 3 allowlisted read-only browser verification tools. */
+/** Returns true iff `rawToolName` is one of the 4 allowlisted read-only browser verification tools. */
 export function isBrowserAllowedTool(rawToolName: string): rawToolName is BrowserAllowedTool {
   return BROWSER_ALLOWED_SET.has(rawToolName);
 }
