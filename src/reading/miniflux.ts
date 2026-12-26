@@ -1,31 +1,52 @@
 import { StringEnum, Type } from "@earendil-works/pi-ai";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { z } from "zod";
-import type { AgentExtension } from "../extensions/types.ts";
-import { checkHttpIntegration } from "../integrations/helpers.ts";
+import type { AgentExtension, ApprovalFormatting } from "../extensions/types.ts";
+import { checkHttpIntegration, trimApprovalText } from "../integrations/helpers.ts";
 import type { DnsResolver, FetchFn } from "../integrations/http.ts";
 import {
   assertPositiveInt,
   assertValidReadingPagination,
   assertValidReadingQuery,
   clipReadingText,
-  createReadingServiceConfigSchema,
+  createReadingServiceBaseFields,
   formatUntrustedReadingOutput,
+  hasControlChars,
   MAX_FILTER_CHARS,
   MAX_OFFSET,
   MAX_QUERY_CHARS,
   READING_TOOL_GROUP_SUMMARY,
+  type ReadingRequestOptions,
+  refineReadingServiceBaseUrl,
   requestReadingJson,
+  requestReadingNoContent,
 } from "./shared.ts";
 
-export const MinifluxConfigSchema = createReadingServiceConfigSchema(
-  "miniflux",
-  "MINIFLUX_API_TOKEN",
-);
+export const MinifluxConfigSchema = z
+  .object({
+    ...createReadingServiceBaseFields("MINIFLUX_API_TOKEN"),
+    allow_mutations: z.boolean().default(false),
+  })
+  .superRefine((val, ctx) => refineReadingServiceBaseUrl("miniflux", val, ctx));
 export type MinifluxConfig = z.infer<typeof MinifluxConfigSchema>;
 
 export const MINIFLUX_STATUSES = ["unread", "read", "all"] as const;
 export type MinifluxStatus = (typeof MINIFLUX_STATUSES)[number];
+
+export const MINIFLUX_MUTABLE_STATUSES = ["unread", "read"] as const;
+export type MinifluxMutableStatus = (typeof MINIFLUX_MUTABLE_STATUSES)[number];
+
+export const MINIFLUX_FEED_MANAGE_ACTIONS = ["refresh", "mark_all_read", "delete"] as const;
+export type MinifluxFeedManageAction = (typeof MINIFLUX_FEED_MANAGE_ACTIONS)[number];
+
+export const MINIFLUX_MUTATING_TOOLS = [
+  "miniflux_entries_status",
+  "miniflux_entry_bookmark",
+  "miniflux_feed_subscribe",
+  "miniflux_feed_manage",
+] as const;
+
+export const MINIFLUX_MUTATING_TOOL_SET: ReadonlySet<string> = new Set(MINIFLUX_MUTATING_TOOLS);
 
 export const MINIFLUX_DIRECTIONS = ["desc", "asc"] as const;
 export type MinifluxDirection = (typeof MINIFLUX_DIRECTIONS)[number];
@@ -35,6 +56,14 @@ const DEFAULT_ENTRIES_LIMIT = 20;
 const MAX_FEEDS_LIMIT = 100;
 const DEFAULT_FEEDS_LIMIT = 50;
 const MAX_SINCE_HOURS = 720; // 30 days
+const MAX_STATUS_BATCH_IDS = 50;
+const MAX_FEED_URL_CHARS = 2048;
+
+const MinifluxFeedCreateResponseSchema = z
+  .object({
+    feed_id: z.number().int(),
+  })
+  .passthrough();
 
 const MinifluxCategorySchema = z
   .object({
@@ -403,12 +432,284 @@ export async function runMinifluxFeeds(
   );
 }
 
-export function createMinifluxTools(options: MinifluxToolsOptions) {
+function assertMinifluxMutationsAllowed(config: MinifluxConfig): void {
+  if (!config.enabled) {
+    throw new Error("Miniflux integration is disabled.");
+  }
+  if (!config.allow_mutations) {
+    throw new Error(
+      "Miniflux mutations are disabled (set extensions.miniflux.allow_mutations: true in agent.local.yaml)",
+    );
+  }
+}
+
+function buildMinifluxRequestOptions(options: MinifluxToolsOptions): {
+  baseUrl: string;
+  token: string;
+  reqOpts: ReadingRequestOptions;
+} {
+  const { baseUrl, token } = resolveMinifluxAuth(options);
+  return {
+    baseUrl,
+    token,
+    reqOpts: {
+      service: "Miniflux",
+      baseUrl,
+      allowInsecureLocal: options.config.allow_insecure_local,
+      label: "miniflux.base_url",
+      tokenEnv: options.config.token_env,
+      token,
+      authHeader: { "X-Auth-Token": token },
+      timeoutMs: options.config.timeout_ms,
+      fetchImpl: options.fetchImpl,
+      resolveDns: options.resolveDns,
+    },
+  };
+}
+
+function assertValidFeedUrl(rawUrl: string): string {
+  if (hasControlChars(rawUrl)) {
+    throw new Error("Invalid feed_url: control characters are not allowed");
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_FEED_URL_CHARS) {
+    throw new Error(`Invalid feed_url: expected 1..${MAX_FEED_URL_CHARS} characters`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid feed_url: must be a valid http:// or https:// URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Invalid feed_url: only http:// and https:// schemes are allowed");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Invalid feed_url: embedded credentials are not allowed");
+  }
+  return parsed.toString();
+}
+
+export interface MinifluxEntriesStatusInput {
+  entry_ids: readonly number[];
+  status: MinifluxMutableStatus;
+}
+
+export async function runMinifluxEntriesStatus(
+  input: MinifluxEntriesStatusInput,
+  options: MinifluxToolsOptions,
+): Promise<string> {
+  assertMinifluxMutationsAllowed(options.config);
+  if (!MINIFLUX_MUTABLE_STATUSES.includes(input.status)) {
+    throw new Error(`Invalid status "${String(input.status)}": expected read or unread`);
+  }
+  if (!Array.isArray(input.entry_ids) || input.entry_ids.length === 0) {
+    throw new Error("Invalid entry_ids: expected a non-empty array of positive integers");
+  }
+  if (input.entry_ids.length > MAX_STATUS_BATCH_IDS) {
+    throw new Error(`Invalid entry_ids: maximum ${MAX_STATUS_BATCH_IDS} entries per request`);
+  }
+  const uniqueIds = Array.from(
+    new Set(
+      input.entry_ids.map((id, idx) => {
+        const valid = assertPositiveInt(id, `entry_ids[${idx}]`);
+        if (valid === undefined) {
+          throw new Error(`Invalid entry_ids[${idx}]: expected positive integer`);
+        }
+        return valid;
+      }),
+    ),
+  );
+
+  const { reqOpts } = buildMinifluxRequestOptions(options);
+  await requestReadingNoContent(reqOpts, "/v1/entries", {
+    method: "PUT",
+    body: { entry_ids: uniqueIds, status: input.status },
+  });
+
+  return JSON.stringify({
+    updated: true,
+    status: input.status,
+    count: uniqueIds.length,
+    entry_ids: uniqueIds,
+  });
+}
+
+export interface MinifluxEntryBookmarkInput {
+  entry_id: number;
+}
+
+export async function runMinifluxEntryBookmark(
+  input: MinifluxEntryBookmarkInput,
+  options: MinifluxToolsOptions,
+): Promise<string> {
+  assertMinifluxMutationsAllowed(options.config);
+  const entryId = assertPositiveInt(input.entry_id, "entry_id");
+  if (entryId === undefined) {
+    throw new Error("Invalid entry_id: expected positive integer");
+  }
+
+  const { reqOpts } = buildMinifluxRequestOptions(options);
+  await requestReadingNoContent(
+    reqOpts,
+    `/v1/entries/${encodeURIComponent(String(entryId))}/bookmark`,
+    {
+      method: "PUT",
+    },
+  );
+
+  return JSON.stringify({
+    toggled: true,
+    entry_id: entryId,
+  });
+}
+
+export interface MinifluxFeedSubscribeInput {
+  feed_url: string;
+  category_id?: number;
+  crawler?: boolean;
+}
+
+export async function runMinifluxFeedSubscribe(
+  input: MinifluxFeedSubscribeInput,
+  options: MinifluxToolsOptions,
+): Promise<string> {
+  assertMinifluxMutationsAllowed(options.config);
+  const feedUrl = assertValidFeedUrl(input.feed_url);
+  const categoryId = assertPositiveInt(input.category_id, "category_id");
+
+  const { reqOpts } = buildMinifluxRequestOptions(options);
+  const body: Record<string, unknown> = { feed_url: feedUrl };
+  if (categoryId !== undefined) body.category_id = categoryId;
+  if (input.crawler !== undefined) body.crawler = input.crawler;
+
+  const created = await requestReadingJson(reqOpts, "/v1/feeds", MinifluxFeedCreateResponseSchema, {
+    method: "POST",
+    body,
+  });
+
+  return JSON.stringify({
+    subscribed: true,
+    feed_id: created.feed_id,
+    feed_url: feedUrl,
+    ...(categoryId !== undefined ? { category_id: categoryId } : {}),
+  });
+}
+
+export interface MinifluxFeedManageInput {
+  action: MinifluxFeedManageAction;
+  feed_id: number;
+}
+
+export async function runMinifluxFeedManage(
+  input: MinifluxFeedManageInput,
+  options: MinifluxToolsOptions,
+): Promise<string> {
+  assertMinifluxMutationsAllowed(options.config);
+  if (!MINIFLUX_FEED_MANAGE_ACTIONS.includes(input.action)) {
+    throw new Error(
+      `Invalid action "${String(input.action)}": expected refresh, mark_all_read, or delete`,
+    );
+  }
+  const feedId = assertPositiveInt(input.feed_id, "feed_id");
+  if (feedId === undefined) {
+    throw new Error("Invalid feed_id: expected positive integer");
+  }
+
+  const { reqOpts } = buildMinifluxRequestOptions(options);
+  const encodedId = encodeURIComponent(String(feedId));
+  if (input.action === "refresh") {
+    await requestReadingNoContent(reqOpts, `/v1/feeds/${encodedId}/refresh`, { method: "PUT" });
+  } else if (input.action === "mark_all_read") {
+    await requestReadingNoContent(reqOpts, `/v1/feeds/${encodedId}/mark-all-as-read`, {
+      method: "PUT",
+    });
+  } else {
+    await requestReadingNoContent(reqOpts, `/v1/feeds/${encodedId}`, { method: "DELETE" });
+  }
+
+  return JSON.stringify({
+    ok: true,
+    action: input.action,
+    feed_id: feedId,
+  });
+}
+
+function formatMinifluxApproval(
+  toolName: string,
+  args: Record<string, unknown>,
+): ApprovalFormatting | null {
+  switch (toolName) {
+    case "miniflux_entries_status": {
+      const ids = Array.isArray(args.entry_ids) ? args.entry_ids : [];
+      const status = trimApprovalText(String(args.status ?? "read"), 16);
+      const preview = ids
+        .slice(0, 6)
+        .map((id) => `#${String(id)}`)
+        .join(", ");
+      const suffix = ids.length > 6 ? `, +${ids.length - 6} more` : "";
+      return {
+        summary: `Mark ${ids.length} Miniflux entry(ies) as ${status}${preview ? ` (${preview}${suffix})` : ""}`,
+        title: `Mark ${ids.length} Miniflux entry(ies) ${status}`,
+        hostBadge: "miniflux",
+        previewArgs: {
+          status: args.status,
+          count: ids.length,
+          entry_ids: ids.slice(0, 10),
+        },
+      };
+    }
+    case "miniflux_entry_bookmark": {
+      const id = String(args.entry_id ?? "?");
+      return {
+        summary: `Toggle Miniflux bookmark/star on entry #${id}`,
+        title: `Toggle bookmark on Miniflux entry #${id}`,
+        hostBadge: "miniflux",
+        previewArgs: { entry_id: args.entry_id },
+      };
+    }
+    case "miniflux_feed_subscribe": {
+      const url = trimApprovalText(String(args.feed_url ?? "?"), 100);
+      return {
+        summary: `Subscribe to Miniflux RSS feed ${url}`,
+        title: "Subscribe to Miniflux RSS feed",
+        hostBadge: "miniflux",
+        previewArgs: {
+          feed_url: args.feed_url,
+          category_id: args.category_id,
+          crawler: args.crawler,
+        },
+      };
+    }
+    case "miniflux_feed_manage": {
+      const action = trimApprovalText(String(args.action ?? "manage"), 24);
+      const feedId = String(args.feed_id ?? "?");
+      const warnings =
+        action === "delete"
+          ? ["Permanently unsubscribes and deletes the feed and its entries in Miniflux."]
+          : [];
+      return {
+        summary: `Miniflux feed #${feedId}: ${action}`,
+        title: `Miniflux feed #${feedId} (${action})`,
+        hostBadge: "miniflux",
+        warnings,
+        previewArgs: {
+          action: args.action,
+          feed_id: args.feed_id,
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export function createMinifluxTools(options: MinifluxToolsOptions): ToolRegistration[] {
   if (!options.config.enabled) {
     return [];
   }
 
-  return [
+  const tools: ToolRegistration[] = [
     defineTool({
       name: "miniflux_entries",
       description:
@@ -454,6 +755,84 @@ export function createMinifluxTools(options: MinifluxToolsOptions) {
       },
     }),
   ];
+
+  if (options.config.allow_mutations) {
+    tools.push(
+      defineTool({
+        name: "miniflux_entries_status",
+        description:
+          "Mark up to 50 Miniflux RSS entries as 'read' or 'unread' (Tier-2 approval-gated).",
+        parameters: Type.Object(
+          {
+            entry_ids: Type.Array(Type.Integer({ minimum: 1 }), {
+              minItems: 1,
+              maxItems: MAX_STATUS_BATCH_IDS,
+            }),
+            status: StringEnum(MINIFLUX_MUTABLE_STATUSES),
+          },
+          { additionalProperties: false },
+        ),
+        replay: "unsafe",
+        async execute(args) {
+          const text = await runMinifluxEntriesStatus(args, options);
+          return { content: [{ type: "text", text }] };
+        },
+      }),
+      defineTool({
+        name: "miniflux_entry_bookmark",
+        description:
+          "Toggle bookmark/star status on a Miniflux entry by entry_id (Tier-2 approval-gated).",
+        parameters: Type.Object(
+          {
+            entry_id: Type.Integer({ minimum: 1 }),
+          },
+          { additionalProperties: false },
+        ),
+        replay: "unsafe",
+        async execute(args) {
+          const text = await runMinifluxEntryBookmark(args, options);
+          return { content: [{ type: "text", text }] };
+        },
+      }),
+      defineTool({
+        name: "miniflux_feed_subscribe",
+        description:
+          "Subscribe to a new RSS/Atom feed URL in Miniflux, optionally assigning category_id or enabling full-content crawler (Tier-2 approval-gated).",
+        parameters: Type.Object(
+          {
+            feed_url: Type.String({ minLength: 1, maxLength: MAX_FEED_URL_CHARS }),
+            category_id: Type.Optional(Type.Integer({ minimum: 1 })),
+            crawler: Type.Optional(Type.Boolean()),
+          },
+          { additionalProperties: false },
+        ),
+        replay: "unsafe",
+        async execute(args) {
+          const text = await runMinifluxFeedSubscribe(args, options);
+          return { content: [{ type: "text", text }] };
+        },
+      }),
+      defineTool({
+        name: "miniflux_feed_manage",
+        description:
+          "Refresh a Miniflux feed, mark all entries in a feed as read, or delete/unsubscribe a feed by feed_id (Tier-2 approval-gated).",
+        parameters: Type.Object(
+          {
+            action: StringEnum(MINIFLUX_FEED_MANAGE_ACTIONS),
+            feed_id: Type.Integer({ minimum: 1 }),
+          },
+          { additionalProperties: false },
+        ),
+        replay: "unsafe",
+        async execute(args) {
+          const text = await runMinifluxFeedManage(args, options);
+          return { content: [{ type: "text", text }] };
+        },
+      }),
+    );
+  }
+
+  return tools;
 }
 
 export const minifluxIntegration: AgentExtension<MinifluxConfig> = {
@@ -470,14 +849,20 @@ export const minifluxIntegration: AgentExtension<MinifluxConfig> = {
   labels: {
     miniflux_entries: { integrity: "untrusted", confidentiality: "public" },
     miniflux_feeds: { integrity: "untrusted", confidentiality: "public" },
+    miniflux_entries_status: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    miniflux_entry_bookmark: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    miniflux_feed_subscribe: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    miniflux_feed_manage: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
   },
   toolGroups: [
     {
       id: "reading",
       summary: READING_TOOL_GROUP_SUMMARY,
-      tools: ["miniflux_entries", "miniflux_feeds"],
+      tools: ["miniflux_entries", "miniflux_feeds", ...MINIFLUX_MUTATING_TOOLS],
     },
   ],
+  mutatingTools: MINIFLUX_MUTATING_TOOLS,
+  formatApproval: formatMinifluxApproval,
   doctorChecks({ config, env }) {
     return checkHttpIntegration({
       name: "miniflux",
@@ -486,12 +871,13 @@ export const minifluxIntegration: AgentExtension<MinifluxConfig> = {
       missingBaseUrlDetail: "enabled but miniflux.base_url is not configured",
       tokenEnv: config.token_env,
       env,
-      readyDetail: `Miniflux ready (read-only; token via ${config.token_env})`,
+      readyDetail: `Miniflux ready (token via ${config.token_env}; mutations=${config.allow_mutations ? "approval-gated" : "disabled"})`,
     });
   },
   statusSummary(config) {
     return {
       enabled: config.enabled,
+      allowMutations: config.allow_mutations,
       configured: Boolean(config.base_url.trim()),
     };
   },

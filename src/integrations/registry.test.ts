@@ -106,6 +106,10 @@ describe("declarative integrations registry parity", () => {
     expect(readingGroups[0]?.tools).toEqual([
       "miniflux_entries",
       "miniflux_feeds",
+      "miniflux_entries_status",
+      "miniflux_entry_bookmark",
+      "miniflux_feed_subscribe",
+      "miniflux_feed_manage",
       "linkding_bookmarks",
       "linkding_tags",
       "linkding_bookmark_get",

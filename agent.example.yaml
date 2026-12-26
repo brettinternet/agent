@@ -329,10 +329,11 @@ extensions:
     #   password_env: ADGUARD_PASSWORD
 
   miniflux:
-    # Opt-in strictly read-only Miniflux RSS integration (requires MINIFLUX_API_TOKEN in .env.local).
+    # Opt-in Miniflux RSS integration (requires MINIFLUX_API_TOKEN in .env.local).
     enabled: false
     # base_url: https://miniflux.example.ts.net
     # allow_insecure_local: false
+    # allow_mutations: false
     # token_env: MINIFLUX_API_TOKEN
 
   linkding:
@@ -344,12 +345,13 @@ extensions:
     # token_env: LINKDING_API_TOKEN
 
   media:
-    # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+    # Opt-in narrow integration for self-hosted Plex, Tautulli, Seerr, Sonarr, Radarr, Prowlarr, and NZBGet.
     enabled: false
     # plex:
     #   enabled: true
     #   base_url: https://plex.example.ts.net
     #   token_env: PLEX_TOKEN
+    #   allow_mutations: false
     # tautulli:
     #   enabled: true
     #   base_url: https://tautulli.example.ts.net
@@ -358,6 +360,30 @@ extensions:
     #   enabled: true
     #   base_url: https://seerr.example.ts.net
     #   token_env: SEERR_API_KEY
+    #   allow_mutations: false
+    # sonarr:
+    #   enabled: true
+    #   base_url: http://sonarr:8989
+    #   allow_insecure_local: true
+    #   token_env: SONARR_API_KEY
+    #   allow_mutations: false
+    # radarr:
+    #   enabled: true
+    #   base_url: http://radarr:7878
+    #   allow_insecure_local: true
+    #   token_env: RADARR_API_KEY
+    #   allow_mutations: false
+    # prowlarr:
+    #   enabled: true
+    #   base_url: http://prowlarr:9696
+    #   allow_insecure_local: true
+    #   token_env: PROWLARR_API_KEY
+    # nzbget:
+    #   enabled: true
+    #   base_url: http://nzbget:6789
+    #   allow_insecure_local: true
+    #   username_env: NZBGET_USER
+    #   password_env: NZBGET_PASS
     #   allow_mutations: false
 
   # Remote MCP servers register directly under `extensions.<id>` with `type: mcp_remote`

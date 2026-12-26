@@ -14,19 +14,24 @@ import {
   redactMediaText,
 } from "./client.ts";
 import { MediaConfigSchema } from "./integration.ts";
-import { createMediaTools, SEERR_MUTATING_TOOLS } from "./tools.ts";
+import { createMediaTools, MEDIA_MUTATING_TOOLS, SEERR_MUTATING_TOOLS } from "./tools.ts";
 
 const TEST_ENV = {
   PLEX_TOKEN: "plex-secret-token-987654",
   TAUTULLI_API_KEY: "tautulli-secret-key-abcdef",
   SEERR_API_KEY: "seerr-secret-api-key-123456",
+  SONARR_API_KEY: "sonarr-secret-api-key-111222",
+  RADARR_API_KEY: "radarr-secret-api-key-333444",
+  PROWLARR_API_KEY: "prowlarr-secret-api-key-555666",
+  NZBGET_USER: "nzbuser",
+  NZBGET_PASS: "nzbget-secret-pass-777888",
 };
 
 const SAFE_DNS = async () => [{ address: "10.0.1.50", family: 4 }];
 
 function extractEnvelopeJson(
   text: string,
-  source: "plex" | "tautulli" | "seerr",
+  source: "plex" | "tautulli" | "seerr" | "sonarr" | "radarr" | "prowlarr" | "nzbget",
 ): Record<string, unknown> {
   expect(text).toMatch(
     new RegExp(`^<external_data source="${source}" kind="[a-z_]+" untrusted="true">\\n`),
@@ -152,6 +157,7 @@ describe("createMediaTools registration & tool catalog", () => {
     expect(readOnlyNames).toEqual([
       "plex_library_search",
       "plex_recently_added",
+      "plex_libraries",
       "tautulli_activity",
       "seerr_requests_list",
       "seerr_search",
@@ -798,11 +804,270 @@ describe("runDoctorChecks media integration", () => {
       const ready = readyChecks.find((c) => c.name === "media");
       expect(ready?.status).toBe("pass");
       expect(ready?.detail).toContain("subsystems=plex,seerr");
-      expect(ready?.detail).toContain("seerr_mutations=approval-gated");
+      expect(ready?.detail).toContain("mutations=seerr approval-gated");
       expect(ready?.detail).not.toContain(TEST_ENV.PLEX_TOKEN);
       expect(ready?.detail).not.toContain(TEST_ENV.SEERR_API_KEY);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Plex expanded read/write, Sonarr, Radarr, Prowlarr, and NZBGet", () => {
+  it("inspects Plex libraries/collections/items and gates Plex writes behind allow_mutations", async () => {
+    const calls: Array<{ method: string; path: string; search: string }> = [];
+    const fetchImpl: MediaFetchFn = async (input, init) => {
+      const u = new URL(input);
+      calls.push({ method: init?.method ?? "GET", path: u.pathname, search: u.search });
+      if (u.pathname === "/library/sections") {
+        return new Response(
+          JSON.stringify({
+            MediaContainer: {
+              Directory: [{ key: "1", title: "Movies", type: "movie", refreshing: false }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.pathname === "/library/metadata/42") {
+        return new Response(
+          JSON.stringify({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: "42",
+                  type: "movie",
+                  title: "Arrival",
+                  year: 2016,
+                  librarySectionID: "1",
+                  Genre: [{ tag: "Sci-Fi" }],
+                  Collection: [{ tag: "Favorites" }],
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("", { status: 200 });
+    };
+
+    const readOnlyClient = new MediaClient(makeMediaConfig(), {
+      fetchImpl,
+      env: TEST_ENV,
+      resolveDns: SAFE_DNS,
+    });
+    await expect(readOnlyClient.scanPlexLibrary({ sectionId: "1" })).rejects.toThrow(
+      "allow_mutations",
+    );
+    await expect(
+      readOnlyClient.runPlexItemAction({ action: "scrobble", ratingKey: "42" }),
+    ).rejects.toThrow("allow_mutations");
+
+    const tools = createMediaTools(
+      makeMediaConfig({
+        plex: { enabled: true, base_url: "https://plex.example.ts.net", allow_mutations: true },
+      }),
+      { fetchImpl, env: TEST_ENV, resolveDns: SAFE_DNS },
+    );
+    const sections = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "plex_libraries"),
+        {},
+      ),
+      "plex",
+    );
+    expect((sections.sections as Array<Record<string, unknown>>)[0]?.section_id).toBe("1");
+
+    const item = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "plex_libraries"),
+        { rating_key: "42" },
+      ),
+      "plex",
+    );
+    expect((item.item as Record<string, unknown>).collections).toEqual(["Favorites"]);
+
+    const scanRes = JSON.parse(
+      await execToolText(
+        tools.find((t) => t.name === "plex_library_scan"),
+        { section_id: "1" },
+      ),
+    );
+    expect(scanRes).toEqual({ ok: true, action: "scan", section_id: "1" });
+
+    const collRes = JSON.parse(
+      await execToolText(
+        tools.find((t) => t.name === "plex_item_action"),
+        {
+          action: "collection_add",
+          rating_key: "42",
+          section_id: "1",
+          media_type: "movie",
+          collection: "Sci-Fi Classics",
+        },
+      ),
+    );
+    expect(collRes.ok).toBe(true);
+    expect(calls.some((c) => c.path === "/library/sections/1/refresh")).toBe(true);
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "PUT" &&
+          c.path === "/library/sections/1/all" &&
+          c.search.includes("collection%5B0%5D.tag.tag=Sci-Fi+Classics"),
+      ),
+    ).toBe(true);
+  });
+
+  it("supports Sonarr, Radarr, Prowlarr, and NZBGet reads and fail-closed opt-in writes", async () => {
+    const seenHeaders: Record<string, string> = {};
+    const fetchImpl: MediaFetchFn = async (input, init) => {
+      const u = new URL(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers["X-Api-Key"]) seenHeaders[u.hostname] = headers["X-Api-Key"];
+      if (headers.Authorization) seenHeaders[u.hostname] = headers.Authorization;
+
+      if (u.hostname === "sonarr.example.ts.net") {
+        if (u.pathname === "/api/v3/series" && (init?.method ?? "GET") === "GET") {
+          return new Response(
+            JSON.stringify([
+              { id: 1, tvdbId: 81189, title: "Breaking Bad", year: 2008, monitored: true },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/series" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: 2, tvdbId: 121361, title: "Severance", monitored: true }),
+            { status: 201 },
+          );
+        }
+        if (u.pathname === "/api/v3/command") {
+          return new Response(JSON.stringify({ id: 99, name: "SeriesSearch", status: "queued" }), {
+            status: 201,
+          });
+        }
+      }
+      if (u.hostname === "radarr.example.ts.net") {
+        if (u.pathname === "/api/v3/movie" && (init?.method ?? "GET") === "GET") {
+          return new Response(
+            JSON.stringify([{ id: 7, tmdbId: 438631, title: "Dune", year: 2021, hasFile: true }]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/movie" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: 8, tmdbId: 693134, title: "Dune: Part Two", monitored: true }),
+            { status: 201 },
+          );
+        }
+      }
+      if (u.hostname === "prowlarr.example.ts.net") {
+        if (u.pathname === "/api/v1/indexer") {
+          return new Response(
+            JSON.stringify([{ id: 1, name: "NZBgeek", enable: true, protocol: "usenet" }]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v1/indexerstatus") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+      }
+      if (u.hostname === "nzbget.example.ts.net" && u.pathname === "/jsonrpc") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+        if (body.method === "status") {
+          return new Response(
+            JSON.stringify({
+              version: "1.1",
+              result: { DownloadRate: 102400, RemainingSizeMB: 500, DownloadPaused: false },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ version: "1.1", result: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const fullConfig = makeMediaConfig({
+      sonarr: { enabled: true, base_url: "https://sonarr.example.ts.net", allow_mutations: true },
+      radarr: { enabled: true, base_url: "https://radarr.example.ts.net", allow_mutations: true },
+      prowlarr: { enabled: true, base_url: "https://prowlarr.example.ts.net" },
+      nzbget: { enabled: true, base_url: "https://nzbget.example.ts.net", allow_mutations: true },
+    });
+    const tools = createMediaTools(fullConfig, { fetchImpl, env: TEST_ENV, resolveDns: SAFE_DNS });
+
+    const sonarrList = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "sonarr_inspect"),
+        { action: "series" },
+      ),
+      "sonarr",
+    );
+    expect((sonarrList.series as Array<Record<string, unknown>>)[0]?.title).toBe("Breaking Bad");
+
+    const sonarrAdd = JSON.parse(
+      await execToolText(
+        tools.find((t) => t.name === "sonarr_series_add"),
+        {
+          tvdb_id: 121361,
+          title: "Severance",
+          quality_profile_id: 1,
+          root_folder_path: "/data/tv",
+        },
+      ),
+    );
+    expect(sonarrAdd.added).toBe(true);
+
+    const radarrList = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "radarr_inspect"),
+        { action: "movies" },
+      ),
+      "radarr",
+    );
+    expect((radarrList.movies as Array<Record<string, unknown>>)[0]?.title).toBe("Dune");
+
+    const prowlarrIdx = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "prowlarr_inspect"),
+        { action: "indexers" },
+      ),
+      "prowlarr",
+    );
+    expect((prowlarrIdx.indexers as Array<Record<string, unknown>>)[0]?.name).toBe("NZBgeek");
+
+    const nzbStatus = extractEnvelopeJson(
+      await execToolText(
+        tools.find((t) => t.name === "nzbget_inspect"),
+        { action: "status" },
+      ),
+      "nzbget",
+    );
+    expect(nzbStatus.download_rate_kbps).toBe(100);
+
+    const nzbPause = JSON.parse(
+      await execToolText(
+        tools.find((t) => t.name === "nzbget_action"),
+        { action: "pause_all" },
+      ),
+    );
+    expect(nzbPause).toEqual({ ok: true, action: "pause_all" });
+    expect(seenHeaders["nzbget.example.ts.net"]).toMatch(/^Basic /);
+
+    // Every media mutating tool unconditionally requires Tier-2 approval in PolicyGate.
+    const db = new Database(":memory:");
+    try {
+      const gate = new PolicyGate(
+        db,
+        AgentConfigSchema.parse({ policy: { deny: [], approve: [] } }).policy,
+      );
+      for (const toolName of MEDIA_MUTATING_TOOLS) {
+        expect(gate.evaluate(toolName, {}).tier).toBe("approve");
+      }
+    } finally {
+      db.close();
     }
   });
 });

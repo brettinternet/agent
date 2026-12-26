@@ -18,7 +18,7 @@ export const MAX_QUERY_CHARS = 200;
 export const MAX_FILTER_CHARS = 100;
 
 export const READING_TOOL_GROUP_SUMMARY =
-  "Self-hosted reading lists: read-only Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`) and Linkding bookmarks/tags (`linkding_bookmarks`, `linkding_tags`, `linkding_bookmark_get`, plus optional Tier-2 approval-gated bookmark writes)";
+  "Self-hosted reading lists: Miniflux RSS feeds/entries (`miniflux_entries`, `miniflux_feeds`, plus optional Tier-2 approval-gated feed/entry writes) and Linkding bookmarks/tags (`linkding_bookmarks`, `linkding_tags`, `linkding_bookmark_get`, plus optional Tier-2 approval-gated bookmark writes)";
 
 export function createReadingServiceBaseFields(defaultTokenEnv: string) {
   return {
@@ -191,7 +191,7 @@ export interface ReadingRequestOptions {
 }
 
 export interface ReadingRequestInit {
-  method?: "GET" | "POST" | "PATCH";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: Record<string, unknown>;
 }
 

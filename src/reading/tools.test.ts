@@ -16,6 +16,10 @@ import {
   runLinkdingBookmarkUpdate,
   runLinkdingTags,
   runMinifluxEntries,
+  runMinifluxEntriesStatus,
+  runMinifluxEntryBookmark,
+  runMinifluxFeedManage,
+  runMinifluxFeedSubscribe,
   runMinifluxFeeds,
   stripHtmlToText,
 } from "./tools.ts";
@@ -959,5 +963,97 @@ describe("Linkding read-single and opt-in write/batch tools", () => {
     expect(results[1]?.id).toBe(99);
     expect(results[1]?.ok).toBe(false);
     expect(String(results[1]?.error)).toContain("404");
+  });
+});
+
+describe("Miniflux opt-in write tools", () => {
+  test("fail-closed allow_mutations=false hides write tools and blocks all write runners", async () => {
+    const readOnlyConfig = makeMinifluxConfig({ allow_mutations: false });
+    expect(createMinifluxTools({ config: readOnlyConfig }).map((t) => t.name)).toEqual([
+      "miniflux_entries",
+      "miniflux_feeds",
+    ]);
+
+    let called = false;
+    const opts = {
+      config: readOnlyConfig,
+      token: "mf_secret",
+      resolveDns: SAFE_DNS,
+      fetchImpl: (async () => {
+        called = true;
+        return new Response(null, { status: 204 });
+      }) as FetchFn,
+    };
+
+    await expect(
+      runMinifluxEntriesStatus({ entry_ids: [1], status: "read" }, opts),
+    ).rejects.toThrow("allow_mutations");
+    await expect(runMinifluxEntryBookmark({ entry_id: 1 }, opts)).rejects.toThrow(
+      "allow_mutations",
+    );
+    await expect(
+      runMinifluxFeedSubscribe({ feed_url: "https://example.com/feed.xml" }, opts),
+    ).rejects.toThrow("allow_mutations");
+    await expect(runMinifluxFeedManage({ action: "refresh", feed_id: 3 }, opts)).rejects.toThrow(
+      "allow_mutations",
+    );
+    expect(called).toBe(false);
+  });
+
+  test("executes status, bookmark, subscribe, and feed management writes when opted in", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    const opts = {
+      config: makeMinifluxConfig({ allow_mutations: true }),
+      token: "mf_write_tok",
+      resolveDns: SAFE_DNS,
+      fetchImpl: (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        requests.push({ url, method, body });
+        if (url.endsWith("/v1/feeds") && method === "POST") {
+          return new Response(JSON.stringify({ feed_id: 42 }), { status: 201 });
+        }
+        return new Response(null, { status: 204 });
+      }) as FetchFn,
+    };
+
+    const statusRes = JSON.parse(
+      await runMinifluxEntriesStatus({ entry_ids: [10, 11, 10], status: "read" }, opts),
+    );
+    expect(statusRes).toEqual({ updated: true, status: "read", count: 2, entry_ids: [10, 11] });
+
+    const bmRes = JSON.parse(await runMinifluxEntryBookmark({ entry_id: 10 }, opts));
+    expect(bmRes).toEqual({ toggled: true, entry_id: 10 });
+
+    const subRes = JSON.parse(
+      await runMinifluxFeedSubscribe(
+        { feed_url: "https://example.com/rss.xml", category_id: 2, crawler: true },
+        opts,
+      ),
+    );
+    expect(subRes).toEqual({
+      subscribed: true,
+      feed_id: 42,
+      feed_url: "https://example.com/rss.xml",
+      category_id: 2,
+    });
+
+    await expect(
+      runMinifluxFeedSubscribe({ feed_url: "javascript:alert(1)" }, opts),
+    ).rejects.toThrow("http:// and https://");
+
+    await runMinifluxFeedManage({ action: "refresh", feed_id: 42 }, opts);
+    await runMinifluxFeedManage({ action: "mark_all_read", feed_id: 42 }, opts);
+    await runMinifluxFeedManage({ action: "delete", feed_id: 42 }, opts);
+
+    expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+      "PUT /v1/entries",
+      "PUT /v1/entries/10/bookmark",
+      "POST /v1/feeds",
+      "PUT /v1/feeds/42/refresh",
+      "PUT /v1/feeds/42/mark-all-as-read",
+      "DELETE /v1/feeds/42",
+    ]);
   });
 });

@@ -7,7 +7,29 @@ import {
   redactHomelabText,
 } from "../integrations/http.ts";
 import { formatUntrustedOutput } from "../integrations/output.ts";
+import {
+  type ArrRequestContext,
+  addRadarrMovie,
+  addSonarrSeries,
+  inspectProwlarr,
+  inspectRadarr,
+  inspectSonarr,
+  type ProwlarrInspectAction,
+  type RadarrInspectAction,
+  type RadarrWriteAction,
+  runRadarrAction,
+  runSonarrAction,
+  type SonarrInspectAction,
+  type SonarrWriteAction,
+} from "./arr.ts";
 import type { MediaConfig } from "./integration.ts";
+import {
+  inspectNzbget,
+  type NzbgetInspectAction,
+  type NzbgetRequestContext,
+  type NzbgetWriteAction,
+  runNzbgetAction,
+} from "./nzbget.ts";
 
 export type MediaFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -19,6 +41,17 @@ export interface MediaClientOptions {
 
 export const PLEX_MEDIA_TYPES = ["movie", "show", "episode", "artist", "album"] as const;
 export type PlexMediaType = (typeof PLEX_MEDIA_TYPES)[number];
+
+export const PLEX_ITEM_ACTIONS = [
+  "scrobble",
+  "unscrobble",
+  "collection_add",
+  "collection_remove",
+] as const;
+export type PlexItemAction = (typeof PLEX_ITEM_ACTIONS)[number];
+
+export const PLEX_COLLECTION_MEDIA_TYPES = ["movie", "show"] as const;
+export type PlexCollectionMediaType = (typeof PLEX_COLLECTION_MEDIA_TYPES)[number];
 
 export const TAUTULLI_ACTIONS = ["activity", "recently_added", "history"] as const;
 export type TautulliAction = (typeof TAUTULLI_ACTIONS)[number];
@@ -72,6 +105,12 @@ const SEERR_MEDIA_STATUS_LABELS: Readonly<Record<number, string>> = {
 // Zod response schemas (tolerant of extra fields, strict on used fields)
 // ---------------------------------------------------------------------------
 
+const PlexTagSchema = z
+  .object({
+    tag: z.string().optional(),
+  })
+  .passthrough();
+
 const PlexMetadataItemSchema = z
   .object({
     ratingKey: z.union([z.string(), z.number()]).optional(),
@@ -91,6 +130,20 @@ const PlexMetadataItemSchema = z
     summary: z.string().optional(),
     index: z.number().int().optional(),
     parentIndex: z.number().int().optional(),
+    Genre: z.array(PlexTagSchema).optional(),
+    Collection: z.array(PlexTagSchema).optional(),
+    childCount: z.number().int().optional(),
+  })
+  .passthrough();
+
+const PlexDirectorySchema = z
+  .object({
+    key: z.union([z.string(), z.number()]).optional(),
+    title: z.string().optional(),
+    type: z.string().optional(),
+    agent: z.string().optional(),
+    scanner: z.string().optional(),
+    refreshing: z.boolean().optional(),
   })
   .passthrough();
 
@@ -110,6 +163,7 @@ const PlexContainerResponseSchema = z
         totalSize: z.number().int().nonnegative().optional(),
         Hub: z.array(PlexHubSchema).optional(),
         Metadata: z.array(PlexMetadataItemSchema).optional(),
+        Directory: z.array(PlexDirectorySchema).optional(),
       })
       .passthrough(),
   })
@@ -375,15 +429,40 @@ function toEpochIso(value: string | number | undefined): string | undefined {
  * Formats a media payload inside an untrusted `<external_data>` envelope while
  * strictly enforcing `maxChars` total output length and preventing XML tag breakout.
  */
+export type MediaSubsystemName =
+  | "plex"
+  | "tautulli"
+  | "seerr"
+  | "sonarr"
+  | "radarr"
+  | "prowlarr"
+  | "nzbget";
+
 export function formatUntrustedMediaOutput(
-  source: "plex" | "tautulli" | "seerr",
+  source: MediaSubsystemName,
   kind: string,
   payload: Record<string, unknown>,
   maxChars: number,
 ): string {
   return formatUntrustedOutput(source, kind, payload, {
     maxChars,
-    trimmableKeys: ["items", "sessions", "requests", "results", "history", "recently_added"],
+    trimmableKeys: [
+      "items",
+      "sessions",
+      "requests",
+      "results",
+      "history",
+      "recently_added",
+      "series",
+      "movies",
+      "queue",
+      "calendar",
+      "records",
+      "indexers",
+      "groups",
+      "sections",
+      "collections",
+    ],
   });
 }
 
@@ -413,10 +492,16 @@ export class MediaClient {
       this.env[this.config.plex.token_env],
       this.env[this.config.tautulli.token_env],
       this.env[this.config.seerr.token_env],
+      this.env[this.config.sonarr.token_env],
+      this.env[this.config.radarr.token_env],
+      this.env[this.config.prowlarr.token_env],
+      this.env[this.config.nzbget.password_env],
     ].filter((v): v is string => Boolean(v?.trim()));
   }
 
-  private resolveSubsystemToken(subsystem: "plex" | "tautulli" | "seerr"): string {
+  private resolveSubsystemToken(
+    subsystem: "plex" | "tautulli" | "seerr" | "sonarr" | "radarr" | "prowlarr",
+  ): string {
     const tokenEnv = this.config[subsystem].token_env;
     const token = (this.env[tokenEnv] ?? "").trim();
     if (!token) {
@@ -427,8 +512,22 @@ export class MediaClient {
     return token;
   }
 
+  private resolveNzbgetBasicAuthHeader(): Record<string, string> {
+    const userEnv = this.config.nzbget.username_env;
+    const passEnv = this.config.nzbget.password_env;
+    const user = (this.env[userEnv] ?? "").trim();
+    const pass = (this.env[passEnv] ?? "").trim();
+    if (!user || !pass) {
+      throw new Error(
+        `nzbget credentials are missing: set ${userEnv} and ${passEnv} in .env.local (managed by Varlock)`,
+      );
+    }
+    const encoded = Buffer.from(`${user}:${pass}`, "utf8").toString("base64");
+    return { Authorization: `Basic ${encoded}` };
+  }
+
   private async requestJson<T>(params: {
-    subsystem: "plex" | "tautulli" | "seerr";
+    subsystem: MediaSubsystemName;
     path: string;
     query?: Record<string, string | number | undefined>;
     headers?: Record<string, string>;
@@ -671,6 +770,171 @@ export class MediaClient {
       count: items.length,
       truncated,
       items,
+    };
+  }
+
+  async inspectPlexLibrary(input: {
+    sectionId?: string;
+    ratingKey?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const token = this.resolveSubsystemToken("plex");
+    const secrets = this.getAllSecrets();
+    const limit = Math.min(Math.max(input.limit ?? 20, 1), MAX_PLEX_LIMIT);
+
+    if (input.ratingKey) {
+      const ratingKey = assertValidSectionId(input.ratingKey);
+      const data = await this.requestJson({
+        subsystem: "plex",
+        path: `/library/metadata/${ratingKey}`,
+        headers: { "X-Plex-Token": token },
+        schema: PlexContainerResponseSchema,
+      });
+      const raw = data.MediaContainer.Metadata?.[0];
+      if (!raw) {
+        throw new Error(`Plex item ${ratingKey} not found`);
+      }
+      const formatted = this.formatPlexItem(raw, secrets);
+      const genres = (raw.Genre ?? [])
+        .map((g) => g.tag?.trim())
+        .filter((v): v is string => Boolean(v))
+        .slice(0, 12);
+      const collections = (raw.Collection ?? [])
+        .map((c) => c.tag?.trim())
+        .filter((v): v is string => Boolean(v))
+        .slice(0, 12);
+      return {
+        mode: "item",
+        item: {
+          ...formatted.record,
+          ...(raw.librarySectionID !== undefined
+            ? { section_id: String(raw.librarySectionID) }
+            : {}),
+          ...(genres.length > 0 ? { genres } : {}),
+          ...(collections.length > 0 ? { collections } : {}),
+        },
+      };
+    }
+
+    if (input.sectionId) {
+      const sectionId = assertValidSectionId(input.sectionId);
+      const data = await this.requestJson({
+        subsystem: "plex",
+        path: `/library/sections/${sectionId}/collections`,
+        headers: { "X-Plex-Token": token },
+        schema: PlexContainerResponseSchema,
+      });
+      const rawCollections = data.MediaContainer.Metadata ?? [];
+      let truncated = rawCollections.length > limit;
+      const collections = rawCollections.slice(0, limit).map((c) => {
+        const title = clipText(redactMediaText(c.title ?? "Untitled", secrets), 120);
+        if (title.clipped) truncated = true;
+        return {
+          ...(c.ratingKey !== undefined ? { rating_key: String(c.ratingKey) } : {}),
+          title: title.text,
+          ...(c.childCount !== undefined ? { item_count: c.childCount } : {}),
+        };
+      });
+      return {
+        mode: "collections",
+        section_id: sectionId,
+        total: rawCollections.length,
+        count: collections.length,
+        truncated,
+        collections,
+      };
+    }
+
+    const data = await this.requestJson({
+      subsystem: "plex",
+      path: "/library/sections",
+      headers: { "X-Plex-Token": token },
+      schema: PlexContainerResponseSchema,
+    });
+    const dirs = data.MediaContainer.Directory ?? [];
+    const sections = dirs.slice(0, 50).map((d) => ({
+      section_id: String(d.key ?? ""),
+      title: clipText(redactMediaText(d.title ?? "Untitled", secrets), 80).text,
+      type: d.type ?? "unknown",
+      ...(d.refreshing !== undefined ? { refreshing: d.refreshing } : {}),
+    }));
+    return {
+      mode: "sections",
+      total: dirs.length,
+      count: sections.length,
+      sections,
+    };
+  }
+
+  async scanPlexLibrary(input: { sectionId: string }): Promise<Record<string, unknown>> {
+    if (!this.config.plex.allow_mutations) {
+      throw new Error("Plex mutations are disabled (set media.plex.allow_mutations: true)");
+    }
+    const sectionId = assertValidSectionId(input.sectionId);
+    const token = this.resolveSubsystemToken("plex");
+    await this.requestJson({
+      subsystem: "plex",
+      path: `/library/sections/${sectionId}/refresh`,
+      headers: { "X-Plex-Token": token },
+      allowEmpty: true,
+    });
+    return { ok: true, action: "scan", section_id: sectionId };
+  }
+
+  async runPlexItemAction(input: {
+    action: PlexItemAction;
+    ratingKey: string;
+    sectionId?: string;
+    mediaType?: PlexCollectionMediaType;
+    collection?: string;
+  }): Promise<Record<string, unknown>> {
+    if (!this.config.plex.allow_mutations) {
+      throw new Error("Plex mutations are disabled (set media.plex.allow_mutations: true)");
+    }
+    const ratingKey = assertValidSectionId(input.ratingKey);
+    const token = this.resolveSubsystemToken("plex");
+
+    if (input.action === "scrobble" || input.action === "unscrobble") {
+      await this.requestJson({
+        subsystem: "plex",
+        path: `/:/${input.action}`,
+        query: {
+          identifier: "com.plexapp.plugins.library",
+          key: ratingKey,
+        },
+        headers: { "X-Plex-Token": token },
+        allowEmpty: true,
+      });
+      return { ok: true, action: input.action, rating_key: ratingKey };
+    }
+
+    const sectionId = assertValidSectionId(input.sectionId ?? "");
+    const collection = input.collection?.trim() ?? "";
+    if (!collection || collection.length > 100) {
+      throw new Error("Plex collection action requires a non-empty collection name (1..100 chars)");
+    }
+    const typeNum = input.mediaType === "show" ? 2 : 1;
+    const tagParam =
+      input.action === "collection_add" ? "collection[0].tag.tag" : "collection[].tag.tag-";
+    await this.requestJson({
+      subsystem: "plex",
+      path: `/library/sections/${sectionId}/all`,
+      method: "PUT",
+      query: {
+        type: typeNum,
+        id: ratingKey,
+        [tagParam]: collection,
+        "collection.locked": 1,
+      },
+      headers: { "X-Plex-Token": token },
+      allowEmpty: true,
+    });
+    return {
+      ok: true,
+      action: input.action,
+      rating_key: ratingKey,
+      section_id: sectionId,
+      collection,
     };
   }
 
@@ -1109,5 +1373,127 @@ export class MediaClient {
       request_id: requestId,
       request: this.formatSeerrRequest(updated, secrets),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Sonarr / Radarr / Prowlarr / NZBGet delegates
+  // -------------------------------------------------------------------------
+
+  private createArrContext(): ArrRequestContext {
+    return {
+      requestJson: (params) => this.requestJson(params),
+      resolveApiKey: (subsystem) => this.resolveSubsystemToken(subsystem),
+      getAllSecrets: () => this.getAllSecrets(),
+      assertMutationsAllowed: (subsystem) => {
+        if (!this.config[subsystem].allow_mutations) {
+          throw new Error(
+            `${subsystem} mutations are disabled (set media.${subsystem}.allow_mutations: true)`,
+          );
+        }
+      },
+    };
+  }
+
+  private createNzbgetContext(): NzbgetRequestContext {
+    return {
+      requestJson: (params) => this.requestJson(params),
+      resolveBasicAuthHeader: () => this.resolveNzbgetBasicAuthHeader(),
+      getAllSecrets: () => this.getAllSecrets(),
+      assertMutationsAllowed: () => {
+        if (!this.config.nzbget.allow_mutations) {
+          throw new Error("nzbget mutations are disabled (set media.nzbget.allow_mutations: true)");
+        }
+      },
+    };
+  }
+
+  inspectSonarr(input: {
+    action: SonarrInspectAction;
+    query?: string;
+    seriesId?: number;
+    days?: number;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return inspectSonarr(this.createArrContext(), input);
+  }
+
+  addSonarrSeries(input: {
+    tvdbId: number;
+    title: string;
+    qualityProfileId: number;
+    rootFolderPath: string;
+    monitored?: boolean;
+    searchForMissing?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return addSonarrSeries(this.createArrContext(), input);
+  }
+
+  runSonarrAction(input: {
+    action: SonarrWriteAction;
+    seriesId?: number;
+    queueId?: number;
+    monitored?: boolean;
+    qualityProfileId?: number;
+    deleteFiles?: boolean;
+    blocklist?: boolean;
+    removeFromClient?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return runSonarrAction(this.createArrContext(), input);
+  }
+
+  inspectRadarr(input: {
+    action: RadarrInspectAction;
+    query?: string;
+    movieId?: number;
+    days?: number;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return inspectRadarr(this.createArrContext(), input);
+  }
+
+  addRadarrMovie(input: {
+    tmdbId: number;
+    title: string;
+    qualityProfileId: number;
+    rootFolderPath: string;
+    monitored?: boolean;
+    searchForMovie?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return addRadarrMovie(this.createArrContext(), input);
+  }
+
+  runRadarrAction(input: {
+    action: RadarrWriteAction;
+    movieId?: number;
+    queueId?: number;
+    monitored?: boolean;
+    qualityProfileId?: number;
+    deleteFiles?: boolean;
+    blocklist?: boolean;
+    removeFromClient?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return runRadarrAction(this.createArrContext(), input);
+  }
+
+  inspectProwlarr(input: {
+    action: ProwlarrInspectAction;
+    query?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return inspectProwlarr(this.createArrContext(), input);
+  }
+
+  inspectNzbget(input: {
+    action: NzbgetInspectAction;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    return inspectNzbget(this.createNzbgetContext(), input);
+  }
+
+  runNzbgetAction(input: {
+    action: NzbgetWriteAction;
+    nzbId?: number;
+  }): Promise<Record<string, unknown>> {
+    return runNzbgetAction(this.createNzbgetContext(), input);
   }
 }

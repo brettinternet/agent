@@ -104,6 +104,17 @@ policy:
     - github_reaction_add
     - seerr_request_create
     - seerr_request_modify
+    - plex_library_scan
+    - plex_item_action
+    - sonarr_series_add
+    - sonarr_action
+    - radarr_movie_add
+    - radarr_action
+    - nzbget_action
+    - miniflux_entries_status
+    - miniflux_entry_bookmark
+    - miniflux_feed_subscribe
+    - miniflux_feed_manage
     - linkding_bookmark_create
     - linkding_bookmark_update
     - linkding_bookmark_archive
@@ -538,10 +549,11 @@ extensions:
       max_list_files: 20
 
   miniflux:
-    # Opt-in strictly read-only Miniflux RSS integration (`miniflux_entries`, `miniflux_feeds`).
+    # Opt-in Miniflux RSS integration: read-only by default with optional Tier-2 approval-gated writes.
     enabled: false
     base_url: ""
     allow_insecure_local: false
+    allow_mutations: false
     token_env: MINIFLUX_API_TOKEN
     timeout_ms: 10000
     max_output_chars: 10000
@@ -557,7 +569,7 @@ extensions:
     max_output_chars: 10000
 
   media:
-    # Opt-in narrow integration for self-hosted Plex, Tautulli, and Seerr (Jellyseerr/Overseerr).
+    # Opt-in narrow integration for self-hosted Plex, Tautulli, Seerr, Sonarr, Radarr, Prowlarr, and NZBGet.
     enabled: false
     timeout_ms: 10000
     max_output_chars: 12000
@@ -566,6 +578,7 @@ extensions:
       base_url: ""
       allow_insecure_local: false
       token_env: PLEX_TOKEN
+      allow_mutations: false
     tautulli:
       enabled: false
       base_url: ""
@@ -576,4 +589,28 @@ extensions:
       base_url: ""
       allow_insecure_local: false
       token_env: SEERR_API_KEY
+      allow_mutations: false
+    sonarr:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: SONARR_API_KEY
+      allow_mutations: false
+    radarr:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: RADARR_API_KEY
+      allow_mutations: false
+    prowlarr:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      token_env: PROWLARR_API_KEY
+    nzbget:
+      enabled: false
+      base_url: ""
+      allow_insecure_local: false
+      username_env: NZBGET_USER
+      password_env: NZBGET_PASS
       allow_mutations: false
