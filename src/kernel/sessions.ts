@@ -44,6 +44,7 @@ import {
   type HandoffDraftInput,
   redactHandoffArtifact,
 } from "../handoff.ts";
+import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
@@ -98,7 +99,10 @@ export interface CreateAgentSessionInput {
   title?: string;
   kind?: "user" | "schedule";
   scheduleId?: string;
+  model?: ModelRef;
   thinkingLevel?: ModelThinkingLevel;
+  /** When true, clamp an unsupported requested thinking level to the model's nearest valid level instead of throwing. */
+  clampThinking?: boolean;
   handoff?: HandoffArtifact;
 }
 
@@ -119,6 +123,12 @@ export interface CreateHandoffResult {
 export interface SetThinkingLevelMeta {
   changedBy?: "user" | "backend";
   reason?: string;
+}
+
+export interface SetSessionModelResult {
+  readonly model: ModelRef;
+  readonly thinkingLevel: ModelThinkingLevel;
+  readonly thinkingClamped: boolean;
 }
 
 export type SessionChangeEvent =
@@ -155,6 +165,7 @@ export interface KernelSessionManagerDeps {
   readonly models: Models;
   readonly rawModels: Models;
   readonly model: ModelRef;
+  readonly selectableModels?: readonly ModelRef[];
   readonly defaultThinkingLevel: ModelThinkingLevel;
   readonly compactionModel: ModelRef;
   readonly defaultTitle: string;
@@ -206,8 +217,20 @@ export interface KernelSessionManagerDeps {
 export interface KernelSessionManager {
   attachSessionBridge(sessionId: string, conversationId: ConversationId): Promise<PiEventBridge>;
   getSessionConversation(sessionId?: string): Conversation;
-  getSupportedThinkingLevels(): readonly ModelThinkingLevel[];
-  resolveSessionThinkingLevel(record: AgentSessionRecord | null): ModelThinkingLevel;
+  getSelectableModels(): readonly ModelRef[];
+  resolveSessionModel(record: AgentSessionRecord | null): ModelRef;
+  getModel(sessionId?: string): ModelRef;
+  setModel(
+    model: ModelRef,
+    sessionId?: string,
+    meta?: SetThinkingLevelMeta,
+  ): Promise<SetSessionModelResult>;
+  getSupportedThinkingLevelsForModel(model: ModelRef): readonly ModelThinkingLevel[];
+  getSupportedThinkingLevels(sessionId?: string): readonly ModelThinkingLevel[];
+  resolveSessionThinkingLevel(
+    record: AgentSessionRecord | null,
+    modelOverride?: ModelRef,
+  ): ModelThinkingLevel;
   getThinkingLevel(sessionId?: string): ModelThinkingLevel;
   setThinkingLevel(
     level: ModelThinkingLevel,
@@ -274,21 +297,64 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     }
   };
 
-  function getSupportedModelThinkingLevels(): readonly ModelThinkingLevel[] {
-    const selected = deps.models.getModel(deps.model.provider, deps.model.modelId);
+  const resolvedSelectableModels: readonly ModelRef[] = resolveSelectableModels(
+    deps.model,
+    deps.selectableModels ?? [],
+  ).filter((ref) => Boolean(deps.models.getModel(ref.provider, ref.modelId)));
+
+  function getSelectableModels(): readonly ModelRef[] {
+    return resolvedSelectableModels.map((ref) => ({ ...ref }));
+  }
+
+  function isSelectableModel(ref: ModelRef): boolean {
+    return resolvedSelectableModels.some((candidate) => modelRefsEqual(candidate, ref));
+  }
+
+  function resolveSessionModel(record: AgentSessionRecord | null): ModelRef {
+    if (record?.model && isSelectableModel(record.model)) {
+      return { ...record.model };
+    }
+    return { ...deps.model };
+  }
+
+  function getModel(sessionId = DEFAULT_SESSION_ID): ModelRef {
+    return resolveSessionModel(deps.sessions.get(sessionId));
+  }
+
+  function getSupportedThinkingLevelsForModel(modelRef: ModelRef): readonly ModelThinkingLevel[] {
+    const selected = deps.models.getModel(modelRef.provider, modelRef.modelId);
     return selected ? getSupportedThinkingLevels(selected) : ["off"];
   }
 
-  function resolveSessionThinkingLevel(record: AgentSessionRecord | null): ModelThinkingLevel {
-    if (!record?.thinkingLevel) return deps.defaultThinkingLevel;
-    const selected = deps.models.getModel(deps.model.provider, deps.model.modelId);
+  function getSupportedModelThinkingLevels(sessionId?: string): readonly ModelThinkingLevel[] {
+    const activeModel = sessionId ? getModel(sessionId) : getModel(DEFAULT_SESSION_ID);
+    return getSupportedThinkingLevelsForModel(activeModel);
+  }
+
+  function resolveThinkingForModel(
+    modelRef: ModelRef,
+    requested: ModelThinkingLevel,
+  ): ModelThinkingLevel {
+    const selected = deps.models.getModel(modelRef.provider, modelRef.modelId);
     if (!selected) return deps.defaultThinkingLevel;
     const supported = getSupportedThinkingLevels(selected);
-    if (supported.includes(record.thinkingLevel)) {
-      return record.thinkingLevel;
+    if (supported.includes(requested)) {
+      return requested;
     }
-    const clamped = clampThinkingLevel(selected, record.thinkingLevel);
-    return supported.includes(clamped) ? clamped : deps.defaultThinkingLevel;
+    const clamped = clampThinkingLevel(selected, requested);
+    if (supported.includes(clamped)) {
+      return clamped;
+    }
+    return supported[0] ?? deps.defaultThinkingLevel;
+  }
+
+  function resolveSessionThinkingLevel(
+    record: AgentSessionRecord | null,
+    modelOverride?: ModelRef,
+  ): ModelThinkingLevel {
+    const effectiveModel = modelOverride ?? resolveSessionModel(record);
+    const target = record?.thinkingLevel ?? deps.defaultThinkingLevel;
+    return resolveThinkingForModel(effectiveModel, target);
   }
 
   function getThinkingLevel(sessionId = DEFAULT_SESSION_ID): ModelThinkingLevel {
@@ -306,7 +372,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       conversationId,
       bus: deps.events,
       artifacts: deps.artifacts,
-      getModelRef: () => deps.model,
+      getModelRef: () => getModel(sessionId),
       getActiveWaitForRun: (runId) => deps.waitController.getActiveWaitForRun(runId),
       onRunStart: (runId) => {
         deps.telemetryHooks.bindRunId(conversationId, runId);
@@ -317,7 +383,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
           canceled: status === "stopped",
         });
         return deps.computeRunUsageForRun(sid, runId, {
-          fallbackModelId: deps.model.modelId,
+          fallbackModelId: getModel(sid).modelId,
           fallbackThinkingLevel: getThinkingLevel(sid),
           fallbackStartedAt: startedAt,
         });
@@ -450,19 +516,36 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     const title = rawTitle || "New session";
     const titleSource = rawTitle ? "user" : "default";
     const kind = input.kind ?? "user";
-    const supported = getSupportedModelThinkingLevels();
-    if (input.thinkingLevel !== undefined && !supported.includes(input.thinkingLevel)) {
+    if (input.model !== undefined && !isSelectableModel(input.model)) {
       throw new Error(
-        `Thinking level "${input.thinkingLevel}" is not supported by ${deps.model.provider}/${deps.model.modelId} (supported: ${supported.join(", ")}).`,
+        `Model "${formatModelRef(input.model)}" is not configured as a selectable model (allowed: ${resolvedSelectableModels.map(formatModelRef).join(", ")}).`,
       );
     }
-    const effectiveThinking = input.thinkingLevel ?? deps.defaultThinkingLevel;
+    const effectiveModel = input.model ? { ...input.model } : { ...deps.model };
+    const supported = getSupportedThinkingLevelsForModel(effectiveModel);
+    const requestedThinking = input.thinkingLevel ?? deps.defaultThinkingLevel;
+    let effectiveThinking: ModelThinkingLevel;
+    if (supported.includes(requestedThinking)) {
+      effectiveThinking = requestedThinking;
+    } else if (input.thinkingLevel === undefined || input.clampThinking) {
+      effectiveThinking = resolveThinkingForModel(effectiveModel, requestedThinking);
+    } else {
+      throw new Error(
+        `Thinking level "${input.thinkingLevel}" is not supported by ${formatModelRef(effectiveModel)} (supported: ${supported.join(", ")}).`,
+      );
+    }
+    const persistedModel =
+      input.model && !modelRefsEqual(effectiveModel, deps.model) ? effectiveModel : null;
+    const persistedThinking =
+      input.thinkingLevel !== undefined || effectiveThinking !== deps.defaultThinkingLevel
+        ? effectiveThinking
+        : null;
 
     const conv = await deps.harness.createConversation(
       {
         ownership: { kind: "ownerless" },
         agent: {
-          model: deps.model,
+          model: effectiveModel,
           thinkingLevel: effectiveThinking,
           extensions: deps.allExtensions,
           tools: deps.rootTools,
@@ -477,7 +560,8 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       titleSource,
       kind,
       scheduleId: input.scheduleId ?? null,
-      thinkingLevel: input.thinkingLevel ?? null,
+      model: persistedModel,
+      thinkingLevel: persistedThinking,
       nowMs: deps.now(),
     });
     deps.sessionConversations.set(record.id, conv);
@@ -636,7 +720,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       void conv
         .configure(
           {
-            model: deps.model,
+            model: getModel(sessionId),
             thinkingLevel: getThinkingLevel(sessionId),
             extensions: deps.allExtensions,
             tools: deps.rootTools,
@@ -770,7 +854,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
         sourceBackendId: deps.sourceBackendId,
         sourceSessionId: sessionId,
         models: deps.models,
-        modelRef: deps.model,
+        modelRef: getModel(sessionId),
         redactor,
         restrictedSources: labels.restrictedSources,
         sessionTouchedRestricted,
@@ -809,6 +893,47 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     return { artifact: record, handoff };
   }
 
+  async function setModel(
+    model: ModelRef,
+    sessionId = DEFAULT_SESSION_ID,
+    meta?: SetThinkingLevelMeta,
+  ): Promise<SetSessionModelResult> {
+    const sessionRec = deps.sessions.get(sessionId);
+    if (!sessionRec) {
+      throw new Error(`Session "${sessionId}" not found`);
+    }
+    if (sessionRec.archived) {
+      throw new Error(`Session "${sessionId}" is archived`);
+    }
+    if (!isSelectableModel(model)) {
+      throw new Error(
+        `Model "${formatModelRef(model)}" is not configured as a selectable model (allowed: ${resolvedSelectableModels.map(formatModelRef).join(", ")}).`,
+      );
+    }
+    const previousThinking = getThinkingLevel(sessionId);
+    const nextThinking = resolveThinkingForModel(model, previousThinking);
+    const thinkingClamped = nextThinking !== previousThinking;
+    const conv = getSessionConversation(sessionId);
+    await conv.configure({ model, thinkingLevel: nextThinking }, context);
+    const nowMs = deps.now();
+    const persistedModel = modelRefsEqual(model, deps.model) ? null : model;
+    deps.sessions.setModel(sessionId, persistedModel, nowMs);
+    if (thinkingClamped || sessionRec.thinkingLevel !== null) {
+      deps.sessions.setThinkingLevel(sessionId, nextThinking, nowMs);
+    }
+    deps.events.emitLive(
+      {
+        type: "session.options.updated",
+        model,
+        thinkingLevel: nextThinking,
+        changedBy: meta?.changedBy ?? "user",
+        ...(meta?.reason ? { reason: meta.reason } : {}),
+      },
+      sessionId,
+    );
+    return { model: { ...model }, thinkingLevel: nextThinking, thinkingClamped };
+  }
+
   async function setThinkingLevel(
     level: ModelThinkingLevel,
     sessionId = DEFAULT_SESSION_ID,
@@ -821,10 +946,11 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     if (sessionRec.archived) {
       throw new Error(`Session "${sessionId}" is archived`);
     }
-    const supported = getSupportedModelThinkingLevels();
+    const activeModel = getModel(sessionId);
+    const supported = getSupportedThinkingLevelsForModel(activeModel);
     if (!supported.includes(level)) {
       throw new Error(
-        `Thinking level "${level}" is not supported by ${deps.model.provider}/${deps.model.modelId} (supported: ${supported.join(", ")}).`,
+        `Thinking level "${level}" is not supported by ${formatModelRef(activeModel)} (supported: ${supported.join(", ")}).`,
       );
     }
     const conv = getSessionConversation(sessionId);
@@ -833,6 +959,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     deps.events.emitLive(
       {
         type: "session.options.updated",
+        model: activeModel,
         thinkingLevel: level,
         changedBy: meta?.changedBy ?? "user",
         ...(meta?.reason ? { reason: meta.reason } : {}),
@@ -1237,6 +1364,11 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
   return {
     attachSessionBridge,
     getSessionConversation,
+    getSelectableModels,
+    resolveSessionModel,
+    getModel,
+    setModel,
+    getSupportedThinkingLevelsForModel,
     getSupportedThinkingLevels: getSupportedModelThinkingLevels,
     resolveSessionThinkingLevel,
     getThinkingLevel,

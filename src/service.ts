@@ -84,6 +84,7 @@ import type {
   ReplyResult,
   SessionChangeEvent,
   SessionChangeListener,
+  SetSessionModelResult,
   SetThinkingLevelMeta,
   SubmitOptions,
 } from "./kernel/sessions.ts";
@@ -98,7 +99,11 @@ import {
   type MemoryStore,
   type TranscriptIndex,
 } from "./memory/extension.ts";
-import { resolveModelSelection } from "./models.ts";
+import {
+  resolveFallbackModelRefs,
+  resolveModelSelection,
+  resolveSelectableModels,
+} from "./models.ts";
 import {
   type ApprovalRequestHandler,
   buildApprovalProvenance,
@@ -166,6 +171,7 @@ export {
   RUNTIME_SAFETY_INSTRUCTIONS,
   type SessionChangeEvent,
   type SessionChangeListener,
+  type SetSessionModelResult,
   type SetThinkingLevelMeta,
   type SubmitOptions,
 };
@@ -174,6 +180,7 @@ export interface OpenServiceOptions {
   directory: string;
   buildModels: (credentials: CredentialStore) => Models;
   model: ModelRef;
+  selectableModels?: readonly ModelRef[];
   thinkingLevel?: ModelThinkingLevel;
   deepModel?: ModelRef;
   deepThinkingLevel?: ModelThinkingLevel;
@@ -959,7 +966,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           status === "completed" ? undefined : error,
         );
         const usage = runtimeRef.computeRunUsageForRun(session.id, runId, {
-          fallbackModelId: options.model.modelId,
+          fallbackModelId: runtimeRef.sessionManager.getModel(session.id).modelId,
           fallbackThinkingLevel: runtimeRef.sessionManager.getThinkingLevel(session.id),
         });
         stores.events.emitDurable(
@@ -1274,12 +1281,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     budgets: rawShadow.budgets,
   };
 
+  const selectableModels =
+    options.selectableModels ??
+    resolveSelectableModels(options.model, [
+      deepModel,
+      ...resolveFallbackModelRefs(config.models.fallbacks),
+    ]);
+
   const runtime = await assembleKernelRuntime({
     stores,
     config,
     soulPrompt: soul,
     buildModels: options.buildModels,
     model: options.model,
+    selectableModels,
     defaultThinkingLevel,
     deepModel,
     deepThinkingLevel,

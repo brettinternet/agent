@@ -6,6 +6,7 @@ import {
   buildAgentModels,
   resolveCompactionModelSelection,
   resolveDeepModelSelection,
+  resolveFallbackModelRefs,
   resolveModelSelection,
 } from "./models.ts";
 import { openService } from "./service.ts";
@@ -19,6 +20,7 @@ async function smoke() {
     primary,
     config.models.compaction,
   );
+  const fallbackModels = resolveFallbackModelRefs(config.models.fallbacks);
   const { model, thinkingLevel } = primary;
   if (model.provider === "faux") {
     throw new Error("Real provider must be explicitly selected for smoke check");
@@ -29,6 +31,7 @@ async function smoke() {
       buildAgentModels(credentials, model.provider, process.env, model.modelId, [
         deep.model,
         compaction.model,
+        ...fallbackModels,
       ]),
     model,
     thinkingLevel,

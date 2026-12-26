@@ -5195,18 +5195,30 @@ describe("UnharnessChannel (USP v0)", () => {
         expect(fallbackPayload.changed_by).toBe("backend");
         expect(fallbackPayload.reason).toBe("Clamped thinking level after model fallback");
 
-        // 4. POST /sessions rejects unsupported create-time options/initial_message when create_session=true,
-        //    and secondary sessions manage their own thinking option via PUT /sessions/:id/options/thinking.
-        const rejectedOptsRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        // 4. POST /sessions rejects unknown/invalid create-time options and unsupported initial_message,
+        //    accepts valid create-time thinking option, and secondary sessions manage their own option
+        //    via PUT /sessions/:id/options/thinking.
+        const rejectedUnknownOptRes = await fetch(`${channel.url}/usp/v1/sessions`, {
           method: "POST",
           headers: authHeaders,
           body: JSON.stringify({
             idempotency_key: generateUuidV7(),
             title: "Deep work",
-            options: { thinking: "high" },
+            options: { unknown_opt: "high" },
           }),
         });
-        expect(rejectedOptsRes.status).toBe(400);
+        expect(rejectedUnknownOptRes.status).toBe(400);
+
+        const rejectedInvalidThinkingRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            title: "Deep work",
+            options: { thinking: "minimal" },
+          }),
+        });
+        expect(rejectedInvalidThinkingRes.status).toBe(400);
 
         const rejectedInitialRes = await fetch(`${channel.url}/usp/v1/sessions`, {
           method: "POST",
@@ -5224,21 +5236,12 @@ describe("UnharnessChannel (USP v0)", () => {
           body: JSON.stringify({
             idempotency_key: generateUuidV7(),
             title: "Deep work",
+            options: { thinking: "high" },
           }),
         });
         expect(createRes.status).toBe(201);
         const createdBody = (await createRes.json()) as { session: { id: string } };
         secondaryId = createdBody.session.id;
-
-        const putHighRes = await fetch(
-          `${channel.url}/usp/v1/sessions/${secondaryId}/options/thinking`,
-          {
-            method: "PUT",
-            headers: authHeaders,
-            body: JSON.stringify({ value: "high" }),
-          },
-        );
-        expect(putHighRes.status).toBe(200);
         expect(service.getThinkingLevel(secondaryId)).toBe("high");
         expect(service.getThinkingLevel("main")).toBe("low");
 
@@ -5293,6 +5296,256 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(service3.getThinkingLevel("main")).toBe("off");
       expect(service3.getThinkingLevel(secondaryId)).toBe("off");
       expect(service3.getSupportedThinkingLevels()).toEqual(["off"]);
+    } finally {
+      await service3.close();
+    }
+  });
+
+  test("supports per-session model selection, create-time model/thinking options with clamping, active-run guard, and restart persistence", async () => {
+    const dir = await testDirectory();
+    const slowTurn: { release: (() => void) | null } = { release: null };
+    const buildMultiModels = () => {
+      const faux = fauxProvider({
+        models: [
+          { id: "fast-chat", name: "Fast Chat", reasoning: true },
+          { id: "deep-reasoner", name: "Deep Reasoner", reasoning: true },
+        ],
+      });
+      const [fastModel, deepModel] = faux.provider.getModels();
+      if (fastModel) {
+        fastModel.thinkingLevelMap = {
+          off: null,
+          minimal: "minimal",
+          low: "low",
+          medium: "medium",
+          high: "high",
+          xhigh: "xhigh",
+          max: null,
+        };
+      }
+      if (deepModel) {
+        deepModel.thinkingLevelMap = {
+          off: null,
+          minimal: null,
+          low: "low",
+          medium: "medium",
+          high: "high",
+          xhigh: "xhigh",
+          max: null,
+        };
+      }
+      faux.setResponses([
+        async () => {
+          await new Promise<void>((resolve) => {
+            slowTurn.release = resolve;
+          });
+          return fauxAssistantMessage("Slow reply");
+        },
+        fauxAssistantMessage("Follow-up reply"),
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      return models;
+    };
+    const fastRef = { provider: "faux", modelId: "fast-chat" };
+    const deepRef = { provider: "faux", modelId: "deep-reasoner" };
+
+    const service = await openService({
+      directory: dir,
+      buildModels: buildMultiModels,
+      model: fastRef,
+      thinkingLevel: "minimal",
+      deepModel: deepRef,
+      deepThinkingLevel: "high",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    let deepSessionId = "";
+    let clampedSessionId = "";
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: minted.code,
+          device_name: "Model Options Test",
+          credential: "bearer",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+
+      // 1. GET /info advertises create_session.options with model + thinking choices.
+      const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(infoRes.status).toBe(200);
+      const infoBody = (await infoRes.json()) as {
+        capabilities: {
+          create_session: {
+            options?: Array<{
+              id: string;
+              category?: string;
+              value: string;
+              mutable_during_run?: boolean;
+              choices: Array<{ value: string; label: string }>;
+            }>;
+          };
+        };
+      };
+      const createOpts = infoBody.capabilities.create_session.options ?? [];
+      expect(createOpts.map((o) => o.id)).toEqual(["model", "thinking"]);
+      expect(createOpts[0]?.category).toBe("model");
+      expect(createOpts[0]?.value).toBe("faux/fast-chat");
+      expect(createOpts[0]?.mutable_during_run).toBe(false);
+      expect(createOpts[0]?.choices.map((c) => c.value)).toEqual([
+        "faux/fast-chat",
+        "faux/deep-reasoner",
+      ]);
+
+      // 2. POST /sessions creates a dedicated escalated session on deepRef + high, leaving main on fastRef + minimal.
+      const createDeepRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          title: "Deep Architecture",
+          options: { model: "faux/deep-reasoner", thinking: "high" },
+        }),
+      });
+      expect(createDeepRes.status).toBe(201);
+      deepSessionId = ((await createDeepRes.json()) as { session: { id: string } }).session.id;
+      expect(service.getModel(deepSessionId)).toEqual(deepRef);
+      expect(service.getThinkingLevel(deepSessionId)).toBe("high");
+      expect(service.getModel("main")).toEqual(fastRef);
+      expect(service.getThinkingLevel("main")).toBe("minimal");
+
+      // 3. POST /sessions with incompatible model+thinking (deepRef + minimal) clamps cleanly to "low".
+      const createClampedRes = await fetch(`${channel.url}/usp/v1/sessions`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          title: "Clamped Deep",
+          options: { model: "faux/deep-reasoner", thinking: "minimal" },
+        }),
+      });
+      expect(createClampedRes.status).toBe(201);
+      clampedSessionId = ((await createClampedRes.json()) as { session: { id: string } }).session
+        .id;
+      expect(service.getModel(clampedSessionId)).toEqual(deepRef);
+      expect(service.getThinkingLevel(clampedSessionId)).toBe("low");
+
+      // 4. PUT /sessions/main/options/model switches main to deepRef, clamps minimal -> low,
+      //    refreshes thinking choices (dropping minimal), and pushes live session.options.updated.
+      const mainStream = await openTestStream(`${channel.url}/usp/v1/sessions/main/events`, token);
+      try {
+        await mainStream.waitForFrame((f) => f.event === "session.snapshot", "main snapshot");
+        const beforeSwitch = mainStream.frames.length;
+        const switchRes = await fetch(`${channel.url}/usp/v1/sessions/main/options/model`, {
+          method: "PUT",
+          headers: authHeaders,
+          body: JSON.stringify({ value: "faux/deep-reasoner" }),
+        });
+        expect(switchRes.status).toBe(200);
+        const switchBody = (await switchRes.json()) as {
+          options: Array<{
+            id: string;
+            value: string;
+            choices: Array<{ value: string }>;
+          }>;
+        };
+        const modelOpt = switchBody.options.find((o) => o.id === "model");
+        const thinkOpt = switchBody.options.find((o) => o.id === "thinking");
+        expect(modelOpt?.value).toBe("faux/deep-reasoner");
+        expect(thinkOpt?.value).toBe("low");
+        expect(thinkOpt?.choices.map((c) => c.value)).toEqual(["low", "medium", "high", "xhigh"]);
+        expect(service.getModel("main")).toEqual(deepRef);
+        expect(service.getThinkingLevel("main")).toBe("low");
+
+        const liveUpdate = await mainStream.waitForFrame(
+          (f) =>
+            mainStream.frames.indexOf(f) >= beforeSwitch && f.event === "session.options.updated",
+          "model switch live update",
+        );
+        const livePayload = JSON.parse(liveUpdate.data) as {
+          options: Array<{ id: string; value: string }>;
+        };
+        expect(livePayload.options.find((o) => o.id === "model")?.value).toBe("faux/deep-reasoner");
+        expect(livePayload.options.find((o) => o.id === "thinking")?.value).toBe("low");
+
+        // 5. Rejects model switch with 409 run_active while a run is in flight.
+        const sendRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            text: "Hold turn open",
+          }),
+        });
+        expect(sendRes.status).toBe(202);
+        await mainStream.waitForFrame((f) => f.event === "run.started", "active run started");
+
+        const activeSwitchRes = await fetch(`${channel.url}/usp/v1/sessions/main/options/model`, {
+          method: "PUT",
+          headers: authHeaders,
+          body: JSON.stringify({ value: "faux/fast-chat" }),
+        });
+        expect(activeSwitchRes.status).toBe(409);
+        const activeErr = (await activeSwitchRes.json()) as { code?: string };
+        expect(activeErr.code).toBe("run_active");
+
+        slowTurn.release?.();
+        await mainStream.waitForFrame((f) => f.event === "run.finished", "active run finished");
+      } finally {
+        slowTurn.release?.();
+        mainStream.close();
+      }
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+
+    // 6. Restart preserves per-session model + thinking overrides across main and secondary sessions.
+    const service2 = await openService({
+      directory: dir,
+      buildModels: buildMultiModels,
+      model: fastRef,
+      thinkingLevel: "minimal",
+      deepModel: deepRef,
+      deepThinkingLevel: "high",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    try {
+      expect(service2.getModel("main")).toEqual(deepRef);
+      expect(service2.getThinkingLevel("main")).toBe("low");
+      expect(service2.getModel(deepSessionId)).toEqual(deepRef);
+      expect(service2.getThinkingLevel(deepSessionId)).toBe("high");
+      expect(service2.getModel(clampedSessionId)).toEqual(deepRef);
+      expect(service2.getThinkingLevel(clampedSessionId)).toBe("low");
+    } finally {
+      await service2.close();
+    }
+
+    // 7. Restart when deepRef is no longer configured falls back cleanly to primary.
+    const { models: fallbackModels, model: fallbackModel } = fake();
+    const service3 = await openService({
+      directory: dir,
+      buildModels: () => fallbackModels,
+      model: fallbackModel,
+      thinkingLevel: "off",
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    try {
+      expect(service3.getModel("main")).toEqual(fallbackModel);
+      expect(service3.getModel(deepSessionId)).toEqual(fallbackModel);
+      expect(service3.getThinkingLevel(deepSessionId)).toBe("off");
     } finally {
       await service3.close();
     }

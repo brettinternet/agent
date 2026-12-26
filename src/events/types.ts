@@ -1,4 +1,5 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { ModelRef } from "@earendil-works/pi-durable";
 import { type ArtifactDraftChannel, ArtifactDraftChannelSchema } from "@unharness/protocol";
 import type { ApprovalProvenance, ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
@@ -239,6 +240,7 @@ export type LiveEventPayload =
     }
   | {
       type: "session.options.updated";
+      model?: ModelRef;
       thinkingLevel: ModelThinkingLevel;
       changedBy?: "user" | "backend";
       reason?: string;

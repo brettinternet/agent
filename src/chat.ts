@@ -16,6 +16,7 @@ import {
   buildAgentModels,
   resolveCompactionModelSelection,
   resolveDeepModelSelection,
+  resolveFallbackModelRefs,
   resolveModelSelection,
 } from "./models.ts";
 import { openService } from "./service.ts";
@@ -29,6 +30,7 @@ async function chat() {
     primary,
     config.models.compaction,
   );
+  const fallbackModels = resolveFallbackModelRefs(config.models.fallbacks);
   const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
@@ -38,6 +40,7 @@ async function chat() {
       buildAgentModels(credentials, model.provider, process.env, model.modelId, [
         deep.model,
         compaction.model,
+        ...fallbackModels,
       ]),
     model,
     thinkingLevel,

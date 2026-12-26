@@ -83,6 +83,12 @@ import { ProactiveResolutionStore } from "../../feedback/resolutions.ts";
 import { ProactiveFeedbackStore } from "../../feedback/store.ts";
 import { formatHandoffReplyText } from "../../handoff.ts";
 import type { InboxStore } from "../../inbox/store.ts";
+import {
+  formatModelChoiceLabel,
+  formatModelRef,
+  parseModelRef,
+  THINKING_LEVELS,
+} from "../../models.ts";
 import type { ApprovalRecord } from "../../policy/gate.ts";
 import type { AgentService } from "../../service.ts";
 import type { AgentSessionRecord } from "../../sessions.ts";
@@ -100,6 +106,7 @@ import { createWebPushTransport, loadOrCreateVapidKeys } from "../web-push.ts";
 import { handleArtifactRequest } from "./artifacts.ts";
 import {
   buildUnharnessCommands,
+  MODEL_OPTION_ID,
   parseSlashCommandText,
   THINKING_LEVEL_LABELS,
   THINKING_OPTION_ID,
@@ -951,25 +958,87 @@ export class UnharnessChannel {
     return this.liveVoice.isVoiceSttEnabled();
   }
 
+  private buildModelOption(currentModel: {
+    provider: string;
+    modelId: string;
+  }): SessionOption | null {
+    const selectable = this.service.getSelectableModels();
+    if (selectable.length <= 1) return null;
+    return {
+      id: MODEL_OPTION_ID,
+      label: "Model",
+      type: "select",
+      category: "model",
+      value: formatModelRef(currentModel),
+      choices: selectable.map((ref) => ({
+        value: formatModelRef(ref),
+        label: formatModelChoiceLabel(ref, this.service.models.getModel(ref.provider, ref.modelId)),
+        description: formatModelRef(ref),
+      })),
+      mutable_during_run: false,
+    };
+  }
+
   private buildSessionOptions(sessionId?: string): SessionOption[] {
-    const supported = this.service.getSupportedThinkingLevels();
-    const current = sessionId
+    const options: SessionOption[] = [];
+    const currentModel = sessionId ? this.service.getModel(sessionId) : this.service.model;
+    const modelOption = this.buildModelOption(currentModel);
+    if (modelOption) {
+      options.push(modelOption);
+    }
+    const supported = this.service.getSupportedThinkingLevels(sessionId);
+    const currentThinking = sessionId
       ? this.service.getThinkingLevel(sessionId)
       : this.service.thinkingLevel;
-    return [
-      {
-        id: THINKING_OPTION_ID,
-        label: "Thinking",
-        type: "select",
-        category: "effort",
-        value: current,
-        choices: supported.map((level) => ({
-          value: level,
-          label: THINKING_LEVEL_LABELS[level],
-        })),
-        mutable_during_run: true,
-      },
-    ];
+    options.push({
+      id: THINKING_OPTION_ID,
+      label: "Thinking",
+      type: "select",
+      category: "effort",
+      value: currentThinking,
+      choices: supported.map((level) => ({
+        value: level,
+        label: THINKING_LEVEL_LABELS[level],
+      })),
+      mutable_during_run: true,
+    });
+    return options;
+  }
+
+  private buildCreateSessionOptions(): SessionOption[] {
+    const options: SessionOption[] = [];
+    const modelOption = this.buildModelOption(this.service.model);
+    if (modelOption) {
+      options.push(modelOption);
+    }
+    const selectable = this.service.getSelectableModels();
+    const unionSet = new Set<ModelThinkingLevel>();
+    for (const ref of selectable) {
+      for (const level of this.service.getSupportedThinkingLevelsForModel(ref)) {
+        unionSet.add(level);
+      }
+    }
+    const supported =
+      unionSet.size > 0
+        ? THINKING_LEVELS.filter((level) => unionSet.has(level))
+        : [...this.service.getSupportedThinkingLevels()];
+    const primarySupported = this.service.getSupportedThinkingLevelsForModel(this.service.model);
+    const defaultThinking = primarySupported.includes(this.service.thinkingLevel)
+      ? this.service.thinkingLevel
+      : (primarySupported[0] ?? supported[0] ?? "off");
+    options.push({
+      id: THINKING_OPTION_ID,
+      label: "Thinking",
+      type: "select",
+      category: "effort",
+      value: defaultThinking,
+      choices: supported.map((level) => ({
+        value: level,
+        label: THINKING_LEVEL_LABELS[level],
+      })),
+      mutable_during_run: true,
+    });
+    return options;
   }
 
   private ensureSessionRuntime(
@@ -1933,6 +2002,7 @@ export class UnharnessChannel {
           allow_title: true,
           allow_initial_message: false,
           handoff: true,
+          options: this.buildCreateSessionOptions(),
         },
         rename_session: true,
         archive_session: true,
@@ -2089,11 +2159,39 @@ export class UnharnessChannel {
         detail: "This backend does not accept initial_message on session creation",
       });
     }
+    let requestedModel: { provider: string; modelId: string } | undefined;
+    let requestedThinking: ModelThinkingLevel | undefined;
     if (req.options !== undefined && Object.keys(req.options).length > 0) {
-      const unknownOpt = Object.keys(req.options)[0];
-      return problemResponse(400, "invalid_request", {
-        detail: `Unknown session option "${unknownOpt}"`,
-      });
+      const createOptions = this.buildCreateSessionOptions();
+      for (const [optId, rawValue] of Object.entries(req.options)) {
+        const spec = createOptions.find((opt) => opt.id === optId);
+        if (!spec) {
+          return problemResponse(400, "invalid_request", {
+            detail: `Unknown session option "${optId}"`,
+          });
+        }
+        if (spec.type === "select") {
+          if (
+            typeof rawValue !== "string" ||
+            !spec.choices.some((choice) => choice.value === rawValue)
+          ) {
+            return problemResponse(400, "invalid_request", {
+              detail: `Option "${optId}" does not allow value ${JSON.stringify(rawValue)}`,
+            });
+          }
+          if (optId === MODEL_OPTION_ID) {
+            const parsedRef = parseModelRef(rawValue);
+            if (!parsedRef) {
+              return problemResponse(400, "invalid_request", {
+                detail: `Option "${optId}" does not allow value ${JSON.stringify(rawValue)}`,
+              });
+            }
+            requestedModel = parsedRef;
+          } else if (optId === THINKING_OPTION_ID) {
+            requestedThinking = rawValue as ModelThinkingLevel;
+          }
+        }
+      }
     }
     const trimmedTitle = req.title?.trim();
     if (trimmedTitle !== undefined && trimmedTitle.length > 200) {
@@ -2113,6 +2211,10 @@ export class UnharnessChannel {
         const created = await this.service.createSession({
           ...(trimmedTitle ? { title: trimmedTitle } : {}),
           ...(req.handoff !== undefined ? { handoff: req.handoff } : {}),
+          ...(requestedModel ? { model: requestedModel } : {}),
+          ...(requestedThinking !== undefined
+            ? { thinkingLevel: requestedThinking, clampThinking: true }
+            : {}),
         });
         const runtime = this.ensureSessionRuntime(created);
         return { session: runtime.log.getSummary() };
@@ -2300,6 +2402,16 @@ export class UnharnessChannel {
       });
     }
 
+    if (
+      target.mutable_during_run === false &&
+      (runtime.pendingRunStart || runtime.log.getActiveRuns().length > 0)
+    ) {
+      return problemResponse(409, "run_active", {
+        title: "Run Active",
+        detail: `Option "${optionId}" cannot be changed while a run is active`,
+      });
+    }
+
     const value = parsed.data.value;
     if (target.type === "select") {
       if (typeof value !== "string" || !target.choices.some((choice) => choice.value === value)) {
@@ -2308,7 +2420,18 @@ export class UnharnessChannel {
           detail: `Option "${optionId}" does not allow value ${JSON.stringify(value)}`,
         });
       }
-      if (target.id === THINKING_OPTION_ID) {
+      if (target.id === MODEL_OPTION_ID) {
+        const parsedRef = parseModelRef(value);
+        if (!parsedRef) {
+          return problemResponse(400, "invalid_request", {
+            title: "Invalid Option Value",
+            detail: `Option "${optionId}" does not allow value ${JSON.stringify(value)}`,
+          });
+        }
+        await this.service.setModel(parsedRef, sessionId, {
+          changedBy: "user",
+        });
+      } else if (target.id === THINKING_OPTION_ID) {
         await this.service.setThinkingLevel(value as ModelThinkingLevel, sessionId, {
           changedBy: "user",
         });

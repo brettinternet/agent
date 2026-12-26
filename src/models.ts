@@ -39,6 +39,65 @@ export function isThinkingLevel(value: string): value is ModelThinkingLevel {
   return (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
+export function formatModelRef(ref: ModelRef): string {
+  return `${ref.provider}/${ref.modelId}`;
+}
+
+export function parseModelRef(value: string): ModelRef | null {
+  const trimmed = value.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return null;
+  const provider = trimmed.slice(0, slashIdx);
+  const modelId = trimmed.slice(slashIdx + 1).trim();
+  if (!(SUPPORTED_PROVIDERS as readonly string[]).includes(provider) || !modelId) {
+    return null;
+  }
+  return { provider: provider as SupportedProvider, modelId };
+}
+
+export function modelRefsEqual(a: ModelRef, b: ModelRef): boolean {
+  return a.provider === b.provider && a.modelId === b.modelId;
+}
+
+export function formatModelChoiceLabel(ref: ModelRef, model?: { readonly name?: string }): string {
+  const modelName = model?.name?.trim();
+  if (modelName && modelName !== ref.modelId && modelName !== formatModelRef(ref)) {
+    return modelName;
+  }
+  const slashIdx = ref.modelId.lastIndexOf("/");
+  return slashIdx >= 0 && slashIdx < ref.modelId.length - 1
+    ? ref.modelId.slice(slashIdx + 1)
+    : ref.modelId;
+}
+
+export function resolveFallbackModelRefs(
+  fallbacks?: ReadonlyArray<{ readonly provider: SupportedProvider; readonly id?: string }>,
+): ModelRef[] {
+  if (!fallbacks || fallbacks.length === 0) return [];
+  const refs: ModelRef[] = [];
+  for (const fb of fallbacks) {
+    const modelId = fb.id?.trim() || DEFAULT_MODEL_BY_PROVIDER[fb.provider];
+    if (!modelId) continue;
+    refs.push({ provider: fb.provider, modelId });
+  }
+  return refs;
+}
+
+export function resolveSelectableModels(
+  primary: ModelRef,
+  extras: readonly ModelRef[] = [],
+): ModelRef[] {
+  const seen = new Set<string>();
+  const result: ModelRef[] = [];
+  for (const ref of [primary, ...extras]) {
+    const key = formatModelRef(ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ provider: ref.provider, modelId: ref.modelId });
+  }
+  return result;
+}
+
 const DEFAULT_MODEL_BY_PROVIDER: Record<SupportedProvider, string> = {
   faux: "faux-1",
   anthropic: "claude-sonnet-4-6",
@@ -165,6 +224,70 @@ export function resolveCompactionModelSelection(
 
 type OpenRouterApi = "openai-completions" | "anthropic-messages";
 
+interface OpenRouterFallbackOverride {
+  readonly name: string;
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly cost: {
+    readonly input: number;
+    readonly output: number;
+    readonly cacheRead: number;
+    readonly cacheWrite: number;
+  };
+  readonly thinkingLevelMap: Record<ModelThinkingLevel, string | null>;
+  readonly supportsDeveloperRole?: boolean;
+}
+
+function getKnownOpenRouterFallbackOverride(modelId: string): OpenRouterFallbackOverride | null {
+  const normalized = modelId.trim().toLowerCase();
+  if (
+    normalized === "google/gemini-helium" ||
+    normalized.startsWith("google/gemini-helium-") ||
+    normalized.startsWith("google/gemini-helium:")
+  ) {
+    return {
+      name: "Gemini Helium",
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+      cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+      thinkingLevelMap: {
+        off: null,
+        minimal: "minimal",
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+        max: null,
+      },
+      supportsDeveloperRole: false,
+    };
+  }
+  if (
+    normalized === "google/gemini-4-neon" ||
+    normalized.startsWith("google/gemini-4-neon-") ||
+    normalized.startsWith("google/gemini-4-neon:") ||
+    normalized === "~google/gemini-neon-latest"
+  ) {
+    return {
+      name: "Gemini 4 Neon",
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+      cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0 },
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+        max: null,
+      },
+      supportsDeveloperRole: false,
+    };
+  }
+  return null;
+}
+
 function withOpenRouterFallbackModels(
   base: Provider<OpenRouterApi>,
   modelIds: readonly string[],
@@ -174,33 +297,39 @@ function withOpenRouterFallbackModels(
   if (missing.length === 0) {
     return base;
   }
-  const fallbacks: Model<"openai-completions">[] = missing.map((modelId) => ({
-    type: "chat",
-    id: modelId,
-    name: modelId,
-    api: "openai-completions",
-    baseUrl: base.baseUrl ?? "https://openrouter.ai/api/v1",
-    provider: "openrouter",
-    reasoning: true,
-    thinkingLevelMap: {
-      off: null,
-      minimal: "minimal",
-      low: "low",
-      medium: "medium",
-      high: "high",
-      xhigh: "xhigh",
-      max: null,
-    },
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 400_000,
-    maxTokens: 65_536,
-    compat: {
-      thinkingFormat: "openrouter",
-      supportsStrictMode: true,
-      sendSessionAffinityHeaders: true,
-    },
-  }));
+  const fallbacks: Model<"openai-completions">[] = missing.map((modelId) => {
+    const known = getKnownOpenRouterFallbackOverride(modelId);
+    return {
+      type: "chat",
+      id: modelId,
+      name: known?.name ?? modelId,
+      api: "openai-completions",
+      baseUrl: base.baseUrl ?? "https://openrouter.ai/api/v1",
+      provider: "openrouter",
+      reasoning: true,
+      thinkingLevelMap: known?.thinkingLevelMap ?? {
+        off: null,
+        minimal: "minimal",
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+        max: null,
+      },
+      input: ["text", "image"],
+      cost: known?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: known?.contextWindow ?? 400_000,
+      maxTokens: known?.maxTokens ?? 65_536,
+      compat: {
+        ...(known?.supportsDeveloperRole !== undefined
+          ? { supportsDeveloperRole: known.supportsDeveloperRole }
+          : {}),
+        thinkingFormat: "openrouter",
+        supportsStrictMode: true,
+        sendSessionAffinityHeaders: true,
+      },
+    };
+  });
   const getAll = base.getAllModels?.bind(base);
   return {
     ...base,
