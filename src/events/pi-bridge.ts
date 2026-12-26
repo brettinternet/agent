@@ -20,6 +20,7 @@ import { parseDirectToolOutput } from "../direct-tool-format.ts";
 import { isNoReply } from "../inbox/store.ts";
 import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "../telemetry/spend-guard.ts";
 import type { SessionEventBus } from "./bus.ts";
+import { rewriteEntryLinksForUsp } from "./history-links.ts";
 import {
   type ActiveRunSummary,
   type ArtifactKind,
@@ -32,6 +33,18 @@ import {
 } from "./types.ts";
 
 const NO_REPLY_TOKEN = "NO_REPLY";
+
+function extractPreEmittedMessageId(requestId: string): string | null {
+  if (requestId.startsWith("usp:")) {
+    const id = requestId.slice(4);
+    return id.length > 0 ? id : null;
+  }
+  if (requestId.startsWith("tg:q:")) {
+    const id = requestId.slice(5);
+    return id.length > 0 ? id : null;
+  }
+  return null;
+}
 
 /**
  * Returns true while streamed assistant text could still complete as a silent
@@ -595,6 +608,12 @@ export async function attachPiEventBridge(
             ? event.record.entry
             : undefined;
         rememberSubmission(event.record.id, event.record.requestId, entryId);
+        if (entryId !== undefined && event.record.requestId) {
+          const preEmittedMsgId = extractPreEmittedMessageId(event.record.requestId);
+          if (preEmittedMsgId) {
+            options.bus.bindEntryToMessage(sessionId, entryId, preEmittedMsgId);
+          }
+        }
         break;
       }
 
@@ -742,6 +761,16 @@ export async function attachPiEventBridge(
           }
 
           if (!suppressedNoReply && parts.length > 0) {
+            const resolvedParts: MessagePart[] = parts.map((part) =>
+              part.type === "text"
+                ? {
+                    type: "text",
+                    text: rewriteEntryLinksForUsp(part.text, (targetEntryId) =>
+                      options.bus.resolveMessageByEntry(sessionId, targetEntryId),
+                    ),
+                  }
+                : part,
+            );
             options.bus.emitDurable(
               {
                 type: "message.created",
@@ -755,7 +784,7 @@ export async function attachPiEventBridge(
                 ...(activeRun?.notificationTag
                   ? { notificationTag: activeRun.notificationTag }
                   : {}),
-                parts,
+                parts: resolvedParts,
               },
               sessionId,
             );
@@ -778,7 +807,11 @@ export async function attachPiEventBridge(
             activeRun?.requestIds[0];
           // USP user messages and Telegram question quick-replies are persisted directly via
           // `service.events.emitDurable` with their exact reply_to, option_id, and clean text.
-          if (requestId?.startsWith("usp:") || requestId?.startsWith("tg:q:")) break;
+          const preEmittedMsgId = requestId ? extractPreEmittedMessageId(requestId) : null;
+          if (preEmittedMsgId) {
+            options.bus.bindEntryToMessage(sessionId, event.entry.id, preEmittedMsgId);
+            break;
+          }
           const classified = requestId ? classifyRequestIds([requestId]) : undefined;
           const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
           if (origin !== "user") break;

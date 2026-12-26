@@ -1373,4 +1373,66 @@ describe("TelegramChannel", () => {
       db.close();
     }
   });
+
+  it("strips entry:<id> citations to plain text and attaches reply_parameters for a single mapped citation", async () => {
+    const db = new Database(":memory:");
+    const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = url.split("/").pop() ?? "";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      apiCalls.push({ method, body });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 900 + apiCalls.length } }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    }) as typeof fetch;
+
+    const channel = new TelegramChannel({
+      token: "test-token",
+      allowedUsers: ["1001"],
+      db,
+      debounceMs: 0,
+      fetchImpl: fetchMock,
+    });
+
+    try {
+      // Seed historical mapping via sendText with entryId.
+      await channel.sendText("1001", "Earlier answer about backups", { entryId: 42 });
+      const seededMessageId = 901;
+
+      // Verify reverse lookup uses idx_telegram_message_entries_chat_entry (no SCAN).
+      const plan = db
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT message_id FROM telegram_message_entries WHERE chat_id = ? AND entry_id = ? ORDER BY message_id DESC LIMIT 1",
+        )
+        .all("1001", 42) as Array<{ detail: string }>;
+      expect(plan.some((p) => p.detail.includes("idx_telegram_message_entries_chat_entry"))).toBe(
+        true,
+      );
+
+      // Single citation -> strips link to plain text and sets reply_parameters.
+      apiCalls.length = 0;
+      await channel.sendText("1001", "We covered that in [the backup summary](entry:42).");
+      expect(apiCalls).toHaveLength(1);
+      expect(apiCalls[0]?.body.text).toBe("We covered that in the backup summary.");
+      expect(apiCalls[0]?.body.reply_parameters).toEqual({
+        message_id: seededMessageId,
+        allow_sending_without_reply: true,
+      });
+
+      // Multiple distinct citations -> strips links and omits reply_parameters.
+      apiCalls.length = 0;
+      await channel.sendText("1001", "Compare [first](entry:42) and [second](entry:999).");
+      expect(apiCalls).toHaveLength(1);
+      expect(apiCalls[0]?.body.text).toBe("Compare first and second.");
+      expect(apiCalls[0]?.body.reply_parameters).toBeUndefined();
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
 });

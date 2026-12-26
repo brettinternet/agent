@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { DEFAULT_TIME_GAP_MS, formatCompactDuration } from "../context.ts";
+import { stripEntryLinks } from "../events/history-links.ts";
 import { isNoReply } from "../inbox/store.ts";
 import type { ApprovalRecord } from "../policy/gate.ts";
 import type { QuestionRecord } from "../questions/store.ts";
@@ -484,6 +485,8 @@ export class TelegramChannel implements Channel {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (chat_id, message_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_telegram_message_entries_chat_entry
+        ON telegram_message_entries (chat_id, entry_id, message_id DESC);
     `);
   }
 
@@ -513,6 +516,48 @@ export class TelegramChannel implements Channel {
       .prepare("SELECT entry_id FROM telegram_message_entries WHERE chat_id = ? AND message_id = ?")
       .get(chatId, messageId) as { entry_id: number } | null;
     return row && Number.isSafeInteger(row.entry_id) && row.entry_id > 0 ? row.entry_id : null;
+  }
+
+  /**
+   * Reverse-resolves a Pi Durable `entryId` to its Telegram `message_id` in O(log N)
+   * using `idx_telegram_message_entries_chat_entry`, with a bounded `±50` nearest-bubble
+   * fallback for non-bubble entries (e.g. `tool-result`).
+   */
+  private lookupEntryMessageId(chatId: string, entryId: number): number | null {
+    if (!Number.isSafeInteger(entryId) || entryId <= 0) return null;
+    const exact = this.db
+      .prepare(
+        `SELECT message_id FROM telegram_message_entries
+         WHERE chat_id = ? AND entry_id = ?
+         ORDER BY message_id DESC
+         LIMIT 1`,
+      )
+      .get(chatId, entryId) as { message_id: number } | null;
+    if (exact && Number.isSafeInteger(exact.message_id) && exact.message_id > 0) {
+      return exact.message_id;
+    }
+    const next = this.db
+      .prepare(
+        `SELECT message_id FROM telegram_message_entries
+         WHERE chat_id = ? AND entry_id > ? AND entry_id <= ?
+         ORDER BY entry_id ASC, message_id DESC
+         LIMIT 1`,
+      )
+      .get(chatId, entryId, entryId + 50) as { message_id: number } | null;
+    if (next && Number.isSafeInteger(next.message_id) && next.message_id > 0) {
+      return next.message_id;
+    }
+    const prev = this.db
+      .prepare(
+        `SELECT message_id FROM telegram_message_entries
+         WHERE chat_id = ? AND entry_id < ? AND entry_id >= ?
+         ORDER BY entry_id DESC, message_id DESC
+         LIMIT 1`,
+      )
+      .get(chatId, entryId, Math.max(1, entryId - 50)) as { message_id: number } | null;
+    return prev && Number.isSafeInteger(prev.message_id) && prev.message_id > 0
+      ? prev.message_id
+      : null;
   }
 
   private getState(key: string): string | null {
@@ -579,10 +624,20 @@ export class TelegramChannel implements Channel {
       }
     };
 
-    const chunks = chunkTelegramText(text);
+    const { text: strippedText, entryIds: citedEntryIds } = stripEntryLinks(text);
+    const replyTargetMessageId =
+      citedEntryIds.length === 1 && citedEntryIds[0] !== undefined
+        ? this.lookupEntryMessageId(chatId, citedEntryIds[0])
+        : null;
+
+    const chunks = chunkTelegramText(strippedText);
     for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
       const chunk = chunks[chunkIdx];
       if (!chunk) continue;
+      const replyParameters =
+        replyTargetMessageId !== null && chunkIdx === 0
+          ? { message_id: replyTargetMessageId, allow_sending_without_reply: true }
+          : undefined;
       const replyMarkup =
         inlineKeyboard && chunkIdx === chunks.length - 1
           ? { inline_keyboard: inlineKeyboard }
@@ -596,6 +651,7 @@ export class TelegramChannel implements Channel {
             text: html,
             parse_mode: "HTML",
             disable_web_page_preview: true,
+            ...(replyParameters ? { reply_parameters: replyParameters } : {}),
             ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
           });
           recordEntry(sent);
@@ -608,6 +664,7 @@ export class TelegramChannel implements Channel {
         chat_id: chatId,
         text: chunk,
         disable_web_page_preview: true,
+        ...(replyParameters ? { reply_parameters: replyParameters } : {}),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       });
       recordEntry(sent);

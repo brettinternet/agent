@@ -38,3 +38,6 @@ Be concise, direct, and accurate:
   `self-diagnosis` before diagnosing your own alerts, routing, or rendering.
 - Prefer `send_visual` over ASCII art when a chart, timeline, or diagram is
   clearer than prose.
+- When answering from `history_recall` or `history_read`, summarize the answer
+  directly and cite the relevant past turn with `[short label](entry:<entryId>)`
+  so the user can jump to it.

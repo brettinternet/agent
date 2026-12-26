@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database, Statement } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
   DEFAULT_SESSION_ID,
@@ -21,6 +21,13 @@ export const DEFAULT_MAX_EVENTS_PER_SESSION = 2_000;
 export const DEFAULT_MAX_EVENT_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 export const DEFAULT_REPLAY_LIMIT = 500;
 export const DEFAULT_SNAPSHOT_LIMIT = 50;
+const NEAREST_ENTRY_FALLBACK_WINDOW = 50;
+
+export interface ResolvedEntryMessage {
+  readonly messageId: string;
+  readonly seq: number;
+  readonly exact: boolean;
+}
 
 export interface SessionEventRetentionOptions {
   /** Maximum durable events retained per session (default: 2000). */
@@ -101,6 +108,15 @@ export class SessionEventBus {
   private readonly sessionListeners = new Map<string, Set<SessionEventListener>>();
   private readonly appendsSincePrune = new Map<string, number>();
 
+  private stmtUpsertMessageSeq!: Statement;
+  private stmtUpsertMessageEntry!: Statement;
+  private stmtDeleteMessageSeq!: Statement;
+  private stmtDeleteMessageEntriesByMsg!: Statement;
+  private stmtLookupMessageSeq!: Statement;
+  private stmtResolveEntryExact!: Statement;
+  private stmtResolveEntryNext!: Statement;
+  private stmtResolveEntryPrev!: Statement;
+
   constructor(db: Database, options: SessionEventBusOptions = {}) {
     this.db = db;
     this.now = options.now ?? Date.now;
@@ -118,6 +134,8 @@ export class SessionEventBus {
     );
     this.getSnapshotState = options.getSnapshotState;
     this.initSchema();
+    this.initStatements();
+    this.backfillMessageEntryIndex();
   }
 
   setSnapshotStateProvider(
@@ -147,7 +165,175 @@ export class SessionEventBus {
 
       CREATE INDEX IF NOT EXISTS idx_session_events_session_ts
         ON session_events (session_id, ts);
+
+      CREATE TABLE IF NOT EXISTS session_message_seqs (
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (session_id, message_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_message_seqs_seq
+        ON session_message_seqs (session_id, seq);
+
+      CREATE TABLE IF NOT EXISTS session_message_entries (
+        session_id TEXT NOT NULL,
+        entry_id INTEGER NOT NULL,
+        message_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (session_id, entry_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_message_entries_seq
+        ON session_message_entries (session_id, seq);
+
+      CREATE INDEX IF NOT EXISTS idx_session_message_entries_msg
+        ON session_message_entries (session_id, message_id);
     `);
+  }
+
+  private initStatements(): void {
+    this.stmtUpsertMessageSeq = this.db.prepare(
+      `INSERT OR REPLACE INTO session_message_seqs (session_id, message_id, seq)
+       VALUES (?, ?, ?)`,
+    );
+    this.stmtUpsertMessageEntry = this.db.prepare(
+      `INSERT OR REPLACE INTO session_message_entries (session_id, entry_id, message_id, seq)
+       VALUES (?, ?, ?, ?)`,
+    );
+    this.stmtDeleteMessageSeq = this.db.prepare(
+      "DELETE FROM session_message_seqs WHERE session_id = ? AND message_id = ?",
+    );
+    this.stmtDeleteMessageEntriesByMsg = this.db.prepare(
+      "DELETE FROM session_message_entries WHERE session_id = ? AND message_id = ?",
+    );
+    this.stmtLookupMessageSeq = this.db.prepare(
+      "SELECT seq FROM session_message_seqs WHERE session_id = ? AND message_id = ?",
+    );
+    this.stmtResolveEntryExact = this.db.prepare(
+      `SELECT message_id, seq FROM session_message_entries
+       WHERE session_id = ? AND entry_id = ?`,
+    );
+    this.stmtResolveEntryNext = this.db.prepare(
+      `SELECT message_id, seq FROM session_message_entries
+       WHERE session_id = ? AND entry_id > ? AND entry_id <= ?
+       ORDER BY entry_id ASC
+       LIMIT 1`,
+    );
+    this.stmtResolveEntryPrev = this.db.prepare(
+      `SELECT message_id, seq FROM session_message_entries
+       WHERE session_id = ? AND entry_id < ? AND entry_id >= ?
+       ORDER BY entry_id DESC
+       LIMIT 1`,
+    );
+  }
+
+  /**
+   * One-time upgrade backfill: populates `session_message_seqs` and
+   * `session_message_entries` from retained `session_events` when upgrading
+   * an existing database.
+   */
+  private backfillMessageEntryIndex(): void {
+    const hasIndex = this.db.prepare("SELECT 1 FROM session_message_seqs LIMIT 1").get();
+    if (hasIndex) return;
+    const hasEvents = this.db
+      .prepare("SELECT 1 FROM session_events WHERE type = 'message.created' LIMIT 1")
+      .get();
+    if (!hasEvents) return;
+
+    const tx = this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT session_id, seq, type, payload_json
+           FROM session_events
+           WHERE type IN ('message.created', 'message.deleted')
+           ORDER BY session_id ASC, seq ASC`,
+        )
+        .all() as Array<{
+        session_id: string;
+        seq: number;
+        type: string;
+        payload_json: string;
+      }>;
+      for (const row of rows) {
+        try {
+          const data = JSON.parse(row.payload_json) as DurableEventPayload;
+          this.indexMessageEventInTx(row.session_id, row.seq, data);
+        } catch {
+          // Ignore malformed legacy rows during best-effort index backfill.
+        }
+      }
+    });
+    tx();
+  }
+
+  private indexMessageEventInTx(
+    sessionId: string,
+    seq: number,
+    payload: DurableEventPayload,
+  ): void {
+    if (payload.type === "message.created") {
+      this.stmtUpsertMessageSeq.run(sessionId, payload.messageId, seq);
+      if (
+        typeof payload.entryId === "number" &&
+        Number.isSafeInteger(payload.entryId) &&
+        payload.entryId > 0
+      ) {
+        this.stmtUpsertMessageEntry.run(sessionId, payload.entryId, payload.messageId, seq);
+      }
+    } else if (payload.type === "message.deleted") {
+      this.stmtDeleteMessageEntriesByMsg.run(sessionId, payload.messageId);
+      this.stmtDeleteMessageSeq.run(sessionId, payload.messageId);
+    }
+  }
+
+  /**
+   * Binds a Pi Durable `entryId` to an already-emitted `message.created` event
+   * (used for USP user messages emitted before Pi Durable assigns an entry ID).
+   * Runs in O(log N) via primary-key lookup on `session_message_seqs`.
+   */
+  bindEntryToMessage(sessionId: string, entryId: number, messageId: string): boolean {
+    if (!Number.isSafeInteger(entryId) || entryId <= 0 || !messageId) return false;
+    const row = this.stmtLookupMessageSeq.get(sessionId, messageId) as { seq: number } | null;
+    if (!row) return false;
+    this.stmtUpsertMessageEntry.run(sessionId, entryId, messageId, row.seq);
+    return true;
+  }
+
+  /**
+   * Resolves a Pi Durable `entryId` to its visible durable message `(messageId, seq)`
+   * in O(log N) via indexed primary-key seeks on `session_message_entries`.
+   *
+   * When `entryId` refers to a non-bubble entry (e.g. `tool-result`), falls back to
+   * the nearest visible bubble within `±50` entries (preferring the enclosing turn's
+   * following assistant bubble). Returns `null` if pruned or unmapped.
+   */
+  resolveMessageByEntry(sessionId: string, entryId: number): ResolvedEntryMessage | null {
+    if (!Number.isSafeInteger(entryId) || entryId <= 0) return null;
+    const exact = this.stmtResolveEntryExact.get(sessionId, entryId) as {
+      message_id: string;
+      seq: number;
+    } | null;
+    if (exact) {
+      return { messageId: exact.message_id, seq: exact.seq, exact: true };
+    }
+    const next = this.stmtResolveEntryNext.get(
+      sessionId,
+      entryId,
+      entryId + NEAREST_ENTRY_FALLBACK_WINDOW,
+    ) as { message_id: string; seq: number } | null;
+    if (next) {
+      return { messageId: next.message_id, seq: next.seq, exact: false };
+    }
+    const prev = this.stmtResolveEntryPrev.get(
+      sessionId,
+      entryId,
+      Math.max(1, entryId - NEAREST_ENTRY_FALLBACK_WINDOW),
+    ) as { message_id: string; seq: number } | null;
+    if (prev) {
+      return { messageId: prev.message_id, seq: prev.seq, exact: false };
+    }
+    return null;
   }
 
   private ensureMetaInTx(sessionId: string, nowMs: number): SessionEventMeta {
@@ -210,6 +396,8 @@ export class SessionEventBus {
            VALUES (?, ?, ?, ?, ?)`,
         )
         .run(sessionId, nextSeq, payload.type, ts, payloadJson);
+
+      this.indexMessageEventInTx(sessionId, nextSeq, payload);
 
       if (shouldPrune) {
         this.pruneSessionInTx(sessionId, ts);
@@ -328,6 +516,13 @@ export class SessionEventBus {
 
     const deleted = this.db
       .prepare("DELETE FROM session_events WHERE session_id = ? AND seq <= ?")
+      .run(sessionId, deleteThrough);
+
+    this.db
+      .prepare("DELETE FROM session_message_entries WHERE session_id = ? AND seq <= ?")
+      .run(sessionId, deleteThrough);
+    this.db
+      .prepare("DELETE FROM session_message_seqs WHERE session_id = ? AND seq <= ?")
       .run(sessionId, deleteThrough);
 
     if (deleted.changes > 0) {
@@ -508,6 +703,8 @@ export class SessionEventBus {
   deleteSession(sessionId: string): void {
     const tx = this.db.transaction(() => {
       this.db.prepare("DELETE FROM session_events WHERE session_id = ?").run(sessionId);
+      this.db.prepare("DELETE FROM session_message_entries WHERE session_id = ?").run(sessionId);
+      this.db.prepare("DELETE FROM session_message_seqs WHERE session_id = ?").run(sessionId);
       this.db.prepare("DELETE FROM session_event_meta WHERE session_id = ?").run(sessionId);
     });
     tx();

@@ -737,4 +737,103 @@ describe("AgentService live event bus integration", () => {
       await service.close();
     }
   });
+
+  test("indexes entryId -> messageId/seq with O(log N) PK seeks, bindEntryToMessage, nearest fallback, backfill, and pruning", () => {
+    const db = new Database(":memory:");
+    try {
+      const bus = new SessionEventBus(db, {
+        maxEventsPerSession: 4,
+        maxAgeMs: 0,
+        pruneInterval: 100,
+      });
+
+      // 1. Direct entryId on message.created
+      const ev1 = bus.emitDurable({
+        type: "message.created",
+        messageId: "msg_a1",
+        role: "assistant",
+        origin: "user",
+        entryId: 10,
+        parts: [{ type: "text", text: "First answer" }],
+      });
+      expect(bus.resolveMessageByEntry("main", 10)).toEqual({
+        messageId: "msg_a1",
+        seq: ev1.seq,
+        exact: true,
+      });
+
+      // 2. Non-bubble entry (e.g. tool-result at entry 8) falls back to enclosing turn's bubble (entry 10)
+      expect(bus.resolveMessageByEntry("main", 8)).toEqual({
+        messageId: "msg_a1",
+        seq: ev1.seq,
+        exact: false,
+      });
+      // Far-away entry outside ±50 window does not falsely match
+      expect(bus.resolveMessageByEntry("main", 200)).toBeNull();
+
+      // 3. Pre-emitted USP user message bound via bindEntryToMessage
+      const ev2 = bus.emitDurable({
+        type: "message.created",
+        messageId: "msg_usp_u1",
+        role: "user",
+        origin: "user",
+        parts: [{ type: "text", text: "User question" }],
+      });
+      expect(bus.bindEntryToMessage("main", 25, "msg_usp_u1")).toBe(true);
+      expect(bus.resolveMessageByEntry("main", 25)).toEqual({
+        messageId: "msg_usp_u1",
+        seq: ev2.seq,
+        exact: true,
+      });
+
+      // 4. Verify SQLite uses the primary-key index (no full-table SCAN)
+      const plan = db
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT message_id, seq FROM session_message_entries WHERE session_id = ? AND entry_id = ?",
+        )
+        .all("main", 10) as Array<{ detail: string }>;
+      expect(plan.some((p) => p.detail.includes("SEARCH session_message_entries USING"))).toBe(
+        true,
+      );
+      expect(plan.some((p) => p.detail.includes("SCAN"))).toBe(false);
+
+      // 5. message.deleted removes the mapping
+      bus.emitDurable({ type: "message.deleted", messageId: "msg_usp_u1" });
+      expect(bus.resolveMessageByEntry("main", 25)).toEqual({
+        messageId: "msg_a1",
+        seq: ev1.seq,
+        exact: false,
+      });
+
+      // 6. Upgrade backfill on a DB that has session_events but empty index tables
+      db.exec("DELETE FROM session_message_entries; DELETE FROM session_message_seqs;");
+      const bus2 = new SessionEventBus(db, {
+        maxEventsPerSession: 4,
+        maxAgeMs: 0,
+        pruneInterval: 100,
+      });
+      expect(bus2.resolveMessageByEntry("main", 10)).toEqual({
+        messageId: "msg_a1",
+        seq: ev1.seq,
+        exact: true,
+      });
+
+      // 7. Pruning removes index rows for pruned events
+      for (let i = 0; i < 5; i += 1) {
+        bus2.emitDurable({
+          type: "message.created",
+          messageId: `msg_later_${i}`,
+          role: "assistant",
+          origin: "user",
+          entryId: 100 + i,
+          parts: [{ type: "text", text: `Later ${i}` }],
+        });
+      }
+      bus2.prune("main");
+      expect(bus2.resolveMessageByEntry("main", 10)).toBeNull();
+      expect(bus2.resolveMessageByEntry("main", 104)?.messageId).toBe("msg_later_4");
+    } finally {
+      db.close();
+    }
+  });
 });
