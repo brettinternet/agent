@@ -24,11 +24,16 @@ alerts.
 Every value must match `^[A-Za-z0-9._/-]{1,64}$`; `role` must also be one of the
 listed roles. All keys are optional.
 
-`herdr.space` and `herdr.tab` stay reserved for the `workspace_label` and
-`tab_label` parameters and cannot be set through `labels`.
+`herdr.space` and `herdr.tab` stay reserved for the required `workspace_label`
+and `tab_label` parameters and cannot be set through `labels`.
 
 ### Behavior
 
+- `herdr_open` and `herdr_agent_start` require non-empty `workspace_label`
+  (`herdr.space`) and `tab_label` (`herdr.tab`), and start terminals with
+  `keep: true`, so every pane opened by the agent appears visibly in `herdr-app`
+  where the operator can find and close it (no hidden/headless panes). One-shot
+  non-terminal host commands remain outside Herdr.
 - `herdr_agent_start` accepts a `labels` object limited to the contract keys and
   rejects any other key, any `herdr.`-prefixed key, or any invalid value before
   a worktree or terminal is created. The labels are part of the Tier-2 approval

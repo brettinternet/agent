@@ -18,6 +18,7 @@ import {
 } from "../extensions/registry.ts";
 import type { AgentExtension } from "../extensions/types.ts";
 import type { GithubConfig } from "../github/config.ts";
+import { assertHerdrLayoutLabels } from "../herdr/backend.ts";
 import { assignRunId, checkKeepalive, type KeepaliveLimits, START_TOOL } from "../herdr/runs.ts";
 import type { HomeAssistantConfig } from "../home-assistant/integration.ts";
 import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
@@ -1178,6 +1179,17 @@ export class PolicyGate {
       return { tier: "deny", reason: `Tool ${toolName} is disabled by host policy.` };
     }
 
+    if (this.isHerdrPaneOpenTool(toolName)) {
+      try {
+        assertHerdrLayoutLabels(rawArgs.workspace_label, rawArgs.tab_label);
+      } catch (error) {
+        return {
+          tier: "deny",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
     if (rawArgs.keepalive !== undefined && this.isStartTool(toolName)) {
       const reason = this.keepaliveLimits
         ? checkKeepalive(rawArgs, this.keepaliveLimits)
@@ -1882,6 +1894,12 @@ export class PolicyGate {
     return (
       toolName === START_TOOL || this.mcpToolPolicies.get(toolName)?.rawToolName === START_TOOL
     );
+  }
+
+  /** `herdr_open` or `herdr_agent_start`, in process or through a host MCP bridge. */
+  private isHerdrPaneOpenTool(toolName: string): boolean {
+    const raw = this.mcpToolPolicies.get(toolName)?.rawToolName ?? toolName;
+    return raw === "herdr_open" || raw === START_TOOL;
   }
 
   /** Evaluates a tool call for the beforeTool hook (enforcing deny/approve/consume). */

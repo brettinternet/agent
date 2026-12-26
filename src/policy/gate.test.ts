@@ -908,6 +908,8 @@ describe("PolicyGate 3-tier enforcement", () => {
           kind: "pi",
           machine: "work-phi",
           cwd: "/srv/app",
+          workspace_label: "app",
+          tab_label: "triage",
           prompt: "Inspect build failure",
         },
       });
@@ -920,6 +922,8 @@ describe("PolicyGate 3-tier enforcement", () => {
         kind: "pi",
         machine: "work-phi",
         name: "triage",
+        workspace_label: "app",
+        tab_label: "triage",
         prompt: "Inspect build failure",
       });
 
@@ -1531,9 +1535,14 @@ describe("PolicyGate 3-tier enforcement", () => {
       }
 
       // Mutating / non-read bridged host tools fail closed to Tier-2 approval even when omitted from approve_tools.
+      // Bridged herdr_open and herdr_agent_start deny missing workspace_label/tab_label before approval.
+      for (const tool of ["mcp_mac_host_herdr_open", "mcp_mac_host_herdr_agent_start"]) {
+        expect(gate.evaluate(tool, {}).tier).toBe("deny");
+        expect(gate.evaluate(tool, { workspace_label: "sp-host", tab_label: "tb-host" }).tier).toBe(
+          "approve",
+        );
+      }
       for (const tool of [
-        "mcp_mac_host_herdr_open",
-        "mcp_mac_host_herdr_agent_start",
         "mcp_mac_host_herdr_agent_prompt",
         "mcp_mac_host_herdr_pane_close",
         "mcp_mac_host_tell_notify",

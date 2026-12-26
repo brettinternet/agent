@@ -332,6 +332,8 @@ describe("HerdrWatcher socket supervision", () => {
         args: {
           name: "review-bl-117",
           cwd,
+          workspace_label: "agent",
+          tab_label: "review-bl-117",
           use_primary_checkout: true,
           labels: { bl: "BL-117", repo: "agent", branch: "bl-117-handoff", role: "reviewer" },
           prompt: expect.stringContaining("bl-117-handoff"),
@@ -941,19 +943,28 @@ describe("herdr-core backend and security boundaries", () => {
         client.promptAgent({ target: "work-phi/t10", prompt: "continue" }),
       ).rejects.toThrow("errored agent");
 
-      // startAgent launches Codex with --no-daemon + outlive_parent and sends initial prompt.
+      // startAgent launches Codex with --no-daemon + keep + outlive_parent + herdr.space/herdr.tab.
       const started = await client.startAgent({
         name: "codex-job",
         kind: "codex",
         cwd: allowedDir,
+        workspaceLabel: "sp-agent",
+        tabLabel: "codex-job",
         prompt: "run tests",
         usePrimaryCheckout: true,
       });
       expect(started.prompted).toBe(true);
+      expect(started.workspaceId).toBe("sp-agent");
+      expect(started.tabId).toBe("codex-job");
       const runCall = mock.calls.find((c) => c.method === "terminal.run");
       expect(runCall?.params.argv).toEqual(["codex", "--no-daemon"]);
+      expect(runCall?.params.keep).toBe(true);
       expect(runCall?.params.no_parent).toBe(true);
       expect(runCall?.params.outlive_parent).toBe(true);
+      expect(runCall?.params.labels).toEqual({
+        "herdr.space": "sp-agent",
+        "herdr.tab": "codex-job",
+      });
 
       // closePane kills and removes terminal cleanly.
       const closed = await client.closePane({ target: "t7" });
@@ -1727,7 +1738,15 @@ describe("herdr-core backend and security boundaries", () => {
       getsAfterSend = 0;
       const callsBefore = mock.calls.length;
       const res = await startTool.execute(
-        { name, kind, cwd: allowedDir, prompt: "run tests", use_primary_checkout: true } as never,
+        {
+          name,
+          kind,
+          cwd: allowedDir,
+          workspace_label: "sp-test",
+          tab_label: name,
+          prompt: "run tests",
+          use_primary_checkout: true,
+        } as never,
         {} as never,
         {} as never,
       );
@@ -1899,10 +1918,48 @@ describe("herdr-core backend and security boundaries", () => {
         { role: "lead" },
       ]) {
         await expect(
-          client.startAgent({ name: "bad-labels", cwd: allowedDir, labels }),
+          client.startAgent({
+            name: "bad-labels",
+            cwd: allowedDir,
+            workspaceLabel: "fleet",
+            tabLabel: "bad-labels",
+            labels,
+          }),
         ).rejects.toThrow(/Invalid Herdr label/);
       }
+      // Missing or blank workspace/tab labels are rejected before terminal.run (no hidden panes).
+      await expect(
+        client.openLayout({ cwd: allowedDir, workspaceLabel: "", tabLabel: "t1" }),
+      ).rejects.toThrow(/workspace_label \(herdr\.space\) is required/);
+      await expect(
+        client.openLayout({ cwd: allowedDir, workspaceLabel: "fleet", tabLabel: "  " }),
+      ).rejects.toThrow(/tab_label \(herdr\.tab\) is required/);
+      await expect(
+        client.startAgent({ name: "hidden", cwd: allowedDir, workspaceLabel: "", tabLabel: "t1" }),
+      ).rejects.toThrow(/workspace_label \(herdr\.space\) is required/);
+      await expect(
+        client.startAgent({
+          name: "hidden",
+          cwd: allowedDir,
+          workspaceLabel: "fleet",
+          tabLabel: "",
+        }),
+      ).rejects.toThrow(/tab_label \(herdr\.tab\) is required/);
       expect(mock.calls.filter((c) => c.method === "terminal.run")).toHaveLength(0);
+
+      // openLayout sets herdr.space, herdr.tab, and keep: true so the pane is visible in herdr-app.
+      const opened = await client.openLayout({
+        cwd: allowedDir,
+        workspaceLabel: "sp-open",
+        tabLabel: "tb-open",
+      });
+      expect(opened).toMatchObject({ workspaceId: "sp-open", tabId: "tb-open" });
+      const openRunCall = mock.calls.find((c) => c.method === "terminal.run");
+      expect(openRunCall?.params.keep).toBe(true);
+      expect(openRunCall?.params.labels).toEqual({
+        "herdr.space": "sp-open",
+        "herdr.tab": "tb-open",
+      });
 
       // Valid contract labels are sent beside herdr.space and herdr.tab.
       const fleetLabels = {
@@ -1922,19 +1979,36 @@ describe("herdr-core backend and security boundaries", () => {
         labels: fleetLabels,
       };
       await runTool("herdr_agent_start", startArgs);
-      const runCall = mock.calls.find((c) => c.method === "terminal.run");
+      const runCall = mock.calls.filter((c) => c.method === "terminal.run").at(-1);
+      expect(runCall?.params.keep).toBe(true);
       expect(runCall?.params.labels).toEqual({
         ...fleetLabels,
         "herdr.space": "fleet",
         "herdr.tab": "bl-106",
       });
 
-      // Approval shows the labels, and they bind into the approval hash.
+      // Snapshot derives workspaces and tabs from herdr.space / herdr.tab / where labels
+      // while omitting unlabeled headless terminals from workspaces.
+      const snap = await client.snapshot();
+      expect(snap.workspaces).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ workspace_id: "sp-open", tab_count: 1, pane_count: 1 }),
+          expect.objectContaining({ workspace_id: "fleet", tab_count: 1, pane_count: 1 }),
+        ]),
+      );
+      expect(snap.workspaces.every((w) => w.workspace_id.length > 0)).toBe(true);
+
+      // Approval shows the placement and labels, and they bind into the approval hash.
       const approval = herdrExtension.formatApproval?.("herdr_agent_start", startArgs);
+      expect(approval?.summary).toContain("in fleet/bl-106");
       expect(approval?.summary).toContain(
         "[bl=BL-106 repo=agent branch=bl-106/labels role=worker run=run.42]",
       );
-      expect(approval?.previewArgs).toMatchObject({ labels: fleetLabels });
+      expect(approval?.previewArgs).toMatchObject({
+        workspace_label: "fleet",
+        tab_label: "bl-106",
+        labels: fleetLabels,
+      });
       const gate = new PolicyGate(
         db,
         { approve: ["herdr_agent_start"], deny: [] },

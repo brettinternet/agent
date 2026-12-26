@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { relative, resolve } from "node:path";
+import { basename, relative, resolve } from "node:path";
 
 export type HerdrAgentKind = "pi" | "claude" | "codex";
 export type HerdrAgentStatus = "idle" | "working" | "blocked" | "done" | "error" | "unknown";
@@ -88,8 +88,8 @@ export interface HerdrReadResult {
 
 export interface HerdrOpenLayoutOptions {
   cwd: string;
-  workspaceLabel?: string;
-  tabLabel?: string;
+  workspaceLabel: string;
+  tabLabel: string;
   splitPaneId?: string;
   splitDirection?: "right" | "down";
   worktreeBranch?: string;
@@ -110,8 +110,8 @@ export interface HerdrStartAgentOptions {
   kind?: HerdrAgentKind;
   cwd: string;
   prompt?: string;
-  workspaceLabel?: string;
-  tabLabel?: string;
+  workspaceLabel: string;
+  tabLabel: string;
   worktreeBranch?: string;
   worktreeBase?: string;
   usePrimaryCheckout?: boolean;
@@ -327,6 +327,47 @@ export function assertValidBranchName(branch: string): string {
     throw new Error(`Invalid Git branch name: ${branch}`);
   }
   return trimmed;
+}
+
+export const HERDR_LAYOUT_LABEL_MAX_CHARS = 64;
+
+/**
+ * Validates required `herdr.space` (`workspace_label`) and `herdr.tab` (`tab_label`) labels so
+ * every terminal opened by the agent is visible and closable in `herdr-app` (never headless).
+ */
+export function assertHerdrLayoutLabels(
+  workspaceLabel: unknown,
+  tabLabel: unknown,
+): { readonly workspaceLabel: string; readonly tabLabel: string } {
+  if (typeof workspaceLabel !== "string" || !workspaceLabel.trim()) {
+    throw new Error(
+      "workspace_label (herdr.space) is required so the terminal is visible and closable in herdr-app",
+    );
+  }
+  if (typeof tabLabel !== "string" || !tabLabel.trim()) {
+    throw new Error(
+      "tab_label (herdr.tab) is required so the terminal is visible and closable in herdr-app",
+    );
+  }
+  const safeSpace = assertSafePositional(workspaceLabel, "workspace_label");
+  if (safeSpace.length > HERDR_LAYOUT_LABEL_MAX_CHARS) {
+    throw new Error(`workspace_label must be at most ${HERDR_LAYOUT_LABEL_MAX_CHARS} characters`);
+  }
+  const safeTab = assertSafePositional(tabLabel, "tab_label");
+  if (safeTab.length > HERDR_LAYOUT_LABEL_MAX_CHARS) {
+    throw new Error(`tab_label must be at most ${HERDR_LAYOUT_LABEL_MAX_CHARS} characters`);
+  }
+  return { workspaceLabel: safeSpace, tabLabel: safeTab };
+}
+
+/** Derives a safe `herdr.space` fallback label from a directory path when no space ID is known. */
+export function deriveWorkspaceLabelFromCwd(cwd: string): string {
+  const base = basename(cwd.trim().replace(/\/+$/, ""));
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, HERDR_LAYOUT_LABEL_MAX_CHARS);
+  return cleaned || "agents";
 }
 
 export function assertSafePositional(value: string, fieldName: string): string {

@@ -59,6 +59,8 @@ function launchArgs(run: string, extra: Record<string, unknown> = {}) {
     name: "sup",
     kind: "pi",
     cwd: "/Users/example/dev/agent",
+    workspace_label: "agent",
+    tab_label: "sup",
     prompt: "/skill:backlog-supervise BL-1",
     labels: { role: "supervisor", run },
     keepalive: { max_actions: 5, hours: 2 },

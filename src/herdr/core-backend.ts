@@ -6,6 +6,7 @@ import { redactInboxText } from "../inbox/store.ts";
 import type { CommandRunner } from "../macos/runner.ts";
 import {
   assertAllowedCwd,
+  assertHerdrLayoutLabels,
   assertSafePositional,
   assertValidAgentName,
   assertValidBranchName,
@@ -34,8 +35,10 @@ import {
   type HerdrStartAgentResult,
   type HerdrSubscriptionHandle,
   type HerdrSubscriptionHandlers,
+  type HerdrTabInfo,
   type HerdrUnblockAgentOptions,
   type HerdrUnblockAgentResult,
+  type HerdrWorkspaceInfo,
   isRemoteCwdAllowed,
   MAX_READ_CHARS,
   normalizeAgentStatus,
@@ -271,6 +274,130 @@ function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
   };
 }
 
+const STATUS_URGENCY: Readonly<Record<HerdrAgentStatus, number>> = {
+  error: 6,
+  blocked: 5,
+  done: 4,
+  working: 3,
+  idle: 2,
+  unknown: 1,
+};
+
+function mergeAgentStatus(
+  current: HerdrAgentStatus | null,
+  next: HerdrAgentStatus | null | undefined,
+): HerdrAgentStatus | null {
+  if (!next) return current;
+  if (!current) return next;
+  return STATUS_URGENCY[next] > STATUS_URGENCY[current] ? next : current;
+}
+
+function parseWhereLabel(where: string | undefined): { space?: string; tab?: string } {
+  if (!where) return {};
+  const trimmed = where.trim();
+  if (!trimmed) return {};
+  const sep = trimmed.indexOf(" / ");
+  if (sep === -1) return { space: trimmed };
+  const space = trimmed.slice(0, sep).trim();
+  const tab = trimmed.slice(sep + 3).trim();
+  return {
+    ...(space ? { space } : {}),
+    ...(tab ? { tab } : {}),
+  };
+}
+
+/**
+ * Derives `herdr-app` spaces and tabs from live terminals' `herdr.space`, `herdr.tab`, and
+ * `where` labels so callers inspecting `herdr_snapshot` can reuse existing workspace/tab IDs.
+ */
+function buildSnapshotLayout(panes: readonly HerdrPaneInfo[]): {
+  readonly workspaces: HerdrWorkspaceInfo[];
+  readonly tabs: HerdrTabInfo[];
+} {
+  const spaces = new Map<
+    string,
+    {
+      label: string;
+      tabs: Set<string>;
+      paneCount: number;
+      focused: boolean;
+      agentStatus: HerdrAgentStatus | null;
+    }
+  >();
+  const tabs = new Map<
+    string,
+    {
+      tabId: string;
+      workspaceId: string;
+      label: string;
+      paneCount: number;
+      focused: boolean;
+      agentStatus: HerdrAgentStatus | null;
+    }
+  >();
+
+  for (const pane of panes) {
+    const spaceId = pane.workspace_id.trim();
+    if (!spaceId) continue;
+    const where = parseWhereLabel(pane.labels?.where);
+    const existingSpace = spaces.get(spaceId);
+    if (existingSpace) {
+      if (existingSpace.label === spaceId && where.space) existingSpace.label = where.space;
+      existingSpace.paneCount += 1;
+      existingSpace.focused = existingSpace.focused || pane.focused;
+      existingSpace.agentStatus = mergeAgentStatus(existingSpace.agentStatus, pane.agent_status);
+    } else {
+      spaces.set(spaceId, {
+        label: where.space ?? spaceId,
+        tabs: new Set<string>(),
+        paneCount: 1,
+        focused: pane.focused,
+        agentStatus: pane.agent_status ?? null,
+      });
+    }
+
+    const tabId = pane.tab_id.trim();
+    if (!tabId) continue;
+    spaces.get(spaceId)?.tabs.add(tabId);
+    const tabKey = `${spaceId}\0${tabId}`;
+    const existingTab = tabs.get(tabKey);
+    if (existingTab) {
+      if (existingTab.label === tabId && where.tab) existingTab.label = where.tab;
+      existingTab.paneCount += 1;
+      existingTab.focused = existingTab.focused || pane.focused;
+      existingTab.agentStatus = mergeAgentStatus(existingTab.agentStatus, pane.agent_status);
+    } else {
+      tabs.set(tabKey, {
+        tabId,
+        workspaceId: spaceId,
+        label: where.tab ?? tabId,
+        paneCount: 1,
+        focused: pane.focused,
+        agentStatus: pane.agent_status ?? null,
+      });
+    }
+  }
+
+  return {
+    workspaces: Array.from(spaces.entries()).map(([workspace_id, info]) => ({
+      workspace_id,
+      label: info.label,
+      focused: info.focused,
+      tab_count: info.tabs.size,
+      pane_count: info.paneCount,
+      agent_status: info.agentStatus,
+    })),
+    tabs: Array.from(tabs.values()).map((info) => ({
+      tab_id: info.tabId,
+      workspace_id: info.workspaceId,
+      label: info.label,
+      focused: info.focused,
+      pane_count: info.paneCount,
+      agent_status: info.agentStatus,
+    })),
+  };
+}
+
 function sanitizeWorktreeDirName(branch: string): string {
   return (
     branch
@@ -424,9 +551,10 @@ export class HerdrCoreBackend implements HerdrBackend {
       const agent = normalizeTerminalAgent(term);
       if (agent) agents.push(agent);
     }
+    const { workspaces, tabs } = buildSnapshotLayout(panes);
     return {
-      workspaces: [],
-      tabs: [],
+      workspaces,
+      tabs,
       panes,
       agents,
       focused_workspace_id: null,
@@ -597,6 +725,10 @@ export class HerdrCoreBackend implements HerdrBackend {
 
   async openLayout(options: HerdrOpenLayoutOptions): Promise<HerdrOpenLayoutResult> {
     const allowedMachine = this.policy.assertAllowedMachine(options.machine);
+    const { workspaceLabel, tabLabel } = assertHerdrLayoutLabels(
+      options.workspaceLabel,
+      options.tabLabel,
+    );
     const canonicalCwd = allowedMachine
       ? assertSafePositional(options.cwd, "cwd")
       : await assertAllowedCwd(options.cwd, this.policy.allowedRoots);
@@ -617,22 +749,20 @@ export class HerdrCoreBackend implements HerdrBackend {
       effectiveCwd = worktreePath;
     }
 
-    const labels: Record<string, string> = {};
-    if (options.workspaceLabel) {
-      labels["herdr.space"] = assertSafePositional(options.workspaceLabel, "workspaceLabel");
-    }
-    if (options.tabLabel) {
-      labels["herdr.tab"] = assertSafePositional(options.tabLabel, "tabLabel");
-    }
+    const labels: Record<string, string> = {
+      "herdr.space": workspaceLabel,
+      "herdr.tab": tabLabel,
+    };
 
     const runRes = await this.request<{ address?: string }>(
       "terminal.run",
       {
         cwd: effectiveCwd,
+        keep: true,
         no_parent: true,
         no_notify: true,
         outlive_parent: true,
-        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+        labels,
         ...(allowedMachine ? { on: allowedMachine } : {}),
       },
       30_000,
@@ -641,6 +771,8 @@ export class HerdrCoreBackend implements HerdrBackend {
       throw new Error("herdr-core terminal.run returned no terminal address");
     }
     return {
+      workspaceId: workspaceLabel,
+      tabId: tabLabel,
       paneId: runRes.address,
       ...(worktreePath ? { worktreePath } : {}),
     };
@@ -649,6 +781,10 @@ export class HerdrCoreBackend implements HerdrBackend {
   async startAgent(options: HerdrStartAgentOptions): Promise<HerdrStartAgentResult> {
     const name = assertValidAgentName(options.name);
     const fleetLabels = assertValidFleetLabels(options.labels ?? {});
+    const { workspaceLabel, tabLabel } = assertHerdrLayoutLabels(
+      options.workspaceLabel,
+      options.tabLabel,
+    );
     const promptText = options.prompt?.trim();
     if (promptText?.includes("\0")) throw new Error("Invalid prompt");
     const kind = options.kind ?? this.policy.defaultKind;
@@ -676,13 +812,11 @@ export class HerdrCoreBackend implements HerdrBackend {
     }
 
     const argv = kind === "codex" ? ["codex", "--no-daemon"] : [kind];
-    const labels: Record<string, string> = { ...fleetLabels };
-    if (options.workspaceLabel) {
-      labels["herdr.space"] = assertSafePositional(options.workspaceLabel, "workspaceLabel");
-    }
-    if (options.tabLabel) {
-      labels["herdr.tab"] = assertSafePositional(options.tabLabel, "tabLabel");
-    }
+    const labels: Record<string, string> = {
+      ...fleetLabels,
+      "herdr.space": workspaceLabel,
+      "herdr.tab": tabLabel,
+    };
 
     const runRes = await this.request<{ address?: string }>(
       "terminal.run",
@@ -690,10 +824,11 @@ export class HerdrCoreBackend implements HerdrBackend {
         argv,
         cwd: effectiveCwd,
         name,
+        keep: true,
         no_parent: true,
         no_notify: true,
         outlive_parent: true,
-        ...(Object.keys(labels).length > 0 ? { labels } : {}),
+        labels,
         ...(allowedMachine ? { on: allowedMachine } : {}),
       },
       35_000,
@@ -706,6 +841,8 @@ export class HerdrCoreBackend implements HerdrBackend {
     const launched = {
       name,
       kind,
+      workspaceId: workspaceLabel,
+      tabId: tabLabel,
       paneId: address,
       ...(worktreePath ? { worktreePath } : {}),
     };

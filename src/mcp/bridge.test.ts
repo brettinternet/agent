@@ -1182,6 +1182,8 @@ describe("Bridged herdr_agent_start run records", () => {
     const args = {
       name: "impl-7",
       cwd: "/Users/example/dev/agent",
+      workspace_label: "agent",
+      tab_label: "impl-7",
       prompt: "Implement BL-7",
       labels: { role: "supervisor", run: "run-far" },
       keepalive: { max_actions: 3, hours: 1 },

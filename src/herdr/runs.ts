@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { type McpToolResultEvent, stripMcpProvenance } from "../mcp/bridge.ts";
+import { deriveWorkspaceLabelFromCwd } from "./backend.ts";
 import type { Fleet, FleetHostNode, FleetNode } from "./fleet.ts";
 import { terminalId } from "./fleet.ts";
 
@@ -17,6 +18,8 @@ export interface RunTemplate {
   readonly role: "supervisor" | "worker" | "verifier" | "reviewer";
   readonly prompt: string;
   readonly use_primary_checkout?: boolean;
+  readonly workspace_label?: string;
+  readonly tab_label?: string;
 }
 
 export interface RunBudget {
@@ -708,10 +711,41 @@ export function createRuns(options: RunsOptions): Runs {
       const prompt = template.prompt.replaceAll("{args}", rawArgs.trim());
       if (prompt.length > 8000) throw new Error("Dispatch prompt exceeds 8000 characters.");
       const runId = generateId();
+      const name = `${templateName}-${runId.slice(runId.lastIndexOf("-") + 1)}`;
+      let workspaceLabel = template.workspace_label?.trim() || "";
+      if (!workspaceLabel && fleet) {
+        try {
+          const status = await fleet.query({ host: template.host });
+          const hostNode = status.hosts[0];
+          const normalizedCwd = cwd.trim().replace(/\/+$/, "");
+          const matching = hostNode
+            ? flattenNodes(hostNode.agents).find((node) => {
+                if (!node.space?.trim() || !node.cwd) return false;
+                const nodeCwd = node.cwd.trim().replace(/\/+$/, "");
+                return (
+                  nodeCwd === normalizedCwd ||
+                  nodeCwd.startsWith(`${normalizedCwd}/`) ||
+                  normalizedCwd.startsWith(`${nodeCwd}/`)
+                );
+              })
+            : undefined;
+          if (matching?.space?.trim()) {
+            workspaceLabel = matching.space.trim();
+          }
+        } catch {
+          // Best-effort lookup; fall back to deriving workspace label from cwd.
+        }
+      }
+      if (!workspaceLabel) {
+        workspaceLabel = deriveWorkspaceLabelFromCwd(cwd);
+      }
+      const tabLabel = template.tab_label?.trim() || name;
       const args: Record<string, unknown> = {
-        name: `${templateName}-${runId.slice(runId.lastIndexOf("-") + 1)}`,
+        name,
         ...(template.kind ? { kind: template.kind } : {}),
         cwd,
+        workspace_label: workspaceLabel,
+        tab_label: tabLabel,
         prompt,
         ...(template.use_primary_checkout ? { use_primary_checkout: true } : {}),
         labels: { role: template.role, run: runId },

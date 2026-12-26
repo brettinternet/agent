@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { AgentConfigSchema, AutopilotConfigSchema } from "../config.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
@@ -431,12 +431,16 @@ describe("/dispatch, /run, and /runs", () => {
       expect(pending?.toolName).toBe("herdr_agent_start");
       const proposed = JSON.parse(pending?.argsJson ?? "{}") as {
         name: string;
+        workspace_label: string;
+        tab_label: string;
         prompt: string;
         labels: { role: string; run: string };
         use_primary_checkout: boolean;
       };
       expect(proposed.prompt).toBe("/skill:backlog-implement BL-42");
       expect(proposed.use_primary_checkout).toBe(true);
+      expect(proposed.workspace_label).toBe(basename(allowedDir));
+      expect(proposed.tab_label).toBe(proposed.name);
       expect(proposed.labels.role).toBe("worker");
       expect(proposed.labels.run).toMatch(/^run-[0-9a-f]{8}$/);
       expect(service.runs.store.listOpen()).toHaveLength(0);
@@ -444,6 +448,8 @@ describe("/dispatch, /run, and /runs", () => {
       await run("approve", pending?.id ?? "");
       expect(service.runs.store.get(proposed.labels.run)?.launchArgs).toMatchObject({
         prompt: "/skill:backlog-implement BL-42",
+        workspace_label: basename(allowedDir),
+        tab_label: proposed.name,
       });
 
       expect(await run("run", "adopt local/t404")).toBe("`local/t404` is not a live agent.");
@@ -454,7 +460,7 @@ describe("/dispatch, /run, and /runs", () => {
       const realAllowedDir = await realpath(allowedDir);
       const list = await run("runs", "");
       expect(list).toContain(
-        `\`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · \`${realAllowedDir}\` · no budget`,
+        `\`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · space \`${basename(allowedDir)}\` · \`${realAllowedDir}\` · no budget`,
       );
       expect(list).toMatch(
         /`local\/t1` \(`manual`\) working · `[^`]+` · BL-9 · budget 20\/20 actions, 1h left · adopted/,
@@ -463,7 +469,7 @@ describe("/dispatch, /run, and /runs", () => {
       const report = await run("run", proposed.labels.run);
       expect(report).toStartWith(`**Run \`${proposed.labels.run}\` running · 0m**`);
       expect(report).toContain(
-        `- \`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · \`${realAllowedDir}\` · no budget`,
+        `- \`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · space \`${basename(allowedDir)}\` · \`${realAllowedDir}\` · no budget`,
       );
       expect(await run("run", "run-00000000")).toBe("Unknown run `run-00000000`.");
       expect(f.provider.state.callCount).toBe(0);

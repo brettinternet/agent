@@ -387,7 +387,10 @@ describe("Host MCP Bridge", () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "herdr_open", arguments: { cwd: badCwd } },
+          params: {
+            name: "herdr_open",
+            arguments: { cwd: badCwd, workspace_label: "sp-test", tab_label: "tb-test" },
+          },
         });
         const toolRes = res?.result as {
           isError?: boolean;
@@ -483,6 +486,8 @@ describe("Host MCP Bridge", () => {
         const startError = await invalidArgs("herdr_agent_start", {
           name: "labelled",
           cwd: allowedDir,
+          workspace_label: "sp-bridge",
+          tab_label: "labelled",
           use_primary_checkout: true,
           watch: false,
           labels,
@@ -490,25 +495,45 @@ describe("Host MCP Bridge", () => {
         expect(startError?.code).toBe(-32602);
         expect(startError?.message).toContain("labels");
       }
+      // Missing workspace_label or tab_label fails schema validation before terminal.run.
+      expect((await invalidArgs("herdr_open", { cwd: allowedDir }))?.code).toBe(-32602);
+      expect(
+        (
+          await invalidArgs("herdr_agent_start", {
+            name: "headless",
+            cwd: allowedDir,
+            use_primary_checkout: true,
+          })
+        )?.code,
+      ).toBe(-32602);
       expect(herdrMock.calls.filter((c) => c.method === "terminal.run")).toHaveLength(0);
 
       const fleetLabels = { bl: "BL-1", repo: "agent", branch: "main", role: "worker", run: "r1" };
       const started = await call(id++, "herdr_agent_start", {
         name: "labelled",
         cwd: allowedDir,
+        workspace_label: "sp-bridge",
+        tab_label: "labelled",
         use_primary_checkout: true,
         watch: false,
         labels: fleetLabels,
       });
       expect(started.isError).toBeUndefined();
       const runCall = herdrMock.calls.find((c) => c.method === "terminal.run");
-      expect(runCall?.params.labels).toEqual(fleetLabels);
+      expect(runCall?.params.keep).toBe(true);
+      expect(runCall?.params.labels).toEqual({
+        ...fleetLabels,
+        "herdr.space": "sp-bridge",
+        "herdr.tab": "labelled",
+      });
 
       // 6. First-prompt delivery is reported with the same shape for delivered and undelivered.
       const startPrompted = async (name: string) => {
         const res = await call(id++, "herdr_agent_start", {
           name,
           cwd: allowedDir,
+          workspace_label: "sp-bridge",
+          tab_label: name,
           prompt: "run tests",
           use_primary_checkout: true,
           watch: false,

@@ -128,12 +128,22 @@ export function createHerdrTools(
   const herdrOpen = defineTool({
     name: "herdr_open",
     description:
-      "Start a herdr-core terminal (and optional git worktree) inside configured allowed_roots without stealing focus.",
+      "Start a herdr-core terminal (and optional git worktree) inside configured allowed_roots without stealing focus. Requires workspace_label (herdr.space) and tab_label (herdr.tab) so the pane is always visible and closable in herdr-app (inspect herdr_snapshot first to reuse an existing workspace id). Use non-terminal host tools for one-shot commands instead of opening a pane.",
     parameters: Type.Object(
       {
         cwd: Type.String({ minLength: 1, maxLength: 512 }),
-        workspace_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-        tab_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        workspace_label: Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "Required herdr.space ID/label (prefer an existing workspace id from herdr_snapshot so the pane opens in that herdr-app space)",
+        }),
+        tab_label: Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "Required herdr.tab ID/label (existing tab id to split, or a descriptive new tab label in that space)",
+        }),
         split_pane_id: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
         split_direction: Type.Optional(StringEnum(["right", "down"] as const)),
         worktree_branch: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
@@ -163,7 +173,7 @@ export function createHerdrTools(
   const herdrAgentStart = defineTool({
     name: "herdr_agent_start",
     description:
-      "Start a named interactive coding agent (pi, claude, or codex) in herdr-core inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. `prompted` is true only once the agent started on it; when false, `reason` explains why and the terminal stays live: read it before sending the prompt again. Requires Tier-2 operator approval.",
+      "Start a named interactive coding agent (pi, claude, or codex) in herdr-core inside an allowlisted directory (defaults to an isolated git worktree) and optionally submit an initial prompt. Requires workspace_label (herdr.space) and tab_label (herdr.tab) so the agent pane always appears in herdr-app (inspect herdr_snapshot first to reuse an existing workspace id). `prompted` is true only once the agent started on it; when false, `reason` explains why and the terminal stays live: read it before sending the prompt again. Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
         name: Type.String({
@@ -174,8 +184,18 @@ export function createHerdrTools(
         kind: Type.Optional(StringEnum(["pi", "claude", "codex"] as const)),
         cwd: Type.String({ minLength: 1, maxLength: 512 }),
         prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
-        workspace_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-        tab_label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        workspace_label: Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "Required herdr.space ID/label (prefer an existing workspace id from herdr_snapshot so the pane opens in that herdr-app space)",
+        }),
+        tab_label: Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description:
+            "Required herdr.tab ID/label (existing tab id to split, or a descriptive new tab label in that space)",
+        }),
         worktree_branch: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         worktree_base: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
         use_primary_checkout: Type.Optional(Type.Boolean()),

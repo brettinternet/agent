@@ -89,6 +89,8 @@ describe("run records", () => {
     const args = {
       name: "implement-1",
       cwd: allowedDir,
+      workspace_label: "sp-runs",
+      tab_label: "implement-1",
       prompt: "Implement BL-42",
       use_primary_checkout: true,
       watch: false,
@@ -176,6 +178,8 @@ describe("run records", () => {
     const args = {
       name: "impl-1",
       cwd: allowedDir,
+      workspace_label: "sp-runs",
+      tab_label: "impl-1",
       prompt: "Implement BL-42",
       use_primary_checkout: true,
       watch: false,

@@ -26,15 +26,18 @@ import type { HerdrConfig } from "./extension.ts";
 
 export {
   assertAllowedCwd,
+  assertHerdrLayoutLabels,
   assertSafePositional,
   assertValidAgentName,
   assertValidBranchName,
   assertValidWatchName,
+  deriveWorkspaceLabelFromCwd,
   FLEET_LABEL_VALUE_PATTERN,
   FLEET_ROLES,
   HERDR_CORE_ADDR_RE,
   HERDR_CORE_LOCAL_ADDR_RE,
   HERDR_CORE_NAME_RE,
+  HERDR_LAYOUT_LABEL_MAX_CHARS,
   type HerdrAgentInfo,
   type HerdrAgentKind,
   type HerdrAgentStatus,

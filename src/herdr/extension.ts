@@ -200,6 +200,31 @@ function formatHerdrApproval(
       : undefined;
 
   switch (toolName) {
+    case "herdr_open": {
+      const space =
+        typeof args.workspace_label === "string" && args.workspace_label.trim()
+          ? args.workspace_label.trim()
+          : "?";
+      const tab =
+        typeof args.tab_label === "string" && args.tab_label.trim() ? args.tab_label.trim() : "?";
+      const wt =
+        typeof args.worktree_branch === "string" && args.worktree_branch.trim()
+          ? ` (worktree ${args.worktree_branch.trim()})`
+          : "";
+      return {
+        summary: `Open Herdr pane in ${String(args.cwd ?? "?")}${wt} [${space}/${tab}]`,
+        title: `Open Herdr pane in ${trimApprovalText(`${space}/${tab}`, 48)}`,
+        hostBadge: machine,
+        ...(warnings ? { warnings } : {}),
+        previewArgs: {
+          machine: machine === "local" ? undefined : machine,
+          cwd: args.cwd,
+          workspace_label: args.workspace_label,
+          tab_label: args.tab_label,
+          ...(args.worktree_branch !== undefined ? { worktree_branch: args.worktree_branch } : {}),
+        },
+      };
+    }
     case "herdr_agent_start": {
       const wt =
         args.use_primary_checkout === true
@@ -209,6 +234,13 @@ function formatHerdrApproval(
         args.use_primary_checkout === true
           ? "primary checkout"
           : String(args.worktree_branch ?? `agent/${String(args.name ?? "?")}`);
+      const space =
+        typeof args.workspace_label === "string" && args.workspace_label.trim()
+          ? args.workspace_label.trim()
+          : "";
+      const tab =
+        typeof args.tab_label === "string" && args.tab_label.trim() ? args.tab_label.trim() : "";
+      const placement = space && tab ? ` in ${space}/${tab}` : "";
       const promptPreview = args.prompt ? ` — "${String(args.prompt).slice(0, 140)}"` : "";
       const labels =
         typeof args.labels === "object" && args.labels !== null
@@ -220,7 +252,7 @@ function formatHerdrApproval(
       const keepalive = formatKeepalive(args.keepalive);
       const keepalivePreview = keepalive ? ` · ${keepalive}` : "";
       return {
-        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${labelsPreview}${keepalivePreview}${promptPreview}`,
+        summary: `Start Herdr ${String(args.kind ?? "pi")} agent "${String(args.name ?? "?")}" in ${String(args.cwd ?? "?")} (${wt})${placement}${labelsPreview}${keepalivePreview}${promptPreview}`,
         title: `Start Herdr ${String(args.kind ?? "pi")} agent "${trimApprovalText(String(args.name ?? "?"), 48)}"`,
         hostBadge: machine,
         ...(warnings ? { warnings } : {}),
@@ -229,6 +261,8 @@ function formatHerdrApproval(
           kind: args.kind ?? "pi",
           machine: machine === "local" ? undefined : machine,
           cwd: args.cwd,
+          workspace_label: args.workspace_label,
+          tab_label: args.tab_label,
           worktree,
           labels: args.labels,
           ...(args.keepalive !== undefined ? { keepalive: args.keepalive } : {}),

@@ -9,7 +9,7 @@ import type {
   TrustProfile,
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
-import { normalizeTerminalLabels } from "../herdr/backend.ts";
+import { deriveWorkspaceLabelFromCwd, normalizeTerminalLabels } from "../herdr/backend.ts";
 import {
   computeNextRun,
   defaultHostTimezone,
@@ -324,9 +324,17 @@ export function buildDoneHandoffActions(event: InboxEventRecord): DoneHandoffAct
     const machine =
       herdr.machine && herdr.machine.toLowerCase() !== "local" ? herdr.machine : undefined;
     const slug = (labels.bl ?? herdr.agent ?? "agent").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    const name = `review-${slug}`.slice(0, 32);
+    const workspaceLabel =
+      labels["herdr.space"]?.trim() ||
+      herdr.workspace_id?.trim() ||
+      labels.repo?.trim() ||
+      deriveWorkspaceLabelFromCwd(target.cwd);
     const args = {
-      name: `review-${slug}`.slice(0, 32),
+      name,
       cwd: target.cwd,
+      workspace_label: workspaceLabel,
+      tab_label: name,
       use_primary_checkout: true,
       labels: { ...workLabels, role: "reviewer" },
       prompt: `Review the changes${branch || " in this worktree"} against main${labels.bl ? ` for ${labels.bl}` : ""}. Report concrete defects only and do not modify files.`,

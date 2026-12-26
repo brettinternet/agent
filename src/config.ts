@@ -77,6 +77,8 @@ const RunTemplateSchema = z
       .max(8000)
       .refine((p) => p.includes("{args}"), "run template prompt must contain {args}"),
     use_primary_checkout: z.boolean().optional(),
+    workspace_label: z.string().trim().min(1).max(64).optional(),
+    tab_label: z.string().trim().min(1).max(64).optional(),
   })
   .strict();
 
