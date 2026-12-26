@@ -133,6 +133,7 @@ describe("SparkyFitness read-only summary tools & bounded framing", () => {
       "sparkyfitness_nutrition_summary",
       "sparkyfitness_workout_summary",
       "sparkyfitness_goals_summary",
+      "sparkyfitness_food_search",
     ]);
 
     const withMutations = createSparkyFitnessTools(makeConfig({ allow_mutations: true })).map(
@@ -512,6 +513,14 @@ describe("SparkyFitness mutating tools & PolicyGate Tier-2 approval boundary", (
         duration_minutes: 30,
         date: "2026-04-12",
       });
+
+      const foodDecision = gate.evaluate("sparkyfitness_log_food", {
+        meal_type: "Lunch",
+        food_name: "Chicken & Rice (est.)",
+        calories: 620,
+        protein: 48,
+      });
+      expect(foodDecision.tier).toBe("approve");
       expect(workoutDecision.tier).toBe("approve");
 
       const approval = gate.requestApproval(
@@ -591,5 +600,86 @@ describe("Doctor SparkyFitness check", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("searches foods by name/barcode and logs food entries with calories and macros", async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const client = new SparkyFitnessClient(makeConfig({ allow_mutations: true }), {
+      env: { SPARKYFITNESS_API_KEY: "test-key" },
+      now: () => Date.UTC(2026, 3, 12, 18, 0, 0),
+      fetchImpl: async (url, init) => {
+        calls.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (url.includes("/api/foods/search?")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "food-1",
+                name: "Chicken Breast",
+                default_variant: {
+                  id: "var-1",
+                  calories: 165,
+                  protein: 31,
+                  carbs: 0,
+                  fat: 3.6,
+                  serving_size: 100,
+                  serving_unit: "g",
+                },
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "entry-99",
+            entry_date: "2026-04-12",
+            meal_type: "Dinner",
+            food_name: "Chicken & Rice (est.)",
+          }),
+          { status: 201 },
+        );
+      },
+    });
+
+    const found = await client.searchFoods({ query: "chicken breast" });
+    expect((found.items as Array<Record<string, unknown>>)[0]).toEqual({
+      id: "food-1",
+      variant_id: "var-1",
+      name: "Chicken Breast",
+      calories: 165,
+      protein_g: 31,
+      carbs_g: 0,
+      fat_g: 3.6,
+      serving_size: 100,
+      serving_unit: "g",
+    });
+
+    const logged = await client.logFood({
+      mealType: "Dinner",
+      foodName: "Chicken & Rice (est.)",
+      calories: 620,
+      protein: 48,
+      carbs: 62,
+      fat: 18,
+      notes: "Estimated from photo: ~6 oz chicken + 1 cup rice + 1 tbsp olive oil",
+    });
+    expect(logged.logged).toBe(true);
+    expect(logged.id).toBe("entry-99");
+    expect(calls[1]?.body).toMatchObject({
+      meal_type: "Dinner",
+      entry_date: "2026-04-12",
+      food_name: "Chicken & Rice (est.)",
+      calories: 620,
+      protein: 48,
+      carbs: 62,
+      fat: 18,
+      source: "personal-agent",
+    });
+
+    await expect(client.logFood({ mealType: "Lunch" })).rejects.toThrow("food_id");
   });
 });

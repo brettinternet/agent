@@ -97,6 +97,7 @@ policy:
     - mealie_shopping_item_add
     - sparkyfitness_log_entry
     - sparkyfitness_log_workout
+    - sparkyfitness_log_food
     - github_comment_create
     - github_issue_create
     - github_issue_edit

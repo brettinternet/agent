@@ -215,6 +215,67 @@ const SparkyExerciseListResponseApiSchema = z.union([
 
 const SparkyGoalResponseApiSchema = z.union([SparkyGoalApiSchema, z.null()]);
 
+export const SPARKYFITNESS_MEAL_TYPES = ["Breakfast", "Lunch", "Dinner", "Snacks"] as const;
+export type SparkyFitnessMealType = (typeof SPARKYFITNESS_MEAL_TYPES)[number];
+
+const ENTRY_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const BARCODE_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
+const SparkyFoodVariantApiSchema = z
+  .object({
+    id: z.union([z.string(), z.number()]).optional(),
+    serving_size: z.union([z.number(), z.string()]).nullable().optional(),
+    serving_unit: z.string().nullable().optional(),
+    calories: z.union([z.number(), z.string()]).nullable().optional(),
+    protein: z.union([z.number(), z.string()]).nullable().optional(),
+    carbs: z.union([z.number(), z.string()]).nullable().optional(),
+    fat: z.union([z.number(), z.string()]).nullable().optional(),
+    is_default: z.boolean().nullable().optional(),
+  })
+  .passthrough();
+
+const SparkyFoodItemApiSchema = z
+  .object({
+    id: z.union([z.string(), z.number()]).optional(),
+    name: z.string().nullable().optional(),
+    food_name: z.string().nullable().optional(),
+    brand: z.string().nullable().optional(),
+    brand_name: z.string().nullable().optional(),
+    calories: z.union([z.number(), z.string()]).nullable().optional(),
+    protein: z.union([z.number(), z.string()]).nullable().optional(),
+    carbs: z.union([z.number(), z.string()]).nullable().optional(),
+    fat: z.union([z.number(), z.string()]).nullable().optional(),
+    serving_size: z.union([z.number(), z.string()]).nullable().optional(),
+    serving_unit: z.string().nullable().optional(),
+    default_variant: SparkyFoodVariantApiSchema.nullable().optional(),
+    variants: z.array(SparkyFoodVariantApiSchema).nullable().optional(),
+  })
+  .passthrough();
+
+const SparkyFoodSearchResponseSchema = z.union([
+  z.array(SparkyFoodItemApiSchema),
+  z
+    .object({
+      foods: z.array(SparkyFoodItemApiSchema).optional(),
+      items: z.array(SparkyFoodItemApiSchema).optional(),
+    })
+    .passthrough(),
+  SparkyFoodItemApiSchema,
+]);
+
+const SparkyFoodEntryResponseSchema = z
+  .object({
+    id: z.union([z.string(), z.number()]).optional(),
+    entry_date: z.string().nullable().optional(),
+    meal_type: z.string().nullable().optional(),
+    food_name: z.string().nullable().optional(),
+    calories: z.union([z.number(), z.string()]).nullable().optional(),
+    protein: z.union([z.number(), z.string()]).nullable().optional(),
+    carbs: z.union([z.number(), z.string()]).nullable().optional(),
+    fat: z.union([z.number(), z.string()]).nullable().optional(),
+  })
+  .passthrough();
+
 const SparkyHealthDataResponseApiSchema = z
   .object({
     message: z.string().nullable().optional(),
@@ -856,6 +917,169 @@ export class SparkyFitnessClient {
       ...(processed?.data?.id !== undefined && processed?.data?.id !== null
         ? { id: String(processed.data.id) }
         : {}),
+    };
+  }
+
+  async searchFoods(input: {
+    query?: string;
+    barcode?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = input.query?.trim();
+    const barcode = input.barcode?.trim();
+    if (!query && !barcode) {
+      throw new Error("Provide either query or barcode to search SparkyFitness foods");
+    }
+    if (barcode && !BARCODE_RE.test(barcode)) {
+      throw new Error("Invalid barcode: expected 4..64 alphanumeric characters");
+    }
+    const limit = Math.min(Math.max(input.limit ?? 15, 1), 25);
+
+    const apiPath = barcode
+      ? `/api/foods/barcode/${encodeURIComponent(barcode)}`
+      : `/api/foods/search?${new URLSearchParams({
+          name: query ?? "",
+          broadMatch: "true",
+          checkCustom: "true",
+        }).toString()}`;
+
+    const { data } = await this.requestJson(apiPath, SparkyFoodSearchResponseSchema);
+    const rawList: Array<z.infer<typeof SparkyFoodItemApiSchema>> = Array.isArray(data)
+      ? data
+      : "foods" in data && Array.isArray(data.foods)
+        ? data.foods
+        : "items" in data && Array.isArray(data.items)
+          ? data.items
+          : [data as z.infer<typeof SparkyFoodItemApiSchema>];
+
+    let truncated = rawList.length > limit;
+    const foods = rawList.slice(0, limit).map((item) => {
+      const defVar =
+        item.default_variant ??
+        item.variants?.find((v) => v.is_default) ??
+        item.variants?.[0] ??
+        null;
+      const name = clipText(item.name || item.food_name || "Unnamed food", 140);
+      const brand =
+        item.brand || item.brand_name ? clipText(item.brand || item.brand_name, 80) : null;
+      if (name.clipped || brand?.clipped) truncated = true;
+      const num = (v: number | string | null | undefined): number | undefined => {
+        if (typeof v === "number" && Number.isFinite(v)) return round1(v);
+        if (typeof v === "string" && v.trim() !== "") {
+          const n = Number(v);
+          if (Number.isFinite(n)) return round1(n);
+        }
+        return undefined;
+      };
+      const calories = num(defVar?.calories ?? item.calories);
+      const protein = num(defVar?.protein ?? item.protein);
+      const carbs = num(defVar?.carbs ?? item.carbs);
+      const fat = num(defVar?.fat ?? item.fat);
+      const servingSize = num(defVar?.serving_size ?? item.serving_size);
+      const servingUnit = defVar?.serving_unit ?? item.serving_unit ?? undefined;
+      return {
+        ...(item.id !== undefined ? { id: String(item.id) } : {}),
+        ...(defVar?.id !== undefined ? { variant_id: String(defVar.id) } : {}),
+        name: name.text,
+        ...(brand?.text ? { brand: brand.text } : {}),
+        ...(calories !== undefined ? { calories } : {}),
+        ...(protein !== undefined ? { protein_g: protein } : {}),
+        ...(carbs !== undefined ? { carbs_g: carbs } : {}),
+        ...(fat !== undefined ? { fat_g: fat } : {}),
+        ...(servingSize !== undefined ? { serving_size: servingSize } : {}),
+        ...(servingUnit ? { serving_unit: servingUnit } : {}),
+      };
+    });
+
+    return {
+      ...(query ? { query } : {}),
+      ...(barcode ? { barcode } : {}),
+      total: rawList.length,
+      count: foods.length,
+      truncated,
+      items: foods,
+    };
+  }
+
+  async logFood(input: {
+    mealType: SparkyFitnessMealType;
+    date?: string;
+    entryTime?: string;
+    foodId?: string;
+    variantId?: string;
+    foodName?: string;
+    brandName?: string;
+    calories?: number;
+    protein?: number;
+    carbs?: number;
+    fat?: number;
+    dietaryFiber?: number;
+    sugars?: number;
+    sodium?: number;
+    quantity?: number;
+    unit?: string;
+    servingSize?: number;
+    servingUnit?: string;
+    notes?: string;
+  }): Promise<Record<string, unknown>> {
+    const foodId = input.foodId?.trim() || undefined;
+    const foodName = input.foodName?.trim() || undefined;
+    if (!foodId && (!foodName || input.calories === undefined)) {
+      throw new Error(
+        "Provide either food_id (from sparkyfitness_food_search) or both food_name and calories",
+      );
+    }
+    const entryDate = input.date ? assertValidDate(input.date, "date") : formatUtcDate(this.now());
+    const entryTime = input.entryTime?.trim() || undefined;
+    if (entryTime && !ENTRY_TIME_RE.test(entryTime)) {
+      throw new Error("Invalid entry_time: expected 24-hour HH:MM format");
+    }
+    const quantity = input.quantity ?? 1;
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error("quantity must be a finite positive number");
+    }
+
+    const body: Record<string, unknown> = {
+      meal_type: input.mealType,
+      entry_date: entryDate,
+      quantity,
+      unit: input.unit?.trim() || "serving",
+      source: "personal-agent",
+      ...(entryTime ? { entry_time: entryTime } : {}),
+      ...(foodId ? { food_id: foodId } : {}),
+      ...(input.variantId?.trim() ? { variant_id: input.variantId.trim() } : {}),
+      ...(foodName ? { food_name: foodName } : {}),
+      ...(input.brandName?.trim() ? { brand_name: input.brandName.trim() } : {}),
+      ...(input.calories !== undefined ? { calories: input.calories } : {}),
+      ...(input.protein !== undefined ? { protein: input.protein } : {}),
+      ...(input.carbs !== undefined ? { carbs: input.carbs } : {}),
+      ...(input.fat !== undefined ? { fat: input.fat } : {}),
+      ...(input.dietaryFiber !== undefined ? { dietary_fiber: input.dietaryFiber } : {}),
+      ...(input.sugars !== undefined ? { sugars: input.sugars } : {}),
+      ...(input.sodium !== undefined ? { sodium: input.sodium } : {}),
+      ...(input.servingSize !== undefined ? { serving_size: input.servingSize } : {}),
+      ...(input.servingUnit?.trim() ? { serving_unit: input.servingUnit.trim() } : {}),
+      ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+    };
+
+    const { data } = await this.requestJson("/api/food-entries", SparkyFoodEntryResponseSchema, {
+      method: "POST",
+      body,
+    });
+
+    return {
+      logged: true,
+      ...(data.id !== undefined ? { id: String(data.id) } : {}),
+      date: data.entry_date ?? entryDate,
+      meal_type: data.meal_type ?? input.mealType,
+      ...(data.food_name || foodName
+        ? { food_name: clipText(data.food_name ?? foodName, 140).text }
+        : {}),
+      ...(foodId ? { food_id: foodId } : {}),
+      ...(input.calories !== undefined ? { calories: input.calories } : {}),
+      ...(input.protein !== undefined ? { protein_g: input.protein } : {}),
+      ...(input.carbs !== undefined ? { carbs_g: input.carbs } : {}),
+      ...(input.fat !== undefined ? { fat_g: input.fat } : {}),
     };
   }
 }

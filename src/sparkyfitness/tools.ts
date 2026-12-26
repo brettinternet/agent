@@ -2,6 +2,7 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import {
   formatUntrustedSparkyFitnessOutput,
+  SPARKYFITNESS_MEAL_TYPES,
   SPARKYFITNESS_SCALAR_ENTRY_TYPES,
   SparkyFitnessClient,
   type SparkyFitnessClientOptions,
@@ -11,6 +12,7 @@ import type { SparkyFitnessConfig } from "./integration.ts";
 export const SPARKYFITNESS_MUTATING_TOOLS = [
   "sparkyfitness_log_entry",
   "sparkyfitness_log_workout",
+  "sparkyfitness_log_food",
 ] as const;
 
 export const SPARKYFITNESS_MUTATING_TOOL_SET: ReadonlySet<string> = new Set(
@@ -153,7 +155,37 @@ export function createSparkyFitnessTools(
     },
   });
 
-  const tools: ToolRegistration[] = [nutritionSummary, workoutSummary, goalsSummary];
+  const foodSearch = defineTool({
+    name: "sparkyfitness_food_search",
+    description:
+      "Search SparkyFitness foods (including custom/previously logged foods) by name query or barcode (read-only) to get accurate calories, macros, food_id, and variant_id before logging.",
+    parameters: Type.Object(
+      {
+        query: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+        barcode: Type.Optional(Type.String({ minLength: 4, maxLength: 64 })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 25 })),
+      },
+      { additionalProperties: false },
+    ),
+    replay: "safe",
+    async execute(args) {
+      const result = await client.searchFoods({
+        query: args.query,
+        barcode: args.barcode,
+        limit: args.limit,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatUntrustedSparkyFitnessOutput("food_search", result, client.maxOutputChars),
+          },
+        ],
+      };
+    },
+  });
+
+  const tools: ToolRegistration[] = [nutritionSummary, workoutSummary, goalsSummary, foodSearch];
 
   if (config.allow_mutations) {
     const logEntry = defineTool({
@@ -214,7 +246,62 @@ export function createSparkyFitnessTools(
       },
     });
 
-    tools.push(logEntry, logWorkout);
+    const logFood = defineTool({
+      name: "sparkyfitness_log_food",
+      description:
+        "Log a food diary entry (calories + macros) to SparkyFitness for a meal_type ('Breakfast', 'Lunch', 'Dinner', 'Snacks'). Supply either food_id (from sparkyfitness_food_search) or food_name + calories (for quick-add / meal estimates). Always requires Tier-2 human approval via PolicyGate.",
+      parameters: Type.Object(
+        {
+          meal_type: StringEnum(SPARKYFITNESS_MEAL_TYPES),
+          date: Type.Optional(Type.String({ minLength: 10, maxLength: 10 })),
+          entry_time: Type.Optional(Type.String({ minLength: 5, maxLength: 5 })),
+          food_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+          variant_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+          food_name: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+          brand_name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+          calories: Type.Optional(Type.Number({ minimum: 0, maximum: 20_000 })),
+          protein: Type.Optional(Type.Number({ minimum: 0, maximum: 1_000 })),
+          carbs: Type.Optional(Type.Number({ minimum: 0, maximum: 2_000 })),
+          fat: Type.Optional(Type.Number({ minimum: 0, maximum: 1_000 })),
+          dietary_fiber: Type.Optional(Type.Number({ minimum: 0, maximum: 500 })),
+          sugars: Type.Optional(Type.Number({ minimum: 0, maximum: 1_000 })),
+          sodium: Type.Optional(Type.Number({ minimum: 0, maximum: 50_000 })),
+          quantity: Type.Optional(Type.Number({ minimum: 0.01, maximum: 10_000 })),
+          unit: Type.Optional(Type.String({ minLength: 1, maxLength: 40 })),
+          serving_size: Type.Optional(Type.Number({ minimum: 0.01, maximum: 10_000 })),
+          serving_unit: Type.Optional(Type.String({ minLength: 1, maxLength: 40 })),
+          notes: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+        },
+        { additionalProperties: false },
+      ),
+      replay: "unsafe",
+      async execute(args) {
+        const result = await client.logFood({
+          mealType: args.meal_type,
+          date: args.date,
+          entryTime: args.entry_time,
+          foodId: args.food_id,
+          variantId: args.variant_id,
+          foodName: args.food_name,
+          brandName: args.brand_name,
+          calories: args.calories,
+          protein: args.protein,
+          carbs: args.carbs,
+          fat: args.fat,
+          dietaryFiber: args.dietary_fiber,
+          sugars: args.sugars,
+          sodium: args.sodium,
+          quantity: args.quantity,
+          unit: args.unit,
+          servingSize: args.serving_size,
+          servingUnit: args.serving_unit,
+          notes: args.notes,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    });
+
+    tools.push(logEntry, logWorkout, logFood);
   }
 
   return tools;

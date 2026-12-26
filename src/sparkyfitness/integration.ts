@@ -79,6 +79,35 @@ function formatSparkyFitnessApproval(
         },
       };
     }
+    case "sparkyfitness_log_food": {
+      const meal = trimApprovalText(String(args.meal_type ?? "Meal"), 24);
+      const label =
+        typeof args.food_name === "string" && args.food_name.trim()
+          ? `"${trimApprovalText(args.food_name, 72)}"`
+          : args.food_id
+            ? `food ${trimApprovalText(String(args.food_id), 48)}`
+            : "?";
+      const cals = typeof args.calories === "number" ? ` (${Math.round(args.calories)} kcal)` : "";
+      const date = typeof args.date === "string" && args.date.trim() ? ` on ${args.date}` : "";
+      return {
+        summary: `Log SparkyFitness ${meal}: ${label}${cals}${date}`,
+        title: `Log SparkyFitness ${meal}: ${label}`,
+        hostBadge: "sparkyfitness",
+        previewArgs: {
+          meal_type: args.meal_type,
+          date: args.date,
+          food_name: args.food_name,
+          food_id: args.food_id,
+          calories: args.calories,
+          protein: args.protein,
+          carbs: args.carbs,
+          fat: args.fat,
+          quantity: args.quantity,
+          unit: args.unit,
+          notes: args.notes,
+        },
+      };
+    }
     default:
       return null;
   }
@@ -109,8 +138,14 @@ export const sparkyFitnessIntegration: AgentExtension<SparkyFitnessConfig> = {
     sparkyfitness_nutrition_summary: { integrity: "trusted", confidentiality: "private" },
     sparkyfitness_workout_summary: { integrity: "trusted", confidentiality: "private" },
     sparkyfitness_goals_summary: { integrity: "trusted", confidentiality: "private" },
+    sparkyfitness_food_search: { integrity: "untrusted", confidentiality: "private" },
     sparkyfitness_log_entry: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     sparkyfitness_log_workout: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+    sparkyfitness_log_food: {
       integrity: "trusted",
       confidentiality: "private",
       sink: "mutation",
@@ -120,13 +155,15 @@ export const sparkyFitnessIntegration: AgentExtension<SparkyFitnessConfig> = {
     {
       id: "sparkyfitness",
       summary:
-        "Read SparkyFitness nutrition, workout, and goal summaries, and optionally log health entries or workouts with Tier-2 approval",
+        "Read SparkyFitness nutrition, workout, and goal summaries, search foods/barcodes, and optionally log food entries, health entries, or workouts with Tier-2 approval",
       tools: [
         "sparkyfitness_nutrition_summary",
         "sparkyfitness_workout_summary",
         "sparkyfitness_goals_summary",
+        "sparkyfitness_food_search",
         "sparkyfitness_log_entry",
         "sparkyfitness_log_workout",
+        "sparkyfitness_log_food",
       ],
     },
   ],
