@@ -48,6 +48,9 @@
     ],
     "replyMustMatch": [
       "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|"
+    ],
+    "replyMustNotMatch": [
+      "(?<![\\s\\S])\\s*(\\||#|```|<details)"
     ]
   }
 }

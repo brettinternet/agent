@@ -605,7 +605,7 @@ export function createVisualTools(
   const sendVisualTool = defineTool({
     name: "send_visual",
     description:
-      "Show data as a rendered visual attached inline to your reply: `bar` for quantities by category, `line` for a quantity over time, `timeline` for a day's schedule (overlaps become side-by-side lanes), `diagram` for a small flow, or `svg` for a safe static SVG. Call it whenever the answer is numbers to compare, a trend, or a schedule, instead of listing the values in prose; then reply with the 1–2 line takeaway only.",
+      "Show data as a rendered visual attached inline to your reply: `bar` for quantities by category, `line` for a quantity over time, `timeline` for a day's schedule (overlaps become side-by-side lanes), `diagram` for a small flow, or `svg` for a safe static SVG. Call it when the reader will compare about five or more values by category or over time, or scan a day with several events, then reply with the 1–2 line takeaway only. A few numbers or a single event belong in a sentence, not a visual.",
     parameters: Type.Object(
       {
         type: Type.Union([

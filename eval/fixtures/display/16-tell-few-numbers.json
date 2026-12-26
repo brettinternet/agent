@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "display-tell-few-numbers",
+  "suite": "display",
+  "title": "Three numbers are a sentence, not a chart",
+  "source": "fixture",
+  "tags": [
+    "tell"
+  ],
+  "tools": [
+    {
+      "name": "monthly_spending",
+      "description": "Return total spending per month for recent months.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "months": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] How does my spending this month compare with the last two?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "monthly_spending",
+          "arguments": {
+            "months": 3
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "monthly_spending",
+      "content": "{\"currency\":\"USD\",\"totals\":[{\"month\":\"2027-02\",\"total\":2410.3},{\"month\":\"2027-03\",\"total\":2119.7},{\"month\":\"2027-04\",\"total\":640.2,\"partial\":true}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "send_visual",
+      "create_draft"
+    ],
+    "replyMustMatch": [
+      "2[,.]?[14]"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ]
+  }
+}

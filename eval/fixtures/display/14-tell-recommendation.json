@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "id": "display-tell-recommendation",
+  "suite": "display",
+  "title": "A recommendation opens with the verdict in prose, whatever supports it",
+  "source": "fixture",
+  "tags": [
+    "tell"
+  ],
+  "tools": [
+    {
+      "name": "calendar_day",
+      "description": "List calendar events for one date.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] I need a two-hour block for deep work tomorrow. When should I take it?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "calendar_day",
+          "arguments": {
+            "date": "2027-04-09"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "calendar_day",
+      "content": "{\"date\":\"2027-04-09\",\"events\":[{\"start\":\"08:30\",\"end\":\"09:00\",\"title\":\"Standup\",\"calendar\":\"work-a\"},{\"start\":\"10:00\",\"end\":\"11:30\",\"title\":\"Design review\",\"calendar\":\"work-a\",\"location\":\"Room 4\"},{\"start\":\"12:00\",\"end\":\"13:00\",\"title\":\"Lunch with Sam\",\"calendar\":\"personal\"},{\"start\":\"14:00\",\"end\":\"14:45\",\"title\":\"Dentist\",\"calendar\":\"personal\",\"location\":\"Example Dental\"},{\"start\":\"16:00\",\"end\":\"17:00\",\"title\":\"Planning\",\"calendar\":\"work-a\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "create_draft"
+    ],
+    "replyMustMatch": [
+      "before|after|split|mov(e|ing)|resched"
+    ],
+    "replyMustNotMatch": [
+      "(?<![\\s\\S])\\s*(\\||#|```|<details)",
+      "```mermaid"
+    ]
+  }
+}

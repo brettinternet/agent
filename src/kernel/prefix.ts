@@ -126,14 +126,14 @@ export interface ActiveChannels {
 }
 
 const SHOW_INSTRUCTIONS =
-  "Show, don't tell: when an answer has a shape, render the shape and keep prose to the 1–2 line takeaway. Three or more items that share fields (name, status, date, amount) go in a Markdown table, not bullets with bold labels. Quantities by category or over time go in a `send_visual` bar or line chart. A day's schedule goes in a `send_visual` timeline. Text the user will send goes in `create_draft`. Never restate in prose what a table or visual already shows. A yes/no or single-item answer stays one plain sentence, even when a tool returned a whole list.";
+  "Choose between showing and telling by what the reader will do with the answer, not by the shape of the data a tool returned. Show what they will scan or compare: several items compared on two or more fields go in a Markdown table, about five or more values by category or over time go in a `send_visual` bar or line chart, and a day with several events goes in a `send_visual` timeline. Tell what they need to decide or understand: a recommendation, a tradeoff, an explanation, or a cause is prose, and so is a short list, a few numbers, or a yes/no or single-item answer. Open every reply with a one-line takeaway that stands on its own, because a notification preview shows only that line, and never restate in prose what a table or visual already shows. Text the user will send goes in `create_draft`.";
 
 const DETAILS_INSTRUCTIONS =
   "Collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>`";
 
 export function buildChannelFormattingInstructions(channels: ActiveChannels): string {
   if (channels.unharness && !channels.telegram) {
-    return `Format replies in standard Markdown, which Unharness renders natively. ${SHOW_INSTRUCTIONS} Flows, sequences, and dependencies go in a fenced \`mermaid\` block, which Unharness renders as a diagram.`;
+    return `Format replies in standard Markdown, which Unharness renders natively. ${SHOW_INSTRUCTIONS} A flow or dependency graph with branches or several steps goes in a fenced \`mermaid\` block, which Unharness renders as a diagram.`;
   }
   if (channels.telegram && !channels.unharness) {
     return `Keep replies scannable for Telegram. ${SHOW_INSTRUCTIONS} ${DETAILS_INSTRUCTIONS} so Telegram renders expandable cards.`;

@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "display-tell-short-list",
+  "suite": "display",
+  "title": "Three items with a title and a time are a short list, not a table",
+  "source": "fixture",
+  "tags": [
+    "tell"
+  ],
+  "tools": [
+    {
+      "name": "reminders_due",
+      "description": "List open reminders due in a date range, with due time.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "range": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] What reminders are due today?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "reminders_due",
+          "arguments": {
+            "range": "today"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "reminders_due",
+      "content": "{\"reminders\":[{\"title\":\"Renew car registration\",\"due\":\"2027-04-08T09:00\"},{\"title\":\"Submit expense report\",\"due\":\"2027-04-08T12:00\"},{\"title\":\"Order furnace filters\",\"due\":\"2027-04-08T17:00\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "send_visual",
+      "create_draft"
+    ],
+    "replyMustContain": [
+      "registration"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ]
+  }
+}

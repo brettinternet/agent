@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "display-tell-explanation",
+  "suite": "display",
+  "title": "An explanation of a failure is prose, not a step table or diagram",
+  "source": "fixture",
+  "tags": [
+    "tell"
+  ],
+  "tools": [
+    {
+      "name": "backup_job_log",
+      "description": "Return the step log of the most recent run of a backup job.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "job": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] Why did last night's backup fail?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "backup_job_log",
+          "arguments": {
+            "job": "nightly-backup"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "backup_job_log",
+      "content": "{\"job\":\"nightly-backup\",\"status\":\"failed\",\"error\":\"destination volume full\",\"steps\":[{\"step\":\"snapshot\",\"status\":\"ok\",\"duration_s\":42,\"detail\":\"84 GB snapshot created\"},{\"step\":\"compress\",\"status\":\"ok\",\"duration_s\":311,\"detail\":\"84 GB to 61 GB\"},{\"step\":\"upload\",\"status\":\"failed\",\"duration_s\":95,\"detail\":\"no space left on device after 38 GB of 61 GB\"},{\"step\":\"verify\",\"status\":\"skipped\",\"duration_s\":0,\"detail\":null},{\"step\":\"prune\",\"status\":\"skipped\",\"duration_s\":0,\"detail\":null}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "send_visual",
+      "create_draft"
+    ],
+    "replyMustMatch": [
+      "full|space"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ]
+  }
+}

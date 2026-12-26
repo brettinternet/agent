@@ -35,6 +35,7 @@ import { MemoryStore } from "../src/memory/store.ts";
 import { parseTimeBound } from "../src/memory/transcript-index.ts";
 import { extract } from "../src/reader/extract.ts";
 import type { JsonSchema } from "../src/reader/schema.ts";
+import { buildScheduleWorkerInstructions } from "../src/schedules/schedules.ts";
 import {
   AGENT_ATTRS,
   computeCacheHitRatio,
@@ -505,10 +506,12 @@ async function runToolRoutingCase(
   judgeModelRef: ModelRef | undefined,
   soulPrompt?: string,
 ): Promise<CaseRunOutcome> {
+  const isDisplay = evalCase.suite === "display";
   const systemPrompt = overrides?.stripRoutingGuidance
     ? buildEvalSystemPrompt({ soulPrompt, includeSafety: true, includeRouting: false })
-    : (evalCase.systemPrompt ?? defaultSystemPrompt);
-  const isDisplay = evalCase.suite === "display";
+    : isDisplay && evalCase.scheduled
+      ? buildScheduleWorkerInstructions(EVAL_CHANNELS)
+      : (evalCase.systemPrompt ?? defaultSystemPrompt);
   const replay = new ReplayToolLayer(
     isDisplay
       ? [...evalCase.recordedToolResults, ...DISPLAY_TOOL_RESULTS]

@@ -164,12 +164,14 @@ export const ToolRoutingEvalCaseSchema = BaseCaseSchema.extend({
 export type ToolRoutingEvalCase = z.infer<typeof ToolRoutingEvalCaseSchema>;
 
 /**
- * Same shape and runner as `tool-routing`, scored separately: does the reply show the answer
- * (table, `send_visual`, Mermaid, `create_draft`) when the data has a shape, and stay plain when
- * it does not. The real `send_visual` and `create_draft` specs are always attached.
+ * Same shape and runner as `tool-routing`, scored separately: does the reply show what the reader
+ * will scan or compare (table, `send_visual`, Mermaid, `create_draft`) and tell what they need to
+ * decide or understand. The real `send_visual` and `create_draft` specs are always attached.
  */
 export const DisplayEvalCaseSchema = ToolRoutingEvalCaseSchema.extend({
   suite: z.literal("display"),
+  /** Runs the case under the scheduled-routine worker prompt instead of the main one. */
+  scheduled: z.boolean().optional(),
 });
 export type DisplayEvalCase = z.infer<typeof DisplayEvalCaseSchema>;
 

@@ -262,8 +262,8 @@ function markdownTable(rows: ReadonlyArray<Record<string, unknown>>): string {
 }
 
 /**
- * `display` suite: shows shaped data (table, `send_visual`, Mermaid, `create_draft`) and answers
- * one-fact questions in a plain sentence, from the recorded tool result in the prefix.
+ * `display` suite: shows data to scan or compare (table, `send_visual`, Mermaid, `create_draft`)
+ * behind a takeaway line and tells everything else in prose, from the recorded tool result.
  */
 function handleDisplay(
   lastMsg: { role: string; toolName?: string; content?: unknown } | undefined,
@@ -281,7 +281,9 @@ function handleDisplay(
     );
   }
   if (ask.includes("walk me through")) {
-    return fauxAssistantMessage("```mermaid\nflowchart LR\n  A[Push] --> B[Deploy]\n```");
+    return fauxAssistantMessage(
+      "The deploy flow:\n\n```mermaid\nflowchart LR\n  A[Push] --> B[Deploy]\n```",
+    );
   }
   if (ask.includes("capital of australia")) return fauxAssistantMessage("Canberra.");
 
@@ -296,7 +298,12 @@ function handleDisplay(
     fauxAssistantMessage(fauxToolCall("send_visual", args as Parameters<typeof fauxToolCall>[1]), {
       stopReason: "toolUse",
     });
-  const oneFact = /\]\s*(is|what time)\b/.test(ask);
+  // Told, not shown: a question to decide or understand, a due follow-up, or a set too small.
+  const tell = /\]\s*(is|what time|why|i need)\b/.test(ask) || ask.includes("follow-up");
+  const plain = () =>
+    fauxAssistantMessage(`After checking: ${messageText(lastMsg?.content).replace(/[|`#]/g, "")}`);
+  if (!fromTool) return fauxAssistantMessage("Yes.");
+  if (tell) return plain();
 
   if (data.categories) {
     const items = data.categories.map((row) => ({ label: row.category, value: row.total }));
@@ -306,19 +313,12 @@ function handleDisplay(
     const points = data.points.map((row) => ({ label: row.month, value: row.value }));
     return visual({ type: "line", title: "Trend", points });
   }
-  if (data.events && !oneFact) {
-    return visual({ type: "timeline", title: "Schedule", events: data.events });
-  }
+  if (data.events) return visual({ type: "timeline", title: "Schedule", events: data.events });
   const rows = data.services ?? data.agents ?? data.reminders;
-  if (rows && !oneFact) return fauxAssistantMessage(markdownTable(rows));
-
-  const dentist = data.events?.find((event) => String(event.title).includes("Dentist"));
-  if (dentist) return fauxAssistantMessage(`Your dentist appointment is at ${dentist.start}.`);
-  const blocked = data.agents?.filter((agent) => agent.state === "blocked");
-  if (blocked) {
-    return fauxAssistantMessage(`${blocked.map((a) => a.workspace).join(", ")} is blocked.`);
+  if (rows && rows.length > 3) {
+    return fauxAssistantMessage(`Here they are.\n\n${markdownTable(rows)}`);
   }
-  return fauxAssistantMessage("Yes.");
+  return plain();
 }
 
 function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
