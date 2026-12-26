@@ -74,6 +74,7 @@ import {
   createBaseKernelTools,
   type KernelRuntime,
   openKernelStores,
+  saveToolArtifact,
 } from "./kernel/runtime.ts";
 import type {
   ArchiveSessionResult,
@@ -1128,36 +1129,11 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       visuals: {
         enabled: Boolean(options.onSendVisual || config.channels.unharness.enabled),
         sender: options.onSendVisual,
-        saveArtifact: async ({ png, title, caption }) => {
-          const artLabels = getSessionArtifactLabels(DEFAULT_SESSION_ID);
-          const record = await stores.artifacts.put({
-            sessionId: DEFAULT_SESSION_ID,
-            kind: "image",
-            title,
-            mimeType: "image/png",
-            data: png,
-            integrity: artLabels.integrity,
-            confidentiality: artLabels.confidentiality,
-            ...(caption ? { inlinePreview: caption } : {}),
-          });
-          stores.events.emitDurable(
-            {
-              type: "artifact.created",
-              artifactId: record.id,
-              ...(stores.sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId()
-                ? { runId: stores.sessionBridges.get(DEFAULT_SESSION_ID)?.getCurrentRunId() }
-                : {}),
-              kind: record.kind,
-              title: record.title,
-              mimeType: record.mimeType,
-              byteSize: record.sizeBytes,
-              etag: record.etag,
-              ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-            },
-            DEFAULT_SESSION_ID,
-          );
-          return { artifactId: record.id };
-        },
+        saveArtifact: ({ conversationId, callId, svg, title }) =>
+          saveToolArtifact(
+            { stores, policy, getSessionArtifactLabels },
+            { conversationId, callId, kind: "svg", title, mimeType: "image/svg+xml", data: svg },
+          ),
       },
     },
     runtimeExtensions,

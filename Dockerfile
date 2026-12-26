@@ -23,9 +23,11 @@ WORKDIR /app
 
 # Install minimal OpenSSH client (no server) for outbound post-quantum SSH
 # (Mac Host MCP Bridge and Watch pulls) and pre-create owner-only ~/.ssh for
-# read-only volume mounts under read_only rootfs + cap_drop ALL.
+# read-only volume mounts under read_only rootfs + cap_drop ALL. DejaVu Sans is
+# the only font in the image; without it rasterized `send_visual` PNGs lose all
+# their text.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-client \
+    && apt-get install -y --no-install-recommends openssh-client fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /home/bun/.ssh \
     && chown bun:bun /home/bun/.ssh \

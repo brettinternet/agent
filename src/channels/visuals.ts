@@ -1,8 +1,10 @@
 import { Type } from "@earendil-works/pi-ai";
-import { defineTool } from "@earendil-works/pi-durable";
+import { type ConversationId, defineTool } from "@earendil-works/pi-durable";
 import { Resvg } from "@resvg/resvg-js";
 
-const FONT_FAMILY = "Helvetica Neue, Helvetica, Arial, sans-serif";
+/** Browsers use the system UI font; `DejaVu Sans` is what the container image ships for PNGs. */
+const FONT_FAMILY =
+  "system-ui, -apple-system, Helvetica Neue, Helvetica, Arial, DejaVu Sans, sans-serif";
 const BG_COLOR = "#0f172a";
 const CARD_COLOR = "#1e293b";
 const BORDER_COLOR = "#334155";
@@ -20,6 +22,36 @@ const ACCENT_HEX = {
 export type VisualAccent = keyof typeof ACCENT_HEX;
 
 const DEFAULT_ACCENTS: readonly VisualAccent[] = ["blue", "green", "violet", "amber", "rose"];
+
+/** Narrow enough that 14px labels stay readable when a phone scales the card to its width. */
+const CARD_WIDTH = 600;
+
+/**
+ * The renderers paint the dark palette as plain attributes, which is what the PNG rasterizer
+ * reads. Browsers showing the SVG also apply this sheet, so the card follows a light client theme.
+ */
+const LIGHT_PALETTE: Readonly<Record<string, string>> = {
+  [BG_COLOR]: "#ffffff",
+  [CARD_COLOR]: "#f1f5f9",
+  [BORDER_COLOR]: "#cbd5e1",
+  [TEXT_PRIMARY]: "#0f172a",
+  [TEXT_MUTED]: "#64748b",
+  [ACCENT_HEX.blue]: "#0284c7",
+  [ACCENT_HEX.green]: "#059669",
+  [ACCENT_HEX.amber]: "#d97706",
+  [ACCENT_HEX.rose]: "#e11d48",
+  [ACCENT_HEX.violet]: "#7c3aed",
+};
+
+const LIGHT_THEME_STYLE = `<style>@media (prefers-color-scheme: light){${Object.entries(
+  LIGHT_PALETTE,
+)
+  .map(([dark, light]) =>
+    ["fill", "stroke", "stop-color"]
+      .map((prop) => `[${prop}="${dark}"]{${prop}:${light}}`)
+      .join(""),
+  )
+  .join("")}}</style>`;
 
 export interface BarVisualInput {
   type: "bar";
@@ -81,13 +113,14 @@ export type VisualSpec =
   | DiagramVisualInput
   | RawSvgVisualInput;
 
+/** Delivers the rasterized visual to a channel that cannot show SVG (Telegram). */
 export type VisualSender = (png: Uint8Array, caption?: string) => Promise<void>;
 
 export interface VisualArtifactInput {
-  readonly png: Uint8Array;
-  readonly type: VisualSpec["type"];
+  readonly conversationId: ConversationId;
+  readonly callId: string;
+  readonly svg: string;
   readonly title: string;
-  readonly caption?: string;
 }
 
 export interface CreateVisualToolsOptions {
@@ -112,6 +145,16 @@ function formatNum(value: number, unit?: string): string {
     ? String(value)
     : value.toFixed(2).replace(/\.?0+$/, "");
   return unit ? `${formatted}${unit.startsWith("%") ? "" : " "}${unit}` : formatted;
+}
+
+/** Axis tick label: large values compact (`204.2K`) so the tick column stays narrow. */
+function formatAxisNum(value: number, unit?: string): string {
+  if (Math.abs(value) < 10_000) return formatNum(value, unit);
+  const compact = new Intl.NumberFormat("en", {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  }).format(value);
+  return unit ? `${compact}${unit.startsWith("%") ? "" : " "}${unit}` : compact;
 }
 
 function parseClockMinutes(hhmm: string): number {
@@ -141,12 +184,12 @@ function renderCardShell(
   body = "",
 ): string {
   const sub = subtitle
-    ? `<text x="36" y="72" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="14">${esc(truncate(subtitle, 90))}</text>`
+    ? `<text x="36" y="72" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="14">${esc(truncate(subtitle, Math.floor((width - 72) / 7.2)))}</text>`
     : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-  <rect width="${width}" height="${height}" rx="20" fill="${BG_COLOR}"/>
-  <rect x="1" y="1" width="${width - 2}" height="${height - 2}" rx="19" fill="none" stroke="${BORDER_COLOR}" stroke-width="1.5"/>
-  <text x="36" y="48" fill="${TEXT_PRIMARY}" font-family="${FONT_FAMILY}" font-size="22" font-weight="700">${esc(truncate(title, 64))}</text>
+  ${LIGHT_THEME_STYLE}
+  <rect width="${width}" height="${height}" fill="${BG_COLOR}"/>
+  <text x="36" y="48" fill="${TEXT_PRIMARY}" font-family="${FONT_FAMILY}" font-size="22" font-weight="700">${esc(truncate(title, Math.floor((width - 72) / 12.5)))}</text>
   ${sub}
   ${body}
 </svg>`;
@@ -155,12 +198,12 @@ function renderCardShell(
 export function renderBarSvg(spec: BarVisualInput): { svg: string; width: number } {
   const items = spec.items.slice(0, 14);
   if (items.length === 0) throw new Error("bar visual requires at least 1 item");
-  const width = 760;
+  const width = CARD_WIDTH;
   const top = spec.subtitle ? 98 : 76;
   const rowH = 44;
   const height = top + items.length * rowH + 28;
   const maxVal = Math.max(...items.map((i) => Math.max(0, i.value)), 1e-6);
-  const labelW = 190;
+  const labelW = 180;
   const barX = 36 + labelW;
   const valueW = 96;
   const barMaxW = width - barX - valueW - 36;
@@ -185,13 +228,11 @@ export function renderBarSvg(spec: BarVisualInput): { svg: string; width: number
 export function renderLineSvg(spec: LineVisualInput): { svg: string; width: number } {
   const points = spec.points.slice(0, 32);
   if (points.length < 2) throw new Error("line visual requires at least 2 points");
-  const width = 760;
+  const width = CARD_WIDTH;
   const height = 420;
   const top = spec.subtitle ? 104 : 84;
-  const left = 72;
   const right = width - 40;
   const bottom = height - 62;
-  const plotW = right - left;
   const plotH = bottom - top;
 
   const vals = points.map((p) => p.value);
@@ -202,6 +243,14 @@ export function renderLineSvg(spec: LineVisualInput): { svg: string; width: numb
   const padMax = maxVal + span * 0.1;
   const padSpan = padMax - padMin || 1;
 
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => ({
+    y: bottom - t * plotH,
+    label: truncate(formatAxisNum(padMin + t * padSpan, spec.unit), 16),
+  }));
+  // The tick column is as wide as its longest label, so long values never clip at the edge.
+  const left = Math.max(72, 48 + Math.max(...ticks.map((tick) => tick.label.length)) * 6.8);
+  const plotW = right - left;
+
   const color = ACCENT_HEX[spec.accent ?? "blue"];
   const coords = points.map((p, idx) => {
     const x = left + (idx / (points.length - 1)) * plotW;
@@ -209,13 +258,12 @@ export function renderLineSvg(spec: LineVisualInput): { svg: string; width: numb
     return { x, y, ...p };
   });
 
-  const gridLines = [0, 0.25, 0.5, 0.75, 1]
-    .map((t) => {
-      const y = bottom - t * plotH;
-      const val = padMin + t * padSpan;
-      return `<line x1="${left}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}" stroke="${BORDER_COLOR}" stroke-width="1" stroke-dasharray="4 4"/>
-  <text x="${left - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">${esc(formatNum(val, spec.unit))}</text>`;
-    })
+  const gridLines = ticks
+    .map(
+      ({ y, label }) =>
+        `<line x1="${left.toFixed(1)}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}" stroke="${BORDER_COLOR}" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="${(left - 12).toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="${TEXT_MUTED}" font-family="${FONT_FAMILY}" font-size="12">${esc(label)}</text>`,
+    )
     .join("\n  ");
 
   const linePath = coords
@@ -313,7 +361,7 @@ export function renderTimelineSvg(spec: TimelineVisualInput): { svg: string; wid
         )
       : 18;
 
-  const width = 760;
+  const width = CARD_WIDTH;
   const left = 84;
   const right = width - 36;
   const hourH = 56;
@@ -512,35 +560,31 @@ export function assertSafeStaticSvg(rawSvg: string): string {
   return trimmed;
 }
 
-export function renderVisualToPng(spec: VisualSpec): Uint8Array {
-  let svg: string;
-  let width = 760;
-
+export function renderVisualSvg(spec: VisualSpec): { svg: string; width: number } {
   switch (spec.type) {
     case "bar":
-      ({ svg, width } = renderBarSvg(spec));
-      break;
+      return renderBarSvg(spec);
     case "line":
-      ({ svg, width } = renderLineSvg(spec));
-      break;
+      return renderLineSvg(spec);
     case "timeline":
-      ({ svg, width } = renderTimelineSvg(spec));
-      break;
+      return renderTimelineSvg(spec);
     case "diagram":
-      ({ svg, width } = renderDiagramSvg(spec));
-      break;
+      return renderDiagramSvg(spec);
     case "svg":
-      svg = assertSafeStaticSvg(spec.svg);
-      width = 800;
-      break;
+      return { svg: assertSafeStaticSvg(spec.svg), width: 800 };
   }
+}
 
-  const targetWidth = Math.min(Math.max(width * 2, 800), 1800);
-  const resvg = new Resvg(svg, {
-    fitTo: { mode: "width", value: targetWidth },
+/** Rasterizes a rendered visual in its dark palette for channels that cannot show SVG. */
+export function rasterizeVisualSvg(rendered: { svg: string; width: number }): Uint8Array {
+  const resvg = new Resvg(rendered.svg.replace(LIGHT_THEME_STYLE, ""), {
+    fitTo: { mode: "width", value: Math.min(Math.max(rendered.width * 2, 800), 1800) },
+    // System font discovery finds nothing without fontconfig (the container image), so the font
+    // directory is named outright and unmatched families fall back to the font the image ships.
     font: {
       loadSystemFonts: true,
-      defaultFontFamily: "Helvetica",
+      fontDirs: ["/usr/share/fonts"],
+      defaultFontFamily: "DejaVu Sans",
     },
   });
   return resvg.render().asPng();
@@ -561,7 +605,7 @@ export function createVisualTools(
   const sendVisualTool = defineTool({
     name: "send_visual",
     description:
-      "Render a crisp PNG visual (bar chart, line chart, calendar day timeline, flow diagram, or safe static SVG) and attach it inline as an image artifact in Unharness (and send to Telegram when active). Always prefer this over ASCII art for charts, timelines, comparisons, trends, and diagrams.",
+      "Show data as a rendered visual attached inline to your reply: `bar` for quantities by category, `line` for a quantity over time, `timeline` for a day's schedule (overlaps become side-by-side lanes), `diagram` for a small flow, or `svg` for a safe static SVG. Call it whenever the answer is numbers to compare, a trend, or a schedule, instead of listing the values in prose; then reply with the 1–2 line takeaway only.",
     parameters: Type.Object(
       {
         type: Type.Union([
@@ -656,7 +700,7 @@ export function createVisualTools(
       { additionalProperties: false },
     ),
     replay: "safe",
-    async execute(args) {
+    async execute(args, api) {
       let spec: VisualSpec;
       switch (args.type) {
         case "bar":
@@ -717,22 +761,26 @@ export function createVisualTools(
           break;
       }
 
-      const png = renderVisualToPng(spec);
+      const rendered = renderVisualSvg(spec);
       const title = args.title?.trim() || args.caption?.trim() || `${args.type} visual`;
       const saved = options.saveArtifact
-        ? await options.saveArtifact({ png, type: args.type, title, caption: args.caption })
+        ? await options.saveArtifact({
+            conversationId: api.conversationId,
+            callId: api.callId,
+            svg: rendered.svg,
+            title,
+          })
         : undefined;
       if (sendVisual) {
-        await sendVisual(png, args.caption);
+        await sendVisual(rasterizeVisualSvg(rendered), args.caption);
       }
       return {
         content: [
           {
             type: "text",
             text: JSON.stringify({
-              sent: Boolean(sendVisual),
+              shown: Boolean(saved || sendVisual),
               type: args.type,
-              bytes: png.byteLength,
               ...(saved ? { artifact_id: saved.artifactId } : {}),
             }),
           },

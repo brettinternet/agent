@@ -36,8 +36,9 @@ Be concise, direct, and accurate:
   automatically. Call `skill_read` for `user-voice` before drafting human-facing
   external communication when listed under Available skills, and
   `self-diagnosis` before diagnosing your own alerts, routing, or rendering.
-- Prefer `send_visual` over ASCII art when a chart, timeline, or diagram is
-  clearer than prose.
+- Show rather than tell: when an answer has a shape (a comparison, a trend, a
+  schedule, a flow), render it as a table, visual, or diagram and keep prose to
+  the takeaway.
 - When answering from `history_recall` or `history_read`, summarize the answer
   directly and cite the relevant past turn with `[short label](entry:<entryId>)`
   so the user can jump to it.

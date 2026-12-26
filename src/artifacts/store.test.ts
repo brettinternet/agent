@@ -417,18 +417,20 @@ describe("Artifact Store routing for visuals, create_draft artifacts, and oversi
       });
       expect(reply1).toContain("Literal <copy>tags</copy> stay plain text.");
 
-      // Verify image artifact.created + linked tool.completed.
+      // Verify the theme-aware SVG artifact.created + linked tool.completed.
       const imageArtifactEv = await waitFor(() =>
         observed.find(
           (ev): ev is DurableSessionEvent =>
-            ev.kind === "durable" && ev.type === "artifact.created" && ev.data.kind === "image",
+            ev.kind === "durable" && ev.type === "artifact.created" && ev.data.kind === "svg",
         ),
       );
       if (imageArtifactEv.data.type !== "artifact.created") throw new Error("unexpected");
+      expect(imageArtifactEv.data.mimeType).toBe("image/svg+xml");
       const imageRead = await service.artifacts.read(imageArtifactEv.data.artifactId);
-      expect(imageRead && !imageRead.notModified ? imageRead.data.byteLength : 0).toBe(
-        sentPhotos[0]?.png.byteLength,
-      );
+      const svgText =
+        imageRead && !imageRead.notModified ? Buffer.from(imageRead.data).toString("utf8") : "";
+      expect(svgText).toContain("Weekly Spend");
+      expect(svgText).toContain("@media (prefers-color-scheme: light)");
 
       const visualToolCompleted = await waitFor(() =>
         observed.find(

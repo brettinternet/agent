@@ -1,9 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { assertSafeStaticSvg, renderTimelineSvg, renderVisualToPng } from "./visuals.ts";
+import {
+  assertSafeStaticSvg,
+  rasterizeVisualSvg,
+  renderTimelineSvg,
+  renderVisualSvg,
+  type VisualSpec,
+} from "./visuals.ts";
+
+const renderVisualToPng = (spec: VisualSpec) => rasterizeVisualSvg(renderVisualSvg(spec));
 
 const PNG_MAGIC = "89504e470d0a1a0a";
 
-describe("Telegram PNG visuals renderer", () => {
+describe("send_visual renderer", () => {
   it("renders valid PNGs for bar, line, timeline, and diagram specs", () => {
     const specs = [
       {
@@ -117,7 +125,7 @@ describe("Telegram PNG visuals renderer", () => {
       }
     }
     // Non-overlapping event keeps full width; now indicator is drawn.
-    expect(cards[3]?.w).toBe(632);
+    expect(cards[3]?.w).toBe(472);
     expect(svg).toContain('stroke="#fb7185" stroke-width="2"');
     const png = renderVisualToPng(spec);
     expect(Buffer.from(png.slice(0, 8)).toString("hex")).toBe(PNG_MAGIC);

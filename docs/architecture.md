@@ -52,7 +52,7 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   fallback), and `artifacts` (channel-neutral Artifact Store metadata with
   SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
-  (rendered PNG visuals, typed `create_draft` drafts with validated
+  (rendered SVG visuals, typed `create_draft` drafts with validated
   `channel`/`to`/`subject` hand-off metadata on `artifact.created.draft`,
   round-tripped Unharness user message attachments stored via the shared
   `src/channels/media.ts` pipeline, declarative `card` artifacts

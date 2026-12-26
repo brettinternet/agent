@@ -125,17 +125,23 @@ export interface ActiveChannels {
   readonly telegram: boolean;
 }
 
+const SHOW_INSTRUCTIONS =
+  "Show, don't tell: when an answer has a shape, render the shape and keep prose to the 1–2 line takeaway. Three or more items that share fields (name, status, date, amount) go in a Markdown table, not bullets with bold labels. Quantities by category or over time go in a `send_visual` bar or line chart. A day's schedule goes in a `send_visual` timeline. Text the user will send goes in `create_draft`. Never restate in prose what a table or visual already shows. A yes/no or single-item answer stays one plain sentence, even when a tool returned a whole list.";
+
+const DETAILS_INSTRUCTIONS =
+  "Collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>`";
+
 export function buildChannelFormattingInstructions(channels: ActiveChannels): string {
   if (channels.unharness && !channels.telegram) {
-    return "Format replies in standard Markdown (headings, tables, lists, fenced code blocks render natively in Unharness). Use `create_draft` for verbatim copyable draft cards and `send_visual` for rendered PNG charts or diagrams.";
+    return `Format replies in standard Markdown, which Unharness renders natively. ${SHOW_INSTRUCTIONS} Flows, sequences, and dependencies go in a fenced \`mermaid\` block, which Unharness renders as a diagram.`;
   }
   if (channels.telegram && !channels.unharness) {
-    return "Keep replies scannable for Telegram: collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so Telegram renders expandable cards. Use `create_draft` for standalone copyable draft messages and `send_visual` for rendered PNG charts or diagrams.";
+    return `Keep replies scannable for Telegram. ${SHOW_INSTRUCTIONS} ${DETAILS_INSTRUCTIONS} so Telegram renders expandable cards.`;
   }
   if (channels.unharness && channels.telegram) {
-    return "Format replies in concise Markdown with `create_draft` for copyable draft cards (native in Unharness, standalone copyable messages on Telegram) and `send_visual` for rendered PNG charts or diagrams. Collapse long lists, logs, raw excerpts, or secondary details into `<details><summary>Title</summary>...</details>` so both Telegram expandable cards and Unharness fold them cleanly.";
+    return `Format replies in concise Markdown. ${SHOW_INSTRUCTIONS} ${DETAILS_INSTRUCTIONS} so both Telegram expandable cards and Unharness fold them cleanly.`;
   }
-  return "Format replies in concise standard Markdown. Use `create_draft` for verbatim copyable drafts and `send_visual` when a chart or diagram is clearer than prose.";
+  return `Format replies in concise standard Markdown. ${SHOW_INSTRUCTIONS}`;
 }
 
 export function buildRoutingInstructions(options?: {

@@ -36,6 +36,8 @@ import { SessionEventBus, type SessionEventRetentionOptions } from "../events/bu
 import type { PiEventBridge } from "../events/pi-bridge.ts";
 import {
   type ActiveSubagentSummary,
+  type ArtifactDraft,
+  type ArtifactKind,
   DEFAULT_SESSION_ID,
   type MessagePart,
 } from "../events/types.ts";
@@ -304,6 +306,76 @@ export async function openKernelStores(options: KernelStoresOptions): Promise<Ke
   };
 }
 
+/**
+ * Stores an artifact a tool produced on the session that owns the calling conversation, with that
+ * conversation's labels, and announces it. Child-conversation artifacts are queued for the parent.
+ */
+export async function saveToolArtifact(
+  deps: {
+    readonly stores: KernelStores;
+    readonly policy: PolicyGate;
+    readonly getSessionArtifactLabels: (sessionId: string, extra?: ContentLabel) => ContentLabel;
+  },
+  input: {
+    readonly conversationId: ConversationId;
+    readonly callId: string;
+    readonly kind: ArtifactKind;
+    readonly title: string;
+    readonly mimeType: string;
+    readonly data: string;
+    readonly inlinePreview?: string;
+    readonly draft?: ArtifactDraft;
+  },
+): Promise<{ artifactId: string }> {
+  const { stores, policy, getSessionArtifactLabels } = deps;
+  const { conversationId } = input;
+  const targetSessionId = stores.resolveSessionIdForConversation(conversationId);
+  const ownsSession = stores.conversationToSession.has(conversationId);
+  const artLabels = ownsSession
+    ? getSessionArtifactLabels(targetSessionId)
+    : (() => {
+        const base = policy.getConversationLabels(conversationId);
+        return {
+          integrity: base.integrity,
+          confidentiality:
+            base.confidentiality === "public" ? ("private" as const) : base.confidentiality,
+        };
+      })();
+  const record = await stores.artifacts.put({
+    sessionId: targetSessionId,
+    kind: input.kind,
+    title: input.title,
+    mimeType: input.mimeType,
+    data: input.data,
+    ...(input.inlinePreview !== undefined ? { inlinePreview: input.inlinePreview } : {}),
+    integrity: artLabels.integrity,
+    confidentiality: artLabels.confidentiality,
+  });
+  const runId = stores.sessionBridges.get(targetSessionId)?.getCurrentRunId();
+  stores.events.emitDurable(
+    {
+      type: "artifact.created",
+      artifactId: record.id,
+      toolCallId: input.callId,
+      ...(runId ? { runId } : {}),
+      kind: record.kind,
+      title: record.title,
+      mimeType: record.mimeType,
+      byteSize: record.sizeBytes,
+      etag: record.etag,
+      ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
+      ...(input.draft ? { draft: input.draft } : {}),
+    },
+    targetSessionId,
+  );
+  if (!ownsSession) {
+    const list = stores.childConversationArtifactIds.get(conversationId) ?? [];
+    list.push(record.id);
+    stores.childConversationArtifactIds.set(conversationId, list);
+  }
+  return { artifactId: record.id };
+}
+
 export function createBaseKernelTools(deps: {
   readonly stores: KernelStores;
   readonly policy: PolicyGate;
@@ -315,63 +387,20 @@ export function createBaseKernelTools(deps: {
   readonly isHerdrBrokerActive?: (groupKey: string) => boolean;
   readonly now: () => number;
 }): ToolRegistration[] {
-  const {
-    stores,
-    policy,
-    getSessionArtifactLabels,
-    getCreateHandoff,
-    onSendDraft,
-    isHerdrBrokerActive,
-    now,
-  } = deps;
+  const { stores, policy, getCreateHandoff, onSendDraft, isHerdrBrokerActive, now } = deps;
   return [
     ...createDraftTools({
-      saveArtifact: async ({ conversationId, callId, title, body, draft }) => {
-        const targetSessionId = stores.resolveSessionIdForConversation(conversationId);
-        const artLabels = stores.conversationToSession.has(conversationId)
-          ? getSessionArtifactLabels(targetSessionId)
-          : (() => {
-              const base = policy.getConversationLabels(conversationId);
-              return {
-                integrity: base.integrity,
-                confidentiality:
-                  base.confidentiality === "public" ? ("private" as const) : base.confidentiality,
-              };
-            })();
-        const record = await stores.artifacts.put({
-          sessionId: targetSessionId,
+      saveArtifact: ({ conversationId, callId, title, body, draft }) =>
+        saveToolArtifact(deps, {
+          conversationId,
+          callId,
           kind: "draft",
           title,
           mimeType: "text/plain; charset=utf-8",
           data: body,
           inlinePreview: body,
-          integrity: artLabels.integrity,
-          confidentiality: artLabels.confidentiality,
-        });
-        const runId = stores.sessionBridges.get(targetSessionId)?.getCurrentRunId();
-        stores.events.emitDurable(
-          {
-            type: "artifact.created",
-            artifactId: record.id,
-            toolCallId: callId,
-            ...(runId ? { runId } : {}),
-            kind: record.kind,
-            title: record.title,
-            mimeType: record.mimeType,
-            byteSize: record.sizeBytes,
-            etag: record.etag,
-            ...(record.inlinePreview !== null ? { inlinePreview: record.inlinePreview } : {}),
-            draft,
-          },
-          targetSessionId,
-        );
-        if (!stores.conversationToSession.has(conversationId)) {
-          const list = stores.childConversationArtifactIds.get(conversationId) ?? [];
-          list.push(record.id);
-          stores.childConversationArtifactIds.set(conversationId, list);
-        }
-        return { artifactId: record.id };
-      },
+          draft,
+        }),
       sendDraft: onSendDraft,
     }),
     ...createQuestionTools(
