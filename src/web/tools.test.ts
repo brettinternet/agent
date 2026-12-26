@@ -4,6 +4,7 @@ import {
   extractJsonLd,
   fetchPublicUrl,
   htmlToReadableText,
+  isLikelyBlockedOrJsShell,
   isPrivateIp,
   parseTweetUrl,
   runOpenRouterWebSearch,
@@ -258,5 +259,124 @@ describe("web_search and SSRF-safe web_fetch", () => {
         urls: ["https://bun.sh/blog"],
       },
     ]);
+  });
+
+  it("falls back to OpenRouter web_fetch (parallel -> exa) on 403 or JS challenge shells and never leaks private URLs", async () => {
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+
+    expect(isLikelyBlockedOrJsShell("Just a moment...", "Checking your browser", [])).toBe(true);
+    expect(
+      isLikelyBlockedOrJsShell("Just a moment...", "Checking your browser", [
+        { "@type": "Product" },
+      ]),
+    ).toBe(false);
+    expect(isLikelyBlockedOrJsShell("Example Domain", "This domain is for examples.", [])).toBe(
+      false,
+    );
+
+    // 1. Direct 403 -> tries firecrawl (rejected by ZDR) -> parallel (incomplete) -> exa (succeeds)
+    const enginesTried: string[] = [];
+    let allowedDomainsSeen: string[] = [];
+    const res403 = await fetchPublicUrl("https://store.example.com/sku/123", {
+      fallbackEngine: "firecrawl",
+      apiKey: "synthetic-key",
+      resolveDns: publicDns,
+      fetchImpl: async (url, init) => {
+        if (url === "https://store.example.com/sku/123") {
+          return new Response("Access Denied", { status: 403, statusText: "Forbidden" });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          tools?: Array<{ parameters?: { engine?: string; allowed_domains?: string[] } }>;
+        };
+        const params = body.tools?.[0]?.parameters;
+        const engine = params?.engine ?? "";
+        enginesTried.push(engine);
+        allowedDomainsSeen = params?.allowed_domains ?? [];
+        if (engine === "firecrawl") {
+          return new Response(
+            JSON.stringify({
+              output: [
+                {
+                  type: "openrouter:web_fetch",
+                  status: "incomplete",
+                  error: "Firecrawl is not available when Zero Data Retention (ZDR) applies.",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (engine === "parallel") {
+          return new Response("upstream timeout", { status: 504 });
+        }
+        return new Response(
+          JSON.stringify({
+            output: [
+              {
+                type: "openrouter:web_fetch",
+                status: "completed",
+                url: "https://store.example.com/sku/123",
+                title: "Widget 123",
+                content: "Widget 123 — In Stock — $49.99",
+                httpStatus: 200,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(enginesTried).toEqual(["firecrawl", "parallel", "exa"]);
+    expect(allowedDomainsSeen).toEqual(["store.example.com"]);
+    expect(res403.source).toBe("openrouter:exa");
+    expect(res403.title).toBe("Widget 123");
+    expect(res403.content).toBe("Widget 123 — In Stock — $49.99");
+
+    // 2. Direct 200 Cloudflare interstitial -> falls back to parallel
+    const resChallenge = await fetchPublicUrl("https://shop.example.com/item", {
+      fallbackEngine: "parallel",
+      apiKey: "synthetic-key",
+      resolveDns: publicDns,
+      fetchImpl: async (url) => {
+        if (url === "https://shop.example.com/item") {
+          return new Response(
+            "<html><head><title>Just a moment...</title></head><body>Enable JavaScript and cookies to continue</body></html>",
+            { status: 200, headers: { "content-type": "text/html" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            output: [
+              {
+                type: "openrouter:web_fetch",
+                status: "completed",
+                url: "https://shop.example.com/item",
+                title: "Item Page",
+                content: "Sold Out",
+                httpStatus: 200,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(resChallenge.source).toBe("openrouter:parallel");
+    expect(resChallenge.content).toBe("Sold Out");
+
+    // 3. Explicit render=true skips direct fetch for public URL, but still blocks private URLs before calling OpenRouter
+    let openRouterCalled = false;
+    await expect(
+      fetchPublicUrl("http://127.0.0.1:8765/internal", {
+        render: true,
+        fallbackEngine: "parallel",
+        apiKey: "synthetic-key",
+        fetchImpl: async () => {
+          openRouterCalled = true;
+          return new Response("should not happen", { status: 200 });
+        },
+      }),
+    ).rejects.toThrow(/private/);
+    expect(openRouterCalled).toBe(false);
   });
 });

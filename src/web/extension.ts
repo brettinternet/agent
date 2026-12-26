@@ -3,10 +3,15 @@ import { z } from "zod";
 import type { AgentExtension } from "../extensions/types.ts";
 import { createWebTools } from "./tools.ts";
 
+export const OpenRouterFetchEngineSchema = z.enum(["off", "auto", "parallel", "exa", "firecrawl"]);
+
+export type OpenRouterFetchEngine = z.infer<typeof OpenRouterFetchEngineSchema>;
+
 export const WebConfigSchema = z.object({
   search_enabled: z.boolean().default(true),
   fetch_enabled: z.boolean().default(true),
   search_model: z.string().min(1).default("openai/gpt-4o-mini"),
+  fetch_fallback_engine: OpenRouterFetchEngineSchema.default("parallel"),
 });
 
 export type WebConfig = z.infer<typeof WebConfigSchema>;
@@ -30,6 +35,7 @@ export const webExtension: AgentExtension<WebConfig> = {
     return {
       searchEnabled: config.search_enabled,
       fetchEnabled: config.fetch_enabled,
+      fetchFallbackEngine: config.fetch_fallback_engine,
     };
   },
 };

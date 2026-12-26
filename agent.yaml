@@ -409,9 +409,11 @@ extensions:
 
   web:
     # Read-only public web search (via OpenRouter Perplexity) and SSRF-safe URL fetch.
+    # fetch_fallback_engine: off | auto | parallel | exa | firecrawl (on-demand OpenRouter web_fetch fallback for 403/429/503 or JS challenges).
     search_enabled: true
     fetch_enabled: true
     search_model: openai/gpt-4o-mini
+    fetch_fallback_engine: parallel
 
   mealie:
     # Narrow, fail-closed Mealie recipe, meal-plan, and shopping-list integration.

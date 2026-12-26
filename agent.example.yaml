@@ -241,6 +241,7 @@ extensions:
     search_enabled: true
     fetch_enabled: true
     search_model: openai/gpt-4o-mini
+    fetch_fallback_engine: parallel
 
   followups:
     # Cross-source follow-up ledger fed by Watch edge collectors (`imessage`, `mail`, etc.) and manual `followup_track`.
