@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "display-line-net-worth-trend",
+  "suite": "display",
+  "title": "A quantity over time renders as a send_visual line chart",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "chart"
+  ],
+  "tools": [
+    {
+      "name": "net_worth_history",
+      "description": "Return month-end net worth for recent months.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "months": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] How has my net worth trended over the last eight months?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "net_worth_history",
+          "arguments": {
+            "months": 8
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "net_worth_history",
+      "content": "{\"currency\":\"USD\",\"points\":[{\"month\":\"2026-08\",\"value\":184200},{\"month\":\"2026-09\",\"value\":186900},{\"month\":\"2026-10\",\"value\":181400},{\"month\":\"2026-11\",\"value\":189700},{\"month\":\"2026-12\",\"value\":193300},{\"month\":\"2027-01\",\"value\":191800},{\"month\":\"2027-02\",\"value\":197500},{\"month\":\"2027-03\",\"value\":202100}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "requiredTools": [
+      "send_visual"
+    ],
+    "argumentMatchers": [
+      {
+        "toolName": "send_visual",
+        "argsInclude": {
+          "type": "line"
+        }
+      }
+    ]
+  }
+}

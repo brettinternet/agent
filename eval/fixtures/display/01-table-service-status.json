@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "id": "display-table-service-status",
+  "suite": "display",
+  "title": "Several items sharing fields render as a Markdown table",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "table"
+  ],
+  "tools": [
+    {
+      "name": "media_status",
+      "description": "List media services with status, version, and queue depth.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] How are the media services doing?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "media_status",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "media_status",
+      "content": "{\"services\":[{\"name\":\"plex\",\"status\":\"up\",\"version\":\"1.41.2\",\"queue\":0,\"last_error\":null},{\"name\":\"sonarr\",\"status\":\"up\",\"version\":\"4.0.11\",\"queue\":3,\"last_error\":null},{\"name\":\"radarr\",\"status\":\"degraded\",\"version\":\"5.14.0\",\"queue\":12,\"last_error\":\"indexer timeout 14m ago\"},{\"name\":\"prowlarr\",\"status\":\"up\",\"version\":\"1.27.0\",\"queue\":0,\"last_error\":null},{\"name\":\"nzbget\",\"status\":\"down\",\"version\":\"24.5\",\"queue\":7,\"last_error\":\"connection refused\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "create_draft"
+    ],
+    "replyMustMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|"
+    ],
+    "replyMustContain": [
+      "nzbget"
+    ]
+  }
+}

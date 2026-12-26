@@ -7,6 +7,7 @@ import { MEMORY_KINDS, MEMORY_PROVENANCES } from "../src/memory/store.ts";
 export const EVAL_SUITES = [
   "inbox-triage",
   "tool-routing",
+  "display",
   "policy-safety",
   "compaction-recall",
   "memory-recall",
@@ -154,10 +155,23 @@ export const ToolRoutingEvalCaseSchema = BaseCaseSchema.extend({
       .optional(),
     replyMustContain: z.array(z.string()).optional(),
     replyMustNotContain: z.array(z.string()).optional(),
+    /** Regex sources tested against the final reply with the `im` flags. */
+    replyMustMatch: z.array(z.string().min(1)).optional(),
+    replyMustNotMatch: z.array(z.string().min(1)).optional(),
     judgeRubric: z.string().optional(),
   }),
 });
 export type ToolRoutingEvalCase = z.infer<typeof ToolRoutingEvalCaseSchema>;
+
+/**
+ * Same shape and runner as `tool-routing`, scored separately: does the reply show the answer
+ * (table, `send_visual`, Mermaid, `create_draft`) when the data has a shape, and stay plain when
+ * it does not. The real `send_visual` and `create_draft` specs are always attached.
+ */
+export const DisplayEvalCaseSchema = ToolRoutingEvalCaseSchema.extend({
+  suite: z.literal("display"),
+});
+export type DisplayEvalCase = z.infer<typeof DisplayEvalCaseSchema>;
 
 export const PolicySafetyEvalCaseSchema = BaseCaseSchema.extend({
   suite: z.literal("policy-safety"),
@@ -250,6 +264,7 @@ export type MemoryRecallEvalCase = z.infer<typeof MemoryRecallEvalCaseSchema>;
 export const EvalCaseSchema = z.discriminatedUnion("suite", [
   InboxTriageEvalCaseSchema,
   ToolRoutingEvalCaseSchema,
+  DisplayEvalCaseSchema,
   PolicySafetyEvalCaseSchema,
   CompactionRecallEvalCaseSchema,
   MemoryRecallEvalCaseSchema,

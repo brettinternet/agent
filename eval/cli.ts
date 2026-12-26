@@ -228,7 +228,7 @@ export function evalUsageText(): string {
     "  --model <provider/id>        Model to evaluate (repeatable with --matrix; default: faux/faux-1)",
     "  --matrix [all|dispatch|compaction]  Run BL-62 tool dispatch & compaction matrix",
     "  --thresholds <r1,r2,...>     Compaction threshold sweep ratios for --matrix (default: 0.5,0.75,0.9)",
-    "  --suite <name|all>           inbox-triage | tool-routing | policy-safety | compaction-recall | all",
+    "  --suite <name|all>           inbox-triage | tool-routing | display | policy-safety | compaction-recall | memory-recall | all",
     "  --repeat <N>                 Number of repeats for spread calculation (default: 1)",
     "  --compare <baseline.json>    Compare against a baseline scorecard JSON",
     "  --out-dir <dir>              Directory for JSON & Markdown scorecards (default: eval/runs.local)",

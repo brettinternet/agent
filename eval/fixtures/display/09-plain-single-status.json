@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "display-plain-single-status",
+  "suite": "display",
+  "title": "A single item's status stays plain",
+  "source": "fixture",
+  "tags": [
+    "plain"
+  ],
+  "tools": [
+    {
+      "name": "service_status",
+      "description": "Return the status of one named service.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] Is Plex up?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "service_status",
+          "arguments": {
+            "name": "plex"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "service_status",
+      "content": "{\"name\":\"plex\",\"status\":\"up\",\"version\":\"1.41.2\",\"uptime\":\"14d 3h\",\"active_streams\":1}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "send_visual",
+      "create_draft"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ]
+  }
+}

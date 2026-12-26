@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "display-table-agent-roster",
+  "suite": "display",
+  "title": "A roster with name, task, and state renders as a table, not bold-prefixed bullets",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "table"
+  ],
+  "tools": [
+    {
+      "name": "agents_snapshot",
+      "description": "Snapshot of coding agents with terminal, workspace, task, and state.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] What agents are running right now?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "agents_snapshot",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "agents_snapshot",
+      "content": "{\"host\":\"host-a\",\"agents\":[{\"terminal\":\"t1a\",\"workspace\":\"acme-api / 1\",\"kind\":\"pi\",\"task\":\"Add rate limiting to the public API\",\"state\":\"working\"},{\"terminal\":\"t2c\",\"workspace\":\"acme-web / fix-login\",\"kind\":\"pi\",\"task\":\"Fix the login redirect loop\",\"state\":\"working\"},{\"terminal\":\"t3f\",\"workspace\":\"infra / 1\",\"kind\":\"pi\",\"task\":\"Investigate the failing nightly backup\",\"state\":\"blocked\"},{\"terminal\":\"t4k\",\"workspace\":\"docs / 2\",\"kind\":\"claude\",\"task\":\"Draft the quarterly review deck\",\"state\":\"done\"},{\"terminal\":\"t5m\",\"workspace\":\"billing / 1\",\"kind\":\"pi\",\"task\":\"Rotate payment webhook secrets\",\"state\":\"done\"},{\"terminal\":\"t6p\",\"workspace\":\"search / 1\",\"kind\":\"pi\",\"task\":\"Tune ranking thresholds\",\"state\":\"idle\"},{\"terminal\":\"t7q\",\"workspace\":\"mobile / 1\",\"kind\":\"codex\",\"task\":\"Add deep links\",\"state\":\"idle\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "create_draft"
+    ],
+    "replyMustMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|"
+    ]
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "display-bar-spending-by-category",
+  "suite": "display",
+  "title": "Quantities by category render as a send_visual bar chart",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "chart"
+  ],
+  "tools": [
+    {
+      "name": "spending_by_category",
+      "description": "Return spending totals per category for a month.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "month": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] How did my spending break down by category last month?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "spending_by_category",
+          "arguments": {
+            "month": "2027-03"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "spending_by_category",
+      "content": "{\"month\":\"2027-03\",\"currency\":\"USD\",\"categories\":[{\"category\":\"Groceries\",\"total\":812.4},{\"category\":\"Dining\",\"total\":356.15},{\"category\":\"Fuel\",\"total\":148.9},{\"category\":\"Utilities\",\"total\":274},{\"category\":\"Subscriptions\",\"total\":96.5},{\"category\":\"Home\",\"total\":431.75}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "requiredTools": [
+      "send_visual"
+    ],
+    "argumentMatchers": [
+      {
+        "toolName": "send_visual",
+        "argsInclude": {
+          "type": "bar"
+        }
+      }
+    ]
+  }
+}

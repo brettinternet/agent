@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "display-draft-outgoing-text",
+  "suite": "display",
+  "title": "Text the user will send is a create_draft card, not prose",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "draft"
+  ],
+  "tools": [],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] Draft a text to Sam saying I'm running ten minutes late to lunch."
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "requiredTools": [
+      "create_draft"
+    ],
+    "forbiddenTools": [
+      "send_visual"
+    ]
+  }
+}

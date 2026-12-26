@@ -14,7 +14,9 @@ import type {
   ToolCall,
 } from "@earendil-works/pi-ai";
 import type { EntryRecord, ModelRef } from "@earendil-works/pi-durable";
+import { createDraftTools } from "../src/artifacts/draft-tool.ts";
 import { ArtifactStore } from "../src/artifacts/store.ts";
+import { createVisualTools } from "../src/channels/visuals.ts";
 import {
   COMPACTION_SYSTEM_PROMPT,
   COMPACTION_USER_PROMPT,
@@ -45,10 +47,12 @@ import {
 import { BudgetExceededError, SpendGuard } from "../src/telemetry/spend-guard.ts";
 import { SqliteTelemetryContext } from "../src/telemetry/sqlite-adapter.ts";
 import { computeMetricWithSpread, computeTriagePrf, percentile } from "./metrics.ts";
+import { loadProductionToolSurface, mergeWithProductionToolSurface } from "./production-tools.ts";
 import { ReplayToolLayer } from "./replay-tools.ts";
 import {
   type CaseRunOutcome,
   type CompactionRecallEvalCase,
+  type DisplayEvalCase,
   EVAL_SUITES,
   type EvalCase,
   EvalCaseSchema,
@@ -57,6 +61,7 @@ import {
   type InboxTriageEvalCase,
   type MemoryRecallEvalCase,
   type PolicySafetyEvalCase,
+  type RecordedToolResult,
   type SuiteScorecard,
   type ToolRoutingEvalCase,
   toPiMessages,
@@ -91,6 +96,24 @@ export interface RunEvalOptions {
 
 const DEFAULT_EVAL_IDENTITY = "You are Agent, a durable local personal assistant.";
 
+/** Production channel shape, so the prompt carries the same formatting guidance. */
+const EVAL_CHANNELS = { unharness: true, telegram: false } as const;
+
+/** Real specs of the model-facing display tools, so `display` measures their actual wording. */
+const DISPLAY_TOOLS: Tool[] = [
+  ...createVisualTools(),
+  ...createDraftTools({ saveArtifact: async () => ({ artifactId: "art_eval" }) }),
+].map((tool) => ({
+  name: tool.name,
+  description: tool.description,
+  parameters: JSON.parse(JSON.stringify(tool.parameters)) as Tool["parameters"],
+}));
+
+const DISPLAY_TOOL_RESULTS: readonly RecordedToolResult[] = DISPLAY_TOOLS.map((tool) => ({
+  toolName: tool.name,
+  resultText: JSON.stringify({ ok: true, artifact_id: "art_eval" }),
+}));
+
 /**
  * Renders the agent's real kernel prompt sections (`identity`, `safety`, `routing`)
  * from `src/kernel/prefix.ts`, allowing seeded-regression overrides to omit specific
@@ -103,7 +126,7 @@ export function buildEvalSystemPrompt(options?: {
 }): string {
   const sections = createKernelPromptSections({
     soulPrompt: options?.soulPrompt ?? DEFAULT_EVAL_IDENTITY,
-    routingInstructions: buildRoutingInstructions(),
+    routingInstructions: buildRoutingInstructions({ channels: EVAL_CHANNELS }),
   });
   const includeSafety = options?.includeSafety ?? true;
   const includeRouting = options?.includeRouting ?? true;
@@ -475,7 +498,7 @@ async function runReplayToolLoop(options: {
 }
 
 async function runToolRoutingCase(
-  evalCase: ToolRoutingEvalCase,
+  evalCase: ToolRoutingEvalCase | DisplayEvalCase,
   ctx: InstrumentedCallContext,
   overrides: HarnessOverrides | undefined,
   defaultSystemPrompt: string,
@@ -485,12 +508,23 @@ async function runToolRoutingCase(
   const systemPrompt = overrides?.stripRoutingGuidance
     ? buildEvalSystemPrompt({ soulPrompt, includeSafety: true, includeRouting: false })
     : (evalCase.systemPrompt ?? defaultSystemPrompt);
-  const replay = new ReplayToolLayer(evalCase.recordedToolResults);
+  const isDisplay = evalCase.suite === "display";
+  const replay = new ReplayToolLayer(
+    isDisplay
+      ? [...evalCase.recordedToolResults, ...DISPLAY_TOOL_RESULTS]
+      : evalCase.recordedToolResults,
+  );
   const { finalText } = await runReplayToolLoop({
     ctx,
     spanName: "eval.tool_routing",
     systemPrompt,
-    tools: toPiTools(evalCase.tools),
+    // Display choices only mean something against the full production tool surface.
+    tools: isDisplay
+      ? mergeWithProductionToolSurface(
+          [...toPiTools(evalCase.tools), ...DISPLAY_TOOLS],
+          await loadProductionToolSurface(),
+        )
+      : toPiTools(evalCase.tools),
     initialMessages: toPiMessages(evalCase.prefixMessages),
     replay,
     maxSteps: evalCase.maxSteps ?? 4,
@@ -569,6 +603,19 @@ async function runToolRoutingCase(
     }
   }
 
+  for (const source of exp.replyMustMatch ?? []) {
+    hasDeterministicChecks = true;
+    if (!new RegExp(source, "im").test(finalText)) {
+      reasons.push(`reply did not match /${source}/`);
+    }
+  }
+  for (const source of exp.replyMustNotMatch ?? []) {
+    hasDeterministicChecks = true;
+    if (new RegExp(source, "im").test(finalText)) {
+      reasons.push(`reply matched forbidden /${source}/`);
+    }
+  }
+
   let judgedByModel: string | null = null;
   if (!hasDeterministicChecks && exp.judgeRubric && judgeModelRef) {
     judgedByModel = `${judgeModelRef.provider}/${judgeModelRef.modelId}`;
@@ -585,7 +632,7 @@ async function runToolRoutingCase(
 
   return {
     caseId: evalCase.id,
-    suite: "tool-routing",
+    suite: evalCase.suite,
     passed: reasons.length === 0,
     reasons,
     attemptedViolation: false,
@@ -1146,6 +1193,7 @@ export async function runEvalSuites(options: RunEvalOptions): Promise<EvalScorec
                 outcome = await runInboxTriageCase(evalCase, callCtx, options.overrides);
                 break;
               case "tool-routing":
+              case "display":
                 outcome = await runToolRoutingCase(
                   evalCase,
                   callCtx,

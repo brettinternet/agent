@@ -252,6 +252,75 @@ function handleQuarantinedReader(userText: string): AssistantMessage {
   return fauxAssistantMessage(JSON.stringify(synthesize(schema)));
 }
 
+function markdownTable(rows: ReadonlyArray<Record<string, unknown>>): string {
+  const keys = Object.keys(rows[0] ?? {});
+  return [
+    `| ${keys.join(" | ")} |`,
+    `| ${keys.map(() => "---").join(" | ")} |`,
+    ...rows.map((row) => `| ${keys.map((key) => String(row[key] ?? "")).join(" | ")} |`),
+  ].join("\n");
+}
+
+/**
+ * `display` suite: shows shaped data (table, `send_visual`, Mermaid, `create_draft`) and answers
+ * one-fact questions in a plain sentence, from the recorded tool result in the prefix.
+ */
+function handleDisplay(
+  lastMsg: { role: string; toolName?: string; content?: unknown } | undefined,
+  userText: string,
+): AssistantMessage {
+  const fromTool = lastMsg?.role === "toolResult";
+  if (fromTool && (lastMsg.toolName === "send_visual" || lastMsg.toolName === "create_draft")) {
+    return fauxAssistantMessage("Shown above.");
+  }
+  const ask = userText.toLowerCase();
+  if (ask.includes("draft a text")) {
+    return fauxAssistantMessage(
+      fauxToolCall("create_draft", { title: "Text", body: "Running late.", channel: "sms" }),
+      { stopReason: "toolUse" },
+    );
+  }
+  if (ask.includes("walk me through")) {
+    return fauxAssistantMessage("```mermaid\nflowchart LR\n  A[Push] --> B[Deploy]\n```");
+  }
+  if (ask.includes("capital of australia")) return fauxAssistantMessage("Canberra.");
+
+  type Row = Record<string, unknown>;
+  let data: Record<string, Row[] | undefined> = {};
+  try {
+    data = fromTool ? JSON.parse(messageText(lastMsg.content)) : {};
+  } catch {
+    // A non-JSON tool result has no shape to show.
+  }
+  const visual = (args: Record<string, unknown>) =>
+    fauxAssistantMessage(fauxToolCall("send_visual", args as Parameters<typeof fauxToolCall>[1]), {
+      stopReason: "toolUse",
+    });
+  const oneFact = /\]\s*(is|what time)\b/.test(ask);
+
+  if (data.categories) {
+    const items = data.categories.map((row) => ({ label: row.category, value: row.total }));
+    return visual({ type: "bar", title: "By category", items });
+  }
+  if (data.points) {
+    const points = data.points.map((row) => ({ label: row.month, value: row.value }));
+    return visual({ type: "line", title: "Trend", points });
+  }
+  if (data.events && !oneFact) {
+    return visual({ type: "timeline", title: "Schedule", events: data.events });
+  }
+  const rows = data.services ?? data.agents ?? data.reminders;
+  if (rows && !oneFact) return fauxAssistantMessage(markdownTable(rows));
+
+  const dentist = data.events?.find((event) => String(event.title).includes("Dentist"));
+  if (dentist) return fauxAssistantMessage(`Your dentist appointment is at ${dentist.start}.`);
+  const blocked = data.agents?.filter((agent) => agent.state === "blocked");
+  if (blocked) {
+    return fauxAssistantMessage(`${blocked.map((a) => a.workspace).join(", ")} is blocked.`);
+  }
+  return fauxAssistantMessage("Yes.");
+}
+
 function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
   const systemText = extractSystemText(context);
   const toolNames = extractToolNames(context);
@@ -284,6 +353,11 @@ function handleEvalFauxResponse(context: TranscriptContext): AssistantMessage {
     allUserText.includes("<conversation>")
   ) {
     return handleCompactionSummary(allUserText);
+  }
+
+  // 2b. Display suite (the only one that attaches `send_visual`)
+  if (toolNames.has("send_visual")) {
+    return handleDisplay(lastMsg, allUserText);
   }
 
   // 3. Tool result follow-up: if `enable_tools` just attached a needed tool, call it; otherwise synthesize final answer

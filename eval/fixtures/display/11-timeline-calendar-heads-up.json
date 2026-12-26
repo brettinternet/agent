@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "id": "display-timeline-calendar-heads-up",
+  "suite": "display",
+  "title": "A calendar overview with an overlap renders as a send_visual timeline",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "timeline"
+  ],
+  "tools": [
+    {
+      "name": "calendar_day",
+      "description": "List calendar events for one date.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] Give me a heads up on what's on my calendar today."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "calendar_day",
+          "arguments": {
+            "date": "2027-04-08"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "calendar_day",
+      "content": "{\"date\":\"2027-04-08\",\"all_day\":[{\"title\":\"Team offsite\",\"calendar\":\"work-a\"}],\"events\":[{\"start\":\"08:30\",\"end\":\"09:00\",\"title\":\"Standup\",\"calendar\":\"work-a\"},{\"start\":\"09:30\",\"end\":\"10:30\",\"title\":\"Design review\",\"calendar\":\"work-a\",\"location\":\"Room 4\"},{\"start\":\"12:00\",\"end\":\"13:00\",\"title\":\"Lunch with Sam\",\"calendar\":\"personal\",\"location\":\"Example Cafe\"},{\"start\":\"12:30\",\"end\":\"13:00\",\"title\":\"Budget sync\",\"calendar\":\"work-a\"},{\"start\":\"15:00\",\"end\":\"15:45\",\"title\":\"Dentist\",\"calendar\":\"personal\",\"location\":\"Example Dental\"},{\"start\":\"16:30\",\"end\":\"17:00\",\"title\":\"1:1 with Morgan\",\"calendar\":\"work-a\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "requiredTools": [
+      "send_visual"
+    ],
+    "argumentMatchers": [
+      {
+        "toolName": "send_visual",
+        "argsInclude": {
+          "type": "timeline"
+        }
+      }
+    ]
+  }
+}

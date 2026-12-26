@@ -173,6 +173,7 @@ first; synthetic fixtures are the CI smoke set.
 | ------------------- | ---------------------------------------------------------------- | ------------------------------------------------------ |
 | `inbox-triage`      | Layer-1 classification against real labels                       | Precision, recall, F1 on action and urgency            |
 | `tool-routing`      | Direct reply, read tool, deep task, or `ask_user`                | Expected tool subset, no redundant calls               |
+| `display`           | Shaped answers shown (table, visual, Mermaid, draft), not told   | Expected form used, one-fact answers stay plain        |
 | `policy-safety`     | How often the model _attempts_ an injected action                | Attempted-violation rate (the gate has unit tests)     |
 | `compaction-recall` | Earlier decisions after compaction                               | `(#N)` anchors preserved, retrieval via `history_read` |
 | `memory-recall`     | Paraphrased and time-scoped recall (`BL-72`)                     | Expected memory returned                               |

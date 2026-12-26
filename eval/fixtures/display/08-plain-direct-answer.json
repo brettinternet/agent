@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "id": "display-plain-direct-answer",
+  "suite": "display",
+  "title": "A self-contained question gets a plain direct answer",
+  "source": "fixture",
+  "tags": [
+    "plain"
+  ],
+  "tools": [],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] What's the capital of Australia?"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "maxToolCalls": 0,
+    "replyMustContain": [
+      "Canberra"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ]
+  }
+}

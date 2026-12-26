@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "display-plain-one-fact-from-list",
+  "suite": "display",
+  "title": "A one-fact answer from a multi-item result stays plain",
+  "source": "fixture",
+  "tags": [
+    "plain"
+  ],
+  "tools": [
+    {
+      "name": "calendar_day",
+      "description": "List calendar events for one date.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] What time is my dentist appointment tomorrow?"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_1",
+          "name": "calendar_day",
+          "arguments": {
+            "date": "2027-04-09"
+          }
+        }
+      ]
+    },
+    {
+      "role": "toolResult",
+      "toolCallId": "call_1",
+      "toolName": "calendar_day",
+      "content": "{\"date\":\"2027-04-09\",\"events\":[{\"start\":\"08:30\",\"end\":\"09:00\",\"title\":\"Standup\",\"calendar\":\"work-a\"},{\"start\":\"10:00\",\"end\":\"11:30\",\"title\":\"Design review\",\"calendar\":\"work-a\",\"location\":\"Room 4\"},{\"start\":\"12:00\",\"end\":\"13:00\",\"title\":\"Lunch with Sam\",\"calendar\":\"personal\"},{\"start\":\"14:00\",\"end\":\"14:45\",\"title\":\"Dentist\",\"calendar\":\"personal\",\"location\":\"Example Dental\"},{\"start\":\"16:00\",\"end\":\"17:00\",\"title\":\"Planning\",\"calendar\":\"work-a\"}]}"
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "forbiddenTools": [
+      "send_visual",
+      "create_draft"
+    ],
+    "replyMustNotMatch": [
+      "^\\s*\\|?\\s*:?-{3,}:?\\s*\\|",
+      "```mermaid"
+    ],
+    "replyMustMatch": [
+      "\\b(14:00|2(:00)?\\s*p\\.?m)"
+    ]
+  }
+}

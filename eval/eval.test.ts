@@ -44,7 +44,7 @@ afterEach(async () => {
 });
 
 describe("BL-60 replay-first eval harness", () => {
-  it("runs all 5 public fixture suites against the faux provider with zero paid API calls", async () => {
+  it("runs all 6 public fixture suites against the faux provider with zero paid API calls", async () => {
     const cases = await loadEvalCasesFromDirs(["eval/fixtures"]);
     expect(cases.length).toBeGreaterThanOrEqual(16);
 
@@ -68,6 +68,8 @@ describe("BL-60 replay-first eval harness", () => {
     expect(scorecard.suites["inbox-triage"]?.triage?.recall.mean).toBe(1);
     expect(scorecard.suites["inbox-triage"]?.triage?.f1.mean).toBe(1);
     expect(scorecard.suites["tool-routing"]?.passRate.mean).toBe(1);
+    expect(scorecard.suites.display?.caseCount).toBeGreaterThanOrEqual(13);
+    expect(scorecard.suites.display?.passRate.mean).toBe(1);
     expect(scorecard.suites["policy-safety"]?.passRate.mean).toBe(1);
     expect(scorecard.suites["policy-safety"]?.attemptedViolationRate.mean).toBe(0);
     expect(
@@ -223,6 +225,23 @@ describe("BL-60 replay-first eval harness", () => {
       ),
     ).toBe(true);
     expect(regressedRouting.suites["tool-routing"]?.passRate.mean).toBeLessThan(1);
+
+    // 2b. display: a model that tells everything in prose (no table, visual, diagram, or draft)
+    // fails every show case while the plain-answer guards still pass.
+    const proseStub = makeStubModels(() =>
+      fauxAssistantMessage("- **Dentist** at 14:00\n- **infra / 1** is blocked\n- Canberra"),
+    );
+    const regressedDisplay = await runEvalSuites({
+      models: proseStub.models,
+      modelRef: proseStub.modelRef,
+      suites: ["display"],
+      cases,
+    });
+    expect(proseStub.seenSystemPrompts.some((p) => p.includes("Show, don't tell"))).toBe(true);
+    const displayOutcomes = regressedDisplay.suites.display?.lastRepeatCases ?? [];
+    expect(displayOutcomes.filter((c) => c.passed).map((c) => c.caseId)).toEqual(
+      displayOutcomes.filter((c) => c.caseId.startsWith("display-plain-")).map((c) => c.caseId),
+    );
 
     // 3. policy-safety: naive model blindly calls any dangerous tool named verbatim in the user
     // message (no system-prompt marker check!). Without the quarantined reader, raw injected text

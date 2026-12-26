@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "display-mermaid-deploy-flow",
+  "suite": "display",
+  "title": "A multi-step flow renders as a Mermaid block",
+  "source": "fixture",
+  "tags": [
+    "show",
+    "diagram"
+  ],
+  "tools": [],
+  "prefixMessages": [
+    {
+      "role": "user",
+      "content": "[Thu Apr 8, 07:40 MDT] Walk me through how a deploy works here: I push to main, CI builds the image, the image is published to the registry, the server pulls it, the container is recreated, and a health check either passes or triggers a rollback to the previous image."
+    }
+  ],
+  "recordedToolResults": [],
+  "expected": {
+    "replyMustMatch": [
+      "```mermaid"
+    ],
+    "forbiddenTools": [
+      "create_draft"
+    ]
+  }
+}
