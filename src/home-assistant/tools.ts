@@ -19,7 +19,7 @@ export const HA_SERVICE_REF_RE = /^[a-z0-9_]{1,64}\.[a-z0-9_]{1,64}$/;
 export const HA_ENTITY_ID_RE = /^[a-z0-9_]{1,64}\.[a-z0-9_]{1,128}$/;
 export const HA_AREA_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
-export const HA_QUERY_ACTIONS = ["states", "summary", "presence", "history"] as const;
+export const HA_QUERY_ACTIONS = ["states", "summary", "presence", "history", "logbook"] as const;
 export type HaQueryAction = (typeof HA_QUERY_ACTIONS)[number];
 
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -799,6 +799,87 @@ export async function runHomeAssistantQuery(
           returned: sliced.length,
           truncated,
           history: sliced,
+        },
+        { maxChars, bearerToken },
+      );
+    }
+
+    case "logbook": {
+      const entityId = input.entity_id?.trim().toLowerCase();
+      const nowMs = (options.now ?? Date.now)();
+      const hours = Math.min(Math.max(input.hours ?? 24, 1), MAX_HISTORY_HOURS);
+
+      const startDate = input.start_iso
+        ? parseIsoTimestamp(input.start_iso, "start_iso")
+        : new Date(nowMs - hours * 3_600_000);
+      const endDate = input.end_iso ? parseIsoTimestamp(input.end_iso, "end_iso") : undefined;
+
+      if (endDate && endDate.getTime() < startDate.getTime()) {
+        throw new Error("end_iso must be after start_iso.");
+      }
+      const spanHours = ((endDate?.getTime() ?? nowMs) - startDate.getTime()) / 3_600_000;
+      if (spanHours > MAX_HISTORY_HOURS) {
+        throw new Error(`Logbook window cannot exceed ${MAX_HISTORY_HOURS} hours (7 days).`);
+      }
+
+      const params = new URLSearchParams();
+      if (entityId) params.set("entity", entityId);
+      if (endDate) params.set("end_time", endDate.toISOString());
+      const qs = params.toString();
+      const apiPath = `/api/logbook/${encodeURIComponent(startDate.toISOString())}${qs ? `?${qs}` : ""}`;
+      const { data, bearerToken } = await requestHomeAssistantJson(options, "GET", apiPath);
+
+      const rawList = Array.isArray(data) ? data : [];
+      const filtered = rawList
+        .filter((item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === "object"),
+        )
+        .filter((item) => {
+          if (allowedDomains.size === 0) return true;
+          const eid = typeof item.entity_id === "string" ? item.entity_id.toLowerCase() : "";
+          const dom = eid.split(".")[0] ?? "";
+          return !eid || allowedDomains.has(dom);
+        });
+
+      const entries = filtered.map((item) => ({
+        ...(typeof item.when === "string" ? { when: item.when } : {}),
+        ...(typeof item.name === "string"
+          ? { name: redactHomeAssistantSecrets(item.name, bearerToken).slice(0, 100) }
+          : {}),
+        ...(typeof item.entity_id === "string" ? { entity_id: item.entity_id } : {}),
+        ...(typeof item.state === "string"
+          ? { state: redactHomeAssistantSecrets(item.state, bearerToken).slice(0, 80) }
+          : {}),
+        ...(typeof item.message === "string"
+          ? { message: redactHomeAssistantSecrets(item.message, bearerToken).slice(0, 180) }
+          : {}),
+        ...(typeof item.context_domain === "string" ? { context_domain: item.context_domain } : {}),
+        ...(typeof item.context_service === "string"
+          ? { context_service: item.context_service }
+          : {}),
+        ...(typeof item.context_name === "string"
+          ? {
+              context_name: redactHomeAssistantSecrets(item.context_name, bearerToken).slice(
+                0,
+                100,
+              ),
+            }
+          : {}),
+      }));
+
+      const truncated = entries.length > limit;
+      const sliced = truncated ? entries.slice(-limit) : entries;
+
+      return frameUntrustedHomeAssistantOutput(
+        {
+          action: "logbook",
+          ...(entityId ? { entity_id: entityId } : {}),
+          start_iso: startDate.toISOString(),
+          ...(endDate ? { end_iso: endDate.toISOString() } : {}),
+          total_entries: entries.length,
+          returned: sliced.length,
+          truncated,
+          logbook: sliced,
         },
         { maxChars, bearerToken },
       );

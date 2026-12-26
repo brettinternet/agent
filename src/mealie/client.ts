@@ -322,7 +322,11 @@ export class MealieClient {
   private async requestJson<T>(
     path: string,
     schema: z.ZodType<T>,
-    options: { method?: "GET" | "POST"; body?: Record<string, unknown> } = {},
+    options: {
+      method?: "GET" | "POST" | "DELETE";
+      body?: Record<string, unknown>;
+      allowEmpty?: boolean;
+    } = {},
   ): Promise<T> {
     const baseUrl = this.resolveBaseUrl();
     const token = this.resolveToken();
@@ -373,6 +377,10 @@ export class MealieClient {
       throw new Error(
         `Mealie API response exceeded maximum size (${MAX_RESPONSE_BYTES} bytes); narrow your query`,
       );
+    }
+
+    if (options.allowEmpty && text.trim() === "") {
+      return undefined as T;
     }
 
     let rawJson: unknown;
@@ -767,6 +775,59 @@ export class MealieClient {
       ...(typeof (item?.quantity ?? input.quantity) === "number"
         ? { quantity: item?.quantity ?? input.quantity }
         : {}),
+    };
+  }
+
+  async importRecipeFromUrl(input: {
+    url: string;
+    includeTags?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const raw = input.url.trim();
+    if (!raw || raw.length > 2048) {
+      throw new Error("Invalid recipe URL: expected 1..2048 characters");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error("Invalid recipe URL: must be a valid http:// or https:// URL");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Invalid recipe URL: only http:// and https:// schemes are allowed");
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error("Invalid recipe URL: embedded credentials are not allowed");
+    }
+
+    const slugOrObj = await this.requestJson(
+      "/api/recipes/create/url",
+      z.union([z.string(), z.object({ slug: z.string() }).passthrough()]),
+      {
+        method: "POST",
+        body: {
+          url: parsed.toString(),
+          includeTags: input.includeTags ?? false,
+        },
+      },
+    );
+
+    const slug = typeof slugOrObj === "string" ? slugOrObj : slugOrObj.slug;
+    return {
+      imported: true,
+      slug: clipText(slug, 160).text,
+      url: parsed.toString(),
+    };
+  }
+
+  async deleteMealPlan(input: { mealplanId: string }): Promise<Record<string, unknown>> {
+    const id = assertValidId(input.mealplanId, "meal plan ID");
+    await this.requestJson(`/api/households/mealplans/${encodeURIComponent(id)}`, z.unknown(), {
+      method: "DELETE",
+      allowEmpty: true,
+    });
+    return {
+      deleted: true,
+      id,
     };
   }
 }

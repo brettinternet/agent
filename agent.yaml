@@ -92,6 +92,8 @@ policy:
     - propose_plan
     - memory_hygiene_apply
     - mealie_mealplan_add
+    - mealie_mealplan_delete
+    - mealie_recipe_import_url
     - mealie_shopping_item_add
     - sparkyfitness_log_entry
     - sparkyfitness_log_workout
@@ -118,6 +120,7 @@ policy:
     - linkding_bookmark_create
     - linkding_bookmark_update
     - linkding_bookmark_archive
+    - linkding_bookmark_delete
     - linkding_bookmarks_batch_update
   # Information-flow label enforcement (§9): "shadow" logs would-be escalations to
   # trace_spans without enforcing; "enforce" applies Rule-of-Two escalations and blocks.

@@ -13,6 +13,7 @@ import {
   type MediaClientOptions,
   PLEX_COLLECTION_MEDIA_TYPES,
   PLEX_ITEM_ACTIONS,
+  PLEX_LIBRARY_MODES,
   PLEX_MEDIA_TYPES,
   SEERR_MEDIA_TYPES,
   SEERR_MODIFY_ACTIONS,
@@ -139,9 +140,10 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
     const plexLibraries = defineTool({
       name: "plex_libraries",
       description:
-        "Inspect Plex library sections (no params), collections in a section (pass section_id), or detailed metadata/collections for one item (pass rating_key) (read-only). Output is bounded and untrusted external data.",
+        "Inspect Plex library sections (default), collections in a section (section_id), item details/labels/collections (rating_key), Continue Watching (mode='on_deck'), or playlists (mode='playlists') (read-only). Output is bounded and untrusted external data.",
       parameters: Type.Object(
         {
+          mode: Type.Optional(StringEnum(PLEX_LIBRARY_MODES)),
           section_id: Type.Optional(Type.String({ minLength: 1, maxLength: 12 })),
           rating_key: Type.Optional(Type.String({ minLength: 1, maxLength: 12 })),
           limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 25 })),
@@ -151,6 +153,7 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
       replay: "safe",
       async execute(args) {
         const result = await client.inspectPlexLibrary({
+          mode: args.mode,
           sectionId: args.section_id,
           ratingKey: args.rating_key,
           limit: args.limit,
@@ -189,7 +192,7 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
       const plexItemAction = defineTool({
         name: "plex_item_action",
         description:
-          "Mark a Plex item watched/unwatched ('scrobble'/'unscrobble') or add/remove it from a collection ('collection_add'/'collection_remove', requires section_id, media_type, and collection). Always requires Tier-2 human approval via PolicyGate.",
+          "Mark a Plex item watched/unwatched ('scrobble'/'unscrobble'), manage collections ('collection_add'/'collection_remove'), manage labels ('label_add'/'label_remove'), or add to a playlist ('playlist_add', requires playlist_id). Always requires Tier-2 human approval via PolicyGate.",
         parameters: Type.Object(
           {
             action: StringEnum(PLEX_ITEM_ACTIONS),
@@ -197,6 +200,8 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
             section_id: Type.Optional(Type.String({ minLength: 1, maxLength: 12 })),
             media_type: Type.Optional(StringEnum(PLEX_COLLECTION_MEDIA_TYPES)),
             collection: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+            label: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+            playlist_id: Type.Optional(Type.String({ minLength: 1, maxLength: 12 })),
           },
           { additionalProperties: false },
         ),
@@ -208,6 +213,8 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
             sectionId: args.section_id,
             mediaType: args.media_type,
             collection: args.collection,
+            label: args.label,
+            playlistId: args.playlist_id,
           });
           return { content: [{ type: "text", text: JSON.stringify(result) }] };
         },
@@ -379,12 +386,14 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
     const sonarrInspect = defineTool({
       name: "sonarr_inspect",
       description:
-        "Inspect Sonarr TV library, lookup new series, check download queue, upcoming calendar, wanted/missing episodes, or health/profiles/root folders (read-only). Output is bounded and untrusted external data.",
+        "Inspect Sonarr TV library, episodes (series_id + optional season_number), lookup, queue, calendar, wanted/missing, history, interactive releases (episode_id or series_id), or health/profiles/root folders (read-only). Output is bounded and untrusted external data.",
       parameters: Type.Object(
         {
           action: StringEnum(SONARR_INSPECT_ACTIONS),
           query: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
           series_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
+          season_number: Type.Optional(Type.Integer({ minimum: 0, maximum: 200 })),
+          episode_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
           days: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
           limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 25 })),
         },
@@ -396,6 +405,8 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
           action: args.action,
           query: args.query,
           seriesId: args.series_id,
+          seasonNumber: args.season_number,
+          episodeId: args.episode_id,
           days: args.days,
           limit: args.limit,
         });
@@ -449,12 +460,21 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
       const sonarrAction = defineTool({
         name: "sonarr_action",
         description:
-          "Run a Sonarr mutation: trigger series/missing search, update monitored/quality_profile_id, delete a series, or remove/blocklist a queue item. Always requires Tier-2 human approval via PolicyGate.",
+          "Run a Sonarr mutation: trigger series/season/episode/missing search, grab an interactive release (guid + indexer_id), update monitored/quality_profile_id, delete a series, or remove/blocklist a queue item. Always requires Tier-2 human approval via PolicyGate.",
         parameters: Type.Object(
           {
             action: StringEnum(SONARR_WRITE_ACTIONS),
             series_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
+            season_number: Type.Optional(Type.Integer({ minimum: 0, maximum: 200 })),
+            episode_ids: Type.Optional(
+              Type.Array(Type.Integer({ minimum: 1, maximum: 2_147_483_647 }), {
+                minItems: 1,
+                maxItems: 25,
+              }),
+            ),
             queue_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
+            guid: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+            indexer_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
             monitored: Type.Optional(Type.Boolean()),
             quality_profile_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
             delete_files: Type.Optional(Type.Boolean()),
@@ -468,7 +488,11 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
           const result = await client.runSonarrAction({
             action: args.action,
             seriesId: args.series_id,
+            seasonNumber: args.season_number,
+            episodeIds: args.episode_ids,
             queueId: args.queue_id,
+            guid: args.guid,
+            indexerId: args.indexer_id,
             monitored: args.monitored,
             qualityProfileId: args.quality_profile_id,
             deleteFiles: args.delete_files,
@@ -557,12 +581,14 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
       const radarrAction = defineTool({
         name: "radarr_action",
         description:
-          "Run a Radarr mutation: trigger movie/missing search, update monitored/quality_profile_id, delete a movie, or remove/blocklist a queue item. Always requires Tier-2 human approval via PolicyGate.",
+          "Run a Radarr mutation: trigger movie/missing search, grab an interactive release (guid + indexer_id), update monitored/quality_profile_id, delete a movie, or remove/blocklist a queue item. Always requires Tier-2 human approval via PolicyGate.",
         parameters: Type.Object(
           {
             action: StringEnum(RADARR_WRITE_ACTIONS),
             movie_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
             queue_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
+            guid: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+            indexer_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
             monitored: Type.Optional(Type.Boolean()),
             quality_profile_id: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
             delete_files: Type.Optional(Type.Boolean()),
@@ -577,6 +603,8 @@ export function createMediaTools(config: MediaConfig, options: MediaClientOption
             action: args.action,
             movieId: args.movie_id,
             queueId: args.queue_id,
+            guid: args.guid,
+            indexerId: args.indexer_id,
             monitored: args.monitored,
             qualityProfileId: args.quality_profile_id,
             deleteFiles: args.delete_files,

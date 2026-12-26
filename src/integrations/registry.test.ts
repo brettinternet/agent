@@ -105,6 +105,7 @@ describe("declarative integrations registry parity", () => {
     expect(readingGroups).toHaveLength(1);
     expect(readingGroups[0]?.tools).toEqual([
       "miniflux_entries",
+      "miniflux_entry_get",
       "miniflux_feeds",
       "miniflux_entries_status",
       "miniflux_entry_bookmark",
@@ -116,6 +117,7 @@ describe("declarative integrations registry parity", () => {
       "linkding_bookmark_create",
       "linkding_bookmark_update",
       "linkding_bookmark_archive",
+      "linkding_bookmark_delete",
       "linkding_bookmarks_batch_update",
     ]);
 

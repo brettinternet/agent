@@ -42,11 +42,23 @@ export interface MediaClientOptions {
 export const PLEX_MEDIA_TYPES = ["movie", "show", "episode", "artist", "album"] as const;
 export type PlexMediaType = (typeof PLEX_MEDIA_TYPES)[number];
 
+export const PLEX_LIBRARY_MODES = [
+  "sections",
+  "collections",
+  "item",
+  "on_deck",
+  "playlists",
+] as const;
+export type PlexLibraryMode = (typeof PLEX_LIBRARY_MODES)[number];
+
 export const PLEX_ITEM_ACTIONS = [
   "scrobble",
   "unscrobble",
   "collection_add",
   "collection_remove",
+  "label_add",
+  "label_remove",
+  "playlist_add",
 ] as const;
 export type PlexItemAction = (typeof PLEX_ITEM_ACTIONS)[number];
 
@@ -132,7 +144,20 @@ const PlexMetadataItemSchema = z
     parentIndex: z.number().int().optional(),
     Genre: z.array(PlexTagSchema).optional(),
     Collection: z.array(PlexTagSchema).optional(),
+    Label: z.array(PlexTagSchema).optional(),
     childCount: z.number().int().optional(),
+    leafCount: z.number().int().optional(),
+    playlistType: z.string().optional(),
+  })
+  .passthrough();
+
+const PlexIdentityResponseSchema = z
+  .object({
+    MediaContainer: z
+      .object({
+        machineIdentifier: z.string().optional(),
+      })
+      .passthrough(),
   })
   .passthrough();
 
@@ -462,6 +487,7 @@ export function formatUntrustedMediaOutput(
       "groups",
       "sections",
       "collections",
+      "playlists",
     ],
   });
 }
@@ -774,6 +800,7 @@ export class MediaClient {
   }
 
   async inspectPlexLibrary(input: {
+    mode?: PlexLibraryMode;
     sectionId?: string;
     ratingKey?: string;
     limit?: number;
@@ -781,9 +808,63 @@ export class MediaClient {
     const token = this.resolveSubsystemToken("plex");
     const secrets = this.getAllSecrets();
     const limit = Math.min(Math.max(input.limit ?? 20, 1), MAX_PLEX_LIMIT);
+    const resolvedMode: PlexLibraryMode =
+      input.mode ?? (input.ratingKey ? "item" : input.sectionId ? "collections" : "sections");
 
-    if (input.ratingKey) {
-      const ratingKey = assertValidSectionId(input.ratingKey);
+    if (resolvedMode === "on_deck") {
+      const data = await this.requestJson({
+        subsystem: "plex",
+        path: "/library/onDeck",
+        query: { "X-Plex-Container-Start": 0, "X-Plex-Container-Size": limit },
+        headers: { "X-Plex-Token": token },
+        schema: PlexContainerResponseSchema,
+      });
+      const rawItems = data.MediaContainer.Metadata ?? [];
+      let truncated = rawItems.length > limit;
+      const items = rawItems.slice(0, limit).map((item) => {
+        const formatted = this.formatPlexItem(item, secrets);
+        if (formatted.clipped) truncated = true;
+        return formatted.record;
+      });
+      return {
+        mode: "on_deck",
+        total: data.MediaContainer.totalSize ?? rawItems.length,
+        count: items.length,
+        truncated,
+        items,
+      };
+    }
+
+    if (resolvedMode === "playlists") {
+      const data = await this.requestJson({
+        subsystem: "plex",
+        path: "/playlists",
+        headers: { "X-Plex-Token": token },
+        schema: PlexContainerResponseSchema,
+      });
+      const rawPlaylists = data.MediaContainer.Metadata ?? [];
+      let truncated = rawPlaylists.length > limit;
+      const playlists = rawPlaylists.slice(0, limit).map((p) => {
+        const title = clipText(redactMediaText(p.title ?? "Untitled", secrets), 120);
+        if (title.clipped) truncated = true;
+        return {
+          ...(p.ratingKey !== undefined ? { playlist_id: String(p.ratingKey) } : {}),
+          title: title.text,
+          ...(p.playlistType ? { playlist_type: p.playlistType } : {}),
+          ...(p.leafCount !== undefined ? { item_count: p.leafCount } : {}),
+        };
+      });
+      return {
+        mode: "playlists",
+        total: rawPlaylists.length,
+        count: playlists.length,
+        truncated,
+        playlists,
+      };
+    }
+
+    if (resolvedMode === "item" || input.ratingKey) {
+      const ratingKey = assertValidSectionId(input.ratingKey ?? "");
       const data = await this.requestJson({
         subsystem: "plex",
         path: `/library/metadata/${ratingKey}`,
@@ -803,6 +884,10 @@ export class MediaClient {
         .map((c) => c.tag?.trim())
         .filter((v): v is string => Boolean(v))
         .slice(0, 12);
+      const labels = (raw.Label ?? [])
+        .map((l) => l.tag?.trim())
+        .filter((v): v is string => Boolean(v))
+        .slice(0, 12);
       return {
         mode: "item",
         item: {
@@ -812,12 +897,13 @@ export class MediaClient {
             : {}),
           ...(genres.length > 0 ? { genres } : {}),
           ...(collections.length > 0 ? { collections } : {}),
+          ...(labels.length > 0 ? { labels } : {}),
         },
       };
     }
 
-    if (input.sectionId) {
-      const sectionId = assertValidSectionId(input.sectionId);
+    if (resolvedMode === "collections" || input.sectionId) {
+      const sectionId = assertValidSectionId(input.sectionId ?? "");
       const data = await this.requestJson({
         subsystem: "plex",
         path: `/library/sections/${sectionId}/collections`,
@@ -887,6 +973,8 @@ export class MediaClient {
     sectionId?: string;
     mediaType?: PlexCollectionMediaType;
     collection?: string;
+    label?: string;
+    playlistId?: string;
   }): Promise<Record<string, unknown>> {
     if (!this.config.plex.allow_mutations) {
       throw new Error("Plex mutations are disabled (set media.plex.allow_mutations: true)");
@@ -908,12 +996,66 @@ export class MediaClient {
       return { ok: true, action: input.action, rating_key: ratingKey };
     }
 
+    if (input.action === "playlist_add") {
+      const playlistId = assertValidSectionId(input.playlistId ?? "");
+      const identity = await this.requestJson({
+        subsystem: "plex",
+        path: "/identity",
+        headers: { "X-Plex-Token": token },
+        schema: PlexIdentityResponseSchema,
+      });
+      const machineId = identity.MediaContainer.machineIdentifier?.trim();
+      if (!machineId) {
+        throw new Error("Plex /identity did not return machineIdentifier");
+      }
+      await this.requestJson({
+        subsystem: "plex",
+        path: `/playlists/${playlistId}/items`,
+        method: "PUT",
+        query: {
+          uri: `server://${machineId}/com.plexapp.plugins.library/library/metadata/${ratingKey}`,
+        },
+        headers: { "X-Plex-Token": token },
+        allowEmpty: true,
+      });
+      return { ok: true, action: input.action, rating_key: ratingKey, playlist_id: playlistId };
+    }
+
     const sectionId = assertValidSectionId(input.sectionId ?? "");
+    const typeNum = input.mediaType === "show" ? 2 : 1;
+
+    if (input.action === "label_add" || input.action === "label_remove") {
+      const label = input.label?.trim() ?? "";
+      if (!label || label.length > 100) {
+        throw new Error("Plex label action requires a non-empty label name (1..100 chars)");
+      }
+      const tagParam = input.action === "label_add" ? "label[0].tag.tag" : "label[].tag.tag-";
+      await this.requestJson({
+        subsystem: "plex",
+        path: `/library/sections/${sectionId}/all`,
+        method: "PUT",
+        query: {
+          type: typeNum,
+          id: ratingKey,
+          [tagParam]: label,
+          "label.locked": 1,
+        },
+        headers: { "X-Plex-Token": token },
+        allowEmpty: true,
+      });
+      return {
+        ok: true,
+        action: input.action,
+        rating_key: ratingKey,
+        section_id: sectionId,
+        label,
+      };
+    }
+
     const collection = input.collection?.trim() ?? "";
     if (!collection || collection.length > 100) {
       throw new Error("Plex collection action requires a non-empty collection name (1..100 chars)");
     }
-    const typeNum = input.mediaType === "show" ? 2 : 1;
     const tagParam =
       input.action === "collection_add" ? "collection[0].tag.tag" : "collection[].tag.tag-";
     await this.requestJson({
@@ -1411,6 +1553,8 @@ export class MediaClient {
     action: SonarrInspectAction;
     query?: string;
     seriesId?: number;
+    seasonNumber?: number;
+    episodeId?: number;
     days?: number;
     limit?: number;
   }): Promise<Record<string, unknown>> {
@@ -1431,7 +1575,11 @@ export class MediaClient {
   runSonarrAction(input: {
     action: SonarrWriteAction;
     seriesId?: number;
+    seasonNumber?: number;
+    episodeIds?: readonly number[];
     queueId?: number;
+    guid?: string;
+    indexerId?: number;
     monitored?: boolean;
     qualityProfileId?: number;
     deleteFiles?: boolean;
@@ -1466,6 +1614,8 @@ export class MediaClient {
     action: RadarrWriteAction;
     movieId?: number;
     queueId?: number;
+    guid?: string;
+    indexerId?: number;
     monitored?: boolean;
     qualityProfileId?: number;
     deleteFiles?: boolean;

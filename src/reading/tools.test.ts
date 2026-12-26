@@ -10,6 +10,7 @@ import {
   redactReadingSecrets,
   runLinkdingBookmarkArchive,
   runLinkdingBookmarkCreate,
+  runLinkdingBookmarkDelete,
   runLinkdingBookmarkGet,
   runLinkdingBookmarks,
   runLinkdingBookmarksBatchUpdate,
@@ -18,6 +19,7 @@ import {
   runMinifluxEntries,
   runMinifluxEntriesStatus,
   runMinifluxEntryBookmark,
+  runMinifluxEntryGet,
   runMinifluxFeedManage,
   runMinifluxFeedSubscribe,
   runMinifluxFeeds,
@@ -577,6 +579,7 @@ describe("Output truncation, auth redaction, and HTTP error handling", () => {
     ];
     expect(readOnlyTools.map((t) => t.name)).toEqual([
       "miniflux_entries",
+      "miniflux_entry_get",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
@@ -589,6 +592,7 @@ describe("Output truncation, auth redaction, and HTTP error handling", () => {
     ];
     expect(withMutations.map((t) => t.name)).toEqual([
       "miniflux_entries",
+      "miniflux_entry_get",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
@@ -596,14 +600,14 @@ describe("Output truncation, auth redaction, and HTTP error handling", () => {
       "linkding_bookmark_create",
       "linkding_bookmark_update",
       "linkding_bookmark_archive",
+      "linkding_bookmark_delete",
       "linkding_bookmarks_batch_update",
     ]);
-    // Permanent DELETE is omitted by default.
-    expect(withMutations.some((t) => t.name.includes("delete"))).toBe(false);
 
     const catalog = buildToolCatalog(withMutations.map((t) => t.name));
     expect(catalog.groupById.get("reading")?.tools).toEqual([
       "miniflux_entries",
+      "miniflux_entry_get",
       "miniflux_feeds",
       "linkding_bookmarks",
       "linkding_tags",
@@ -611,6 +615,7 @@ describe("Output truncation, auth redaction, and HTTP error handling", () => {
       "linkding_bookmark_create",
       "linkding_bookmark_update",
       "linkding_bookmark_archive",
+      "linkding_bookmark_delete",
       "linkding_bookmarks_batch_update",
     ]);
   });
@@ -971,6 +976,7 @@ describe("Miniflux opt-in write tools", () => {
     const readOnlyConfig = makeMinifluxConfig({ allow_mutations: false });
     expect(createMinifluxTools({ config: readOnlyConfig }).map((t) => t.name)).toEqual([
       "miniflux_entries",
+      "miniflux_entry_get",
       "miniflux_feeds",
     ]);
 
@@ -1045,6 +1051,7 @@ describe("Miniflux opt-in write tools", () => {
 
     await runMinifluxFeedManage({ action: "refresh", feed_id: 42 }, opts);
     await runMinifluxFeedManage({ action: "mark_all_read", feed_id: 42 }, opts);
+    await runMinifluxFeedManage({ action: "mark_category_read", category_id: 7 }, opts);
     await runMinifluxFeedManage({ action: "delete", feed_id: 42 }, opts);
 
     expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
@@ -1053,7 +1060,56 @@ describe("Miniflux opt-in write tools", () => {
       "POST /v1/feeds",
       "PUT /v1/feeds/42/refresh",
       "PUT /v1/feeds/42/mark-all-as-read",
+      "PUT /v1/categories/7/mark-all-as-read",
       "DELETE /v1/feeds/42",
     ]);
+  });
+
+  test("miniflux_entry_get fetches full entry content and linkding_bookmark_delete deletes bookmark", async () => {
+    const mfOutput = await runMinifluxEntryGet(
+      { entry_id: 55, fetch_content: true },
+      {
+        config: makeMinifluxConfig(),
+        token: "mf_tok",
+        resolveDns: SAFE_DNS,
+        fetchImpl: (async (input) => {
+          const url = String(input);
+          if (url.endsWith("/v1/entries/55")) {
+            return new Response(
+              JSON.stringify({ id: 55, title: "Deep Dive", content: "<p>Short summary</p>" }),
+              { status: 200 },
+            );
+          }
+          if (url.endsWith("/v1/entries/55/fetch-content")) {
+            return new Response(
+              JSON.stringify({ content: "<article><p>Full scraped body text</p></article>" }),
+              { status: 200 },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        }) as FetchFn,
+      },
+    );
+    const mfParsed = parseEnvelopeJson(mfOutput, "miniflux", "entry");
+    expect(mfParsed.content).toBe("Full scraped body text");
+    expect(mfParsed.fetched_original_content).toBe(true);
+
+    let deletedMethod = "";
+    const delRes = JSON.parse(
+      await runLinkdingBookmarkDelete(
+        { id: 88 },
+        {
+          config: makeLinkdingConfig({ allow_mutations: true }),
+          token: "ld_tok",
+          resolveDns: SAFE_DNS,
+          fetchImpl: (async (_input, init) => {
+            deletedMethod = init?.method ?? "";
+            return new Response(null, { status: 204 });
+          }) as FetchFn,
+        },
+      ),
+    );
+    expect(deletedMethod).toBe("DELETE");
+    expect(delRes).toEqual({ deleted: true, id: 88 });
   });
 });

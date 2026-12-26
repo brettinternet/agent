@@ -1070,4 +1070,149 @@ describe("Plex expanded read/write, Sonarr, Radarr, Prowlarr, and NZBGet", () =>
       db.close();
     }
   });
+
+  it("supports Plex on_deck/playlists/labels/playlist_add and Sonarr/Radarr episodes, history, releases, and grab_release", async () => {
+    const fetchImpl: MediaFetchFn = async (input, init) => {
+      const u = new URL(input);
+      if (u.hostname === "plex.example.ts.net") {
+        if (u.pathname === "/library/onDeck") {
+          return new Response(
+            JSON.stringify({
+              MediaContainer: { Metadata: [{ ratingKey: "10", type: "episode", title: "Pilot" }] },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/playlists") {
+          return new Response(
+            JSON.stringify({
+              MediaContainer: {
+                Metadata: [
+                  { ratingKey: "900", title: "Favorites", playlistType: "video", leafCount: 3 },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/identity") {
+          return new Response(
+            JSON.stringify({ MediaContainer: { machineIdentifier: "plex-srv-1" } }),
+            {
+              status: 200,
+            },
+          );
+        }
+        return new Response("", { status: 200 });
+      }
+      if (u.hostname === "sonarr.example.ts.net") {
+        if (u.pathname === "/api/v3/episode") {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 501,
+                seriesId: 1,
+                seasonNumber: 1,
+                episodeNumber: 2,
+                title: "Ep 2",
+                hasFile: false,
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/release" && (init?.method ?? "GET") === "GET") {
+          return new Response(
+            JSON.stringify([
+              { guid: "rel-1", indexerId: 3, title: "Show.S01E02.1080p", approved: true },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/release" && init?.method === "POST") {
+          return new Response("", { status: 200 });
+        }
+        if (u.pathname === "/api/v3/command") {
+          return new Response(JSON.stringify({ id: 77, name: "SeasonSearch", status: "queued" }), {
+            status: 201,
+          });
+        }
+      }
+      if (u.hostname === "radarr.example.ts.net") {
+        if (u.pathname === "/api/v3/history") {
+          return new Response(
+            JSON.stringify({
+              totalRecords: 1,
+              records: [{ id: 12, eventType: "grabbed", sourceTitle: "Dune.2160p" }],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/release" && (init?.method ?? "GET") === "GET") {
+          return new Response(
+            JSON.stringify([
+              { guid: "mov-1", indexerId: 4, title: "Dune.2021.2160p", approved: true },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (u.pathname === "/api/v3/release" && init?.method === "POST") {
+          return new Response("", { status: 200 });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const client = new MediaClient(
+      makeMediaConfig({
+        plex: { enabled: true, base_url: "https://plex.example.ts.net", allow_mutations: true },
+        sonarr: { enabled: true, base_url: "https://sonarr.example.ts.net", allow_mutations: true },
+        radarr: { enabled: true, base_url: "https://radarr.example.ts.net", allow_mutations: true },
+      }),
+      { fetchImpl, env: TEST_ENV, resolveDns: SAFE_DNS },
+    );
+
+    const onDeck = await client.inspectPlexLibrary({ mode: "on_deck" });
+    expect((onDeck.items as Array<Record<string, unknown>>)[0]?.title).toBe("Pilot");
+    const playlists = await client.inspectPlexLibrary({ mode: "playlists" });
+    expect((playlists.playlists as Array<Record<string, unknown>>)[0]?.playlist_id).toBe("900");
+    expect(
+      (
+        await client.runPlexItemAction({
+          action: "label_add",
+          ratingKey: "10",
+          sectionId: "1",
+          label: "Kids",
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await client.runPlexItemAction({
+          action: "playlist_add",
+          ratingKey: "10",
+          playlistId: "900",
+        })
+      ).ok,
+    ).toBe(true);
+
+    const eps = await client.inspectSonarr({ action: "episodes", seriesId: 1, seasonNumber: 1 });
+    expect((eps.records as Array<Record<string, unknown>>)[0]?.episode_id).toBe(501);
+    const rels = await client.inspectSonarr({ action: "releases", episodeId: 501 });
+    expect((rels.results as Array<Record<string, unknown>>)[0]?.guid).toBe("rel-1");
+    expect(
+      (await client.runSonarrAction({ action: "search_season", seriesId: 1, seasonNumber: 1 })).ok,
+    ).toBe(true);
+    expect(
+      (await client.runSonarrAction({ action: "grab_release", guid: "rel-1", indexerId: 3 })).ok,
+    ).toBe(true);
+
+    const radHist = await client.inspectRadarr({ action: "history" });
+    expect((radHist.history as Array<Record<string, unknown>>)[0]?.event_type).toBe("grabbed");
+    const radRels = await client.inspectRadarr({ action: "releases", movieId: 7 });
+    expect((radRels.results as Array<Record<string, unknown>>)[0]?.guid).toBe("mov-1");
+    expect(
+      (await client.runRadarrAction({ action: "grab_release", guid: "mov-1", indexerId: 4 })).ok,
+    ).toBe(true);
+  });
 });

@@ -3,17 +3,23 @@ import { assertValidPositiveInt, redactMediaText } from "./client.ts";
 
 export const SONARR_INSPECT_ACTIONS = [
   "series",
+  "episodes",
   "lookup",
   "queue",
   "calendar",
   "wanted",
+  "history",
+  "releases",
   "status",
 ] as const;
 export type SonarrInspectAction = (typeof SONARR_INSPECT_ACTIONS)[number];
 
 export const SONARR_WRITE_ACTIONS = [
   "search_series",
+  "search_season",
+  "search_episode",
   "search_missing",
+  "grab_release",
   "set_monitored",
   "delete_series",
   "queue_remove",
@@ -26,6 +32,8 @@ export const RADARR_INSPECT_ACTIONS = [
   "queue",
   "calendar",
   "wanted",
+  "history",
+  "releases",
   "status",
 ] as const;
 export type RadarrInspectAction = (typeof RADARR_INSPECT_ACTIONS)[number];
@@ -33,6 +41,7 @@ export type RadarrInspectAction = (typeof RADARR_INSPECT_ACTIONS)[number];
 export const RADARR_WRITE_ACTIONS = [
   "search_movie",
   "search_missing",
+  "grab_release",
   "set_monitored",
   "delete_movie",
   "queue_remove",
@@ -216,6 +225,48 @@ const ArrCommandResponseSchema = z
   })
   .passthrough();
 
+const ArrHistoryRecordSchema = z
+  .object({
+    id: z.number().int(),
+    sourceTitle: z.string().optional(),
+    eventType: z.string().optional(),
+    date: z.string().optional(),
+    seriesId: z.number().int().optional(),
+    movieId: z.number().int().optional(),
+    episodeId: z.number().int().optional(),
+    quality: z
+      .object({ quality: z.object({ name: z.string().optional() }).passthrough().optional() })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+const ArrPagedHistorySchema = z
+  .object({
+    totalRecords: z.number().int().nonnegative().optional(),
+    records: z.array(ArrHistoryRecordSchema),
+  })
+  .passthrough();
+
+const ArrReleaseSchema = z
+  .object({
+    guid: z.string(),
+    indexerId: z.number().int(),
+    indexer: z.string().optional(),
+    title: z.string().optional(),
+    size: z.number().optional(),
+    age: z.number().optional(),
+    protocol: z.string().optional(),
+    approved: z.boolean().optional(),
+    rejected: z.boolean().optional(),
+    rejections: z.array(z.string()).optional(),
+    quality: z
+      .object({ quality: z.object({ name: z.string().optional() }).passthrough().optional() })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
 const ProwlarrIndexerSchema = z
   .object({
     id: z.number().int(),
@@ -350,6 +401,8 @@ export async function inspectSonarr(
     action: SonarrInspectAction;
     query?: string;
     seriesId?: number;
+    seasonNumber?: number;
+    episodeId?: number;
     days?: number;
     limit?: number;
   },
@@ -387,6 +440,132 @@ export async function inspectSonarr(
         return f.record;
       });
       return { action: "series", total: filtered.length, count: series.length, truncated, series };
+    }
+
+    case "episodes": {
+      const seriesId = assertValidPositiveInt(input.seriesId ?? 0, "series_id");
+      const list = await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/episode",
+        query: {
+          seriesId,
+          ...(input.seasonNumber !== undefined ? { seasonNumber: input.seasonNumber } : {}),
+        },
+        headers,
+        schema: z.array(SonarrEpisodeSchema),
+      });
+      let truncated = list.length > limit;
+      const episodes = list.slice(0, limit).map((ep) => {
+        const epTitle = clipText(redactMediaText(ep.title ?? "TBA", secrets), 100);
+        if (epTitle.clipped) truncated = true;
+        return {
+          ...(ep.id !== undefined ? { episode_id: ep.id } : {}),
+          ...(ep.seasonNumber !== undefined && ep.episodeNumber !== undefined
+            ? {
+                episode: `S${String(ep.seasonNumber).padStart(2, "0")}E${String(ep.episodeNumber).padStart(2, "0")}`,
+              }
+            : {}),
+          title: epTitle.text,
+          ...(ep.airDateUtc ? { air_date: ep.airDateUtc } : {}),
+          ...(ep.hasFile !== undefined ? { has_file: ep.hasFile } : {}),
+          ...(ep.monitored !== undefined ? { monitored: ep.monitored } : {}),
+        };
+      });
+      return {
+        action: "episodes",
+        series_id: seriesId,
+        ...(input.seasonNumber !== undefined ? { season_number: input.seasonNumber } : {}),
+        total: list.length,
+        count: episodes.length,
+        truncated,
+        records: episodes,
+      };
+    }
+
+    case "history": {
+      const data = await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/history",
+        query: {
+          page: 1,
+          pageSize: limit,
+          sortKey: "date",
+          sortDirection: "descending",
+          ...(input.seriesId !== undefined
+            ? { seriesIds: assertValidPositiveInt(input.seriesId, "series_id") }
+            : {}),
+        },
+        headers,
+        schema: ArrPagedHistorySchema,
+      });
+      let truncated = (data.totalRecords ?? data.records.length) > limit;
+      const history = data.records.slice(0, limit).map((h) => {
+        const title = clipText(redactMediaText(h.sourceTitle ?? "", secrets), 140);
+        if (title.clipped) truncated = true;
+        return {
+          id: h.id,
+          event_type: h.eventType ?? "unknown",
+          title: title.text,
+          ...(h.date ? { date: h.date } : {}),
+          ...(h.quality?.quality?.name ? { quality: h.quality.quality.name } : {}),
+          ...(h.seriesId !== undefined ? { series_id: h.seriesId } : {}),
+          ...(h.episodeId !== undefined ? { episode_id: h.episodeId } : {}),
+        };
+      });
+      return {
+        action: "history",
+        total: data.totalRecords ?? history.length,
+        count: history.length,
+        truncated,
+        history,
+      };
+    }
+
+    case "releases": {
+      if (input.episodeId === undefined && input.seriesId === undefined) {
+        throw new Error("Sonarr releases requires episode_id or series_id");
+      }
+      const query: Record<string, string | number | undefined> = {};
+      if (input.episodeId !== undefined) {
+        query.episodeId = assertValidPositiveInt(input.episodeId, "episode_id");
+      } else {
+        query.seriesId = assertValidPositiveInt(input.seriesId ?? 0, "series_id");
+        if (input.seasonNumber !== undefined) query.seasonNumber = input.seasonNumber;
+      }
+      const list = await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/release",
+        query,
+        headers,
+        schema: z.array(ArrReleaseSchema),
+      });
+      let truncated = list.length > limit;
+      const results = list.slice(0, limit).map((r) => {
+        const title = clipText(redactMediaText(r.title ?? "Untitled", secrets), 140);
+        if (title.clipped) truncated = true;
+        return {
+          guid: r.guid,
+          indexer_id: r.indexerId,
+          ...(r.indexer ? { indexer: r.indexer } : {}),
+          title: title.text,
+          ...(r.quality?.quality?.name ? { quality: r.quality.quality.name } : {}),
+          ...(typeof r.size === "number"
+            ? { size_mb: Math.round((r.size / 1_048_576) * 10) / 10 }
+            : {}),
+          ...(r.protocol ? { protocol: r.protocol } : {}),
+          approved: Boolean(r.approved),
+          ...(r.rejections && r.rejections.length > 0
+            ? { rejections: r.rejections.slice(0, 3) }
+            : {}),
+        };
+      });
+      return {
+        action: "releases",
+        total: list.length,
+        count: results.length,
+        truncated,
+        results,
+      };
     }
 
     case "lookup": {
@@ -607,7 +786,11 @@ export async function runSonarrAction(
   input: {
     action: SonarrWriteAction;
     seriesId?: number;
+    seasonNumber?: number;
+    episodeIds?: readonly number[];
     queueId?: number;
+    guid?: string;
+    indexerId?: number;
     monitored?: boolean;
     qualityProfileId?: number;
     deleteFiles?: boolean;
@@ -637,6 +820,73 @@ export async function runSonarrAction(
         command_id: cmd.id,
         status: cmd.status,
       };
+    }
+
+    case "search_season": {
+      const seriesId = assertValidPositiveInt(input.seriesId ?? 0, "series_id");
+      if (
+        input.seasonNumber === undefined ||
+        !Number.isInteger(input.seasonNumber) ||
+        input.seasonNumber < 0 ||
+        input.seasonNumber > 200
+      ) {
+        throw new Error("search_season requires season_number (0..200)");
+      }
+      const cmd = await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/command",
+        method: "POST",
+        headers,
+        body: { name: "SeasonSearch", seriesId, seasonNumber: input.seasonNumber },
+        schema: ArrCommandResponseSchema,
+      });
+      return {
+        ok: true,
+        action: input.action,
+        series_id: seriesId,
+        season_number: input.seasonNumber,
+        command_id: cmd.id,
+        status: cmd.status,
+      };
+    }
+
+    case "search_episode": {
+      if (!input.episodeIds || input.episodeIds.length === 0) {
+        throw new Error("search_episode requires non-empty episode_ids");
+      }
+      const episodeIds = input.episodeIds
+        .slice(0, 25)
+        .map((id, i) => assertValidPositiveInt(id, `episode_ids[${i}]`));
+      const cmd = await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/command",
+        method: "POST",
+        headers,
+        body: { name: "EpisodeSearch", episodeIds },
+        schema: ArrCommandResponseSchema,
+      });
+      return {
+        ok: true,
+        action: input.action,
+        episode_ids: episodeIds,
+        command_id: cmd.id,
+        status: cmd.status,
+      };
+    }
+
+    case "grab_release": {
+      const guid = input.guid?.trim() ?? "";
+      if (!guid) throw new Error("grab_release requires guid");
+      const indexerId = assertValidPositiveInt(input.indexerId ?? 0, "indexer_id");
+      await ctx.requestJson({
+        subsystem: "sonarr",
+        path: "/api/v3/release",
+        method: "POST",
+        headers,
+        body: { guid, indexerId },
+        allowEmpty: true,
+      });
+      return { ok: true, action: input.action, guid, indexer_id: indexerId };
     }
 
     case "search_missing": {
@@ -778,6 +1028,83 @@ export async function inspectRadarr(
         return f.record;
       });
       return { action: "movies", total: filtered.length, count: movies.length, truncated, movies };
+    }
+
+    case "history": {
+      const data = await ctx.requestJson({
+        subsystem: "radarr",
+        path: "/api/v3/history",
+        query: {
+          page: 1,
+          pageSize: limit,
+          sortKey: "date",
+          sortDirection: "descending",
+          ...(input.movieId !== undefined
+            ? { movieIds: assertValidPositiveInt(input.movieId, "movie_id") }
+            : {}),
+        },
+        headers,
+        schema: ArrPagedHistorySchema,
+      });
+      let truncated = (data.totalRecords ?? data.records.length) > limit;
+      const history = data.records.slice(0, limit).map((h) => {
+        const title = clipText(redactMediaText(h.sourceTitle ?? "", secrets), 140);
+        if (title.clipped) truncated = true;
+        return {
+          id: h.id,
+          event_type: h.eventType ?? "unknown",
+          title: title.text,
+          ...(h.date ? { date: h.date } : {}),
+          ...(h.quality?.quality?.name ? { quality: h.quality.quality.name } : {}),
+          ...(h.movieId !== undefined ? { movie_id: h.movieId } : {}),
+        };
+      });
+      return {
+        action: "history",
+        total: data.totalRecords ?? history.length,
+        count: history.length,
+        truncated,
+        history,
+      };
+    }
+
+    case "releases": {
+      const movieId = assertValidPositiveInt(input.movieId ?? 0, "movie_id");
+      const list = await ctx.requestJson({
+        subsystem: "radarr",
+        path: "/api/v3/release",
+        query: { movieId },
+        headers,
+        schema: z.array(ArrReleaseSchema),
+      });
+      let truncated = list.length > limit;
+      const results = list.slice(0, limit).map((r) => {
+        const title = clipText(redactMediaText(r.title ?? "Untitled", secrets), 140);
+        if (title.clipped) truncated = true;
+        return {
+          guid: r.guid,
+          indexer_id: r.indexerId,
+          ...(r.indexer ? { indexer: r.indexer } : {}),
+          title: title.text,
+          ...(r.quality?.quality?.name ? { quality: r.quality.quality.name } : {}),
+          ...(typeof r.size === "number"
+            ? { size_mb: Math.round((r.size / 1_048_576) * 10) / 10 }
+            : {}),
+          ...(r.protocol ? { protocol: r.protocol } : {}),
+          approved: Boolean(r.approved),
+          ...(r.rejections && r.rejections.length > 0
+            ? { rejections: r.rejections.slice(0, 3) }
+            : {}),
+        };
+      });
+      return {
+        action: "releases",
+        movie_id: movieId,
+        total: list.length,
+        count: results.length,
+        truncated,
+        results,
+      };
     }
 
     case "lookup": {
@@ -978,6 +1305,8 @@ export async function runRadarrAction(
     action: RadarrWriteAction;
     movieId?: number;
     queueId?: number;
+    guid?: string;
+    indexerId?: number;
     monitored?: boolean;
     qualityProfileId?: number;
     deleteFiles?: boolean;
@@ -1019,6 +1348,21 @@ export async function runRadarrAction(
         schema: ArrCommandResponseSchema,
       });
       return { ok: true, action: input.action, command_id: cmd.id, status: cmd.status };
+    }
+
+    case "grab_release": {
+      const guid = input.guid?.trim() ?? "";
+      if (!guid) throw new Error("grab_release requires guid");
+      const indexerId = assertValidPositiveInt(input.indexerId ?? 0, "indexer_id");
+      await ctx.requestJson({
+        subsystem: "radarr",
+        path: "/api/v3/release",
+        method: "POST",
+        headers,
+        body: { guid, indexerId },
+        allowEmpty: true,
+      });
+      return { ok: true, action: input.action, guid, indexer_id: indexerId };
     }
 
     case "set_monitored": {

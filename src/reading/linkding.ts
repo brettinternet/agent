@@ -37,6 +37,7 @@ export const LINKDING_MUTATING_TOOLS = [
   "linkding_bookmark_create",
   "linkding_bookmark_update",
   "linkding_bookmark_archive",
+  "linkding_bookmark_delete",
   "linkding_bookmarks_batch_update",
 ] as const;
 
@@ -677,6 +678,23 @@ export async function runLinkdingBookmarkArchive(
   );
 }
 
+export interface LinkdingBookmarkDeleteInput {
+  id: number;
+}
+
+export async function runLinkdingBookmarkDelete(
+  input: LinkdingBookmarkDeleteInput,
+  options: LinkdingToolsOptions,
+): Promise<string> {
+  assertLinkdingMutationsEnabled(options.config);
+  const id = assertRequiredBookmarkId(input.id);
+  const { reqOpts } = buildLinkdingRequestOptions(options);
+  await requestReadingNoContent(reqOpts, `/api/bookmarks/${id}/`, {
+    method: "DELETE",
+  });
+  return JSON.stringify({ deleted: true, id });
+}
+
 export interface LinkdingBatchUpdateItemInput {
   id: number;
   add_tags?: readonly string[];
@@ -998,6 +1016,22 @@ export function createLinkdingTools(options: LinkdingToolsOptions): ToolRegistra
         },
       }),
       defineTool({
+        name: "linkding_bookmark_delete",
+        description:
+          "Permanently delete a Linkding bookmark by id (destructive; Tier-2 approval-gated).",
+        parameters: Type.Object(
+          {
+            id: Type.Integer({ minimum: 1 }),
+          },
+          { additionalProperties: false },
+        ),
+        replay: "unsafe",
+        async execute(args) {
+          const text = await runLinkdingBookmarkDelete(args, options);
+          return { content: [{ type: "text", text }] };
+        },
+      }),
+      defineTool({
         name: "linkding_bookmarks_batch_update",
         description:
           "Batch-update up to 25 Linkding bookmarks (add_tags, remove_tags, archive, unread) under a single Tier-2 approval.",
@@ -1101,6 +1135,16 @@ function formatLinkdingApproval(
         },
       };
     }
+    case "linkding_bookmark_delete": {
+      const id = String(args.id ?? "?");
+      return {
+        summary: `Delete Linkding bookmark #${id}`,
+        title: `Delete Linkding bookmark #${id}`,
+        hostBadge: "linkding",
+        warnings: ["Permanently deletes the bookmark from Linkding."],
+        previewArgs: { id: args.id },
+      };
+    }
     case "linkding_bookmarks_batch_update": {
       const rawItems = Array.isArray(args.items) ? args.items : [];
       const count = rawItems.length;
@@ -1150,6 +1194,11 @@ export const linkdingIntegration: AgentExtension<LinkdingConfig> = {
       sink: "mutation",
     },
     linkding_bookmark_archive: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
+    linkding_bookmark_delete: {
       integrity: "trusted",
       confidentiality: "private",
       sink: "mutation",

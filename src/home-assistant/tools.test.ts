@@ -569,4 +569,36 @@ describe("Home Assistant mutating service calls and PolicyGate enforcement", () 
     const group = catalog.groupById.get("home_assistant");
     expect(group?.tools).toEqual(["ha_query", "ha_call_service"]);
   });
+
+  it("queries Home Assistant logbook filtered by allowed_domains", async () => {
+    const haConfig = makeConfig({ allowed_domains: ["light"] });
+    const out = await runHomeAssistantQuery(
+      { action: "logbook", entity_id: "light.living_room", hours: 6 },
+      {
+        config: haConfig,
+        token: "ha-synthetic-test-token-value",
+        resolveDns: privateDns,
+        fetchImpl: async () =>
+          jsonResponse([
+            {
+              when: "2026-12-26T08:00:00Z",
+              name: "Living Room",
+              entity_id: "light.living_room",
+              state: "on",
+              context_domain: "automation",
+              context_name: "Motion Lights",
+            },
+            {
+              when: "2026-12-26T08:01:00Z",
+              name: "Front Lock",
+              entity_id: "lock.front",
+              state: "unlocked",
+            },
+          ]),
+      },
+    );
+    expect(out).toContain('"action":"logbook"');
+    expect(out).toContain('"context_name":"Motion Lights"');
+    expect(out).not.toContain("lock.front");
+  });
 });

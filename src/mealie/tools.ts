@@ -8,7 +8,12 @@ import {
 } from "./client.ts";
 import type { MealieConfig } from "./integration.ts";
 
-export const MEALIE_MUTATING_TOOLS = ["mealie_mealplan_add", "mealie_shopping_item_add"] as const;
+export const MEALIE_MUTATING_TOOLS = [
+  "mealie_mealplan_add",
+  "mealie_mealplan_delete",
+  "mealie_recipe_import_url",
+  "mealie_shopping_item_add",
+] as const;
 
 export const MEALIE_MUTATING_TOOL_SET: ReadonlySet<string> = new Set(MEALIE_MUTATING_TOOLS);
 
@@ -221,7 +226,45 @@ export function createMealieTools(config: MealieConfig, options: MealieClientOpt
       },
     });
 
-    tools.push(mealplanAdd, shoppingItemAdd);
+    const mealplanDelete = defineTool({
+      name: "mealie_mealplan_delete",
+      description:
+        "Delete a Mealie household meal plan entry by mealplan_id. Always requires Tier-2 human approval via PolicyGate.",
+      parameters: Type.Object(
+        {
+          mealplan_id: Type.String({ minLength: 1, maxLength: 128 }),
+        },
+        { additionalProperties: false },
+      ),
+      replay: "unsafe",
+      async execute(args) {
+        const result = await client.deleteMealPlan({ mealplanId: args.mealplan_id });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    });
+
+    const recipeImportUrl = defineTool({
+      name: "mealie_recipe_import_url",
+      description:
+        "Import a recipe into Mealie by scraping an http:// or https:// URL. Always requires Tier-2 human approval via PolicyGate.",
+      parameters: Type.Object(
+        {
+          url: Type.String({ minLength: 1, maxLength: 2048 }),
+          include_tags: Type.Optional(Type.Boolean()),
+        },
+        { additionalProperties: false },
+      ),
+      replay: "unsafe",
+      async execute(args) {
+        const result = await client.importRecipeFromUrl({
+          url: args.url,
+          includeTags: args.include_tags,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      },
+    });
+
+    tools.push(mealplanAdd, mealplanDelete, recipeImportUrl, shoppingItemAdd);
   }
 
   return tools;

@@ -77,6 +77,28 @@ function formatMealieApproval(
         },
       };
     }
+    case "mealie_mealplan_delete": {
+      const id = trimApprovalText(String(args.mealplan_id ?? "?"), 64);
+      return {
+        summary: `Delete Mealie meal plan entry #${id}`,
+        title: `Delete Mealie meal plan #${id}`,
+        hostBadge: "mealie",
+        warnings: ["Deletes an existing Mealie household meal plan entry."],
+        previewArgs: { mealplan_id: args.mealplan_id },
+      };
+    }
+    case "mealie_recipe_import_url": {
+      const url = trimApprovalText(String(args.url ?? "?"), 100);
+      return {
+        summary: `Import recipe into Mealie from ${url}`,
+        title: "Import Mealie recipe from URL",
+        hostBadge: "mealie",
+        previewArgs: {
+          url: args.url,
+          include_tags: args.include_tags,
+        },
+      };
+    }
     default:
       return null;
   }
@@ -109,6 +131,12 @@ export const mealieIntegration: AgentExtension<MealieConfig> = {
     mealie_mealplans_list: { integrity: "trusted", confidentiality: "private" },
     mealie_shopping_lists: { integrity: "trusted", confidentiality: "private" },
     mealie_mealplan_add: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    mealie_mealplan_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    mealie_recipe_import_url: {
+      integrity: "trusted",
+      confidentiality: "private",
+      sink: "mutation",
+    },
     mealie_shopping_item_add: {
       integrity: "trusted",
       confidentiality: "private",
@@ -119,13 +147,15 @@ export const mealieIntegration: AgentExtension<MealieConfig> = {
     {
       id: "mealie",
       summary:
-        "Search Mealie recipes, read recipe ingredients, inspect upcoming meal plans and shopping lists, and optionally add meal-plan or shopping-list items",
+        "Search Mealie recipes, read recipe ingredients, import recipes by URL, inspect/add/delete meal plans, and inspect shopping lists",
       tools: [
         "mealie_recipes_search",
         "mealie_recipe_get",
         "mealie_mealplans_list",
         "mealie_shopping_lists",
         "mealie_mealplan_add",
+        "mealie_mealplan_delete",
+        "mealie_recipe_import_url",
         "mealie_shopping_item_add",
       ],
     },

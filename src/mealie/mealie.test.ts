@@ -492,4 +492,43 @@ describe("Doctor Mealie check", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("imports recipe by URL and deletes mealplan entries with validation", async () => {
+    const calls: Array<{ method: string; path: string }> = [];
+    const client = new MealieClient(
+      MealieConfigSchema.parse({
+        enabled: true,
+        base_url: "https://mealie.example.com",
+        allow_mutations: true,
+      }),
+      {
+        env: { MEALIE_API_TOKEN: "test-token" },
+        fetchImpl: async (input, init) => {
+          const u = new URL(String(input));
+          calls.push({ method: init?.method ?? "GET", path: u.pathname });
+          if (u.pathname === "/api/recipes/create/url") {
+            return new Response(JSON.stringify("tacos-al-pastor"), { status: 201 });
+          }
+          return new Response(null, { status: 204 });
+        },
+      },
+    );
+
+    const imp = await client.importRecipeFromUrl({ url: "https://example.com/tacos" });
+    expect(imp).toEqual({
+      imported: true,
+      slug: "tacos-al-pastor",
+      url: "https://example.com/tacos",
+    });
+    await expect(client.importRecipeFromUrl({ url: "javascript:alert(1)" })).rejects.toThrow(
+      "http:// and https://",
+    );
+
+    const del = await client.deleteMealPlan({ mealplanId: "42" });
+    expect(del).toEqual({ deleted: true, id: "42" });
+    expect(calls).toEqual([
+      { method: "POST", path: "/api/recipes/create/url" },
+      { method: "DELETE", path: "/api/households/mealplans/42" },
+    ]);
+  });
 });
