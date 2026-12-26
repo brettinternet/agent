@@ -630,9 +630,10 @@ export async function handleSlashCommand(
       ]);
       const activeDeepJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
       const activeSchedules = schedules.filter((s) => s.status === "active");
+      const activeModel = service.getModel(sessionId);
       return formatStatusCommand({
-        provider: service.model.provider,
-        modelId: service.model.modelId,
+        provider: activeModel.provider,
+        modelId: activeModel.modelId,
         thinkingLevel: service.getThinkingLevel(sessionId),
         deepModel: service.deepModel,
         deepThinkingLevel: service.deepThinkingLevel,
@@ -746,17 +747,18 @@ export async function handleSlashCommand(
     }
     case "think": {
       const requested = args.trim().toLowerCase();
+      const activeModel = service.getModel(sessionId);
       const current = service.getThinkingLevel(sessionId);
-      const supported = service.getSupportedThinkingLevels();
+      const supported = service.getSupportedThinkingLevels(sessionId);
       if (!requested) {
-        return `Root thinking: \`${current}\` (\`${service.model.provider}/${service.model.modelId}\`) · Deep worker: \`${service.deepThinkingLevel}\` (\`${service.deepModel.provider}/${service.deepModel.modelId}\`).\nSet with \`/think <${supported.join("|")}>\`.`;
+        return `Root thinking: \`${current}\` (\`${activeModel.provider}/${activeModel.modelId}\`) · Deep worker: \`${service.deepThinkingLevel}\` (\`${service.deepModel.provider}/${service.deepModel.modelId}\`).\nSet with \`/think <${supported.join("|")}>\`.`;
       }
       if (!isThinkingLevel(requested)) {
         return `Invalid thinking level \`${requested}\`. Valid levels: ${supported.map((l) => `\`${l}\``).join(", ")}.`;
       }
       try {
         await service.setThinkingLevel(requested, sessionId, { changedBy: "user" });
-        return `Root thinking set to \`${requested}\` for \`${service.model.provider}/${service.model.modelId}\`.`;
+        return `Root thinking set to \`${requested}\` for \`${activeModel.provider}/${activeModel.modelId}\`.`;
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
       }

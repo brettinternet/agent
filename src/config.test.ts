@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { type CredentialStore, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   AgentConfigSchema,
   CONFIG_V2_MAPPING_DOC,
@@ -21,6 +22,7 @@ import { notesExtension, resolveNotesVaultDir } from "./macos/notes-extension.ts
 import { getMcpRemoteServers } from "./mcp/config.ts";
 import { memoryExtension } from "./memory/extension.ts";
 import {
+  buildAgentModels,
   resolveCompactionModelSelection,
   resolveModelSelection,
   resolveTriageModelSelection,
@@ -1309,5 +1311,38 @@ describe("config loading and merging", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("synthesizes accurate OpenRouter metadata and thinking tiers for Gemini Helium and Gemini 4 Neon", () => {
+    const emptyCredentials: CredentialStore = {
+      read: async () => undefined,
+      list: async () => [],
+      modify: async (_provider, update) => update(undefined),
+      delete: async () => {},
+    };
+    const models = buildAgentModels(
+      emptyCredentials,
+      "openrouter",
+      { OPENROUTER_API_KEY: "test-key" },
+      "google/gemini-helium",
+      [{ provider: "openrouter", modelId: "google/gemini-4-neon" }],
+    );
+    const helium = models.getModel("openrouter", "google/gemini-helium");
+    const neon = models.getModel("openrouter", "google/gemini-4-neon");
+    expect(helium).toBeDefined();
+    expect(neon).toBeDefined();
+    if (!helium || !neon) throw new Error("Expected Helium and Neon models to resolve");
+    expect(helium.name).toBe("Gemini Helium");
+    expect(neon.name).toBe("Gemini 4 Neon");
+    expect(getSupportedThinkingLevels(helium)).toEqual([
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    expect(getSupportedThinkingLevels(neon)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(helium.cost).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 });
+    expect(neon.cost).toEqual({ input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0 });
   });
 });

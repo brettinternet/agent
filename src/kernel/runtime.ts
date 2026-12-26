@@ -40,6 +40,7 @@ import {
   type MessagePart,
 } from "../events/types.ts";
 import { createHandoffTool } from "../handoff.ts";
+import { modelRefsEqual } from "../models.ts";
 import type { PolicyGate } from "../policy/gate.ts";
 import { type ContentLabel, joinContentLabel } from "../policy/labels.ts";
 import { createProposePlanTool } from "../policy/plan.ts";
@@ -418,6 +419,7 @@ export interface AssembleKernelRuntimeOptions {
   readonly soulPrompt: string;
   readonly buildModels: (credentials: CredentialStore) => Models;
   readonly model: ModelRef;
+  readonly selectableModels?: readonly ModelRef[];
   readonly defaultThinkingLevel: ModelThinkingLevel;
   readonly deepModel: ModelRef;
   readonly deepThinkingLevel: ModelThinkingLevel;
@@ -998,33 +1000,14 @@ export async function assembleKernelRuntime(
     const defaultTitle = config.channels.unharness.display_name || "Personal Assistant";
     const existingMain = stores.sessions.get(DEFAULT_SESSION_ID);
 
-    // Pre-create root with main thinking level.
-    const resolveInitialThinking = (
-      record: ReturnType<SessionRegistry["get"]>,
-    ): ModelThinkingLevel => {
-      if (!record?.thinkingLevel) return options.defaultThinkingLevel;
-      const selected = models.getModel(options.model.provider, options.model.modelId);
-      if (!selected) return options.defaultThinkingLevel;
-      return record.thinkingLevel;
-    };
-    const mainThinkingLevel = resolveInitialThinking(existingMain);
     const root = await harness.root(context, {
       agent: {
         model: options.model,
-        thinkingLevel: mainThinkingLevel,
+        thinkingLevel: options.defaultThinkingLevel,
         extensions: allExtensions,
         tools: rootTools,
       },
     });
-    await root.configure(
-      {
-        model: options.model,
-        thinkingLevel: mainThinkingLevel,
-        extensions: allExtensions,
-        tools: rootTools,
-      },
-      context,
-    );
     rootRef = root;
 
     const sessionManager = createKernelSessionManager({
@@ -1033,6 +1016,7 @@ export async function assembleKernelRuntime(
       models,
       rawModels,
       model: options.model,
+      selectableModels: options.selectableModels,
       defaultThinkingLevel: options.defaultThinkingLevel,
       compactionModel: options.compactionModel,
       defaultTitle,
@@ -1071,13 +1055,26 @@ export async function assembleKernelRuntime(
     getThinkingLevelRef = sessionManager.getThinkingLevel;
     onSessionCompactedRef = sessionManager.onSessionCompacted;
 
-    const clampedMainThinking = sessionManager.resolveSessionThinkingLevel(existingMain);
-    if (clampedMainThinking !== mainThinkingLevel) {
-      await root.configure({ thinkingLevel: clampedMainThinking }, context);
-    }
+    const effectiveMainModel = sessionManager.resolveSessionModel(existingMain);
+    const effectiveMainThinking = sessionManager.resolveSessionThinkingLevel(
+      existingMain,
+      effectiveMainModel,
+    );
+    await root.configure(
+      {
+        model: effectiveMainModel,
+        thinkingLevel: effectiveMainThinking,
+        extensions: allExtensions,
+        tools: rootTools,
+      },
+      context,
+    );
     const mainRecord = stores.sessions.ensureMain(root.id, defaultTitle, nowFn());
-    if (mainRecord.thinkingLevel && mainRecord.thinkingLevel !== clampedMainThinking) {
-      stores.sessions.setThinkingLevel(DEFAULT_SESSION_ID, clampedMainThinking, nowFn());
+    if (mainRecord.model && !modelRefsEqual(mainRecord.model, effectiveMainModel)) {
+      stores.sessions.setModel(DEFAULT_SESSION_ID, null, nowFn());
+    }
+    if (mainRecord.thinkingLevel && mainRecord.thinkingLevel !== effectiveMainThinking) {
+      stores.sessions.setThinkingLevel(DEFAULT_SESSION_ID, effectiveMainThinking, nowFn());
     }
     stores.sessionConversations.set(DEFAULT_SESSION_ID, root);
     stores.conversationToSession.set(root.id, DEFAULT_SESSION_ID);
@@ -1088,14 +1085,18 @@ export async function assembleKernelRuntime(
       if (rec.id === DEFAULT_SESSION_ID) continue;
       const conv = await harness.conversation(rec.conversationId, context);
       if (!conv) continue;
-      const effectiveThinking = sessionManager.resolveSessionThinkingLevel(rec);
+      const effectiveModel = sessionManager.resolveSessionModel(rec);
+      if (rec.model && !modelRefsEqual(rec.model, effectiveModel)) {
+        stores.sessions.setModel(rec.id, null, nowFn());
+      }
+      const effectiveThinking = sessionManager.resolveSessionThinkingLevel(rec, effectiveModel);
       if (rec.thinkingLevel && rec.thinkingLevel !== effectiveThinking) {
         stores.sessions.setThinkingLevel(rec.id, effectiveThinking, nowFn());
       }
       if (!rec.archived) {
         await conv.configure(
           {
-            model: options.model,
+            model: effectiveModel,
             thinkingLevel: effectiveThinking,
             extensions: allExtensions,
             tools: rootTools,
@@ -1182,7 +1183,7 @@ export async function assembleKernelRuntime(
             restrictedMcpServers: options.restrictedMcpServers,
             restrictedReadRoots: options.restrictedReadRoots,
           },
-          fallbackModelId: options.model.modelId,
+          fallbackModelId: sessionManager.getModel(sessionId).modelId,
           fallbackThinkingLevel: sessionManager.getThinkingLevel(sessionId),
           budgetRemainingUsd: stores.spendGuard.getRemainingDailyBudgetUsd(),
           nowMs: nowFn(),

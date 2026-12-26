@@ -30,6 +30,7 @@ export interface AgentSessionRecord {
   readonly isDefault: boolean;
   readonly kind: SessionKind;
   readonly scheduleId: string | null;
+  readonly model: ModelRef | null;
   readonly thinkingLevel: ModelThinkingLevel | null;
   readonly archived: boolean;
   readonly archivedAt: number | null;
@@ -47,6 +48,8 @@ interface SessionRow {
   is_default: number;
   kind: SessionKind;
   schedule_id: string | null;
+  model_provider: string | null;
+  model_id: string | null;
   thinking_level: string | null;
   archived: number;
   archived_at: number | null;
@@ -65,6 +68,10 @@ function rowToRecord(row: SessionRow): AgentSessionRecord {
     isDefault: row.is_default === 1,
     kind: row.kind,
     scheduleId: row.schedule_id,
+    model:
+      row.model_provider && row.model_id
+        ? { provider: row.model_provider, modelId: row.model_id }
+        : null,
     thinkingLevel:
       row.thinking_level && isThinkingLevel(row.thinking_level) ? row.thinking_level : null,
     archived: row.archived === 1,
@@ -356,6 +363,8 @@ export class SessionRegistry {
         is_default INTEGER NOT NULL DEFAULT 0,
         kind TEXT NOT NULL DEFAULT 'user',
         schedule_id TEXT,
+        model_provider TEXT,
+        model_id TEXT,
         thinking_level TEXT,
         archived INTEGER NOT NULL DEFAULT 0,
         archived_at INTEGER,
@@ -370,6 +379,12 @@ export class SessionRegistry {
     const columns = this.db.prepare("PRAGMA table_info(agent_sessions)").all() as Array<{
       name: string;
     }>;
+    if (!columns.some((col) => col.name === "model_provider")) {
+      this.db.exec("ALTER TABLE agent_sessions ADD COLUMN model_provider TEXT");
+    }
+    if (!columns.some((col) => col.name === "model_id")) {
+      this.db.exec("ALTER TABLE agent_sessions ADD COLUMN model_id TEXT");
+    }
     if (!columns.some((col) => col.name === "thinking_level")) {
       this.db.exec("ALTER TABLE agent_sessions ADD COLUMN thinking_level TEXT");
     }
@@ -422,6 +437,7 @@ export class SessionRegistry {
     titleSource: SessionTitleSource;
     kind: Exclude<SessionKind, "main">;
     scheduleId?: string | null;
+    model?: ModelRef | null;
     thinkingLevel?: ModelThinkingLevel | null;
     nowMs?: number;
   }): AgentSessionRecord {
@@ -432,9 +448,9 @@ export class SessionRegistry {
       .prepare(
         `INSERT INTO agent_sessions (
            id, conversation_id, title, title_source, derived_title, auto_title_turns, is_default, kind,
-           schedule_id, thinking_level, archived, archived_at, created_at, updated_at
+           schedule_id, model_provider, model_id, thinking_level, archived, archived_at, created_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
       )
       .run(
         input.id,
@@ -444,6 +460,8 @@ export class SessionRegistry {
         derivedTitle,
         input.kind,
         input.scheduleId ?? null,
+        input.model?.provider ?? null,
+        input.model?.modelId ?? null,
         input.thinkingLevel ?? null,
         nowMs,
         nowMs,
@@ -615,6 +633,17 @@ export class SessionRegistry {
          WHERE id = ?`,
       )
       .run(nowMs, id);
+    return this.get(id);
+  }
+
+  setModel(id: string, model: ModelRef | null, nowMs = Date.now()): AgentSessionRecord | null {
+    const existing = this.get(id);
+    if (!existing) return null;
+    this.db
+      .prepare(
+        "UPDATE agent_sessions SET model_provider = ?, model_id = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(model?.provider ?? null, model?.modelId ?? null, nowMs, id);
     return this.get(id);
   }
 

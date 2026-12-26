@@ -30,6 +30,7 @@ import type {
   CreateHandoffResult,
   ReplyResult,
   SessionChangeListener,
+  SetSessionModelResult,
   SetThinkingLevelMeta,
   SubmitOptions,
 } from "./sessions.ts";
@@ -68,8 +69,16 @@ export interface KernelService {
   restoreSession(sessionId: string): AgentSessionRecord;
   deleteSession(sessionId: string): Promise<void>;
   onSessionChange(listener: SessionChangeListener): () => void;
+  getSelectableModels(): readonly ModelRef[];
+  getModel(sessionId?: string): ModelRef;
+  setModel(
+    model: ModelRef,
+    sessionId?: string,
+    meta?: SetThinkingLevelMeta,
+  ): Promise<SetSessionModelResult>;
   getThinkingLevel(sessionId?: string): ModelThinkingLevel;
-  getSupportedThinkingLevels(): readonly ModelThinkingLevel[];
+  getSupportedThinkingLevelsForModel(model: ModelRef): readonly ModelThinkingLevel[];
+  getSupportedThinkingLevels(sessionId?: string): readonly ModelThinkingLevel[];
   setThinkingLevel(
     level: ModelThinkingLevel,
     sessionId?: string,
@@ -178,7 +187,11 @@ export function createKernelServiceFacade(input: KernelServiceFacadeInput): Kern
     restoreSession: sessionManager.restoreSession,
     deleteSession: sessionManager.deleteSession,
     onSessionChange: sessionManager.onSessionChange,
+    getSelectableModels: sessionManager.getSelectableModels,
+    getModel: sessionManager.getModel,
+    setModel: sessionManager.setModel,
     getThinkingLevel: sessionManager.getThinkingLevel,
+    getSupportedThinkingLevelsForModel: sessionManager.getSupportedThinkingLevelsForModel,
     getSupportedThinkingLevels: sessionManager.getSupportedThinkingLevels,
     setThinkingLevel: sessionManager.setThinkingLevel,
     startDeepTask: runtime.startDeepTask,

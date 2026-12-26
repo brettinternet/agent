@@ -49,6 +49,7 @@ import {
   buildAgentModels,
   resolveCompactionModelSelection,
   resolveDeepModelSelection,
+  resolveFallbackModelRefs,
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
@@ -119,6 +120,7 @@ async function main() {
     config.inbox.triage.enabled
       ? resolveTriageModelSelection(process.env, primary, config.models.triage)
       : null;
+  const fallbackModels = resolveFallbackModelRefs(config.models.fallbacks);
   const { model, thinkingLevel } = primary;
   const stateDir = process.env.AGENT_STATE_DIR || ".state";
 
@@ -130,6 +132,7 @@ async function main() {
       buildAgentModels(credentials, model.provider, process.env, model.modelId, [
         deep.model,
         compaction.model,
+        ...fallbackModels,
         ...(triage ? [triage.model] : []),
       ]),
     model,

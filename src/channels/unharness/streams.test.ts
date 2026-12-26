@@ -16,6 +16,7 @@ function makeSessionRecord(id = "main"): AgentSessionRecord {
     isDefault: id === "main",
     archived: false,
     archivedAt: null,
+    model: null,
     thinkingLevel: null,
     createdAt: 1000,
     updatedAt: 1000,

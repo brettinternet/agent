@@ -2,6 +2,7 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { CommandArgChoice, CommandArgOption, CommandInfo } from "@unharness/protocol";
 import { formatScheduleSpec, type ScheduleSpec } from "../../schedules/cron.ts";
 
+export const MODEL_OPTION_ID = "model";
 export const THINKING_OPTION_ID = "thinking";
 
 export const THINKING_LEVEL_LABELS: Record<ModelThinkingLevel, string> = {
