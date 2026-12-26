@@ -4,7 +4,7 @@ import { redactInboxText } from "../inbox/store.ts";
 import { supervisedNodeIds } from "./attention.ts";
 import { type Fleet, type FleetNode, type FleetStatus, formatAttentionLine } from "./fleet.ts";
 import type { RunPeriodReport, RunReporter } from "./run-report.ts";
-import { flattenNodes } from "./runs.ts";
+import { flattenNodes, formatRunCwd, formatRunTarget } from "./runs.ts";
 
 export const DEFAULT_BRIEF_MIN_AWAY_MINUTES = 15;
 
@@ -454,7 +454,16 @@ function formatPeriodRun({ events, report }: RunPeriodReport): string {
       .filter(Boolean)
       .join(" "),
   );
-  return `- ${[code(report.id), events.join(", "), `now ${report.state}`, ...items].join(" · ")}`;
+  const parts = [
+    code(report.id),
+    formatRunTarget(report.root, report.root_name ?? null),
+    report.space ? `space ${code(report.space)}` : null,
+    report.cwd ? code(formatRunCwd(report.cwd)) : null,
+    events.join(", "),
+    `now ${report.state}`,
+    ...items,
+  ].filter((p): p is string => Boolean(p));
+  return `- ${parts.join(" · ")}`;
 }
 
 /** Agents grouped by `run` label, then `bl` label; unlabelled groups sort last. */

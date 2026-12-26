@@ -8,7 +8,7 @@ import { PolicyGate } from "../policy/gate.ts";
 import { HerdrClient } from "./client.ts";
 import { HerdrConfigSchema, herdrExtension } from "./extension.ts";
 import { createFleet, type FleetSource, type FleetTerminal } from "./fleet.ts";
-import { createRuns, RunStore } from "./runs.ts";
+import { createRuns, formatRunLine, RunStore } from "./runs.ts";
 import { startMockHerdrCoreServer } from "./test-mock.ts";
 import { createHerdrTools } from "./tools.ts";
 import { HerdrWatcher } from "./watcher.ts";
@@ -238,12 +238,17 @@ describe("run records", () => {
     let db = new Database(path);
     const hosts: Record<string, FleetTerminal[] | null> = {
       local: [
-        term("t1", { name: "sup", labels: { role: "supervisor", run: "run-x", bl: "BL-1" } }),
+        term("t1", {
+          name: "sup",
+          space: "agent",
+          cwd: "/Users/example/dev/agent",
+          labels: { role: "supervisor", run: "run-x", bl: "BL-1" },
+        }),
         term("t2", { parent: "t1", status: "blocked", labels: { bl: "BL-2" } }),
         term("t3", { labels: { run: "run-x" }, status: "idle" }),
         term("t4", { name: "solo" }),
       ],
-      dev: [term("t9")],
+      dev: [term("t9", { space: "private", cwd: "/Users/example/private" })],
       far: null,
     };
     const fleet = fakeFleet(hosts, ["dev"]);
@@ -253,20 +258,41 @@ describe("run records", () => {
       await expect(runs.adopt("far/t1", null)).rejects.toThrow("unreachable");
 
       const adopted = await runs.adopt("local/t1", 2 * 3_600_000);
-      expect(adopted).toMatchObject({ id: "run-x", root: "t1", launchArgs: null });
+      expect(adopted).toMatchObject({
+        id: "run-x",
+        root: "t1",
+        space: "agent",
+        cwd: "/Users/example/dev/agent",
+        launchArgs: null,
+      });
       expect(adopted.budget?.maxActions).toBe(LIMITS.maxActions);
       await expect(runs.adopt("local/sup", null)).rejects.toThrow("already run");
       const restricted = await runs.adopt("dev/t9", 3_600_000);
       expect(restricted.budget).toBeNull();
+      expect(restricted.space).toBeNull();
+      expect(restricted.cwd).toBeNull();
       const solo = await runs.adopt("local/solo", null);
       expect(solo.budget).toBeNull();
 
       const views = await runs.list();
       expect(views.find((v) => v.run.id === "run-x")).toMatchObject({
         rootState: "working",
+        rootName: "sup",
+        space: "agent",
+        cwd: "/Users/example/dev/agent",
         descendants: { blocked: 1, idle: 1 },
         bl: ["BL-1", "BL-2"],
       });
+
+      // Unreachable host preserves stored name, space, and shortened cwd in /runs output.
+      const savedLocal = hosts.local;
+      hosts.local = null;
+      const unreachableViews = await runs.list();
+      const unknownView = unreachableViews.find((v) => v.run.id === "run-x");
+      expect(unknownView && formatRunLine(unknownView)).toContain(
+        "`run-x` · `local/t1` (`sup`) supervisor unknown · space `agent` · `~/dev/agent`",
+      );
+      hosts.local = savedLocal;
 
       // Open runs survive reopening the store.
       db.close();

@@ -17,6 +17,7 @@ import {
   type RunStore,
   type RunView,
   runNodes,
+  syncRunContext,
   viewRun,
 } from "./runs.ts";
 
@@ -48,6 +49,9 @@ export interface RunReport {
   readonly host: string;
   /** `host/terminal` of the root. */
   readonly root: string;
+  readonly root_name?: string;
+  readonly space?: string;
+  readonly cwd?: string;
   /** `unknown` when the host is unreachable; `ended` when every member exited. */
   readonly state: "running" | "stopped" | "ended" | "unknown";
   /** The run's `/runs` line. */
@@ -362,6 +366,7 @@ export class RunReporter {
       const a = assess(run, hostOf(status, run), known);
       if (!a.reachable) continue;
       if (a.members && a.members.length !== known.length) store.setMembers(run.id, a.members);
+      syncRunContext(store, run, a.view, a.restricted);
       const unreported = run.reportedActiveAt !== run.activeAt;
       if (a.gone) {
         // A run whose terminal has not shown up yet is not gone.
@@ -503,6 +508,9 @@ export class RunReporter {
       id: run.id,
       host: run.host,
       root: `${run.host}/${run.root}`,
+      ...(a.view.rootName ? { root_name: a.view.rootName } : {}),
+      ...(!a.restricted && a.view.space ? { space: a.view.space } : {}),
+      ...(!a.restricted && a.view.cwd ? { cwd: a.view.cwd } : {}),
       state,
       line: formatRunLine(a.view, now),
       elapsed_seconds: Math.max(0, Math.floor((now - run.startedAt) / 1000)),

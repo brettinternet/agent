@@ -33,6 +33,7 @@ export interface RunRecord {
   readonly rootName: string | null;
   readonly kind: string | null;
   readonly role: string | null;
+  readonly space: string | null;
   readonly cwd: string | null;
   /** `herdr_agent_start` arguments including the prompt; null for adopted runs. */
   readonly launchArgs: Readonly<Record<string, unknown>> | null;
@@ -73,6 +74,7 @@ interface RunRow {
   root_name: string | null;
   kind: string | null;
   role: string | null;
+  space: string | null;
   cwd: string | null;
   launch_args: string | null;
   started_at: number;
@@ -100,6 +102,7 @@ function rowToRecord(row: RunRow): RunRecord {
     rootName: row.root_name,
     kind: row.kind,
     role: row.role,
+    space: row.space,
     cwd: row.cwd,
     launchArgs: row.launch_args ? (JSON.parse(row.launch_args) as Record<string, unknown>) : null,
     startedAt: row.started_at,
@@ -178,6 +181,7 @@ export interface RecordStartInput {
     readonly name?: string;
     readonly kind?: string;
     readonly paneId?: string;
+    readonly workspaceId?: string;
     readonly worktreePath?: string;
   };
 }
@@ -198,6 +202,7 @@ export class RunStore {
         root_name TEXT,
         kind TEXT,
         role TEXT,
+        space TEXT,
         cwd TEXT,
         launch_args TEXT,
         started_at INTEGER NOT NULL,
@@ -244,6 +249,9 @@ export class RunStore {
         ALTER TABLE herdr_runs ADD COLUMN progress_key TEXT;
       `);
     }
+    if (!columns.has("space")) {
+      this.db.exec("ALTER TABLE herdr_runs ADD COLUMN space TEXT");
+    }
   }
 
   /**
@@ -267,11 +275,20 @@ export class RunStore {
       input.result.name ?? (typeof input.args.name === "string" ? input.args.name : null);
     const root = input.result.paneId ? terminalId(input.result.paneId) : (rootName ?? "");
     if (!root) return null;
+    const space = input.restricted
+      ? null
+      : input.result.workspaceId?.trim() ||
+        (typeof input.args.workspace_label === "string" && input.args.workspace_label.trim()
+          ? input.args.workspace_label.trim()
+          : null);
+    const cwd = input.restricted
+      ? null
+      : (input.result.worktreePath ?? (typeof input.args.cwd === "string" ? input.args.cwd : null));
     const changes = this.db
       .prepare(
         `INSERT OR IGNORE INTO herdr_runs
-           (id, host, root, root_name, kind, role, cwd, launch_args, started_at, max_actions, expires_at, active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, host, root, root_name, kind, role, space, cwd, launch_args, started_at, max_actions, expires_at, active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         runId,
@@ -280,7 +297,8 @@ export class RunStore {
         rootName,
         input.result.kind ?? (typeof input.args.kind === "string" ? input.args.kind : null),
         typeof labels.role === "string" ? labels.role : null,
-        input.result.worktreePath ?? (typeof input.args.cwd === "string" ? input.args.cwd : null),
+        space,
+        cwd,
         JSON.stringify(input.args),
         startedAt,
         budget?.maxActions ?? null,
@@ -311,6 +329,7 @@ export class RunStore {
         name: str(result.name, 32),
         kind: str(result.kind, 16),
         paneId: str(result.paneId, 96),
+        workspaceId: str(result.workspaceId, 64),
         worktreePath: str(result.worktreePath, 512),
       },
     });
@@ -323,14 +342,16 @@ export class RunStore {
     readonly rootName: string | null;
     readonly kind: string | null;
     readonly role: string | null;
+    readonly space?: string | null;
+    readonly cwd?: string | null;
     readonly budget: { readonly maxActions: number; readonly durationMs: number } | null;
   }): RunRecord {
     const startedAt = this.now();
     this.db
       .prepare(
         `INSERT INTO herdr_runs
-           (id, host, root, root_name, kind, role, started_at, max_actions, expires_at, active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, host, root, root_name, kind, role, space, cwd, started_at, max_actions, expires_at, active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -339,12 +360,41 @@ export class RunStore {
         input.rootName,
         input.kind,
         input.role,
+        input.space ?? null,
+        input.cwd ?? null,
         startedAt,
         input.budget?.maxActions ?? null,
         input.budget ? startedAt + input.budget.durationMs : null,
         startedAt,
       );
     return this.get(input.id) as RunRecord;
+  }
+
+  /** Persists newly observed identifying details for an open run. */
+  updateContext(
+    id: string,
+    patch: {
+      readonly rootName?: string | null;
+      readonly space?: string | null;
+      readonly cwd?: string | null;
+    },
+  ): void {
+    const sets: string[] = [];
+    const values: Array<string | null> = [];
+    if (patch.rootName !== undefined) {
+      sets.push("root_name = ?");
+      values.push(patch.rootName);
+    }
+    if (patch.space !== undefined) {
+      sets.push("space = ?");
+      values.push(patch.space);
+    }
+    if (patch.cwd !== undefined) {
+      sets.push("cwd = ?");
+      values.push(patch.cwd);
+    }
+    if (sets.length === 0) return;
+    this.db.prepare(`UPDATE herdr_runs SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
   }
 
   get(id: string): RunRecord | null {
@@ -506,6 +556,9 @@ export interface RunView {
   readonly run: RunRecord;
   /** Root agent status, `gone` when absent, or `unknown` when its host is unreachable or absent. */
   readonly rootState: string;
+  readonly rootName: string | null;
+  readonly space: string | null;
+  readonly cwd: string | null;
   readonly descendants: Readonly<Record<string, number>>;
   readonly bl: readonly string[];
 }
@@ -555,7 +608,15 @@ export function viewRun(
 ): { view: RunView; members: string[] | null; gone: boolean } {
   if (!host || host.unreachable) {
     return {
-      view: { run, rootState: "unknown", descendants: {}, bl: [] },
+      view: {
+        run,
+        rootState: "unknown",
+        rootName: run.rootName,
+        space: run.space,
+        cwd: run.cwd,
+        descendants: {},
+        bl: [],
+      },
       members: null,
       gone: false,
     };
@@ -568,10 +629,34 @@ export function viewRun(
   ].sort();
   const members = [...new Set([...knownMembers, ...descendants.keys()])];
   return {
-    view: { run, rootState: root ? root.status : "gone", descendants: counts, bl },
+    view: {
+      run,
+      rootState: root ? root.status : "gone",
+      rootName: root?.name ?? run.rootName,
+      space: host.restricted ? null : (root?.space ?? run.space),
+      cwd: host.restricted ? null : (root?.cwd ?? run.cwd),
+      descendants: counts,
+      bl,
+    },
     members,
     gone: !root && descendants.size === 0,
   };
+}
+
+/** Backfills newly observed `rootName`, `space`, or `cwd` on `run` so unreachable views keep them. */
+export function syncRunContext(
+  store: Pick<RunStore, "updateContext">,
+  run: RunRecord,
+  view: Pick<RunView, "rootName" | "space" | "cwd">,
+  restricted: boolean,
+): void {
+  const patch: { rootName?: string | null; space?: string | null; cwd?: string | null } = {};
+  if (view.rootName && view.rootName !== run.rootName) patch.rootName = view.rootName;
+  if (!restricted) {
+    if (view.space && view.space !== run.space) patch.space = view.space;
+    if (view.cwd && view.cwd !== run.cwd) patch.cwd = view.cwd;
+  }
+  if (Object.keys(patch).length > 0) store.updateContext(run.id, patch);
 }
 
 export interface Runs {
@@ -670,6 +755,8 @@ export function createRuns(options: RunsOptions): Runs {
         rootName: node.name,
         kind: node.kind,
         role: node.role ?? null,
+        space: host.restricted ? null : (node.space ?? null),
+        cwd: host.restricted ? null : (node.cwd ?? null),
         budget:
           durationMs !== null && !host.restricted
             ? { maxActions: options.limits.maxActions, durationMs }
@@ -690,6 +777,7 @@ export function createRuns(options: RunsOptions): Runs {
           continue;
         }
         if (members && members.length !== known.length) store.setMembers(run.id, members);
+        if (host && !host.unreachable) syncRunContext(store, run, view, Boolean(host.restricted));
         views.push(view);
       }
       return views;
@@ -703,13 +791,27 @@ export function createRuns(options: RunsOptions): Runs {
   };
 }
 
+/** Shortens `/Users/<user>/...` or `/home/<user>/...` to `~/...` for display. */
+export function formatRunCwd(cwd: string): string {
+  return cwd.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+}
+
+/** Formats `host/terminal` alongside the agent's name when distinct. */
+export function formatRunTarget(address: string, rootName: string | null): string {
+  const slash = address.indexOf("/");
+  const terminal = slash === -1 ? address : address.slice(slash + 1);
+  const name = rootName?.trim() || null;
+  const code = (text: string) => `\`${text.replaceAll("`", "'")}\``;
+  return name && name !== terminal ? `${code(address)} (${code(name)})` : code(address);
+}
+
 /** Compact Markdown list for `/runs`. */
 export function formatRunsList(views: readonly RunView[], now = Date.now()): string {
   if (views.length === 0) return "**Runs**\n\nNo open runs.";
   return ["**Runs**", "", ...views.map((view) => `- ${formatRunLine(view, now)}`)].join("\n");
 }
 
-/** One run's compact line: root, descendants, bl items, and keepalive budget. */
+/** One run's compact line: root, space, cwd, descendants, bl items, and keepalive budget. */
 export function formatRunLine(view: RunView, now = Date.now()): string {
   const { run, rootState, descendants, bl } = view;
   const counts = Object.entries(descendants)
@@ -723,9 +825,12 @@ export function formatRunLine(view: RunView, now = Date.now()): string {
         ? "budget expired"
         : `budget ${Math.max(0, run.budget.maxActions - run.budget.actionsUsed)}/${run.budget.maxActions} actions, ${formatRemaining(run.budget.expiresAt - now)} left`
     : "no budget";
+  const target = formatRunTarget(`${run.host}/${run.root}`, view.rootName ?? run.rootName);
   const parts = [
     `\`${run.id}\``,
-    `\`${run.host}/${run.root}\`${run.role && run.role !== "agent" ? ` ${run.role}` : ""} ${rootState}`,
+    `${target}${run.role && run.role !== "agent" ? ` ${run.role}` : ""} ${rootState}`,
+    view.space ? `space \`${view.space.replaceAll("`", "'")}\`` : null,
+    view.cwd ? `\`${formatRunCwd(view.cwd).replaceAll("`", "'")}\`` : null,
     total > 0 ? `${total} descendant${total === 1 ? "" : "s"} (${counts.join(", ")})` : null,
     bl.length > 0 ? bl.join(", ") : null,
     budget,

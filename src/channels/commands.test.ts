@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema, AutopilotConfigSchema } from "../config.ts";
@@ -430,6 +430,7 @@ describe("/dispatch, /run, and /runs", () => {
       const [pending] = service.policy.listPending();
       expect(pending?.toolName).toBe("herdr_agent_start");
       const proposed = JSON.parse(pending?.argsJson ?? "{}") as {
+        name: string;
         prompt: string;
         labels: { role: string; run: string };
         use_primary_checkout: boolean;
@@ -450,16 +451,19 @@ describe("/dispatch, /run, and /runs", () => {
         /^Adopted `local\/t1` as run `run-[0-9a-f]{8}` with 20 keepalive actions\.$/,
       );
 
+      const realAllowedDir = await realpath(allowedDir);
       const list = await run("runs", "");
       expect(list).toContain(
-        `\`${proposed.labels.run}\` · \`local/t2\` worker working · no budget`,
+        `\`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · \`${realAllowedDir}\` · no budget`,
       );
-      expect(list).toMatch(/`local\/t1` working · BL-9 · budget 20\/20 actions, 1h left · adopted/);
+      expect(list).toMatch(
+        /`local\/t1` \(`manual`\) working · `[^`]+` · BL-9 · budget 20\/20 actions, 1h left · adopted/,
+      );
 
       const report = await run("run", proposed.labels.run);
       expect(report).toStartWith(`**Run \`${proposed.labels.run}\` running · 0m**`);
       expect(report).toContain(
-        `- \`${proposed.labels.run}\` · \`local/t2\` worker working · no budget`,
+        `- \`${proposed.labels.run}\` · \`local/t2\` (\`${proposed.name}\`) worker working · \`${realAllowedDir}\` · no budget`,
       );
       expect(await run("run", "run-00000000")).toBe("Unknown run `run-00000000`.");
       expect(f.provider.state.callCount).toBe(0);

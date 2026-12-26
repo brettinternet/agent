@@ -50,6 +50,7 @@ export interface FleetTerminal {
   readonly focused: boolean;
   readonly parent: string | null;
   readonly labels: Readonly<Record<string, string>>;
+  readonly space?: string | null;
   readonly cwd?: string | null;
 }
 
@@ -82,6 +83,7 @@ export interface FleetNode {
   readonly repo?: string | null;
   readonly branch?: string | null;
   readonly run?: string | null;
+  readonly space?: string | null;
   readonly cwd?: string | null;
   readonly waiting_on?: FleetWaitingOn | null;
   readonly orphaned?: boolean;
@@ -185,6 +187,7 @@ function buildHostNodes(
       repo: t.labels.repo ?? null,
       branch: t.labels.branch ?? null,
       run: t.labels.run ?? null,
+      space: t.space ?? null,
       cwd: t.cwd ?? null,
       waiting_on: waitingOn,
       orphaned: Boolean(t.parent) && !parentLive,
@@ -296,6 +299,7 @@ function fromHerdrAgent(a: {
   focused: boolean;
   parent?: string | null;
   labels?: Record<string, string>;
+  workspace_id?: string | null;
   cwd?: string | null;
   foreground_cwd?: string | null;
 }): FleetTerminal {
@@ -310,6 +314,7 @@ function fromHerdrAgent(a: {
     focused: a.focused,
     parent: a.parent ?? null,
     labels: a.labels ?? {},
+    space: a.workspace_id?.trim() || null,
     cwd: a.foreground_cwd || a.cwd || null,
   };
 }
@@ -331,6 +336,7 @@ const BridgedSnapshotSchema = z.object({
         focused: z.boolean().catch(false).default(false),
         parent: nullableString,
         labels: z.unknown().optional(),
+        workspace_id: nullableString,
         cwd: z.string().max(512).nullish().catch(null),
       }),
     )
@@ -368,6 +374,7 @@ export function parseBridgedSnapshot(raw: string): FleetHostSnapshot {
         focused: a.focused,
         parent: a.parent ?? null,
         labels: normalizeTerminalLabels(a.labels) ?? {},
+        space: a.workspace_id?.trim() || null,
         cwd: a.cwd ?? null,
       };
     }),

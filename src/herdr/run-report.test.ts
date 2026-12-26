@@ -212,7 +212,9 @@ describe("run reports", () => {
       });
       expect(report?.text).toContain("- BL-1 · in-progress · 2/3 criteria");
       expect(report?.text).toContain("- `bl-1-feature` · uncommitted changes");
-      expect(report?.text).toContain("`local/t1` supervisor done · 1 descendant (1 done)");
+      expect(report?.text).toContain(
+        "`local/t1` (`sup`) supervisor done · `~/dev/acme/.worktrees/bl-1-feature` · 1 descendant (1 done)",
+      );
       expect(handoffLabels(report)).toEqual(["Diff", "Review", "Follow up"]);
       expect(calls).toEqual([
         {
@@ -329,7 +331,9 @@ describe("run progress and stuck members while away", () => {
       items: [{ id: "BL-1", status: "in-progress", criteria_checked: 2, criteria_total: 3 }],
       checkouts: [],
     });
-    expect(first?.text).toContain("`local/t1` supervisor done · 1 descendant (1 working)");
+    expect(first?.text).toContain(
+      "`local/t1` (`sup`) supervisor done · `~/dev/acme/.worktrees/bl-1-feature` · 1 descendant (1 working)",
+    );
     expect(first?.text).toContain("- BL-1 · in-progress · 2/3 criteria");
     expect(calls.map((c) => c.tool)).toEqual(["backlog_inspect"]);
 
@@ -458,7 +462,7 @@ describe("run progress and stuck members while away", () => {
     expect(eventful).toBe(true);
     expect(summary).toContain("2 runs changed");
     expect(text).toContain(
-      "**Runs**\n- `run-a` · stopped · now stopped · BL-1 in-progress 2/3 criteria\n- `run-b` · started, closed · now ended",
+      "**Runs**\n- `run-a` · `local/t1` (`sup`) · `~/dev/acme/.worktrees/bl-1-feature` · stopped · now stopped · BL-1 in-progress 2/3 criteria\n- `run-b` · `local/t9` · started, closed · now ended",
     );
     // A period in which no run changed lists none.
     const later = await brief.compose(clock.now + 2, clock.now + 3);
