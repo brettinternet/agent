@@ -313,12 +313,13 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const liveVoiceUsage = new LiveVoiceUsageStore(
     stores.store.appDb,
     nowFn,
-    (provider, transport, deltaSeconds, ts) => {
+    (provider, transport, deltaSeconds, ts, costUsd) => {
       stores.telemetry.recordLedgerUsage({
         caller: "live_voice",
         provider,
         model: transport,
         durationSeconds: deltaSeconds,
+        costUsd,
         nowMs: ts,
       });
     },

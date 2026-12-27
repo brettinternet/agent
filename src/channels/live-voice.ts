@@ -85,6 +85,8 @@ export interface ResolvedLiveVoiceModel {
   readonly noiseReduction?: { type: "near_field" | "far_field" } | null;
   readonly turnDetection?: Record<string, unknown> | null;
   readonly inputAudioTranscription?: { model: string } | null;
+  /** Estimated blended USD per call minute (input + output audio); unset when unknown. */
+  readonly usdPerMinute?: number;
 }
 
 export interface ResolvedLiveVoiceCatalog {
@@ -215,6 +217,7 @@ export function resolveLiveVoiceCatalog(
             inputAudioTranscription: null,
             noiseReduction: { type: "near_field" },
             turnDetection: { type: "semantic_vad" },
+            usdPerMinute: 0.1,
           },
           {
             id: "elevenlabs/realtime-v1-mini",
@@ -230,6 +233,7 @@ export function resolveLiveVoiceCatalog(
             inputAudioTranscription: null,
             noiseReduction: { type: "near_field" },
             turnDetection: { type: "semantic_vad" },
+            usdPerMinute: 0.05,
           },
           {
             id: "openai/gpt-realtime-2.1",
@@ -245,6 +249,7 @@ export function resolveLiveVoiceCatalog(
             inputAudioTranscription: null,
             noiseReduction: { type: "near_field" },
             turnDetection: { type: "semantic_vad", eagerness: "auto" },
+            usdPerMinute: 0.1,
           },
           {
             id: "openai/gpt-realtime-2.1-mini",
@@ -260,6 +265,7 @@ export function resolveLiveVoiceCatalog(
             inputAudioTranscription: null,
             noiseReduction: { type: "near_field" },
             turnDetection: { type: "semantic_vad", eagerness: "auto" },
+            usdPerMinute: 0.03,
           },
           {
             id: "microsoft/realtime-flash-1",
@@ -272,6 +278,7 @@ export function resolveLiveVoiceCatalog(
             envVar: cred.envVar,
             baseUrl: orUrl,
             inputAudioTranscription: null,
+            usdPerMinute: 0.03,
           },
           {
             id: "microsoft/azure-realtime",
@@ -284,6 +291,7 @@ export function resolveLiveVoiceCatalog(
             envVar: cred.envVar,
             baseUrl: orUrl,
             inputAudioTranscription: null,
+            usdPerMinute: 0.1,
           },
         );
       }
@@ -308,21 +316,29 @@ export function resolveLiveVoiceCatalog(
               ? config.voices.map((v) => ({ id: v.id, label: v.label }))
               : DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v }));
           const oaBaseUrl = config.provider === "openai" ? baseUrl : undefined;
-          const entries: Array<{ id: string; label: string; upstream: string }> = [
+          const entries: Array<{
+            id: string;
+            label: string;
+            upstream: string;
+            usdPerMinute?: number;
+          }> = [
             {
               id: "openai:gpt-realtime-2.1",
               label: "OpenAI GPT Realtime 2.1",
               upstream: "gpt-realtime-2.1",
+              usdPerMinute: 0.1,
             },
             {
               id: "openai:gpt-realtime-2.1-mini",
               label: "OpenAI GPT Realtime 2.1 Mini",
               upstream: "gpt-realtime-2.1-mini",
+              usdPerMinute: 0.03,
             },
             {
               id: "openai:gpt-realtime",
               label: "OpenAI GPT Realtime",
               upstream: "gpt-realtime",
+              usdPerMinute: 0.1,
             },
           ];
           if (
@@ -351,6 +367,7 @@ export function resolveLiveVoiceCatalog(
               inputAudioTranscription: { model: "gpt-4o-mini-transcribe" },
               noiseReduction: { type: "near_field" },
               turnDetection: { type: "semantic_vad", eagerness: "auto" },
+              ...(entry.usdPerMinute !== undefined ? { usdPerMinute: entry.usdPerMinute } : {}),
             });
           }
         }
@@ -377,6 +394,7 @@ export function resolveLiveVoiceCatalog(
             apiKey: cred.apiKey,
             envVar: cred.envVar,
             baseUrl: gemBaseUrl,
+            usdPerMinute: 0.03,
           },
           {
             id: "gemini:gemini-2.5-flash-native-audio-preview-12-2025",
@@ -389,6 +407,7 @@ export function resolveLiveVoiceCatalog(
             apiKey: cred.apiKey,
             envVar: cred.envVar,
             baseUrl: gemBaseUrl,
+            usdPerMinute: 0.02,
           },
         );
       }
@@ -415,12 +434,22 @@ export function resolveLiveVoiceCatalog(
           envVar: cred.envVar,
           baseUrl: xaiUrl,
           inputAudioTranscription: null,
+          usdPerMinute: 0.05,
         });
       }
     }
   }
 
+  return buildLiveVoiceCatalog(config, models);
+}
+
+/** Pick the default model, voice, and effective transports for a set of resolved models. */
+function buildLiveVoiceCatalog(
+  config: UnharnessLiveVoiceConfig,
+  models: readonly ResolvedLiveVoiceModel[],
+): ResolvedLiveVoiceCatalog | null {
   if (models.length === 0) return null;
+  const configuredModel = config.model.trim();
 
   const defaultModel =
     (configuredModel
@@ -452,6 +481,134 @@ export function resolveLiveVoiceCatalog(
     transports,
     envVars,
   };
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter Realtime (Public Alpha) discovery, direct-OpenAI fallback, cost estimates
+// ---------------------------------------------------------------------------
+
+export const OPENROUTER_REALTIME_DISCOVERY_TIMEOUT_MS = 5_000;
+
+/** `wss://host/api/alpha/realtime` -> `https://host/api/alpha/realtime/models`. */
+export function openRouterRealtimeModelsUrl(wsBaseUrl: string): string {
+  const url = new URL(wsBaseUrl);
+  url.protocol = url.protocol === "ws:" ? "http:" : "https:";
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/models`;
+  url.search = "";
+  return url.toString();
+}
+
+/**
+ * Extract model ids from a `/realtime/models` body. Accepts `{ data: [...] }`, `{ models: [...] }`,
+ * or a plain array, whose entries are strings or objects with `id`/`slug`/`model`.
+ * Returns `null` when the shape is unrecognized so callers keep the curated catalog.
+ */
+export function parseRealtimeModelIds(body: unknown): Set<string> | null {
+  const list = Array.isArray(body)
+    ? body
+    : body && typeof body === "object"
+      ? ((body as { data?: unknown }).data ?? (body as { models?: unknown }).models)
+      : undefined;
+  if (!Array.isArray(list)) return null;
+  const ids = new Set<string>();
+  for (const entry of list) {
+    if (typeof entry === "string") {
+      if (entry.trim()) ids.add(entry.trim());
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    for (const field of ["id", "slug", "model"] as const) {
+      const value = (entry as Record<string, unknown>)[field];
+      if (typeof value === "string" && value.trim()) {
+        ids.add(value.trim());
+        break;
+      }
+    }
+  }
+  if (ids.size === 0 && list.length > 0) return null;
+  return ids;
+}
+
+export type OpenRouterRealtimeDiscovery =
+  | { readonly ok: true; readonly ids: ReadonlySet<string> }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Fetch the account's available OpenRouter Realtime models with a bounded timeout.
+ * Never throws: network, HTTP, and parse failures resolve to `{ ok: false }`.
+ */
+export async function discoverOpenRouterRealtimeModels(
+  model: Pick<ResolvedLiveVoiceModel, "apiKey" | "baseUrl">,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<OpenRouterRealtimeDiscovery> {
+  const fetchImpl = options.fetch ?? fetch;
+  try {
+    const response = await fetchImpl(
+      openRouterRealtimeModelsUrl(model.baseUrl ?? DEFAULT_OPENROUTER_REALTIME_WS_URL),
+      {
+        headers: model.apiKey ? { Authorization: `Bearer ${model.apiKey}` } : {},
+        signal: AbortSignal.timeout(options.timeoutMs ?? OPENROUTER_REALTIME_DISCOVERY_TIMEOUT_MS),
+      },
+    );
+    if (!response.ok) return { ok: false, reason: `HTTP ${response.status}` };
+    const ids = parseRealtimeModelIds(await response.json());
+    return ids ? { ok: true, ids } : { ok: false, reason: "unrecognized response shape" };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Drop OpenRouter models absent from `available`; other providers are untouched. */
+export function filterOpenRouterLiveVoiceModels(
+  config: UnharnessLiveVoiceConfig,
+  catalog: ResolvedLiveVoiceCatalog,
+  available: ReadonlySet<string>,
+): ResolvedLiveVoiceCatalog | null {
+  return buildLiveVoiceCatalog(
+    config,
+    catalog.models.filter((m) => m.provider !== "openrouter" || available.has(m.upstreamModel)),
+  );
+}
+
+/**
+ * Direct-OpenAI equivalent of an OpenRouter `openai/*` model, present only when the catalog
+ * already permits direct OpenAI (provider `auto` with `OPENAI_API_KEY`/`LIVE_VOICE_API_KEY`).
+ */
+export function findDirectOpenAiFallback(
+  catalog: ResolvedLiveVoiceCatalog,
+  model: ResolvedLiveVoiceModel,
+  transport: LiveVoiceTransport,
+): ResolvedLiveVoiceModel | undefined {
+  if (model.provider !== "openrouter" || !model.upstreamModel.startsWith("openai/")) {
+    return undefined;
+  }
+  const upstream = model.upstreamModel.slice("openai/".length);
+  return catalog.models.find(
+    (m) =>
+      m.provider === "openai" && m.upstreamModel === upstream && m.transports.includes(transport),
+  );
+}
+
+/** Actionable error detail for a failed OpenRouter Realtime (alpha) handshake. */
+export function describeOpenRouterHandshakeFailure(
+  model: ResolvedLiveVoiceModel,
+  error: unknown,
+): string {
+  const cause = error instanceof Error ? error.message : String(error);
+  const hint = model.upstreamModel.startsWith("openai/")
+    ? " or set OPENAI_API_KEY with provider: auto to fall back to direct OpenAI"
+    : "";
+  return `OpenRouter Realtime (alpha) handshake failed for "${model.id}": ${cause}. Check that ${model.envVar ?? "OPENROUTER_API_KEY"} has Realtime alpha access, choose another model${hint}.`;
+}
+
+/** Estimated USD for `seconds` of a call on `model` (0 when the model has no rate). */
+export function estimateLiveVoiceCostUsd(
+  model: Pick<ResolvedLiveVoiceModel, "usdPerMinute"> | undefined,
+  seconds: number,
+): number {
+  const rate = model?.usdPerMinute;
+  if (rate === undefined || !Number.isFinite(seconds) || seconds <= 0) return 0;
+  return (seconds / 60) * rate;
 }
 
 /** Construct a `LiveVoiceProvider` for one resolved catalog model. */
@@ -1068,6 +1225,7 @@ export class LiveVoiceUsageStore {
       transport: string,
       deltaSeconds: number,
       nowMs: number,
+      costUsd: number,
     ) => void,
   ) {
     this.db.run(`
@@ -1101,6 +1259,7 @@ export class LiveVoiceUsageStore {
     transport: string,
     deltaSeconds: number,
     nowMs = this.now(),
+    costUsd = 0,
   ): void {
     if (!Number.isFinite(deltaSeconds) || deltaSeconds <= 0) return;
     const day = utcDayKey(nowMs);
@@ -1113,7 +1272,7 @@ export class LiveVoiceUsageStore {
            updated_at = excluded.updated_at`,
       )
       .run(day, provider, transport, deltaSeconds, nowMs);
-    this.onRecordSeconds?.(provider, transport, deltaSeconds, nowMs);
+    this.onRecordSeconds?.(provider, transport, deltaSeconds, nowMs, costUsd);
   }
 
   getDailySeconds(nowMs = this.now()): number {

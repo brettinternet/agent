@@ -946,6 +946,7 @@ async function main() {
       voiceConfig: config.voice.stt.enabled ? config.voice.stt : undefined,
     });
     unharness.start();
+    void unharness.refreshLiveVoiceModels();
   }
   attentionMonitor?.start();
   keepalive?.start(config.supervision.attention.refresh_seconds * 1000);
