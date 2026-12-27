@@ -189,7 +189,8 @@ the full verification gate.
   resumable SSE, multi-session threads, inline approval/question/alert cards,
   thumbs feedback, stateful card resolution, Web Push with presence suppression,
   attachments, per-run traces, provider wait controls, and opt-in **Live Voice**
-  (`websocket` relay default; `webrtc` requires explicit `allow_webrtc: true`).
+  (`websocket` relay default; `webrtc` requires explicit `allow_webrtc: true`;
+  call minutes and estimated per-model USD appear in `/usage`).
 - **Telegram (optional fallback):** Disabled by default; supports text, voice
   STT, media/PDF attachments, inline approval & question buttons, and copyable
   drafts.

@@ -49,6 +49,11 @@ import {
   buildLiveVoiceInstructions,
   createAgentLiveContextPolicy,
   createLiveVoiceProviderForModel,
+  describeOpenRouterHandshakeFailure,
+  discoverOpenRouterRealtimeModels,
+  estimateLiveVoiceCostUsd,
+  filterOpenRouterLiveVoiceModels,
+  findDirectOpenAiFallback,
   type ResolvedLiveVoiceCatalog,
   type ResolvedLiveVoiceModel,
   resolveLiveVoiceCatalog,
@@ -111,6 +116,8 @@ export interface LiveAudioSocketData {
 export interface UnharnessLiveVoiceDeps {
   readonly liveVoiceConfig?: UnharnessLiveVoiceConfig;
   readonly liveVoiceProvider?: LiveVoiceProvider;
+  /** Per-model provider factory override (tests); defaults to `createLiveVoiceProviderForModel`. */
+  readonly createLiveVoiceProvider?: typeof createLiveVoiceProviderForModel;
   readonly liveVoiceEnv?: NodeJS.ProcessEnv;
   readonly liveAudioTicketTtlMs?: number;
   readonly liveMeteringIntervalMs?: number | null;
@@ -162,6 +169,7 @@ export interface UnharnessLiveVoiceDeps {
     transport: LiveVoiceTransport,
     deltaSeconds: number,
     nowMs: number,
+    costUsd: number,
   ) => void;
   readonly openDelegateSpan: (
     attributes: ReturnType<typeof sanitizeSpanAttributes>,
@@ -199,10 +207,10 @@ export class UnharnessLiveVoiceManager {
   private liveDelegationCounter = 0;
 
   private readonly liveVoiceConfig: UnharnessLiveVoiceConfig | null;
-  private readonly liveVoiceProvider: LiveVoiceProvider | null;
-  private readonly liveVoiceCatalog: ResolvedLiveVoiceCatalog | null;
+  private liveVoiceProvider: LiveVoiceProvider | null;
+  private liveVoiceCatalog: ResolvedLiveVoiceCatalog | null;
   private readonly liveVoiceProvidersByModel = new Map<string, LiveVoiceProvider>();
-  private readonly liveVoiceTransports: readonly LiveVoiceTransport[];
+  private liveVoiceTransports: readonly LiveVoiceTransport[];
   private readonly liveMeteringIntervalMs?: number | null;
   private readonly deps: UnharnessLiveVoiceDeps;
 
@@ -237,11 +245,7 @@ export class UnharnessLiveVoiceManager {
         );
         if (catalog) {
           this.liveVoiceCatalog = catalog;
-          this.liveVoiceProvider = createLiveVoiceProviderForModel(
-            deps.liveVoiceConfig,
-            catalog.defaultModel,
-          );
-          this.liveVoiceProvidersByModel.set(catalog.defaultModel.id, this.liveVoiceProvider);
+          this.liveVoiceProvider = this.getProviderForCatalogModel(catalog.defaultModel);
           this.liveVoiceTransports = [...catalog.transports];
         } else {
           this.liveVoiceCatalog = null;
@@ -257,13 +261,49 @@ export class UnharnessLiveVoiceManager {
     }
   }
 
+  /**
+   * Filter OpenRouter Realtime (Public Alpha) models against `/api/alpha/realtime/models`.
+   * Runs after boot with a bounded timeout; on any failure the curated catalog stays as-is.
+   */
+  async refreshOpenRouterRealtimeModels(
+    options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+  ): Promise<void> {
+    const catalog = this.liveVoiceCatalog;
+    const config = this.liveVoiceConfig;
+    const probe = catalog?.models.find((m) => m.provider === "openrouter");
+    if (!catalog || !config || !probe) return;
+
+    const discovery = await discoverOpenRouterRealtimeModels(probe, options);
+    if (!discovery.ok) {
+      console.warn(
+        `[unharness] OpenRouter Realtime discovery failed (${discovery.reason}); keeping curated Live Voice models`,
+      );
+      return;
+    }
+    // The catalog may have been refreshed concurrently; filter the current one.
+    const current = this.liveVoiceCatalog;
+    if (!current) return;
+    const filtered = filterOpenRouterLiveVoiceModels(config, current, discovery.ids);
+    const removed = current.models
+      .filter((m) => !filtered?.models.some((f) => f.id === m.id))
+      .map((m) => m.id);
+    if (removed.length === 0) return;
+    console.warn(
+      `[unharness] OpenRouter Realtime models unavailable for this account: ${removed.join(", ")}`,
+    );
+    for (const id of removed) this.liveVoiceProvidersByModel.delete(id);
+    this.liveVoiceCatalog = filtered;
+    this.liveVoiceTransports = filtered ? [...filtered.transports] : [];
+    this.liveVoiceProvider = filtered
+      ? this.getProviderForCatalogModel(filtered.defaultModel)
+      : null;
+  }
+
   private getProviderForCatalogModel(model: ResolvedLiveVoiceModel): LiveVoiceProvider {
     const existing = this.liveVoiceProvidersByModel.get(model.id);
     if (existing) return existing;
-    const created = createLiveVoiceProviderForModel(
-      this.liveVoiceConfig as UnharnessLiveVoiceConfig,
-      model,
-    );
+    const create = this.deps.createLiveVoiceProvider ?? createLiveVoiceProviderForModel;
+    const created = create(this.liveVoiceConfig as UnharnessLiveVoiceConfig, model);
     this.liveVoiceProvidersByModel.set(model.id, created);
     return created;
   }
@@ -623,10 +663,12 @@ export class UnharnessLiveVoiceManager {
     const lvConfig = this.liveVoiceConfig;
     let provider = this.liveVoiceProvider;
     let resolvedVoice: string | undefined = req.voice ?? lvConfig.voice;
+    const catalog = this.liveVoiceCatalog;
+    let selectedModel: ResolvedLiveVoiceModel | undefined;
 
-    if (this.liveVoiceCatalog) {
-      const targetModelId = req.model ?? this.liveVoiceCatalog.defaultModel.id;
-      const selectedModel = this.liveVoiceCatalog.models.find((m) => m.id === targetModelId);
+    if (catalog) {
+      const targetModelId = req.model ?? catalog.defaultModel.id;
+      selectedModel = catalog.models.find((m) => m.id === targetModelId);
       if (!selectedModel) {
         return problemResponse(400, "invalid_request", {
           detail: `Unsupported Live Voice model "${targetModelId}"`,
@@ -647,9 +689,7 @@ export class UnharnessLiveVoiceManager {
         }
         resolvedVoice =
           req.voice ??
-          (selectedModel.id === this.liveVoiceCatalog.defaultModel.id
-            ? this.liveVoiceCatalog.defaultVoice
-            : undefined) ??
+          (selectedModel.id === catalog.defaultModel.id ? catalog.defaultVoice : undefined) ??
           selectedModel.defaultVoice ??
           selectedModel.voices[0]?.id;
       }
@@ -736,11 +776,32 @@ export class UnharnessLiveVoiceManager {
                 "Configured Live Voice provider does not support WebSocket audio",
               );
             }
-            const started = await provider.startWebSocketCall({
-              instructions,
-              voice,
-              sessionId,
-            });
+            let started: Awaited<ReturnType<NonNullable<LiveVoiceProvider["startWebSocketCall"]>>>;
+            try {
+              started = await provider.startWebSocketCall({ instructions, voice, sessionId });
+            } catch (error) {
+              if (selectedModel?.provider !== "openrouter" || !catalog) throw error;
+              const fallback = findDirectOpenAiFallback(catalog, selectedModel, "websocket");
+              if (!fallback) {
+                throw new LiveVoiceProblemError(
+                  502,
+                  "invalid_request",
+                  describeOpenRouterHandshakeFailure(selectedModel, error),
+                );
+              }
+              console.warn(
+                `[unharness] OpenRouter Realtime handshake failed for ${selectedModel.id}; falling back to ${fallback.id}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+              const fallbackProvider = this.getProviderForCatalogModel(fallback);
+              if (!fallbackProvider.startWebSocketCall) throw error;
+              started = await fallbackProvider.startWebSocketCall({
+                instructions,
+                voice,
+                sessionId,
+              });
+              provider = fallbackProvider;
+              selectedModel = fallback;
+            }
             providerSession = started.session;
             audioSink = started.audioSink;
             audioStream = started.audioStream;
@@ -1062,6 +1123,7 @@ export class UnharnessLiveVoiceManager {
                 req.transport,
                 sample.deltaSeconds,
                 this.deps.now(),
+                estimateLiveVoiceCostUsd(selectedModel, sample.deltaSeconds),
               );
               if (!sample.final) {
                 const meterCheck = this.deps.checkLiveVoiceDailyBudget(

@@ -266,6 +266,8 @@ channels:
     # With provider: auto, available models are advertised dynamically from present keys
     # (OPENROUTER_API_KEY, OPENAI_API_KEY / LIVE_VOICE_API_KEY, GEMINI_API_KEY, XAI_API_KEY);
     # clients can switch models and voices in Settings while falling back to these defaults.
+    # OpenRouter Realtime is Public Alpha: models are filtered against /api/alpha/realtime/models
+    # after boot, and openai/* handshake failures fall back to direct OpenAI when OPENAI_API_KEY is set.
     live_voice:
       enabled: false
       provider: auto # auto | openai | openrouter | gemini | xai | realtime_ws | self_hosted

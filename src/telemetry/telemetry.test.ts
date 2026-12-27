@@ -593,7 +593,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       const lvReply = (await delegatedWaitPromise) as { text?: string } | null;
       expect(lvReply?.text).toContain("Live voice delegated reply.");
       await lvManager.handleEndCall("main", createdCall.call_id);
-      service.liveVoiceUsage.recordSeconds("openai", "websocket", 90, clock);
+      service.liveVoiceUsage.recordSeconds("openai", "websocket", 90, clock, 0.15);
 
       // 4. Production compaction path via service.compactContext() -> CompactionTask.beforeCompact
       const compactRes = await service.compactContext("Summarize earlier telemetry turns", "main");
@@ -782,6 +782,11 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
       expect(usageReply).toContain("`compaction`");
       expect(usageReply).toContain("`triage`");
       expect(usageReply).toContain("`live_voice`");
+      // Live Voice minutes and estimated per-model USD share one ledger row.
+      const liveVoiceModel = group("model").find((r) => r.key === "openai/websocket");
+      expect(liveVoiceModel?.cost_usd).toBeCloseTo(0.15, 9);
+      expect(liveVoiceModel?.duration_seconds).toBeGreaterThanOrEqual(90);
+      expect(usageReply).toMatch(/`openai\/websocket` — \*\*\$0\.15\*\* · `[^`]+`/);
       expect(usageReply).toContain("2026-06-09 → 2026-06-15 UTC");
       expect(usageReply).toContain("**By session**\n");
       expect(await handleSlashCommand(service, "usage", "today", "main")).toStartWith(

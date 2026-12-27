@@ -386,7 +386,8 @@ function formatUsageRow(dimension: string, row: UsageGroupRow): string[] {
   if (usageTokens(row) === 0 && (row.cost_usd ?? 0) === 0 && seconds > 0) {
     return [`- ${name} — \`${formatCallDuration(seconds)}\``];
   }
-  const cost = `- ${name} — **${formatCost(row.cost_usd ?? 0)}**`;
+  const duration = seconds > 0 ? ` · \`${formatCallDuration(seconds)}\`` : "";
+  const cost = `- ${name} — **${formatCost(row.cost_usd ?? 0)}**${duration}`;
   return usageTokens(row) > 0 ? [cost, `  ${formatUsageTokenParts(row).join(" · ")}`] : [cost];
 }
 

@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { FakeLiveVoiceProvider } from "@unharness/live-voice";
+import { generateUuidV7 } from "@unharness/protocol/conformance";
 import { IdempotencyStore, UspSessionHub } from "@unharness/protocol/server";
+import { UnharnessLiveVoiceConfigSchema } from "../../config.ts";
+import { parseRealtimeModelIds } from "../live-voice.ts";
 import { UnharnessLiveVoiceManager } from "./live-voice.ts";
 import type { UspSessionRuntime } from "./streams.ts";
 
@@ -132,5 +136,130 @@ describe("src/channels/unharness/live-voice", () => {
       "call_missing",
     );
     expect(missingCall.status).toBe(404);
+  });
+
+  test("parses OpenRouter /realtime/models bodies defensively", () => {
+    const ids = (body: unknown) => {
+      const parsed = parseRealtimeModelIds(body);
+      return parsed ? [...parsed].sort() : null;
+    };
+    expect(
+      ids({ data: [{ id: "openai/gpt-realtime-2.1" }, { id: "elevenlabs/realtime-v1-max" }] }),
+    ).toEqual(["elevenlabs/realtime-v1-max", "openai/gpt-realtime-2.1"]);
+    expect(ids({ models: [{ slug: "microsoft/realtime-flash-1" }] })).toEqual([
+      "microsoft/realtime-flash-1",
+    ]);
+    expect(ids(["openai/gpt-realtime-2.1", { model: "elevenlabs/realtime-v1-mini" }, 7])).toEqual([
+      "elevenlabs/realtime-v1-mini",
+      "openai/gpt-realtime-2.1",
+    ]);
+    expect(ids({ data: [] })).toEqual([]);
+    // Unrecognized shapes keep the curated catalog instead of hiding every model.
+    expect(ids({ error: "nope" })).toBeNull();
+    expect(ids({ data: [{ name: "x" }] })).toBeNull();
+    expect(ids("not json")).toBeNull();
+  });
+
+  const autoConfig = () =>
+    UnharnessLiveVoiceConfigSchema.parse({
+      enabled: true,
+      provider: "auto",
+      model: "elevenlabs/realtime-v1-max",
+      transports: ["websocket"],
+    });
+  const bothKeys = { OPENROUTER_API_KEY: "or-test", OPENAI_API_KEY: "oa-test" };
+  const modelIds = (mgr: UnharnessLiveVoiceManager) =>
+    mgr.getLiveVoiceCapability()?.models?.map((m) => m.id) ?? [];
+
+  test("filters OpenRouter Realtime models by alpha discovery and keeps the catalog when discovery fails", async () => {
+    const offline = makeManager({ liveVoiceConfig: autoConfig(), liveVoiceEnv: bothKeys });
+    const before = modelIds(offline);
+    expect(before).toContain("elevenlabs/realtime-v1-max");
+    await offline.refreshOpenRouterRealtimeModels({
+      fetch: (async () => {
+        throw new Error("network down");
+      }) as unknown as typeof fetch,
+    });
+    expect(modelIds(offline)).toEqual(before);
+
+    const requested: string[] = [];
+    const filtered = makeManager({ liveVoiceConfig: autoConfig(), liveVoiceEnv: bothKeys });
+    await filtered.refreshOpenRouterRealtimeModels({
+      fetch: (async (url: string, init?: RequestInit) => {
+        requested.push(`${url} ${new Headers(init?.headers).get("authorization")}`);
+        return Response.json({ data: [{ id: "openai/gpt-realtime-2.1" }] });
+      }) as unknown as typeof fetch,
+    });
+    expect(requested).toEqual(["https://openrouter.ai/api/alpha/realtime/models Bearer or-test"]);
+    expect(modelIds(filtered).filter((id) => !id.startsWith("openai:"))).toEqual([
+      "openai/gpt-realtime-2.1",
+    ]);
+    // The configured default was filtered out, so the first remaining model becomes default.
+    expect(filtered.getLiveVoiceCapability()?.default_model).toBe("openai/gpt-realtime-2.1");
+
+    const none = makeManager({
+      liveVoiceConfig: autoConfig(),
+      liveVoiceEnv: { OPENROUTER_API_KEY: "or-test" },
+    });
+    await none.refreshOpenRouterRealtimeModels({
+      fetch: (async () => Response.json({ data: [] })) as unknown as typeof fetch,
+    });
+    expect(none.isLiveVoiceEnabled()).toBe(false);
+  });
+
+  test("falls back from a failed OpenRouter handshake to direct OpenAI and meters estimated USD per model", async () => {
+    let nowMs = 10_000;
+    const metered: Array<[string, number, number]> = [];
+    const mgr = makeManager({
+      liveVoiceConfig: autoConfig(),
+      liveVoiceEnv: bothKeys,
+      now: () => nowMs,
+      createLiveVoiceProvider: (_config, model) =>
+        model.provider === "openrouter"
+          ? {
+              id: model.id,
+              transports: ["websocket"],
+              startWebSocketCall: async () => {
+                throw new Error("WebSocket closed before open (code 1006)");
+              },
+            }
+          : new FakeLiveVoiceProvider({ id: model.id, transports: ["websocket"] }),
+      recordLiveVoiceSeconds: (provider, _transport, seconds, _now, costUsd) => {
+        metered.push([provider, seconds, costUsd]);
+      },
+    });
+    const createCall = (model: string) =>
+      mgr.handleCreateCall(
+        "main",
+        new Request("http://localhost/calls", {
+          method: "POST",
+          body: JSON.stringify({
+            idempotency_key: generateUuidV7(),
+            transport: "websocket",
+            model,
+          }),
+        }),
+        "dev_1",
+      );
+
+    // No direct-OpenAI equivalent for ElevenLabs: actionable 502.
+    const failed = await createCall("elevenlabs/realtime-v1-max");
+    expect(failed.status).toBe(502);
+    const problem = (await failed.json()) as { detail: string };
+    expect(problem.detail).toContain(
+      'OpenRouter Realtime (alpha) handshake failed for "elevenlabs/realtime-v1-max"',
+    );
+    expect(problem.detail).toContain("OPENROUTER_API_KEY");
+
+    const created = await createCall("openai/gpt-realtime-2.1");
+    expect(created.status).toBe(201);
+    const { call_id } = (await created.json()) as { call_id: string };
+    nowMs += 120_000;
+    await mgr.handleEndCall("main", call_id);
+    expect(new Set(metered.map(([provider]) => provider))).toEqual(
+      new Set(["openai:gpt-realtime-2.1"]),
+    );
+    expect(metered.reduce((sum, [, seconds]) => sum + seconds, 0)).toBeCloseTo(120, 6);
+    expect(metered.reduce((sum, [, , costUsd]) => sum + costUsd, 0)).toBeCloseTo(0.2, 6);
   });
 });

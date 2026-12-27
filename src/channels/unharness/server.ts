@@ -906,8 +906,14 @@ export class UnharnessChannel {
         ),
       recordLiveVoiceCallStart: (provider, transport, nowMs) =>
         this.service.liveVoiceUsage.recordCallStart(provider, transport, nowMs),
-      recordLiveVoiceSeconds: (provider, transport, deltaSeconds, nowMs) =>
-        this.service.liveVoiceUsage.recordSeconds(provider, transport, deltaSeconds, nowMs),
+      recordLiveVoiceSeconds: (provider, transport, deltaSeconds, nowMs, costUsd) =>
+        this.service.liveVoiceUsage.recordSeconds(
+          provider,
+          transport,
+          deltaSeconds,
+          nowMs,
+          costUsd,
+        ),
       openDelegateSpan: (attributes) =>
         this.service.telemetry.openSpan({
           name: "agent.live_voice.delegate",
@@ -1403,6 +1409,11 @@ export class UnharnessChannel {
       fetch: (request, server) => this.handleFetch(request, server),
       websocket: this.liveVoice.createWebSocketHandlers(),
     });
+  }
+
+  /** Filter OpenRouter Realtime (alpha) Live Voice models; never throws or blocks boot. */
+  refreshLiveVoiceModels(): Promise<void> {
+    return this.liveVoice.refreshOpenRouterRealtimeModels();
   }
 
   async stop(): Promise<void> {
