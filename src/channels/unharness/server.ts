@@ -22,6 +22,7 @@ import {
   type MessagePart,
   MessageResolutionRequestSchema,
   type MessageResolutionResponse,
+  MessageSpeechRequestSchema,
   PushSubscriptionRequestSchema,
   type PushSubscriptionResponse,
   type QuestionRequest,
@@ -44,6 +45,7 @@ import {
   USAGE_SUMMARY_DAYS_MAX,
   USP_BASE_PATH,
   USP_PROTOCOL_VERSION,
+  type VoiceTtsCapability,
 } from "@unharness/protocol";
 import {
   buildClearCookieHeader,
@@ -76,7 +78,7 @@ import {
   validateCookieOrigin,
   validateVapidSubject,
 } from "@unharness/protocol/server";
-import type { UnharnessLiveVoiceConfig } from "../../config.ts";
+import type { UnharnessLiveVoiceConfig, UnharnessTtsConfig } from "../../config.ts";
 import { parseClientContext } from "../../context.ts";
 import { type MessagePart as BusMessagePart, DEFAULT_SESSION_ID } from "../../events/types.ts";
 import { ProactiveResolutionStore } from "../../feedback/resolutions.ts";
@@ -101,6 +103,14 @@ import {
   type PreparedAttachment,
   prepareAttachment,
 } from "../media.ts";
+import {
+  resolveAvailableTtsCatalog,
+  SpeechSynthesisError,
+  type SpeechSynthesizerDeps,
+  type SynthesizedSpeech,
+  type SynthesizeSpeechInput,
+  synthesizeSpeech,
+} from "../tts.ts";
 import type { AudioBufferInput, VoiceConfig, VoiceTranscriberDeps } from "../voice.ts";
 import { createWebPushTransport, loadOrCreateVapidKeys } from "../web-push.ts";
 import { handleArtifactRequest } from "./artifacts.ts";
@@ -575,6 +585,12 @@ export interface UnharnessChannelOptions {
   messageResolution?: boolean;
   /** Optional Live Voice (`usp/1 live_voice`) configuration. Off by default. */
   liveVoiceConfig?: UnharnessLiveVoiceConfig;
+  /** Optional Read Aloud TTS (`usp/1 voice_tts`) configuration. */
+  ttsConfig?: UnharnessTtsConfig;
+  /** Optional dependency overrides for Read Aloud TTS synthesis (tests). */
+  ttsDeps?: SpeechSynthesizerDeps;
+  /** Optional direct speech synthesizer override (tests). */
+  synthesizeSpeech?: (input: SynthesizeSpeechInput) => Promise<SynthesizedSpeech>;
   /** Optional custom/fake `LiveVoiceProvider` override (primarily for tests). */
   liveVoiceProvider?: LiveVoiceProvider;
   /** Optional environment override for Live Voice credential resolution (defaults to `process.env`). */
@@ -678,6 +694,11 @@ export class UnharnessChannel {
 
   private readonly streams: UnharnessStreamBridge;
   private readonly liveVoice: UnharnessLiveVoiceManager;
+  private readonly ttsConfig?: UnharnessTtsConfig;
+  private readonly ttsDeps?: SpeechSynthesizerDeps;
+  private readonly synthesizeSpeechOverride?: (
+    input: SynthesizeSpeechInput,
+  ) => Promise<SynthesizedSpeech>;
   readonly liveAudioTickets: LiveAudioTicketManager;
   readonly liveCallRegistry: LiveCallRegistry;
 
@@ -833,6 +854,10 @@ export class UnharnessChannel {
       },
       now: this.now,
     });
+
+    this.ttsConfig = options.ttsConfig;
+    this.ttsDeps = options.ttsDeps;
+    this.synthesizeSpeechOverride = options.synthesizeSpeech;
 
     this.liveVoice = new UnharnessLiveVoiceManager({
       liveVoiceConfig: options.liveVoiceConfig,
@@ -1611,6 +1636,20 @@ export class UnharnessChannel {
       );
     }
 
+    const messageSpeechMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)\/speech$/.exec(subPath);
+    if (method === "POST" && messageSpeechMatch?.[1] && messageSpeechMatch[2]) {
+      const auth = await this.devices.authenticateRequest(request, {
+        requiredScope: "read",
+        allowedOrigins,
+      });
+      if (!auth.ok) return auth.response();
+      return this.handleMessageSpeech(
+        request,
+        decodeURIComponent(messageSpeechMatch[1]),
+        decodeURIComponent(messageSpeechMatch[2]),
+      );
+    }
+
     const messageDeleteMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && messageDeleteMatch?.[1] && messageDeleteMatch[2]) {
       const auth = await this.devices.authenticateRequest(request, {
@@ -2023,6 +2062,7 @@ export class UnharnessChannel {
         run_traces: true,
         usage_summary: true,
         voice_stt: this.isVoiceSttEnabled(),
+        voice_tts: this.getVoiceTtsCapability() ?? false,
         live_voice: this.getLiveVoiceCapability() ?? false,
         push:
           this.pushDispatcher && this.vapidPublicKey
@@ -3575,6 +3615,154 @@ export class UnharnessChannel {
 
   private async handleTranscribe(request: Request): Promise<Response> {
     return this.liveVoice.handleTranscribe(request);
+  }
+
+  private getVoiceTtsCapability(): VoiceTtsCapability | boolean | null {
+    if (this.ttsConfig) {
+      const catalog = resolveAvailableTtsCatalog(this.ttsConfig, this.ttsDeps?.env);
+      if (catalog) return catalog.capability;
+    }
+    if (this.synthesizeSpeechOverride) {
+      return true;
+    }
+    return null;
+  }
+
+  private extractSessionMessageText(runtime: UspSessionRuntime, messageId: string): string {
+    let latestText = "";
+    let beforeSeq: number | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const history = runtime.log.getHistory({
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        limit: 200,
+      });
+      for (const ev of history.events) {
+        if (
+          (ev.event === "message.created" || ev.event === "message.updated") &&
+          ev.data.message_id === messageId &&
+          Array.isArray(ev.data.parts)
+        ) {
+          const parts: unknown[] = ev.data.parts;
+          const text = parts
+            .filter(
+              (p): p is { type: "text"; text: string } =>
+                typeof p === "object" &&
+                p !== null &&
+                (p as { type?: unknown }).type === "text" &&
+                typeof (p as { text?: unknown }).text === "string",
+            )
+            .map((p) => p.text)
+            .join("\n")
+            .trim();
+          if (text.length > 0) latestText = text;
+        }
+      }
+      if (!history.has_more || history.events.length === 0) break;
+      const firstSeq =
+        typeof history.events[0]?.data.seq === "number" ? history.events[0].data.seq : undefined;
+      if (firstSeq === undefined || firstSeq === beforeSeq) break;
+      beforeSeq = firstSeq;
+    }
+    return latestText;
+  }
+
+  private async handleMessageSpeech(
+    request: Request,
+    sessionId: string,
+    messageId: string,
+  ): Promise<Response> {
+    if (!this.getVoiceTtsCapability()) {
+      return problemResponse(501, "capability_unsupported", {
+        detail: "Read Aloud TTS is not enabled on this backend",
+      });
+    }
+    const runtime = this.getSessionRuntime(sessionId);
+    if (!runtime) {
+      return problemResponse(404, "not_found", { detail: `Session "${sessionId}" not found` });
+    }
+    if (runtime.log.isMessageDeleted(messageId) || !runtime.log.hasMessage(messageId)) {
+      return problemResponse(404, "not_found", { detail: `Message "${messageId}" not found` });
+    }
+    if (runtime.log.getMessageRole(messageId) !== "assistant") {
+      return problemResponse(409, "invalid_request", {
+        title: "Not An Assistant Message",
+        detail: `Message "${messageId}" is not an assistant message`,
+      });
+    }
+
+    let requestedModel: string | undefined;
+    let requestedVoice: string | undefined;
+    const rawBody = await request.text();
+    if (rawBody.trim().length > 0) {
+      if (Buffer.byteLength(rawBody, "utf8") > MAX_FEEDBACK_BODY_BYTES) {
+        return problemResponse(413, "payload_too_large", {
+          detail: "Speech request body exceeds maximum size",
+        });
+      }
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return problemResponse(400, "invalid_request", { detail: "Malformed JSON body" });
+      }
+      const parsed = MessageSpeechRequestSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        return problemResponse(400, "invalid_request", { detail: parsed.error.message });
+      }
+      requestedModel = parsed.data.model;
+      requestedVoice = parsed.data.voice;
+    }
+
+    const text = this.extractSessionMessageText(runtime, messageId);
+    if (!text) {
+      return problemResponse(409, "invalid_request", {
+        title: "No Speakable Text",
+        detail: `Message "${messageId}" has no speakable text`,
+      });
+    }
+
+    try {
+      const synthInput: SynthesizeSpeechInput = {
+        text,
+        ...(requestedModel ? { model: requestedModel } : {}),
+        ...(requestedVoice ? { voice: requestedVoice } : {}),
+        signal: request.signal,
+      };
+      const result = this.synthesizeSpeechOverride
+        ? await this.synthesizeSpeechOverride(synthInput)
+        : await synthesizeSpeech(synthInput, this.ttsConfig as UnharnessTtsConfig, this.ttsDeps);
+      return new Response(new Uint8Array(result.bytes), {
+        status: 200,
+        headers: {
+          "Content-Type": result.contentType,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch (error) {
+      if (error instanceof SpeechSynthesisError) {
+        switch (error.code) {
+          case "provider_unavailable":
+            return problemResponse(501, "capability_unsupported", { detail: error.message });
+          case "invalid_request":
+            return problemResponse(400, "invalid_request", { detail: error.message });
+          case "no_speakable_text":
+            return problemResponse(409, "invalid_request", {
+              title: "No Speakable Text",
+              detail: error.message,
+            });
+          case "synthesis_failed":
+            return problemResponse(502, "invalid_request", {
+              title: "Speech Synthesis Failed",
+              detail: error.message,
+            });
+        }
+      }
+      return problemResponse(500, "invalid_request", {
+        title: "Speech Synthesis Failed",
+        detail: error instanceof Error ? error.message : "Speech synthesis failed",
+      });
+    }
   }
 
   private getLiveVoiceCapability() {

@@ -9,6 +9,7 @@ import {
 } from "./browser/policy.ts";
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
 import { parseAllowedUsers } from "./channels/telegram.ts";
+import { resolveAvailableTtsCatalog } from "./channels/tts.ts";
 import {
   type AgentConfig,
   collectHostTrustProfiles,
@@ -480,6 +481,29 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   } else if (config.channels.unharness.enabled) {
     checks.push({ name: "unharness:live_voice", status: "info", detail: "disabled" });
+  }
+
+  // 5d. Unharness Read Aloud TTS
+  if (config.channels.unharness.enabled) {
+    const ttsCfg = config.channels.unharness.tts;
+    if (!ttsCfg.enabled) {
+      checks.push({ name: "unharness:tts", status: "info", detail: "disabled" });
+    } else {
+      const catalog = resolveAvailableTtsCatalog(ttsCfg, env);
+      if (!catalog) {
+        checks.push({
+          name: "unharness:tts",
+          status: "info",
+          detail: "enabled in config, but no OPENROUTER_API_KEY or OPENAI_API_KEY present",
+        });
+      } else {
+        checks.push({
+          name: "unharness:tts",
+          status: "pass",
+          detail: `default=${catalog.defaultModel} (voice=${catalog.defaultVoice}); ${catalog.entries.length} model(s) advertised`,
+        });
+      }
+    }
   }
 
   // 6b. Agent Inbox & notification-proxy checks

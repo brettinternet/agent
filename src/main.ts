@@ -942,6 +942,7 @@ async function main() {
           }
         : undefined,
       liveVoiceConfig: uhCfg.live_voice,
+      ttsConfig: uhCfg.tts,
       voiceConfig: config.channels.telegram.voice.enabled
         ? config.channels.telegram.voice
         : undefined,

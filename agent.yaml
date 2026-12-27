@@ -261,6 +261,14 @@ channels:
     max_attachment_mb: 10
     # Advertise and accept thumbs up/down (+ optional note) on proactive assistant messages (usp/1 message_feedback).
     message_feedback: true
+    # Read Aloud TTS (usp/1 voice_tts) for assistant replies.
+    # Models and voices are advertised dynamically based on available API keys (OPENROUTER_API_KEY / OPENAI_API_KEY);
+    # clients can switch models/voices in Settings while falling back to these defaults.
+    tts:
+      enabled: true
+      model: elevenlabs/eleven-v4-turbo
+      voice: george
+      max_chars: 12000
     # Optional full-duplex Live Voice (usp/1 live_voice) fronting the durable agent. Off by default.
     # Credentials are declared fail-closed in .env.schema (LIVE_VOICE_API_KEY / OPENAI_API_KEY).
     live_voice:

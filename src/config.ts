@@ -771,6 +771,30 @@ export const UnharnessLiveVoiceConfigSchema = z
 
 export type UnharnessLiveVoiceConfig = z.infer<typeof UnharnessLiveVoiceConfigSchema>;
 
+export const DEFAULT_UNHARNESS_TTS_CONFIG = {
+  enabled: true,
+  model: "elevenlabs/eleven-v4-turbo",
+  voice: "george",
+  max_chars: 12_000,
+} as const;
+
+export const UnharnessTtsConfigSchema = z
+  .object({
+    enabled: z.boolean().default(DEFAULT_UNHARNESS_TTS_CONFIG.enabled),
+    model: z.string().min(1).max(128).default(DEFAULT_UNHARNESS_TTS_CONFIG.model),
+    voice: z.string().min(1).max(128).default(DEFAULT_UNHARNESS_TTS_CONFIG.voice),
+    speed: z.number().min(0.5).max(2.0).optional(),
+    max_chars: z
+      .number()
+      .int()
+      .min(200)
+      .max(50_000)
+      .default(DEFAULT_UNHARNESS_TTS_CONFIG.max_chars),
+  })
+  .strict();
+
+export type UnharnessTtsConfig = z.infer<typeof UnharnessTtsConfigSchema>;
+
 export const UnharnessChannelConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
@@ -790,6 +814,7 @@ export const UnharnessChannelConfigSchema = z.object({
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
   max_attachment_mb: z.number().int().min(1).max(20).default(10),
   message_feedback: z.boolean().default(true),
+  tts: UnharnessTtsConfigSchema.default(() => ({ ...DEFAULT_UNHARNESS_TTS_CONFIG })),
   live_voice: UnharnessLiveVoiceConfigSchema.default(() => ({
     ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,
     voices: DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG.voices.map((v) => ({ ...v })),
