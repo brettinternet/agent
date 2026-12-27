@@ -220,13 +220,6 @@ channels:
     adaptive_debounce: true
     # How messages arriving mid-run enter Pi Durable's inbox: steer | followUp.
     when_busy: steer
-    voice:
-      enabled: true
-      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
-      mlx_model: mlx-community/whisper-small.en-mlx
-      openrouter_model: openai/whisper-large-v3-turbo
-      openai_model: gpt-4o-mini-transcribe
-      allow_cloud_fallback: false
     media:
       # Accept inbound photos, image/text/PDF/Office documents, stickers, videos, and video notes.
       enabled: true
@@ -317,6 +310,21 @@ channels:
       allow_spoken_question_answers: false
       # Restricted-host context is always withheld from third-party providers; only self_hosted may opt in.
       allow_restricted_context: false
+
+# Channel-neutral speech-to-text for Telegram voice notes and Unharness dictation (usp/1 voice_stt).
+# Local Whisper binaries on PATH are always eligible. Cloud models (OPENROUTER_API_KEY, OPENAI_API_KEY,
+# DEEPGRAM_API_KEY, ELEVENLABS_API_KEY) are advertised and used only with allow_cloud_fallback: true
+# or a cloud provider. Legacy channels.telegram.voice is still read.
+voice:
+  stt:
+    enabled: true
+    provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai | deepgram | elevenlabs
+    mlx_model: mlx-community/whisper-small.en-mlx
+    openrouter_model: openai/whisper-large-v3-turbo
+    openai_model: gpt-4o-mini-transcribe
+    deepgram_model: nova-3
+    elevenlabs_model: scribe_v2
+    allow_cloud_fallback: false
 
 extensions:
   memory:

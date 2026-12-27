@@ -101,10 +101,12 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   per-turn `client_context` (`device`, `input`, `timezone`) into an ephemeral
   `beforeRequest` harness hint (never persisted as memory or shown as a user
   bubble, and never silently re-zoning stored schedules); exposes
-  `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG, local or OpenRouter-first cloud
-  STT); and enforces exact `allowedOrigins`, `Secure; HttpOnly; SameSite=Strict`
-  cookies behind HTTPS / `X-Forwarded-Proto: https`, and per-IP + global
-  sliding-window rate limiting on `POST /usp/v1/pair`.
+  `POST /usp/v1/transcribe` (Opus/MP4/M4A/OGG; optional `?model=` from the
+  `voice_stt` catalog of local Whisper and opt-in OpenRouter, OpenAI, Deepgram,
+  or ElevenLabs models, 400 on unknown); and enforces exact `allowedOrigins`,
+  `Secure; HttpOnly; SameSite=Strict` cookies behind HTTPS /
+  `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate limiting
+  on `POST /usp/v1/pair`.
   - **Pairing workflow (`scripts/pair.ts`, `task pair`, `agent pair`):**
     Out-of-band CLI pairing mints a single-use expiring 256-bit code stored
     hashed in `usp_pairing_codes` via `DeviceRegistry` +

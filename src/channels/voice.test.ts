@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { TelegramChannel } from "./telegram.ts";
 import {
   normalizeAudioMimeType,
+  resolveAvailableSttCatalog,
   transcribeAudioBuffer,
   transcribeAudioFile,
+  transcribeWithCloudProvider,
   VoiceTranscriptionError,
 } from "./voice.ts";
 
@@ -535,5 +537,169 @@ describe("Channel-neutral audio buffer transcription", () => {
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("STT model catalog and direct cloud adapters", () => {
+  const baseConfig = {
+    enabled: true,
+    provider: "auto" as const,
+    mlx_model: "mlx-community/whisper-small.en-mlx",
+    openai_model: "gpt-4o-mini-transcribe",
+    allow_cloud_fallback: false,
+  };
+  const allKeys = {
+    OPENROUTER_API_KEY: "sk-or-synthetic",
+    OPENAI_API_KEY: "sk-openai-synthetic",
+    DEEPGRAM_API_KEY: "dg-synthetic",
+    ELEVENLABS_API_KEY: "el-synthetic",
+  };
+  const ids = (catalog: ReturnType<typeof resolveAvailableSttCatalog>) =>
+    catalog?.capability.models.map((m) => m.id);
+
+  it("resolves models from local binaries and present keys, gates cloud, and fails closed", () => {
+    const none = { which: () => null, env: {} };
+    expect(resolveAvailableSttCatalog(baseConfig, none)).toBeNull();
+    // Keys alone never expose cloud STT without an explicit cloud opt-in.
+    expect(resolveAvailableSttCatalog(baseConfig, { which: () => null, env: allKeys })).toBeNull();
+
+    const cloud = resolveAvailableSttCatalog(
+      { ...baseConfig, allow_cloud_fallback: true },
+      { which: () => null, env: allKeys },
+    );
+    expect(ids(cloud)).toEqual([
+      "openrouter:openai/whisper-large-v3-turbo",
+      "openai:gpt-4o-mini-transcribe",
+      "deepgram:nova-3",
+      "elevenlabs:scribe_v2",
+    ]);
+    expect(cloud?.capability.default_model).toBe("openrouter:openai/whisper-large-v3-turbo");
+
+    const local = resolveAvailableSttCatalog(
+      { ...baseConfig, allow_cloud_fallback: true },
+      {
+        which: (bin) => (bin === "mlx_whisper" ? "/usr/bin/mlx_whisper" : null),
+        env: { DEEPGRAM_API_KEY: "dg-synthetic" },
+      },
+    );
+    expect(ids(local)).toEqual(["local:mlx_whisper", "deepgram:nova-3"]);
+    expect(local?.capability.default_model).toBe("local:mlx_whisper");
+
+    // A cloud provider is an explicit opt-in: keyed cloud models list, provider is default.
+    const deepgram = resolveAvailableSttCatalog(
+      { ...baseConfig, provider: "deepgram" },
+      { which: () => null, env: { DEEPGRAM_API_KEY: "dg", ELEVENLABS_API_KEY: "el" } },
+    );
+    expect(ids(deepgram)).toEqual(["deepgram:nova-3", "elevenlabs:scribe_v2"]);
+    expect(deepgram?.capability.default_model).toBe("deepgram:nova-3");
+
+    expect(
+      resolveAvailableSttCatalog(
+        { ...baseConfig, enabled: false, allow_cloud_fallback: true },
+        { which: () => null, env: allKeys },
+      ),
+    ).toBeNull();
+  });
+
+  it("routes explicit Deepgram and ElevenLabs selections with bounded, secret-free requests", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "agent-voice-direct-"));
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.includes("deepgram")) {
+        return Response.json({
+          results: { channels: [{ alternatives: [{ transcript: " deepgram text " }] }] },
+        });
+      }
+      return Response.json({ text: "elevenlabs text" });
+    };
+    const deps = { tempRoot, which: () => null, env: allKeys, fetchImpl };
+    const config = { ...baseConfig, allow_cloud_fallback: true };
+    const audio = { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/x-m4a" };
+
+    try {
+      expect(await transcribeAudioBuffer(audio, config, deps, { model: "deepgram:nova-3" })).toBe(
+        "deepgram text",
+      );
+      const dg = calls[0] as { url: string; init: RequestInit };
+      expect(dg.url).toBe("https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true");
+      const dgHeaders = dg.init.headers as Record<string, string>;
+      expect(dgHeaders.Authorization).toBe("Token dg-synthetic");
+      expect(dgHeaders["Content-Type"]).toBe("audio/mp4");
+      expect(dg.init.signal).toBeInstanceOf(AbortSignal);
+
+      expect(
+        await transcribeAudioBuffer(audio, config, deps, { model: "elevenlabs:scribe_v2" }),
+      ).toBe("elevenlabs text");
+      const el = calls[1] as { url: string; init: RequestInit };
+      expect(el.url).toBe("https://api.elevenlabs.io/v1/speech-to-text");
+      expect((el.init.headers as Record<string, string>)["xi-api-key"]).toBe("el-synthetic");
+      expect((el.init.body as FormData).get("model_id")).toBe("scribe_v2");
+      expect(el.init.signal).toBeInstanceOf(AbortSignal);
+      expect(calls.length).toBe(2);
+
+      // Unknown or cloud-gated models fail closed before any request.
+      await expect(
+        transcribeAudioBuffer(audio, config, deps, { model: "deepgram:nova-9" }),
+      ).rejects.toMatchObject({ code: "invalid_model" });
+      await expect(
+        transcribeAudioBuffer(audio, baseConfig, deps, { model: "deepgram:nova-3" }),
+      ).rejects.toMatchObject({ code: "invalid_model" });
+      expect(calls.length).toBe(2);
+      expect(await readdir(tempRoot)).toEqual([]);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("validates input before upload and keeps timeouts and errors free of API keys", async () => {
+    let fetched = 0;
+    const neverFetch = async () => {
+      fetched += 1;
+      return Response.json({ text: "" });
+    };
+    const req = { bytes: new Uint8Array([1, 2]), apiKey: "dg-secret-key", model: "nova-3" };
+
+    await expect(
+      transcribeWithCloudProvider(
+        "deepgram",
+        { ...req, contentType: "text/plain" },
+        { fetchImpl: neverFetch },
+      ),
+    ).rejects.toMatchObject({ code: "unsupported_media_type" });
+    await expect(
+      transcribeWithCloudProvider(
+        "elevenlabs",
+        { ...req, bytes: new Uint8Array(2048), contentType: "audio/webm" },
+        { fetchImpl: neverFetch, maxBytes: 1024 },
+      ),
+    ).rejects.toMatchObject({ code: "payload_too_large" });
+    expect(fetched).toBe(0);
+
+    const echoKey = async () =>
+      Response.json(
+        { err_msg: "bad", message: "Invalid credentials dg-secret-key" },
+        { status: 401 },
+      );
+    const rejected = transcribeWithCloudProvider(
+      "deepgram",
+      { ...req, contentType: "audio/ogg" },
+      { fetchImpl: echoKey },
+    );
+    await expect(rejected).rejects.toThrow(
+      "Deepgram transcription failed (HTTP 401): Invalid credentials [redacted]",
+    );
+
+    const hang = (_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    const timedOut = await transcribeWithCloudProvider(
+      "elevenlabs",
+      { ...req, apiKey: "el-secret-key", contentType: "audio/mp4" },
+      { fetchImpl: hang, timeoutMs: 20 },
+    ).catch((error: unknown) => error);
+    expect(timedOut).toBeInstanceOf(VoiceTranscriptionError);
+    expect((timedOut as Error).message).toBe("ElevenLabs transcription timed out after 1s");
   });
 });

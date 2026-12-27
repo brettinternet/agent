@@ -115,6 +115,7 @@ export const CONFIG_V2_TOP_LEVEL_KEYS = new Set<string>([
   "inbox",
   "supervision",
   "channels",
+  "voice",
   "extensions",
 ]);
 
@@ -357,17 +358,36 @@ const DEFAULT_CONTEXT_CONFIG: ContextConfig = {
   tool_schema_warn_chars: DEFAULT_TOOL_SCHEMA_WARN_CHARS,
 };
 
-export const TelegramVoiceConfigSchema = z.object({
+export const STT_PROVIDERS = [
+  "auto",
+  "mlx_whisper",
+  "whisper_cpp",
+  "openrouter",
+  "openai",
+  "deepgram",
+  "elevenlabs",
+] as const;
+
+/** Channel-neutral speech-to-text config (`voice.stt`), shared by Telegram and Unharness. */
+export const SttConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  provider: z.enum(["auto", "mlx_whisper", "whisper_cpp", "openrouter", "openai"]).default("auto"),
+  provider: z.enum(STT_PROVIDERS).default("auto"),
   mlx_model: z.string().min(1).default("mlx-community/whisper-small.en-mlx"),
   whisper_cpp_model: z.string().min(1).optional(),
   openrouter_model: z.string().min(1).optional(),
   openai_model: z.string().min(1).default("gpt-4o-mini-transcribe"),
+  deepgram_model: z.string().min(1).optional(),
+  elevenlabs_model: z.string().min(1).optional(),
   allow_cloud_fallback: z.boolean().default(false),
 });
 
-export type TelegramVoiceConfig = z.infer<typeof TelegramVoiceConfigSchema>;
+export type SttConfig = z.infer<typeof SttConfigSchema>;
+
+export const VoiceConfigSchema = z
+  .object({
+    stt: SttConfigSchema.default(() => SttConfigSchema.parse({})),
+  })
+  .strict();
 
 export const TelegramMediaConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -915,14 +935,6 @@ export const AgentConfigSchema = z
             debounce_ms: z.number().int().min(0).max(10_000).default(1200),
             adaptive_debounce: z.boolean().default(false),
             when_busy: z.enum(["steer", "followUp"]).default("steer"),
-            voice: TelegramVoiceConfigSchema.default({
-              enabled: true,
-              provider: "auto",
-              mlx_model: "mlx-community/whisper-small.en-mlx",
-              openrouter_model: "openai/whisper-large-v3-turbo",
-              openai_model: "gpt-4o-mini-transcribe",
-              allow_cloud_fallback: false,
-            }),
             media: TelegramMediaConfigSchema.default({
               enabled: true,
               max_download_mb: 20,
@@ -935,14 +947,6 @@ export const AgentConfigSchema = z
             debounce_ms: 1200,
             adaptive_debounce: false,
             when_busy: "steer",
-            voice: {
-              enabled: true,
-              provider: "auto",
-              mlx_model: "mlx-community/whisper-small.en-mlx",
-              openrouter_model: "openai/whisper-large-v3-turbo",
-              openai_model: "gpt-4o-mini-transcribe",
-              allow_cloud_fallback: false,
-            },
             media: {
               enabled: true,
               max_download_mb: 20,
@@ -984,13 +988,6 @@ export const AgentConfigSchema = z
           debounce_ms: 1200,
           adaptive_debounce: false,
           when_busy: "steer" as const,
-          voice: {
-            enabled: true,
-            provider: "auto" as const,
-            mlx_model: "mlx-community/whisper-small.en-mlx",
-            openai_model: "gpt-4o-mini-transcribe",
-            allow_cloud_fallback: false,
-          },
           media: {
             enabled: true,
             max_download_mb: 20,
@@ -1008,6 +1005,7 @@ export const AgentConfigSchema = z
         },
         unharness: UnharnessChannelConfigSchema.parse({}),
       })),
+    voice: VoiceConfigSchema.default(() => VoiceConfigSchema.parse({})),
     extensions: z
       .record(z.string(), z.unknown())
       .default({})
@@ -1210,6 +1208,26 @@ function parseBooleanEnv(raw: string, envName: string): boolean {
   throw new Error(`Invalid ${envName}: expected true/false or 1/0`);
 }
 
+/**
+ * Moves a file's legacy `channels.telegram.voice` block into `voice.stt` before
+ * cross-file merging, so a legacy override in `agent.local.yaml` still wins over
+ * `voice.stt` defaults in `agent.yaml`. Within one file, explicit `voice.stt`
+ * keys take precedence over the legacy block.
+ */
+function migrateLegacyVoiceConfig(raw: Record<string, unknown>): Record<string, unknown> {
+  const channels = raw.channels;
+  if (!isPlainObject(channels)) return raw;
+  const telegram = channels.telegram;
+  if (!isPlainObject(telegram) || !("voice" in telegram)) return raw;
+  const { voice: legacy, ...telegramRest } = telegram;
+  const voice = isPlainObject(raw.voice) ? raw.voice : {};
+  return {
+    ...raw,
+    channels: { ...channels, telegram: telegramRest },
+    voice: { ...voice, stt: deepMerge(legacy, voice.stt) },
+  };
+}
+
 export function loadConfig(
   rootDir: string = process.cwd(),
   env: Record<string, string | undefined> = process.env,
@@ -1221,8 +1239,12 @@ export function loadConfig(
   const hasBase = existsSync(basePath);
   const hasLocal = existsSync(localPath);
 
-  const base = hasBase ? assertConfigV2File(parseYamlFile(basePath), "agent.yaml") : {};
-  const local = hasLocal ? assertConfigV2File(parseYamlFile(localPath), "agent.local.yaml") : {};
+  const base = hasBase
+    ? migrateLegacyVoiceConfig(assertConfigV2File(parseYamlFile(basePath), "agent.yaml"))
+    : {};
+  const local = hasLocal
+    ? migrateLegacyVoiceConfig(assertConfigV2File(parseYamlFile(localPath), "agent.local.yaml"))
+    : {};
   const merged = deepMerge(base, local);
   const parsed = structuredClone(AgentConfigSchema.parse(merged));
 
@@ -1309,27 +1331,23 @@ export function loadConfig(
     parsed.channels.unharness.live_voice.base_url = rawBaseUrl;
   }
   if (env.AGENT_VOICE_PROVIDER?.trim()) {
-    const provider = TelegramVoiceConfigSchema.shape.provider.safeParse(
-      env.AGENT_VOICE_PROVIDER.trim(),
-    );
+    const provider = SttConfigSchema.shape.provider.safeParse(env.AGENT_VOICE_PROVIDER.trim());
     if (!provider.success) {
-      throw new Error(
-        "Invalid AGENT_VOICE_PROVIDER: expected auto, mlx_whisper, whisper_cpp, openrouter, or openai",
-      );
+      throw new Error(`Invalid AGENT_VOICE_PROVIDER: expected ${STT_PROVIDERS.join(", ")}`);
     }
-    parsed.channels.telegram.voice.provider = provider.data;
+    parsed.voice.stt.provider = provider.data;
   }
   if (env.AGENT_VOICE_ALLOW_CLOUD_FALLBACK?.trim()) {
-    parsed.channels.telegram.voice.allow_cloud_fallback = parseBooleanEnv(
+    parsed.voice.stt.allow_cloud_fallback = parseBooleanEnv(
       env.AGENT_VOICE_ALLOW_CLOUD_FALLBACK,
       "AGENT_VOICE_ALLOW_CLOUD_FALLBACK",
     );
   }
   if (env.AGENT_VOICE_OPENROUTER_MODEL?.trim()) {
-    parsed.channels.telegram.voice.openrouter_model = env.AGENT_VOICE_OPENROUTER_MODEL.trim();
+    parsed.voice.stt.openrouter_model = env.AGENT_VOICE_OPENROUTER_MODEL.trim();
   }
   if (env.AGENT_VOICE_OPENAI_MODEL?.trim()) {
-    parsed.channels.telegram.voice.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
+    parsed.voice.stt.openai_model = env.AGENT_VOICE_OPENAI_MODEL.trim();
   }
 
   applyExtensionEnvOverrides(parsed.extensions, env);
