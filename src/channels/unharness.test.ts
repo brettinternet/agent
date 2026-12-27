@@ -1177,12 +1177,31 @@ describe("UnharnessChannel (USP v0)", () => {
       const sendToken = await pair(["send"]);
       const readToken = await pair(["read"]);
 
-      // Dynamically advertises capabilities.voice_stt = true.
+      // Dynamically advertises the structured voice_stt model catalog.
       const infoRes = await fetch(`${channel.url}/usp/v1/info`, {
         headers: { Authorization: `Bearer ${sendToken}` },
       });
-      const info = (await infoRes.json()) as { capabilities: { voice_stt: boolean } };
-      expect(info.capabilities.voice_stt).toBe(true);
+      const info = (await infoRes.json()) as { capabilities: { voice_stt: unknown } };
+      expect(info.capabilities.voice_stt).toEqual({
+        models: [{ id: "local:mlx_whisper", label: "Local Whisper (MLX)" }],
+        default_model: "local:mlx_whisper",
+      });
+
+      // Optional ?model= must name an advertised model; unknown models fail closed with 400.
+      const transcribeWithModel = (modelId: string) =>
+        fetch(`${channel.url}/usp/v1/transcribe?model=${encodeURIComponent(modelId)}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sendToken}`, "Content-Type": "audio/ogg" },
+          body: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+        });
+      const selectedRes = await transcribeWithModel("local:mlx_whisper");
+      expect(selectedRes.status).toBe(200);
+      expect(await selectedRes.json()).toEqual({ text: "transcribed:ogg" });
+      const unknownRes = await transcribeWithModel("deepgram:nova-3");
+      expect(unknownRes.status).toBe(400);
+      expect(((await unknownRes.json()) as { code: string }).code).toBe("invalid_request");
+      expect(seenFiles.length).toBe(1);
+      seenFiles.length = 0;
 
       // read-only token is rejected with 403.
       const noSendRes = await fetch(`${channel.url}/usp/v1/transcribe`, {

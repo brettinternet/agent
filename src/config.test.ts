@@ -50,6 +50,7 @@ describe("Config v2 boundary, schema validation, and fail-closed v1 rejection", 
       "policy",
       "schema_version",
       "supervision",
+      "voice",
     ]);
 
     // Boundary: src/config.ts must not import any extension or integration module directly.
@@ -1021,6 +1022,71 @@ describe("config loading and merging", () => {
       expect(() =>
         resolveCompactionModelSelection({ AGENT_COMPACTION_THINKING: "turbo" }, primary),
       ).toThrow(/Invalid compaction thinking level/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves channel-neutral voice.stt and migrates legacy channels.telegram.voice per file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-config-stt-"));
+    try {
+      const defaults = loadConfig(dir, {});
+      expect(defaults.voice.stt.enabled).toBe(true);
+      expect(defaults.voice.stt.provider).toBe("auto");
+      expect(defaults.voice.stt.allow_cloud_fallback).toBe(false);
+
+      // Base uses voice.stt; a legacy local override still wins over base defaults.
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "voice:",
+          "  stt:",
+          "    provider: auto",
+          "    openai_model: gpt-4o-mini-transcribe",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "schema_version: 2",
+          "channels:",
+          "  telegram:",
+          "    enabled: true",
+          "    voice:",
+          "      provider: deepgram",
+          "      allow_cloud_fallback: true",
+        ].join("\n"),
+      );
+      const legacy = loadConfig(dir, {});
+      expect(legacy.voice.stt.provider).toBe("deepgram");
+      expect(legacy.voice.stt.allow_cloud_fallback).toBe(true);
+      expect(legacy.voice.stt.openai_model).toBe("gpt-4o-mini-transcribe");
+      expect(legacy.channels.telegram.enabled).toBe(true);
+      expect("voice" in legacy.channels.telegram).toBe(false);
+
+      // Within one file, explicit voice.stt keys beat the legacy block; env overrides apply last.
+      await writeFile(
+        join(dir, "agent.local.yaml"),
+        [
+          "schema_version: 2",
+          "channels:",
+          "  telegram:",
+          "    voice:",
+          "      provider: deepgram",
+          "      enabled: false",
+          "voice:",
+          "  stt:",
+          "    provider: elevenlabs",
+        ].join("\n"),
+      );
+      const both = loadConfig(dir, {});
+      expect(both.voice.stt.provider).toBe("elevenlabs");
+      expect(both.voice.stt.enabled).toBe(false);
+      expect(loadConfig(dir, { AGENT_VOICE_PROVIDER: "openai" }).voice.stt.provider).toBe("openai");
+      expect(() => loadConfig(dir, { AGENT_VOICE_PROVIDER: "bogus" })).toThrow(
+        /AGENT_VOICE_PROVIDER/,
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

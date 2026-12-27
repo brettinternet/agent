@@ -17,6 +17,7 @@ extension's own Zod schema.
 | `policy`         | `deny`, `approve`, `labels`, and per-host trust `hosts`                                                                                                                                                                               |
 | `inbox`          | Unified notification proxy (`enabled`, `bind`, `port`, `adapters`, `sources`, `triage`, `budget`, `quiet_hours`, `presence`)                                                                                                          |
 | `channels`       | `telegram`, `tell`, and `unharness` (including `live_voice` and `push`)                                                                                                                                                               |
+| `voice`          | Channel-neutral `stt` (provider, local Whisper and cloud models, `allow_cloud_fallback`); legacy `channels.telegram.voice` still loads                                                                                                |
 | `extensions`     | All domain and integration configs (`memory`, `macos`, `web`, `herdr`, `system`, `repos`, `skills`, `watch`, `home_assistant`, `github`, `miniflux`, `linkding`, `mealie`, `sparkyfitness`, `media`, plus `type: mcp_remote` entries) |
 
 ## v1-to-v2 Key Mapping
@@ -38,6 +39,7 @@ extension's own Zod schema.
 | `policy.*`                                            | `policy.*`                                            | Core policy keys (`deny`, `approve`, `labels`, `hosts`)                                                 |
 | `inbox.*`                                             | `inbox.*`                                             | Unchanged                                                                                               |
 | `channels.*`                                          | `channels.*`                                          | Unchanged (`telegram`, `tell`, `unharness`)                                                             |
+| `channels.telegram.voice.*`                           | `voice.stt.*`                                         | Legacy block still loads; `voice.stt` keys in the same file win                                         |
 | `memory.*`                                            | `extensions.memory.*`                                 | Moved under `extensions`                                                                                |
 | `macos.notes_vault_dir`                               | `extensions.notes.vault_dir`                          | Legacy alias removed; use `extensions.notes.vault_dir`                                                  |
 | `macos.*`                                             | `extensions.macos.*`                                  | Moved under `extensions`                                                                                |

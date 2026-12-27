@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import type { TelegramVoiceConfig } from "../config.ts";
+import type { SttConfig } from "../config.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
 
-export type VoiceConfig = TelegramVoiceConfig;
+export type VoiceConfig = SttConfig;
 
 export type VoiceTranscriptionErrorCode =
   | "unsupported_media_type"
@@ -13,6 +13,7 @@ export type VoiceTranscriptionErrorCode =
   | "payload_too_large"
   | "duration_exceeded"
   | "provider_unavailable"
+  | "invalid_model"
   | "transcription_failed";
 
 export class VoiceTranscriptionError extends Error {
@@ -49,13 +50,21 @@ export interface VoiceTranscriberDeps {
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
   openRouterApiKey?: string;
   openAiApiKey?: string;
+  deepgramApiKey?: string;
+  elevenLabsApiKey?: string;
+  /** Environment for provider API keys not passed explicitly (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
   tempRoot?: string;
+  /** Per-attempt cloud transcription timeout (defaults to `CLOUD_STT_TIMEOUT_MS`). */
+  cloudTimeoutMs?: number;
 }
 
 export interface AudioTranscriptionOptions {
   maxBytes?: number;
   maxDurationSeconds?: number;
   durationSeconds?: number;
+  /** Explicit STT catalog model id (`resolveAvailableSttCatalog`); no fallback when set. */
+  model?: string;
 }
 
 export interface AudioBufferInput {
@@ -204,6 +213,156 @@ function isTransientNetworkError(error: unknown): boolean {
 }
 
 const DEFAULT_OPENROUTER_STT_MODEL = "openai/whisper-large-v3-turbo";
+const DEFAULT_DEEPGRAM_STT_MODEL = "nova-3";
+const DEFAULT_ELEVENLABS_STT_MODEL = "scribe_v2";
+
+/** Per-attempt bound for cloud transcription requests (upload + response). */
+export const CLOUD_STT_TIMEOUT_MS = 120_000;
+
+export type CloudSttProvider = "openrouter" | "openai" | "deepgram" | "elevenlabs";
+export type SttProviderKind = "mlx_whisper" | "whisper_cpp" | CloudSttProvider;
+
+/** Cloud providers in automatic fallback order. */
+const CLOUD_STT_PROVIDERS: readonly CloudSttProvider[] = [
+  "openrouter",
+  "openai",
+  "deepgram",
+  "elevenlabs",
+];
+
+const CLOUD_STT_LABELS: Record<CloudSttProvider, string> = {
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  deepgram: "Deepgram",
+  elevenlabs: "ElevenLabs",
+};
+
+const CLOUD_STT_KEY_ENV: Record<CloudSttProvider, string> = {
+  openrouter: "OPENROUTER_API_KEY",
+  openai: "OPENAI_API_KEY",
+  deepgram: "DEEPGRAM_API_KEY",
+  elevenlabs: "ELEVENLABS_API_KEY",
+};
+
+const KNOWN_STT_MODEL_LABELS: Record<string, string> = {
+  "openrouter:openai/whisper-large-v3-turbo": "Whisper Large v3 Turbo (OpenRouter)",
+  "openai:gpt-4o-mini-transcribe": "OpenAI GPT-4o Mini Transcribe",
+  "openai:gpt-4o-transcribe": "OpenAI GPT-4o Transcribe",
+  "deepgram:nova-3": "Deepgram Nova-3",
+  "elevenlabs:scribe_v2": "ElevenLabs Scribe v2",
+};
+
+function isCloudSttProvider(provider: string): provider is CloudSttProvider {
+  return (CLOUD_STT_PROVIDERS as readonly string[]).includes(provider);
+}
+
+function cloudSttModel(provider: CloudSttProvider, config: VoiceConfig): string {
+  switch (provider) {
+    case "openrouter":
+      return config.openrouter_model ?? DEFAULT_OPENROUTER_STT_MODEL;
+    case "openai":
+      return config.openai_model;
+    case "deepgram":
+      return config.deepgram_model ?? DEFAULT_DEEPGRAM_STT_MODEL;
+    case "elevenlabs":
+      return config.elevenlabs_model ?? DEFAULT_ELEVENLABS_STT_MODEL;
+  }
+}
+
+function cloudSttApiKey(provider: CloudSttProvider, deps: VoiceTranscriberDeps): string | null {
+  const explicit = {
+    openrouter: deps.openRouterApiKey,
+    openai: deps.openAiApiKey,
+    deepgram: deps.deepgramApiKey,
+    elevenlabs: deps.elevenLabsApiKey,
+  }[provider];
+  const key = explicit ?? (deps.env ?? process.env)[CLOUD_STT_KEY_ENV[provider]];
+  return key?.trim() || null;
+}
+
+export interface SttCatalogEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: SttProviderKind;
+  readonly upstreamModel: string;
+}
+
+/** Mirrors the planned `usp/1` `capabilities.voice_stt` object form. */
+export interface VoiceSttCapability {
+  models: Array<{ id: string; label: string }>;
+  default_model?: string;
+}
+
+export interface ResolvedSttCatalog {
+  readonly capability: VoiceSttCapability;
+  readonly entries: readonly SttCatalogEntry[];
+  readonly defaultModel?: string;
+}
+
+/**
+ * Resolves selectable STT models from local Whisper binaries on PATH and present
+ * provider API keys. Cloud models are listed only when cloud STT is permitted
+ * (`allow_cloud_fallback: true` or a cloud `provider`). Returns `null`
+ * fail-closed when STT is disabled or nothing is available.
+ */
+export function resolveAvailableSttCatalog(
+  config: VoiceConfig,
+  deps: VoiceTranscriberDeps = {},
+): ResolvedSttCatalog | null {
+  if (!config.enabled) return null;
+  const which = deps.which ?? ((bin: string) => Bun.which(bin));
+
+  const entries: SttCatalogEntry[] = [];
+  if (which("mlx_whisper")) {
+    entries.push({
+      id: "local:mlx_whisper",
+      label: "Local Whisper (MLX)",
+      provider: "mlx_whisper",
+      upstreamModel: config.mlx_model,
+    });
+  }
+  if (
+    (which("whisper-cli") ?? which("whisper-cpp")) &&
+    which("ffmpeg") &&
+    findWhisperCppModel(config.whisper_cpp_model)
+  ) {
+    entries.push({
+      id: "local:whisper_cpp",
+      label: "Local Whisper (whisper.cpp)",
+      provider: "whisper_cpp",
+      upstreamModel: config.whisper_cpp_model ?? "",
+    });
+  }
+  if (config.allow_cloud_fallback || isCloudSttProvider(config.provider)) {
+    for (const provider of CLOUD_STT_PROVIDERS) {
+      if (!cloudSttApiKey(provider, deps)) continue;
+      const upstreamModel = cloudSttModel(provider, config);
+      const id = `${provider}:${upstreamModel}`;
+      entries.push({
+        id,
+        label: KNOWN_STT_MODEL_LABELS[id] ?? `${CLOUD_STT_LABELS[provider]} ${upstreamModel}`,
+        provider,
+        upstreamModel,
+      });
+    }
+  }
+  if (entries.length === 0) return null;
+
+  const defaultEntry =
+    config.provider === "auto"
+      ? (entries.find((e) => !isCloudSttProvider(e.provider)) ??
+        (config.allow_cloud_fallback ? entries[0] : undefined))
+      : entries.find((e) => e.provider === config.provider);
+
+  return {
+    capability: {
+      models: entries.map((e) => ({ id: e.id, label: e.label })),
+      ...(defaultEntry ? { default_model: defaultEntry.id } : {}),
+    },
+    entries,
+    ...(defaultEntry ? { defaultModel: defaultEntry.id } : {}),
+  };
+}
 
 async function extractCloudErrorDetail(response: Response): Promise<string> {
   try {
@@ -214,6 +373,7 @@ async function extractCloudErrorDetail(response: Response): Promise<string> {
       const parsed = JSON.parse(raw) as {
         error?: { message?: unknown } | string;
         message?: unknown;
+        detail?: unknown;
       };
       if (typeof parsed.error === "string" && parsed.error.trim()) {
         detail = parsed.error.trim();
@@ -226,6 +386,12 @@ async function extractCloudErrorDetail(response: Response): Promise<string> {
         detail = parsed.error.message.trim();
       } else if (typeof parsed.message === "string" && parsed.message.trim()) {
         detail = parsed.message.trim();
+      } else if (
+        parsed.detail &&
+        typeof parsed.detail === "object" &&
+        typeof (parsed.detail as { message?: unknown }).message === "string"
+      ) {
+        detail = String((parsed.detail as { message: string }).message).trim();
       }
     } catch {
       // Non-JSON error body; keep trimmed raw text.
@@ -237,51 +403,138 @@ async function extractCloudErrorDetail(response: Response): Promise<string> {
   }
 }
 
-async function transcribeWithCloudEndpoint(
-  endpoint: string,
-  providerLabel: string,
-  audioPath: string,
-  mimeType: SupportedAudioMimeType,
-  apiKey: string,
-  model: string,
-  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
-): Promise<string> {
-  const bytes = await readFile(audioPath);
-  const fileName = basename(audioPath);
-  const uploadMimeType = mimeType === "audio/m4a" ? "audio/mp4" : mimeType;
+function redactSecret(text: string, secret: string): string {
+  return secret ? text.split(secret).join("[redacted]") : text;
+}
 
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+}
+
+export interface CloudTranscriptionRequest {
+  bytes: Uint8Array<ArrayBuffer>;
+  contentType: string;
+  apiKey: string;
+  model: string;
+  fileName?: string;
+}
+
+export interface CloudTranscriptionOptions {
+  fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
+  timeoutMs?: number;
+  maxBytes?: number;
+}
+
+function buildCloudRequest(
+  provider: CloudSttProvider,
+  req: CloudTranscriptionRequest,
+  uploadMimeType: string,
+  fileName: string,
+): { url: string; init: RequestInit } {
+  switch (provider) {
+    case "openrouter":
+    case "openai": {
       const form = new FormData();
-      form.append("file", new Blob([bytes], { type: uploadMimeType }), fileName);
-      form.append("model", model);
-
-      const response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: form,
-        keepalive: false,
-      });
-      if (!response.ok) {
-        const detail = await extractCloudErrorDetail(response);
-        const suffix = detail ? `: ${detail}` : "";
-        throw new VoiceTranscriptionError(
-          "transcription_failed",
-          `${providerLabel} transcription failed (HTTP ${response.status})${suffix}`,
-        );
-      }
-      const json = (await response.json()) as { text?: string };
-      return (json.text ?? "").trim();
-    } catch (error) {
-      lastError = error;
-      if (attempt >= 3 || !isTransientNetworkError(error)) {
-        throw error;
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 150 * attempt));
+      form.append("file", new Blob([req.bytes], { type: uploadMimeType }), fileName);
+      form.append("model", req.model);
+      return {
+        url:
+          provider === "openrouter"
+            ? "https://openrouter.ai/api/v1/audio/transcriptions"
+            : "https://api.openai.com/v1/audio/transcriptions",
+        init: { headers: { Authorization: `Bearer ${req.apiKey}` }, body: form },
+      };
+    }
+    case "deepgram": {
+      const query = new URLSearchParams({ model: req.model, smart_format: "true" });
+      return {
+        url: `https://api.deepgram.com/v1/listen?${query}`,
+        init: {
+          headers: { Authorization: `Token ${req.apiKey}`, "Content-Type": uploadMimeType },
+          body: req.bytes,
+        },
+      };
+    }
+    case "elevenlabs": {
+      const form = new FormData();
+      form.append("file", new Blob([req.bytes], { type: uploadMimeType }), fileName);
+      form.append("model_id", req.model);
+      return {
+        url: "https://api.elevenlabs.io/v1/speech-to-text",
+        init: { headers: { "xi-api-key": req.apiKey }, body: form },
+      };
     }
   }
-  throw lastError;
+}
+
+function parseCloudTranscript(provider: CloudSttProvider, json: unknown): string {
+  if (provider === "deepgram") {
+    const transcript = (
+      json as {
+        results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown }> }> };
+      }
+    )?.results?.channels?.[0]?.alternatives?.[0]?.transcript;
+    return typeof transcript === "string" ? transcript.trim() : "";
+  }
+  const text = (json as { text?: unknown })?.text;
+  return typeof text === "string" ? text.trim() : "";
+}
+
+/**
+ * Direct HTTP transcription against OpenRouter, OpenAI, Deepgram, or ElevenLabs.
+ * Validates MIME type and byte size before any network call, bounds each attempt
+ * with a timeout, retries only transient socket errors, and never includes the
+ * API key in thrown errors.
+ */
+export async function transcribeWithCloudProvider(
+  provider: CloudSttProvider,
+  req: CloudTranscriptionRequest,
+  options: CloudTranscriptionOptions = {},
+): Promise<string> {
+  const format = normalizeAudioMimeType(req.contentType);
+  assertByteSizeWithinBounds(req.bytes.byteLength, options.maxBytes ?? DEFAULT_MAX_AUDIO_BYTES);
+  const uploadMimeType = format.mimeType === "audio/m4a" ? "audio/mp4" : format.mimeType;
+  const fileName = req.fileName ?? `audio${format.extension}`;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? CLOUD_STT_TIMEOUT_MS;
+  const label = CLOUD_STT_LABELS[provider];
+
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const { url, init } = buildCloudRequest(provider, req, uploadMimeType, fileName);
+      const response = await fetchImpl(url, {
+        ...init,
+        method: "POST",
+        keepalive: false,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        const detail = redactSecret(await extractCloudErrorDetail(response), req.apiKey);
+        throw new VoiceTranscriptionError(
+          "transcription_failed",
+          `${label} transcription failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`,
+        );
+      }
+      return parseCloudTranscript(provider, await response.json());
+    } catch (error) {
+      if (error instanceof VoiceTranscriptionError) throw error;
+      if (isTimeoutError(error)) {
+        throw new VoiceTranscriptionError(
+          "transcription_failed",
+          `${label} transcription timed out after ${Math.ceil(timeoutMs / 1000)}s`,
+        );
+      }
+      if (attempt < 3 && isTransientNetworkError(error)) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 150 * attempt));
+        continue;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new VoiceTranscriptionError(
+        "transcription_failed",
+        `${label} transcription request failed: ${redactSecret(message, req.apiKey)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -310,6 +563,7 @@ export async function transcribeAudioBuffer(
     const localPath = join(workDir, `audio${format.extension}`);
     await writeFile(localPath, input.bytes, { mode: 0o600 });
     return await transcribeAudioFile(localPath, config, deps, {
+      ...options,
       maxBytes,
       maxDurationSeconds,
       durationSeconds,
@@ -322,7 +576,9 @@ export async function transcribeAudioBuffer(
 /**
  * Transcribes a local audio file (`.ogg`/`.oga`, `.webm`, `.m4a`, `.mp4`) using
  * Apple Silicon local Whisper (`mlx_whisper` or `whisper-cli` via argv-only
- * `ffmpeg` transcoding), with optional opt-in OpenAI cloud fallback.
+ * `ffmpeg` transcoding) or a cloud provider. `options.model` selects one
+ * advertised catalog entry with no fallback; otherwise `config.provider` applies
+ * (`auto`: local first, then opt-in cloud fallback).
  */
 export async function transcribeAudioFile(
   audioPath: string,
@@ -335,13 +591,25 @@ export async function transcribeAudioFile(
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_AUDIO_BYTES;
   const maxDurationSeconds = options.maxDurationSeconds ?? DEFAULT_MAX_AUDIO_DURATION_SECONDS;
 
+  let selected: SttCatalogEntry | undefined;
+  if (options.model !== undefined) {
+    selected = resolveAvailableSttCatalog(config, deps)?.entries.find(
+      (e) => e.id === options.model,
+    );
+    if (!selected) {
+      throw new VoiceTranscriptionError(
+        "invalid_model",
+        `Unknown or unavailable STT model: ${options.model}`,
+      );
+    }
+  }
+
   const fileStat = await stat(resolvedPath);
   assertByteSizeWithinBounds(fileStat.size, maxBytes);
   assertDurationWithinBounds(options.durationSeconds, maxDurationSeconds);
 
   const runner = deps.runner ?? bunCommandRunner;
   const which = deps.which ?? ((bin: string) => Bun.which(bin));
-  const fetchImpl = deps.fetchImpl ?? fetch;
   const tempRoot = deps.tempRoot ?? tmpdir();
 
   const ffprobe = which("ffprobe");
@@ -392,7 +660,7 @@ export async function transcribeAudioFile(
     if (!modelPath) {
       throw new VoiceTranscriptionError(
         "provider_unavailable",
-        "whisper-cli found, but no ggml model file found. Set channels.telegram.voice.whisper_cpp_model.",
+        "whisper-cli found, but no ggml model file found. Set voice.stt.whisper_cpp_model.",
       );
     }
     const ffmpeg = which("ffmpeg");
@@ -448,98 +716,77 @@ export async function transcribeAudioFile(
     }
   };
 
-  const tryOpenRouter = async (): Promise<string | null> => {
-    const key = deps.openRouterApiKey ?? process.env.OPENROUTER_API_KEY?.trim();
-    if (!key) return null;
-    return transcribeWithCloudEndpoint(
-      "https://openrouter.ai/api/v1/audio/transcriptions",
-      "OpenRouter",
-      resolvedPath,
-      format.mimeType,
-      key,
-      config.openrouter_model ?? DEFAULT_OPENROUTER_STT_MODEL,
-      fetchImpl,
+  const tryCloud = async (provider: CloudSttProvider, model: string): Promise<string | null> => {
+    const apiKey = cloudSttApiKey(provider, deps);
+    if (!apiKey) return null;
+    return transcribeWithCloudProvider(
+      provider,
+      {
+        bytes: await readFile(resolvedPath),
+        contentType: format.mimeType,
+        apiKey,
+        model,
+        fileName: basename(resolvedPath),
+      },
+      { fetchImpl: deps.fetchImpl, timeoutMs: deps.cloudTimeoutMs, maxBytes },
     );
   };
 
-  const tryOpenAi = async (): Promise<string | null> => {
-    const key = deps.openAiApiKey ?? process.env.OPENAI_API_KEY?.trim();
-    if (!key) return null;
-    return transcribeWithCloudEndpoint(
-      "https://api.openai.com/v1/audio/transcriptions",
-      "OpenAI",
-      resolvedPath,
-      format.mimeType,
-      key,
-      config.openai_model,
-      fetchImpl,
-    );
+  const tryProvider = (provider: SttProviderKind, model?: string): Promise<string | null> => {
+    if (provider === "mlx_whisper") return tryMlx();
+    if (provider === "whisper_cpp") return tryWhisperCpp();
+    return tryCloud(provider, model ?? cloudSttModel(provider, config));
   };
 
-  switch (config.provider) {
-    case "mlx_whisper": {
-      const text = await tryMlx();
-      if (text === null) {
-        throw new VoiceTranscriptionError("provider_unavailable", "mlx_whisper not found on PATH");
-      }
-      return text;
-    }
-    case "whisper_cpp": {
-      const text = await tryWhisperCpp();
-      if (text === null) {
-        throw new VoiceTranscriptionError("provider_unavailable", "whisper-cli not found on PATH");
-      }
-      return text;
-    }
-    case "openrouter": {
-      const text = await tryOpenRouter();
-      if (text === null) {
-        throw new VoiceTranscriptionError(
-          "provider_unavailable",
-          "OPENROUTER_API_KEY is required for openrouter voice provider",
-        );
-      }
-      return text;
-    }
-    case "openai": {
-      const text = await tryOpenAi();
-      if (text === null) {
-        throw new VoiceTranscriptionError(
-          "provider_unavailable",
-          "OPENAI_API_KEY is required for openai voice provider",
-        );
-      }
-      return text;
-    }
-    case "auto": {
-      const mlx = await tryMlx();
-      if (mlx !== null) return mlx;
-      const wcpp = await tryWhisperCpp();
-      if (wcpp !== null) return wcpp;
-      if (config.allow_cloud_fallback) {
-        let openRouterError: unknown;
-        try {
-          const openRouter = await tryOpenRouter();
-          if (openRouter !== null) return openRouter;
-        } catch (error) {
-          openRouterError = error;
-        }
-        const openAi = await tryOpenAi();
-        if (openAi !== null) {
-          if (openRouterError) {
-            console.warn(
-              "[voice] OpenRouter transcription failed; fell back to OpenAI:",
-              openRouterError instanceof Error ? openRouterError.message : String(openRouterError),
-            );
-          }
-          return openAi;
-        }
-        if (openRouterError) throw openRouterError;
-      }
+  if (selected) {
+    const text = await tryProvider(selected.provider, selected.upstreamModel);
+    if (text === null) {
       throw new VoiceTranscriptionError(
         "provider_unavailable",
-        "No local Whisper CLI found (`mlx_whisper` or `whisper-cli`). Install via `uv tool install mlx-whisper` or `brew install whisper-cpp`, or set `channels.telegram.voice.allow_cloud_fallback: true` (or `AGENT_VOICE_ALLOW_CLOUD_FALLBACK=true`) with `OPENROUTER_API_KEY` or `OPENAI_API_KEY`.",
+        `STT model ${selected.id} is no longer available`,
       );
     }
+    return text;
   }
+
+  if (config.provider !== "auto") {
+    const text = await tryProvider(config.provider);
+    if (text === null) {
+      throw new VoiceTranscriptionError(
+        "provider_unavailable",
+        isCloudSttProvider(config.provider)
+          ? `${CLOUD_STT_KEY_ENV[config.provider]} is required for ${config.provider} voice provider`
+          : `${config.provider === "mlx_whisper" ? "mlx_whisper" : "whisper-cli"} not found on PATH`,
+      );
+    }
+    return text;
+  }
+
+  const mlx = await tryMlx();
+  if (mlx !== null) return mlx;
+  const wcpp = await tryWhisperCpp();
+  if (wcpp !== null) return wcpp;
+  if (config.allow_cloud_fallback) {
+    let firstError: unknown;
+    for (const provider of CLOUD_STT_PROVIDERS) {
+      try {
+        const text = await tryCloud(provider, cloudSttModel(provider, config));
+        if (text === null) continue;
+        if (firstError) {
+          console.warn(
+            `[voice] Earlier cloud transcription failed; fell back to ${CLOUD_STT_LABELS[provider]}:`,
+            firstError instanceof Error ? firstError.message : String(firstError),
+          );
+        }
+        return text;
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError) throw firstError;
+  }
+  throw new VoiceTranscriptionError(
+    "provider_unavailable",
+    "No local Whisper CLI found (`mlx_whisper` or `whisper-cli`). Install via `uv tool install mlx-whisper` or `brew install whisper-cpp`, or set `voice.stt.allow_cloud_fallback: true` (or `AGENT_VOICE_ALLOW_CLOUD_FALLBACK=true`) with `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, or `ELEVENLABS_API_KEY`.",
+  );
 }

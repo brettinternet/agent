@@ -111,7 +111,20 @@ import {
   type SynthesizeSpeechInput,
   synthesizeSpeech,
 } from "../tts.ts";
-import type { AudioBufferInput, VoiceConfig, VoiceTranscriberDeps } from "../voice.ts";
+import type {
+  AudioBufferInput,
+  VoiceConfig,
+  VoiceSttCapability,
+  VoiceTranscriberDeps,
+} from "../voice.ts";
+
+/** `InfoResponse` allowing the structured `capabilities.voice_stt` form (models + default_model). */
+type AgentInfoResponse = Omit<InfoResponse, "capabilities"> & {
+  capabilities: Omit<InfoResponse["capabilities"], "voice_stt"> & {
+    voice_stt?: boolean | VoiceSttCapability;
+  };
+};
+
 import { createWebPushTransport, loadOrCreateVapidKeys } from "../web-push.ts";
 import { handleArtifactRequest } from "./artifacts.ts";
 import {
@@ -570,7 +583,7 @@ export interface UnharnessChannelOptions {
   /** Optional dependency overrides for `transcribeAudioBuffer` (tests). */
   voiceDeps?: VoiceTranscriberDeps;
   /** Optional direct buffer transcriber override (tests). */
-  transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
+  transcribeBuffer?: (input: AudioBufferInput, options?: { model?: string }) => Promise<string>;
   /** Optional dependency overrides for shared attachment processing (tests). */
   mediaDeps?: MediaProcessorDeps;
   /** Explicit VAPID subject (`https://` origin or `mailto:`); defaults to `publicUrl` when HTTPS. */
@@ -977,10 +990,6 @@ export class UnharnessChannel {
       }
     }
     return null;
-  }
-
-  private isVoiceSttEnabled(): boolean {
-    return this.liveVoice.isVoiceSttEnabled();
   }
 
   private buildModelOption(currentModel: {
@@ -2026,7 +2035,7 @@ export class UnharnessChannel {
     scopes: readonly Scope[],
     refreshCookie: string | null = null,
   ): Promise<Response> {
-    const info: InfoResponse = {
+    const info: AgentInfoResponse = {
       protocol: USP_PROTOCOL_VERSION,
       backend_id: this.backendId,
       display_name: this.displayName,
@@ -2061,7 +2070,7 @@ export class UnharnessChannel {
         artifacts: true,
         run_traces: true,
         usage_summary: true,
-        voice_stt: this.isVoiceSttEnabled(),
+        voice_stt: this.liveVoice.getVoiceSttCapability(),
         voice_tts: this.getVoiceTtsCapability() ?? false,
         live_voice: this.getLiveVoiceCapability() ?? false,
         push:

@@ -650,7 +650,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         channels: {
           unharness: config.channels.unharness.enabled,
           telegram: config.channels.telegram.enabled,
-          telegramVoice: config.channels.telegram.voice.enabled,
+          telegramVoice: config.voice.stt.enabled,
           telegramMedia: config.channels.telegram.media.enabled,
           tell: config.channels.tell.enabled,
         },

@@ -66,8 +66,10 @@ import {
   type AudioBufferInput,
   DEFAULT_MAX_AUDIO_BYTES,
   normalizeAudioMimeType,
+  resolveAvailableSttCatalog,
   transcribeAudioBuffer,
   type VoiceConfig,
+  type VoiceSttCapability,
   type VoiceTranscriberDeps,
   VoiceTranscriptionError,
 } from "../voice.ts";
@@ -114,7 +116,10 @@ export interface UnharnessLiveVoiceDeps {
   readonly liveMeteringIntervalMs?: number | null;
   readonly voiceConfig?: VoiceConfig;
   readonly voiceDeps?: VoiceTranscriberDeps;
-  readonly transcribeBuffer?: (input: AudioBufferInput) => Promise<string>;
+  readonly transcribeBuffer?: (
+    input: AudioBufferInput,
+    options?: { model?: string },
+  ) => Promise<string>;
   readonly mediaDeps?: MediaProcessorDeps;
   readonly maxAttachmentBytes: number;
   readonly defaultBusyMode: BusyMode;
@@ -264,7 +269,16 @@ export class UnharnessLiveVoiceManager {
   }
 
   isVoiceSttEnabled(): boolean {
-    return Boolean(this.deps.transcribeBuffer || this.deps.voiceConfig?.enabled);
+    return this.getVoiceSttCapability() !== false;
+  }
+
+  /** `usp/1 voice_stt`: structured model catalog from config, or `true` for a test override. */
+  getVoiceSttCapability(): VoiceSttCapability | boolean {
+    if (this.deps.voiceConfig) {
+      const catalog = resolveAvailableSttCatalog(this.deps.voiceConfig, this.deps.voiceDeps);
+      if (catalog) return catalog.capability;
+    }
+    return Boolean(this.deps.transcribeBuffer);
   }
 
   isLiveVoiceEnabled(): boolean {
@@ -441,10 +455,21 @@ export class UnharnessLiveVoiceManager {
   }
 
   async handleTranscribe(request: Request): Promise<Response> {
-    if (!this.isVoiceSttEnabled()) {
+    const capability = this.getVoiceSttCapability();
+    if (capability === false) {
       return problemResponse(501, "capability_unsupported", {
         detail: "Voice transcription is not enabled on this backend",
       });
+    }
+
+    const model = new URL(request.url).searchParams.get("model") ?? undefined;
+    if (model !== undefined) {
+      const advertised = typeof capability === "object" ? capability.models : [];
+      if (!advertised.some((m) => m.id === model)) {
+        return problemResponse(400, "invalid_request", {
+          detail: "Unknown or unavailable STT model",
+        });
+      }
     }
 
     const contentLengthHeader = request.headers.get("content-length");
@@ -481,11 +506,12 @@ export class UnharnessLiveVoiceManager {
 
     try {
       const text = this.deps.transcribeBuffer
-        ? await this.deps.transcribeBuffer({ bytes, contentType })
+        ? await this.deps.transcribeBuffer({ bytes, contentType }, { model })
         : await transcribeAudioBuffer(
             { bytes, contentType },
             this.deps.voiceConfig as VoiceConfig,
             this.deps.voiceDeps,
+            { model },
           );
       return jsonResponse({ text });
     } catch (error) {
@@ -501,6 +527,7 @@ export class UnharnessLiveVoiceManager {
               detail: error.message,
             });
           case "empty_audio":
+          case "invalid_model":
             return problemResponse(400, "invalid_request", { detail: error.message });
           case "payload_too_large":
           case "duration_exceeded":

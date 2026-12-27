@@ -736,8 +736,8 @@ async function main() {
       pollTimeoutSeconds: config.channels.telegram.poll_timeout_seconds,
       debounceMs: config.channels.telegram.debounce_ms,
       adaptiveDebounce: config.channels.telegram.adaptive_debounce,
-      transcribeVoice: config.channels.telegram.voice.enabled
-        ? (audioPath) => transcribeAudioFile(audioPath, config.channels.telegram.voice)
+      transcribeVoice: config.voice.stt.enabled
+        ? (audioPath) => transcribeAudioFile(audioPath, config.voice.stt)
         : undefined,
       mediaEnabled: config.channels.telegram.media.enabled,
       maxDownloadBytes: config.channels.telegram.media.max_download_mb * 1024 * 1024,
@@ -943,9 +943,7 @@ async function main() {
         : undefined,
       liveVoiceConfig: uhCfg.live_voice,
       ttsConfig: uhCfg.tts,
-      voiceConfig: config.channels.telegram.voice.enabled
-        ? config.channels.telegram.voice
-        : undefined,
+      voiceConfig: config.voice.stt.enabled ? config.voice.stt : undefined,
     });
     unharness.start();
   }

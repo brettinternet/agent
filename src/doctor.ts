@@ -10,6 +10,7 @@ import {
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import { resolveAvailableTtsCatalog } from "./channels/tts.ts";
+import { resolveAvailableSttCatalog } from "./channels/voice.ts";
 import {
   type AgentConfig,
   collectHostTrustProfiles,
@@ -507,6 +508,27 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
         });
       }
     }
+  }
+
+  // 5e. Voice STT (voice.stt)
+  if (!config.voice.stt.enabled) {
+    checks.push({ name: "voice:stt", status: "info", detail: "disabled" });
+  } else {
+    const catalog = resolveAvailableSttCatalog(config.voice.stt, { env });
+    checks.push(
+      catalog
+        ? {
+            name: "voice:stt",
+            status: "pass",
+            detail: `default=${catalog.defaultModel ?? "(none)"}; ${catalog.entries.length} model(s) advertised`,
+          }
+        : {
+            name: "voice:stt",
+            status: "info",
+            detail:
+              "enabled in config, but no local Whisper CLI or permitted cloud STT key is available",
+          },
+    );
   }
 
   // 6b. Agent Inbox & notification-proxy checks

@@ -149,10 +149,6 @@ channels:
   telegram:
     # Optional fallback channel. Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in .env.local before enabling.
     enabled: false
-    voice:
-      enabled: true
-      provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai
-      allow_cloud_fallback: false
   tell:
     enabled: true
     # Escalate unacknowledged high/emergency proactive Watch alerts via Tell after a delay:
@@ -160,6 +156,12 @@ channels:
     #   enabled: true
     #   high_delay_minutes: 15
     #   emergency_delay_minutes: 5
+
+voice:
+  stt:
+    enabled: true
+    provider: auto # auto | mlx_whisper | whisper_cpp | openrouter | openai | deepgram | elevenlabs
+    allow_cloud_fallback: false
 
 extensions:
   watch:
