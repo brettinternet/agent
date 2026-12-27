@@ -881,6 +881,20 @@ describe("Live Voice integration (BL-50)", () => {
       ["websocket", "webrtc"],
     );
 
+    // Cascaded STT -> main model -> TTS is explicit opt-in: never unlocked by "auto".
+    expect(
+      resolveLiveVoiceCatalog(autoConfig, { DEEPGRAM_API_KEY: "dg-test" })?.models ?? [],
+    ).toEqual([]);
+    const cascadedConfig = UnharnessLiveVoiceConfigSchema.parse({
+      enabled: true,
+      provider: "cascaded",
+    });
+    expect(resolveLiveVoiceCatalog(cascadedConfig, {})).toBeNull();
+    const cascaded = resolveLiveVoiceCatalog(cascadedConfig, { DEEPGRAM_API_KEY: "dg-test" });
+    expect(cascaded?.models.map((m) => m.id)).toEqual(["cascaded:deepgram"]);
+    expect(cascaded?.defaultVoice).toBe("aura-2-thalia-en");
+    expect(cascaded?.transports).toEqual(["websocket"]);
+
     // When only GEMINI_API_KEY is present, default falls back cleanly to Gemini Live.
     const geminiOnly = resolveLiveVoiceCatalog(autoConfig, { GEMINI_API_KEY: "gm-test" });
     expect(geminiOnly?.defaultModel.id).toBe("gemini:gemini-3.8-live");

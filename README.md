@@ -190,7 +190,9 @@ the full verification gate.
   thumbs feedback, stateful card resolution, Web Push with presence suppression,
   attachments, per-run traces, provider wait controls, and opt-in **Live Voice**
   (`websocket` relay default; `webrtc` requires explicit `allow_webrtc: true`;
-  call minutes and estimated per-model USD appear in `/usage`).
+  call minutes and estimated per-model USD appear in `/usage`; optional
+  `provider: cascaded` answers with the main model via streaming STT/TTS, see
+  [docs/cascaded-live-voice.md](docs/cascaded-live-voice.md)).
 - **Telegram (optional fallback):** Disabled by default; supports text, voice
   STT, media/PDF attachments, inline approval & question buttons, and copyable
   drafts.
@@ -242,3 +244,4 @@ options and secret env vars.
 | [docs/containers.md](docs/containers.md) & [docker-compose.example.yaml](docker-compose.example.yaml)                             | Hardened Linux containers, household isolation, Host MCP Bridges, backups, and all 8 integrations        |
 | [docs/config-v2.md](docs/config-v2.md) & [agent.example.yaml](agent.example.yaml)                                                 | Config v2 (`schema_version: 2`) schema, v1 migration, and commented host overrides                       |
 | [docs/harness-2027.md](docs/harness-2027.md)                                                                                      | Harness kernel architecture, benchmarks, and design rationale                                            |
+| [docs/cascaded-live-voice.md](docs/cascaded-live-voice.md)                                                                        | Cascaded Live Voice (STT → main model → TTS): measured latency, barge-in, and cost vs native STS         |
