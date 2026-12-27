@@ -66,6 +66,7 @@ export function createHerdrTools(
               })),
               agents: agents.map((a) => ({
                 name: a.name ?? null,
+                title: a.title ?? null,
                 kind: a.agent ?? null,
                 status: a.agent_status,
                 status_kind: a.status_kind ?? null,

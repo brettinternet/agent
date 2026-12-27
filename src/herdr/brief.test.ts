@@ -132,14 +132,9 @@ describe("ReturnBrief", () => {
         "- approved · work-a/claude-1 · `Bash`",
         "",
         "**Agents**",
-        "- run `run-a`",
-        "  - BL-1",
-        "    - `sup` · finished",
-        "  - BL-2",
-        "    - `worker` · blocked",
-        "- no run",
-        "  - BL-3",
-        "    - `solo` · error",
+        "- `sup` · BL-1 · finished",
+        "- `worker` · BL-2 · blocked",
+        "- `solo` · BL-3 · error",
       ].join("\n"),
     );
     expect(briefs[0]?.summary).toBe("3 decided for you · 2 decided by you · 3 agents changed");
@@ -183,6 +178,93 @@ describe("ReturnBrief", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  test("identifies unnamed agents by title and directory, nests changed children, and omits run/bl placeholders", async () => {
+    const fleet: FleetStatus = {
+      hosts: [
+        {
+          host: "work-a",
+          agents: [
+            {
+              id: "work-a/t1gc",
+              name: null,
+              title: "Backlog supervisor",
+              cwd: "/Users/example/dev/acme",
+              kind: "pi",
+              status: "done",
+              status_seconds: 120,
+              run: "01a2b4da",
+              children: [
+                {
+                  id: "work-a/t1hk",
+                  name: "acme-53",
+                  title: "acme-53",
+                  cwd: "/Users/example/dev/acme/.worktrees/acme-53",
+                  kind: "pi",
+                  status: "blocked",
+                  status_seconds: 60,
+                  run: "01a2b4da",
+                  bl: "ACME-53",
+                  children: [],
+                },
+              ],
+            },
+            {
+              id: "work-a/t1gf",
+              name: null,
+              title: null,
+              cwd: "/Users/example/dev/other",
+              kind: "pi",
+              status: "done",
+              status_seconds: 90,
+              children: [],
+            },
+            {
+              id: "work-a/t9",
+              name: null,
+              title: "Bearer abcdef1234567890secret\nline2",
+              cwd: null,
+              kind: "pi",
+              status: "error",
+              status_seconds: 30,
+              children: [],
+            },
+          ],
+        },
+        {
+          host: "vault",
+          restricted: true,
+          agents: [
+            {
+              id: "vault/t1",
+              name: null,
+              kind: "pi",
+              status: "done",
+              status_seconds: 45,
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+    const h = harness(fleet);
+    const { text } = await h.brief.onDemand();
+    expect(text).toContain(
+      [
+        "**Agents**",
+        "- Backlog supervisor · `~/dev/acme` · work-a · finished",
+        "  - acme-53 · `~/dev/acme/.worktrees/acme-53` · work-a · ACME-53 · blocked",
+        "- `~/dev/other` · work-a · finished",
+        "- [REDACTED] line2 · work-a · error",
+        "- `vault/t1` · finished",
+      ].join("\n"),
+    );
+    expect(text).not.toContain("no run");
+    expect(text).not.toContain("no bl");
+    expect(text).not.toContain("t1gc");
+    expect(text).not.toContain("t1gf");
+    expect(text).not.toContain("abcdef1234567890secret");
+  });
+
   test("lists fleet attention under Needs you only when fleet_status returns it", async () => {
     const entry: FleetAttentionEntry = {
       id: "local/worker",
@@ -195,9 +277,26 @@ describe("ReturnBrief", () => {
       bl: "BL-2",
       branch: null,
     };
-    const withAttention = harness({ attention: [entry], hosts: FLEET.hosts });
+    const unnamed: FleetAttentionEntry = {
+      id: "work-a/t1gc",
+      host: "work-a",
+      name: null,
+      title: "Backlog supervisor",
+      cwd: "/Users/example/dev/acme",
+      class: "done",
+      status: "done",
+      age_seconds: 1800,
+      waiting_on: null,
+      bl: null,
+      branch: null,
+    };
+    const withAttention = harness({ attention: [entry, unnamed], hosts: FLEET.hosts });
     expect((await withAttention.brief.onDemand()).text).toContain(
-      "**Needs you**\n- `worker` · local · auth 12m · BL-2 · waits on auth",
+      [
+        "**Needs you**",
+        "- `worker` · local · auth 12m · BL-2 · waits on auth",
+        "- Backlog supervisor · `~/dev/acme` · work-a · done 30m",
+      ].join("\n"),
     );
     const without = harness(FLEET);
     expect((await without.brief.onDemand()).text).not.toContain("Needs you");

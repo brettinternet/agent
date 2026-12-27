@@ -25,6 +25,7 @@ import {
   type FleetSource,
   type FleetTerminal,
   formatFleetTree,
+  parseBridgedSnapshot,
   resolveFleetSources,
 } from "./fleet.ts";
 import { type MockCoreTerminal, startMockHerdrCoreServer } from "./test-mock.ts";
@@ -199,6 +200,8 @@ describe("fleet_status tree", () => {
         agents: [
           term("vault/t1", {
             name: "secret",
+            title: "Private task title",
+            cwd: "/Users/example/private",
             labels: { bl: "BL-1", repo: "private", run: "r1" },
             parent: "vault/t9",
           }),
@@ -216,7 +219,7 @@ describe("fleet_status tree", () => {
       status_seconds: 90,
       children: [],
     });
-    expect(JSON.stringify(restricted)).not.toMatch(/cwd|labels|BL-1|private/);
+    expect(JSON.stringify(restricted)).not.toMatch(/cwd|title|Private|labels|BL-1|private/);
 
     const down: FleetSource = {
       ...source("work-b"),
@@ -250,13 +253,16 @@ describe("fleet_status tree", () => {
   it("registers fleet_status from a bridged host alone, and merges in-process and bridged hosts", async () => {
     const local = await startMockHerdrCoreServer({
       terminals: [
-        coreTerminal("t1", "sup", { labels: { role: "supervisor", run: "r1" } }),
+        coreTerminal("t1", "sup", {
+          title: "Local supervisor",
+          labels: { role: "supervisor", run: "r1" },
+        }),
         coreTerminal("t2", "w1", { parent: "t1", labels: { role: "worker", bl: "BL-109" } }),
       ],
     });
     const remote = await startMockHerdrCoreServer({
       terminals: [
-        coreTerminal("t1", "lead"),
+        coreTerminal("t1", "lead", { title: "Remote lead task" }),
         coreTerminal("t3", "helper", {
           parent: "t1",
           status: { state: "blocked", kind: "permission", app: "claude" },
@@ -288,7 +294,11 @@ describe("fleet_status tree", () => {
       expect(parsed.hosts).toHaveLength(1);
       expect(parsed.hosts[0].host).toBe("work_a");
       const [lead] = parsed.hosts[0].agents;
-      expect(lead).toMatchObject({ id: "work_a/t1", role: "supervisor" });
+      expect(lead).toMatchObject({
+        id: "work_a/t1",
+        title: "Remote lead task",
+        role: "supervisor",
+      });
       // Invalid contract role from the untrusted bridge is dropped, so role is inferred.
       expect(lead.children[0]).toMatchObject({
         name: "helper",
@@ -310,12 +320,25 @@ describe("fleet_status tree", () => {
       );
       const both = await merged?.query();
       expect(both?.hosts.map((h) => h.host)).toEqual(["local", "work_a"]);
+      expect(both?.hosts[0]?.agents[0]).toMatchObject({
+        id: "local/t1",
+        title: "Local supervisor",
+      });
       expect(both?.hosts[0]?.agents[0]?.children[0]).toMatchObject({
         id: "local/t2",
         role: "worker",
         bl: "BL-109",
         status_seconds: 5,
       });
+
+      // Older bridged snapshots without agents[].title still recover the title from panes[].
+      const legacy = parseBridgedSnapshot(
+        JSON.stringify({
+          agents: [{ pane_id: "t7", name: null, kind: "pi", status: "done" }],
+          panes: [{ pane_id: "t7", title: "Legacy pane title" }],
+        }),
+      );
+      expect(legacy.agents[0]?.title).toBe("Legacy pane title");
     } finally {
       await Promise.all([local.close(), remote.close()]);
     }

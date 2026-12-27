@@ -361,7 +361,7 @@ describe("/fleet", () => {
       expect(reply).toBe(
         [
           "**Attention**",
-          "- `worker` · local · auth 12m · BL-109 · waits on auth",
+          "- `worker` · `~/dev/agent` · local · auth 12m · BL-109 · waits on auth",
           "",
           "**Fleet**",
           "",

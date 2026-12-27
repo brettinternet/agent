@@ -222,11 +222,15 @@ function normalizeTerminalPane(raw: RawCoreTerminal): HerdrPaneInfo | null {
   const turn = normalizeNonNegativeInt(raw.turn);
   const parent = normalizeParentAddress(raw.parent);
   const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
+  const title =
+    (typeof raw.title === "string" && raw.title.trim()) ||
+    (typeof statusObj?.title === "string" && statusObj.title.trim()) ||
+    null;
   return {
     pane_id: address,
     tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
     workspace_id: typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null,
+    title,
     label: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
     cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
     foreground_cwd: typeof fg?.cwd === "string" && fg.cwd.trim() ? fg.cwd.trim() : null,
@@ -254,6 +258,10 @@ function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
   const turn = normalizeNonNegativeInt(raw.turn);
   const parent = normalizeParentAddress(raw.parent);
   const fg = isRecord(raw.foreground) ? raw.foreground : undefined;
+  const title =
+    (typeof raw.title === "string" && raw.title.trim()) ||
+    (typeof statusObj?.title === "string" && statusObj.title.trim()) ||
+    null;
   return {
     name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
     agent: extractAgentKindFromTerminal(raw),
@@ -266,7 +274,7 @@ function normalizeTerminalAgent(raw: RawCoreTerminal): HerdrAgentInfo | null {
     pane_id: address,
     tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
     workspace_id: typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null,
+    title,
     cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null,
     foreground_cwd: typeof fg?.cwd === "string" && fg.cwd.trim() ? fg.cwd.trim() : null,
     focused: false,

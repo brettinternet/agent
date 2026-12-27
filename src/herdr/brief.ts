@@ -2,7 +2,14 @@ import type { Database } from "bun:sqlite";
 import type { SupervisionMode } from "../inbox/presence.ts";
 import { redactInboxText } from "../inbox/store.ts";
 import { supervisedNodeIds } from "./attention.ts";
-import { type Fleet, type FleetNode, type FleetStatus, formatAttentionLine } from "./fleet.ts";
+import {
+  type Fleet,
+  type FleetHostNode,
+  type FleetNode,
+  type FleetStatus,
+  formatAgentIdentity,
+  formatAttentionLine,
+} from "./fleet.ts";
 import type { RunPeriodReport, RunReporter } from "./run-report.ts";
 import { flattenNodes, formatRunCwd, formatRunTarget } from "./runs.ts";
 
@@ -365,9 +372,12 @@ export class ReturnBrief {
     const fleet = await this.fleetStatus();
     const runs = await this.periodRuns(fleet, since, until);
     const span = until - since;
-    const changed = (fleet?.hosts ?? [])
+    const isChanged = (node: FleetNode): boolean =>
+      node.status_seconds !== null && node.status_seconds * 1000 <= span;
+    const hosts = fleet?.hosts ?? [];
+    const changedCount = hosts
       .flatMap((host) => flattenNodes(host.agents))
-      .filter((node) => node.status_seconds !== null && node.status_seconds * 1000 <= span);
+      .filter(isChanged).length;
     const supervised = fleet ? supervisedNodeIds(fleet) : new Set<string>();
     const attention = (fleet?.attention ?? []).filter(
       (entry) => entry.class === "auth" || !supervised.has(entry.id),
@@ -401,9 +411,9 @@ export class ReturnBrief {
       lines.push("", "**Runs**");
       lines.push(...runs.map(formatPeriodRun));
     }
-    if (changed.length > 0) {
+    if (changedCount > 0) {
       lines.push("", "**Agents**");
-      lines.push(...formatAgentGroups(changed));
+      lines.push(...formatChangedAgents(hosts, isChanged));
     }
     if (attention.length > 0) {
       lines.push("", "**Needs you**");
@@ -417,14 +427,14 @@ export class ReturnBrief {
         );
       }
     }
-    const eventful = autoCount + relayed.length + keepaliveCount + changed.length + runs.length > 0;
+    const eventful = autoCount + relayed.length + keepaliveCount + changedCount + runs.length > 0;
     if (!eventful) lines.push("", "Nothing was decided and no agent changed state.");
 
     const summary = [
       autoCount > 0 ? `${autoCount} decided for you` : null,
       relayed.length > 0 ? `${relayed.length} decided by you` : null,
       runs.length > 0 ? `${plural(runs.length, "run")} changed` : null,
-      changed.length > 0 ? `${plural(changed.length, "agent")} changed` : null,
+      changedCount > 0 ? `${plural(changedCount, "agent")} changed` : null,
       attention.length > 0
         ? `${attention.length} need${attention.length === 1 ? "s" : ""} you`
         : null,
@@ -466,29 +476,38 @@ function formatPeriodRun({ events, report }: RunPeriodReport): string {
   return `- ${parts.join(" · ")}`;
 }
 
-/** Agents grouped by `run` label, then `bl` label; unlabelled groups sort last. */
-function formatAgentGroups(nodes: readonly FleetNode[]): string[] {
-  const byRun = new Map<string, Map<string, FleetNode[]>>();
-  for (const node of nodes) {
-    const run = node.run ?? "";
-    const bl = node.bl ?? "";
-    const byBl = byRun.get(run) ?? new Map<string, FleetNode[]>();
-    byBl.set(bl, [...(byBl.get(bl) ?? []), node]);
-    byRun.set(run, byBl);
-  }
-  const order = (a: string, b: string) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b));
+/**
+ * Changed agents formatted with human-readable titles/directories, inline backlog IDs when set,
+ * and parent-child nesting when both a parent and its child changed.
+ */
+function formatChangedAgents(
+  hosts: readonly FleetHostNode[],
+  isChanged: (node: FleetNode) => boolean,
+): string[] {
+  const hostsWithChanges = hosts.filter((h) => flattenNodes(h.agents).some(isChanged));
+  const showHost = hostsWithChanges.length > 1;
   const lines: string[] = [];
-  for (const run of [...byRun.keys()].sort(order)) {
-    lines.push(`- ${run ? `run ${code(run)}` : "no run"}`);
-    const byBl = byRun.get(run) ?? new Map<string, FleetNode[]>();
-    for (const bl of [...byBl.keys()].sort(order)) {
-      lines.push(`  - ${bl || "no bl"}`);
-      for (const node of byBl.get(bl) ?? []) {
-        lines.push(
-          `    - ${code(node.name ?? node.id)} · ${STATE_WORDS[node.status] ?? node.status}`,
-        );
+
+  const walk = (host: string, nodes: readonly FleetNode[], depth: number): void => {
+    for (const node of nodes) {
+      if (isChanged(node)) {
+        const identity = formatAgentIdentity(node);
+        const parts = [
+          ...identity,
+          showHost && identity[0] !== code(node.id) ? host : null,
+          node.bl ?? null,
+          STATE_WORDS[node.status] ?? node.status,
+        ].filter((p): p is string => Boolean(p));
+        lines.push(`${"  ".repeat(depth)}- ${parts.join(" · ")}`);
+        walk(host, node.children, depth + 1);
+      } else {
+        walk(host, node.children, depth);
       }
     }
+  };
+
+  for (const host of hostsWithChanges) {
+    walk(host.host, host.agents, 0);
   }
   return lines;
 }

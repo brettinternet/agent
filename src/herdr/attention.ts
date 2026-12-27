@@ -37,6 +37,8 @@ export interface FleetAttentionEntry {
   readonly id: string;
   readonly host: string;
   readonly name: string | null;
+  readonly title?: string | null;
+  readonly cwd?: string | null;
   readonly class: FleetAttentionClass;
   readonly status: HerdrAgentStatus;
   /** Seconds the entry's condition has held (status age, or time since the last turn advance). */
@@ -259,6 +261,8 @@ export class FleetAttention {
       id: node.id,
       host,
       name: node.name,
+      ...(node.title ? { title: node.title } : {}),
+      ...(node.cwd ? { cwd: node.cwd } : {}),
       class: cls,
       status: node.status,
       age_seconds: age,

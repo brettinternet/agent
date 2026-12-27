@@ -2,8 +2,13 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { type McpToolResultEvent, stripMcpProvenance } from "../mcp/bridge.ts";
 import { deriveWorkspaceLabelFromCwd } from "./backend.ts";
-import type { Fleet, FleetHostNode, FleetNode } from "./fleet.ts";
-import { terminalId } from "./fleet.ts";
+import {
+  type Fleet,
+  type FleetHostNode,
+  type FleetNode,
+  formatDisplayCwd,
+  terminalId,
+} from "./fleet.ts";
 
 /** `supervision.keepalive` maximums bounding any run's keepalive budget. */
 export interface KeepaliveLimits {
@@ -827,7 +832,7 @@ export function createRuns(options: RunsOptions): Runs {
 
 /** Shortens `/Users/<user>/...` or `/home/<user>/...` to `~/...` for display. */
 export function formatRunCwd(cwd: string): string {
-  return cwd.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+  return formatDisplayCwd(cwd);
 }
 
 /** Formats `host/terminal` alongside the agent's name when distinct. */

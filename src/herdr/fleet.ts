@@ -2,7 +2,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import type { TrustProfile } from "../config-primitives.ts";
-import { expandHerdrGroupKeyAliases } from "../inbox/store.ts";
+import { expandHerdrGroupKeyAliases, redactInboxText } from "../inbox/store.ts";
 import {
   type McpBridgeHandle,
   normalizeMcpToolName,
@@ -42,6 +42,7 @@ export interface FleetPendingRequest {
 export interface FleetTerminal {
   readonly address: string;
   readonly name: string | null;
+  readonly title?: string | null;
   readonly kind: string | null;
   readonly status: HerdrAgentStatus;
   readonly blockedKind: HerdrBlockedKind | null;
@@ -72,6 +73,7 @@ export interface FleetSource {
 export interface FleetNode {
   readonly id: string;
   readonly name: string | null;
+  readonly title?: string | null;
   readonly kind: string | null;
   readonly role?: string;
   readonly status: HerdrAgentStatus;
@@ -176,6 +178,7 @@ function buildHostNodes(
     return {
       id,
       name: t.name,
+      title: t.title ?? null,
       kind: t.kind,
       role: t.labels.role ?? (children.length > 0 ? "supervisor" : "agent"),
       status: t.status,
@@ -291,6 +294,7 @@ export function createFleet(
 function fromHerdrAgent(a: {
   pane_id: string;
   name?: string | null;
+  title?: string | null;
   agent?: string | null;
   agent_status: HerdrAgentStatus;
   status_kind?: HerdrBlockedKind | null;
@@ -306,6 +310,7 @@ function fromHerdrAgent(a: {
   return {
     address: a.pane_id,
     name: a.name ?? null,
+    title: a.title ?? null,
     kind: a.agent ?? null,
     status: a.agent_status,
     blockedKind: a.status_kind ?? null,
@@ -328,6 +333,7 @@ const BridgedSnapshotSchema = z.object({
       z.object({
         pane_id: z.string().min(1).max(96),
         name: nullableString,
+        title: nullableString,
         kind: nullableString,
         status: z.string().max(32).nullish(),
         status_kind: z.unknown().optional(),
@@ -343,7 +349,7 @@ const BridgedSnapshotSchema = z.object({
     .max(500)
     .default([]),
   panes: z
-    .array(z.object({ pane_id: z.string().min(1).max(96) }).passthrough())
+    .array(z.object({ pane_id: z.string().min(1).max(96), title: nullableString }).passthrough())
     .max(1000)
     .default([]),
 });
@@ -360,12 +366,18 @@ export function parseBridgedSnapshot(raw: string): FleetHostSnapshot {
   }
   const parsed = BridgedSnapshotSchema.safeParse(json);
   if (!parsed.success) throw new Error("herdr_snapshot returned unexpected payload");
+  const paneTitleById = new Map<string, string>();
+  for (const pane of parsed.data.panes) {
+    const title = pane.title?.trim();
+    if (title) paneTitleById.set(pane.pane_id, title);
+  }
   return {
     agents: parsed.data.agents.map((a) => {
       const status = a.status && AGENT_STATUSES.has(a.status) ? a.status : "unknown";
       return {
         address: a.pane_id,
         name: a.name ?? null,
+        title: a.title?.trim() || paneTitleById.get(a.pane_id) || null,
         kind: a.kind ?? null,
         status: status as HerdrAgentStatus,
         blockedKind: status === "blocked" ? (normalizeBlockedKind(a.status_kind) ?? null) : null,
@@ -479,10 +491,44 @@ function formatAge(seconds: number | null): string | null {
   return `${Math.floor(seconds / 86_400)}d`;
 }
 
-/** One compact line per attention entry, shared by `/fleet` and desk notices. */
+const MAX_AGENT_TITLE_CHARS = 72;
+
+function codeSpan(text: string): string {
+  return `\`${text.replaceAll("`", "'")}\``;
+}
+
+/** Shortens `/Users/<user>/...` or `/home/<user>/...` to `~/...` for display. */
+export function formatDisplayCwd(cwd: string): string {
+  return cwd.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+}
+
+/**
+ * Human-readable agent identity: redacted bounded `title`, else `name`, else shortened `cwd`,
+ * else `id`, followed by `cwd` when present and distinct from the primary label.
+ */
+export function formatAgentIdentity(agent: {
+  readonly id: string;
+  readonly name?: string | null;
+  readonly title?: string | null;
+  readonly cwd?: string | null;
+}): string[] {
+  const rawTitle = agent.title ? redactInboxText(agent.title).replace(/\s+/g, " ").trim() : "";
+  const title = rawTitle
+    ? rawTitle.length > MAX_AGENT_TITLE_CHARS
+      ? `${rawTitle.slice(0, MAX_AGENT_TITLE_CHARS - 1).trimEnd()}…`
+      : rawTitle
+    : null;
+  const name = agent.name?.trim() || null;
+  const rawCwd = agent.cwd?.trim() ? redactInboxText(formatDisplayCwd(agent.cwd.trim())) : null;
+  const cwd = rawCwd ? codeSpan(rawCwd) : null;
+  const label = title ?? (name ? codeSpan(name) : (cwd ?? codeSpan(agent.id)));
+  return cwd && label !== cwd ? [label, cwd] : [label];
+}
+
+/** One compact line per attention entry, shared by `/fleet`, return briefs, and desk notices. */
 export function formatAttentionLine(entry: FleetAttentionEntry): string {
   const parts = [
-    `\`${entry.name ?? entry.id}\``,
+    ...formatAgentIdentity(entry),
     entry.host,
     `${entry.class} ${formatAge(entry.age_seconds)}`,
     entry.bl,
