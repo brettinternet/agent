@@ -669,6 +669,7 @@ export const LIVE_VOICE_PROVIDERS = [
   "xai",
   "realtime_ws",
   "self_hosted",
+  "cascaded",
 ] as const;
 export type LiveVoiceProviderKind = (typeof LIVE_VOICE_PROVIDERS)[number];
 
@@ -1311,7 +1312,7 @@ export function loadConfig(
       .safeParse(env.UNHARNESS_LIVE_VOICE_PROVIDER.trim());
     if (!provider.success) {
       throw new Error(
-        "Invalid UNHARNESS_LIVE_VOICE_PROVIDER: expected openai, realtime_ws, or self_hosted",
+        `Invalid UNHARNESS_LIVE_VOICE_PROVIDER: expected ${LIVE_VOICE_PROVIDERS.join(", ")}`,
       );
     }
     parsed.channels.unharness.live_voice.provider = provider.data;

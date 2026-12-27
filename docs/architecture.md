@@ -133,6 +133,12 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `Origin` validation, single-use 256-bit `audio_ticket` in the first frame, and
   `LiveAudioRelay`); `webrtc` sends call audio over classical DTLS-SRTP directly
   from the client to the provider and requires explicit `allow_webrtc: true`.
+  Optional `provider: cascaded` (`src/channels/cascaded-voice.ts`,
+  `DEEPGRAM_API_KEY`) replaces the realtime voice model with streaming STT and
+  TTS: finalized utterances are delegated verbatim to the durable main model and
+  policy-approved `speakable` replies are synthesized directly, with word-based
+  barge-in that clears in-flight TTS
+  ([cascaded-live-voice.md](cascaded-live-voice.md)).
   - **Orchestration & durable trace:** `LiveCallController` delegates and steers
     turns through `AgentService.submit` with matching `whenBusy` mode,
     acknowledges open Tell escalations on voice turns, cancels active runs and

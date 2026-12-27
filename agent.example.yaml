@@ -135,9 +135,10 @@ channels:
     # message_feedback: true
     # Optional full-duplex Live Voice (usp/1 live_voice); off by default.
     # Set LIVE_VOICE_API_KEY (or OPENAI_API_KEY for provider: openai) in .env.local.
+    # provider: cascaded uses DEEPGRAM_API_KEY (STT -> main model -> TTS; docs/cascaded-live-voice.md).
     # live_voice:
     #   enabled: true
-    #   provider: openai # openai | realtime_ws | self_hosted
+    #   provider: openai # auto | openai | openrouter | gemini | xai | realtime_ws | self_hosted | cascaded
     #   model: "" # defaults to gpt-realtime (WS) / gpt-live-1.1 (WebRTC)
     #   voice: marin
     #   transports:

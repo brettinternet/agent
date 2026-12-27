@@ -44,6 +44,7 @@ import {
 } from "../../telemetry/conventions.ts";
 import type { BudgetTrip } from "../../telemetry/spend-guard.ts";
 import type { SqliteTelemetryContext, TraceSpanParentRef } from "../../telemetry/sqlite-adapter.ts";
+import { CASCADED_SPOKEN_REPLY_HINT, CascadedLiveVoiceProvider } from "../cascaded-voice.ts";
 import {
   type AgentLiveContextPolicy,
   buildLiveVoiceInstructions,
@@ -921,6 +922,9 @@ export class UnharnessLiveVoiceManager {
                 textSections.push(
                   `[User verbatim transcript (provenance: user_stated)]\n${input.userTranscript.trim()}`,
                 );
+              }
+              if (provider instanceof CascadedLiveVoiceProvider) {
+                textSections.push(CASCADED_SPOKEN_REPLY_HINT);
               }
               const preparedAttachments: PreparedAttachment[] = [];
               for (const staged of input.stagedContext) {

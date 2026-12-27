@@ -26,6 +26,12 @@ import {
   type LiveVoiceProviderKind,
   type UnharnessLiveVoiceConfig,
 } from "../config.ts";
+import {
+  CascadedLiveVoiceProvider,
+  DEEPGRAM_AURA_VOICES,
+  DEFAULT_CASCADED_STT_MODEL,
+  DEFAULT_DEEPGRAM_WS_URL,
+} from "./cascaded-voice.ts";
 
 // ---------------------------------------------------------------------------
 // Curated Live Voice model catalog (dynamically resolved from available keys)
@@ -69,7 +75,8 @@ export type ResolvedLiveVoiceBackendKind =
   | "gemini"
   | "xai"
   | "realtime_ws"
-  | "self_hosted";
+  | "self_hosted"
+  | "cascaded";
 
 export interface ResolvedLiveVoiceModel {
   readonly id: string;
@@ -168,6 +175,25 @@ export function resolveLiveVoiceCatalog(
         inputAudioTranscription: null,
       });
     }
+  } else if (config.provider === "cascaded") {
+    // Explicit opt-in only: never merged into "auto" because it changes which model answers.
+    if (!allowWs) return null;
+    const cred = resolveEnvKey(env, [explicitVar || "DEEPGRAM_API_KEY"]);
+    if (!cred) return null;
+    models.push({
+      id: "cascaded:deepgram",
+      label: "Cascaded (Deepgram)",
+      provider: "cascaded",
+      upstreamModel: configuredModel || DEFAULT_CASCADED_STT_MODEL,
+      transports: ["websocket"],
+      voices: DEEPGRAM_AURA_VOICES,
+      defaultVoice: DEEPGRAM_AURA_VOICES[0]?.id,
+      apiKey: cred.apiKey,
+      envVar: cred.envVar,
+      baseUrl: baseUrl ?? DEFAULT_DEEPGRAM_WS_URL,
+      // Voice side only (STT minute + TTS chars); durable model turns meter separately.
+      usdPerMinute: 0.02,
+    });
   } else if (config.provider === "realtime_ws") {
     if (!allowWs || !baseUrl) return null;
     const cred = resolveEnvKey(env, [explicitVar || "LIVE_VOICE_API_KEY"]);
@@ -616,6 +642,16 @@ export function createLiveVoiceProviderForModel(
   config: UnharnessLiveVoiceConfig,
   model: ResolvedLiveVoiceModel,
 ): LiveVoiceProvider {
+  if (model.provider === "cascaded") {
+    return new CascadedLiveVoiceProvider({
+      id: model.id,
+      apiKey: model.apiKey ?? "",
+      ...(model.baseUrl ? { baseUrl: model.baseUrl } : {}),
+      sttModel: model.upstreamModel,
+      sampleRate: config.sample_rate,
+    });
+  }
+
   if (model.provider === "gemini") {
     return new GeminiLiveProvider({
       ...(model.apiKey ? { apiKey: model.apiKey } : {}),
@@ -768,6 +804,16 @@ export function resolveLiveVoiceCredentials(
       reason: !baseUrl
         ? "provider=self_hosted requires channels.unharness.live_voice.base_url"
         : `missing ${config.api_key_env.trim() || "credentials"}`,
+    };
+  }
+  if (config.provider === "cascaded") {
+    const envVar = config.api_key_env.trim() || "DEEPGRAM_API_KEY";
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
+      envVar,
+      reason: `missing ${envVar}`,
     };
   }
   if (config.provider === "realtime_ws") {
