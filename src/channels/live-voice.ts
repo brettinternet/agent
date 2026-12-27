@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import {
   createDefaultLiveContextPolicy,
+  DEFAULT_GEMINI_LIVE_BASE_URL,
+  GeminiLiveProvider,
   GptLiveProvider,
   type LiveContextInjection,
   type LiveContextPolicy,
@@ -12,8 +14,535 @@ import {
   type StartWebSocketCallInput,
   type StartWebSocketCallResult,
 } from "@unharness/live-voice";
-import type { Attachment, LiveComposerPresence, LiveVoiceTransport } from "@unharness/protocol";
-import type { LiveVoiceProviderKind, UnharnessLiveVoiceConfig } from "../config.ts";
+import type {
+  Attachment,
+  LiveComposerPresence,
+  LiveVoiceModel,
+  LiveVoiceTransport,
+  LiveVoiceVoice,
+} from "@unharness/protocol";
+import {
+  DEFAULT_OPENAI_REALTIME_VOICES,
+  type LiveVoiceProviderKind,
+  type UnharnessLiveVoiceConfig,
+} from "../config.ts";
+
+// ---------------------------------------------------------------------------
+// Curated Live Voice model catalog (dynamically resolved from available keys)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_OPENROUTER_REALTIME_WS_URL = "wss://openrouter.ai/api/alpha/realtime";
+export const DEFAULT_OPENAI_REALTIME_WS_URL = "wss://api.openai.com/v1/realtime";
+export const DEFAULT_XAI_REALTIME_WS_URL = "wss://api.x.ai/v1/realtime";
+
+/** Live-verified ElevenLabs Realtime voice IDs over OpenRouter Realtime API. */
+export const ELEVENLABS_LIVE_VOICES: readonly LiveVoiceVoice[] = [
+  { id: "george", label: "George" },
+  { id: "sarah", label: "Sarah" },
+  { id: "brian", label: "Brian" },
+  { id: "lily", label: "Lily" },
+  { id: "liam", label: "Liam" },
+];
+
+export const GEMINI_LIVE_VOICES: readonly LiveVoiceVoice[] = [
+  { id: "Aoede", label: "Aoede" },
+  { id: "Puck", label: "Puck" },
+  { id: "Charon", label: "Charon" },
+  { id: "Kore", label: "Kore" },
+  { id: "Fenrir", label: "Fenrir" },
+  { id: "Leda", label: "Leda" },
+  { id: "Orus", label: "Orus" },
+  { id: "Zephyr", label: "Zephyr" },
+];
+
+export const XAI_LIVE_VOICES: readonly LiveVoiceVoice[] = [
+  { id: "Ara", label: "Ara" },
+  { id: "Rex", label: "Rex" },
+  { id: "Sal", label: "Sal" },
+  { id: "Eve", label: "Eve" },
+  { id: "Leo", label: "Leo" },
+];
+
+export type ResolvedLiveVoiceBackendKind =
+  | "openrouter"
+  | "openai"
+  | "gemini"
+  | "xai"
+  | "realtime_ws"
+  | "self_hosted";
+
+export interface ResolvedLiveVoiceModel {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: ResolvedLiveVoiceBackendKind;
+  readonly upstreamModel: string;
+  readonly transports: readonly LiveVoiceTransport[];
+  readonly voices: readonly LiveVoiceVoice[];
+  readonly defaultVoice?: string;
+  readonly apiKey?: string;
+  readonly envVar?: string;
+  readonly baseUrl?: string;
+  readonly noiseReduction?: { type: "near_field" | "far_field" } | null;
+  readonly turnDetection?: Record<string, unknown> | null;
+  readonly inputAudioTranscription?: { model: string } | null;
+}
+
+export interface ResolvedLiveVoiceCatalog {
+  readonly models: readonly ResolvedLiveVoiceModel[];
+  readonly defaultModel: ResolvedLiveVoiceModel;
+  readonly defaultVoice?: string;
+  readonly transports: readonly LiveVoiceTransport[];
+  readonly envVars: readonly string[];
+}
+
+export function toUspLiveVoiceModels(models: readonly ResolvedLiveVoiceModel[]): LiveVoiceModel[] {
+  return models.map((m) => ({
+    id: m.id,
+    label: m.label,
+    transports: [...m.transports],
+    voices: m.voices.map((v) => ({ id: v.id, label: v.label })),
+    ...(m.defaultVoice ? { default_voice: m.defaultVoice } : {}),
+  }));
+}
+
+function resolveEnvKey(
+  env: NodeJS.ProcessEnv,
+  candidates: readonly string[],
+): { apiKey: string; envVar: string } | null {
+  for (const name of candidates) {
+    const trimmed = name.trim();
+    if (!trimmed) continue;
+    const val = env[trimmed]?.trim();
+    if (val) return { apiKey: val, envVar: trimmed };
+  }
+  return null;
+}
+
+/**
+ * Resolve every Live Voice model unlocked by the current config and environment keys.
+ * Fails closed (`null`) when no permitted transport or credential resolves.
+ */
+export function resolveLiveVoiceCatalog(
+  config: UnharnessLiveVoiceConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedLiveVoiceCatalog | null {
+  const allowWs = config.transports.includes("websocket");
+  const allowWebRtc = config.transports.includes("webrtc") && config.allow_webrtc;
+  const baseUrl = config.base_url.trim() || undefined;
+  const explicitVar = config.api_key_env.trim();
+  const configuredModel = config.model.trim();
+  const models: ResolvedLiveVoiceModel[] = [];
+
+  if (config.provider === "self_hosted") {
+    if (!allowWs || !baseUrl) return null;
+    if (explicitVar) {
+      const cred = resolveEnvKey(env, [explicitVar]);
+      if (!cred) return null;
+      models.push({
+        id: configuredModel || "self_hosted",
+        label: configuredModel || "Self-Hosted Live Voice",
+        provider: "self_hosted",
+        upstreamModel: configuredModel,
+        transports: ["websocket"],
+        voices: config.voices.map((v) => ({ id: v.id, label: v.label })),
+        defaultVoice: config.voice,
+        apiKey: cred.apiKey,
+        envVar: cred.envVar,
+        baseUrl,
+        inputAudioTranscription: null,
+      });
+    } else {
+      const optCred = resolveEnvKey(env, ["LIVE_VOICE_API_KEY"]);
+      models.push({
+        id: configuredModel || "self_hosted",
+        label: configuredModel || "Self-Hosted Live Voice",
+        provider: "self_hosted",
+        upstreamModel: configuredModel,
+        transports: ["websocket"],
+        voices: config.voices.map((v) => ({ id: v.id, label: v.label })),
+        defaultVoice: config.voice,
+        ...(optCred ? { apiKey: optCred.apiKey, envVar: optCred.envVar } : {}),
+        baseUrl,
+        inputAudioTranscription: null,
+      });
+    }
+  } else if (config.provider === "realtime_ws") {
+    if (!allowWs || !baseUrl) return null;
+    const cred = resolveEnvKey(env, [explicitVar || "LIVE_VOICE_API_KEY"]);
+    if (!cred) return null;
+    models.push({
+      id: configuredModel || "realtime_ws",
+      label: configuredModel || "Realtime WebSocket",
+      provider: "realtime_ws",
+      upstreamModel: configuredModel,
+      transports: ["websocket"],
+      voices: config.voices.map((v) => ({ id: v.id, label: v.label })),
+      defaultVoice: config.voice,
+      apiKey: cred.apiKey,
+      envVar: cred.envVar,
+      baseUrl,
+    });
+  } else {
+    // Cloud providers: "auto" merges every configured provider key; explicit provider pins one.
+    const includeOpenRouter = config.provider === "auto" || config.provider === "openrouter";
+    const includeOpenAi = config.provider === "auto" || config.provider === "openai";
+    const includeGemini = config.provider === "auto" || config.provider === "gemini";
+    const includeXai = config.provider === "auto" || config.provider === "xai";
+
+    if (includeOpenRouter && allowWs) {
+      const cred = resolveEnvKey(
+        env,
+        config.provider === "openrouter" && explicitVar ? [explicitVar] : ["OPENROUTER_API_KEY"],
+      );
+      if (cred) {
+        const orUrl =
+          config.provider === "openrouter" && baseUrl
+            ? baseUrl
+            : DEFAULT_OPENROUTER_REALTIME_WS_URL;
+        const openaiVoices = DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v }));
+        models.push(
+          {
+            id: "elevenlabs/realtime-v1-max",
+            label: "ElevenLabs Realtime v1 Max",
+            provider: "openrouter",
+            upstreamModel: "elevenlabs/realtime-v1-max",
+            transports: ["websocket"],
+            voices: ELEVENLABS_LIVE_VOICES,
+            defaultVoice: "george",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+            noiseReduction: { type: "near_field" },
+            turnDetection: { type: "semantic_vad" },
+          },
+          {
+            id: "elevenlabs/realtime-v1-mini",
+            label: "ElevenLabs Realtime v1 Mini",
+            provider: "openrouter",
+            upstreamModel: "elevenlabs/realtime-v1-mini",
+            transports: ["websocket"],
+            voices: ELEVENLABS_LIVE_VOICES,
+            defaultVoice: "george",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+            noiseReduction: { type: "near_field" },
+            turnDetection: { type: "semantic_vad" },
+          },
+          {
+            id: "openai/gpt-realtime-2.1",
+            label: "GPT Realtime 2.1 (OpenRouter)",
+            provider: "openrouter",
+            upstreamModel: "openai/gpt-realtime-2.1",
+            transports: ["websocket"],
+            voices: openaiVoices,
+            defaultVoice: "marin",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+            noiseReduction: { type: "near_field" },
+            turnDetection: { type: "semantic_vad", eagerness: "auto" },
+          },
+          {
+            id: "openai/gpt-realtime-2.1-mini",
+            label: "GPT Realtime 2.1 Mini (OpenRouter)",
+            provider: "openrouter",
+            upstreamModel: "openai/gpt-realtime-2.1-mini",
+            transports: ["websocket"],
+            voices: openaiVoices,
+            defaultVoice: "marin",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+            noiseReduction: { type: "near_field" },
+            turnDetection: { type: "semantic_vad", eagerness: "auto" },
+          },
+          {
+            id: "microsoft/realtime-flash-1",
+            label: "Microsoft Realtime Flash 1",
+            provider: "openrouter",
+            upstreamModel: "microsoft/realtime-flash-1",
+            transports: ["websocket"],
+            voices: [],
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+          },
+          {
+            id: "microsoft/azure-realtime",
+            label: "Microsoft Azure Realtime",
+            provider: "openrouter",
+            upstreamModel: "microsoft/azure-realtime",
+            transports: ["websocket"],
+            voices: [],
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: orUrl,
+            inputAudioTranscription: null,
+          },
+        );
+      }
+    }
+
+    if (includeOpenAi) {
+      const openaiTransports: LiveVoiceTransport[] = [];
+      for (const t of config.transports) {
+        if (t === "webrtc" && allowWebRtc) openaiTransports.push("webrtc");
+        else if (t === "websocket" && allowWs) openaiTransports.push("websocket");
+      }
+      if (openaiTransports.length > 0) {
+        const cred = resolveEnvKey(
+          env,
+          config.provider === "openai" && explicitVar
+            ? [explicitVar]
+            : ["LIVE_VOICE_API_KEY", "OPENAI_API_KEY"],
+        );
+        if (cred) {
+          const openaiVoices =
+            config.provider === "openai" && config.voices.length > 0
+              ? config.voices.map((v) => ({ id: v.id, label: v.label }))
+              : DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v }));
+          const oaBaseUrl = config.provider === "openai" ? baseUrl : undefined;
+          const entries: Array<{ id: string; label: string; upstream: string }> = [
+            {
+              id: "openai:gpt-realtime-2.1",
+              label: "OpenAI GPT Realtime 2.1",
+              upstream: "gpt-realtime-2.1",
+            },
+            {
+              id: "openai:gpt-realtime-2.1-mini",
+              label: "OpenAI GPT Realtime 2.1 Mini",
+              upstream: "gpt-realtime-2.1-mini",
+            },
+            {
+              id: "openai:gpt-realtime",
+              label: "OpenAI GPT Realtime",
+              upstream: "gpt-realtime",
+            },
+          ];
+          if (
+            config.provider === "openai" &&
+            configuredModel &&
+            !entries.some((e) => e.id === configuredModel || e.upstream === configuredModel)
+          ) {
+            entries.unshift({
+              id: configuredModel,
+              label: `OpenAI (${configuredModel})`,
+              upstream: configuredModel,
+            });
+          }
+          for (const entry of entries) {
+            models.push({
+              id: entry.id,
+              label: entry.label,
+              provider: "openai",
+              upstreamModel: entry.upstream,
+              transports: openaiTransports,
+              voices: openaiVoices,
+              defaultVoice: "marin",
+              apiKey: cred.apiKey,
+              envVar: cred.envVar,
+              ...(oaBaseUrl ? { baseUrl: oaBaseUrl } : {}),
+              inputAudioTranscription: { model: "gpt-4o-mini-transcribe" },
+              noiseReduction: { type: "near_field" },
+              turnDetection: { type: "semantic_vad", eagerness: "auto" },
+            });
+          }
+        }
+      }
+    }
+
+    if (includeGemini && allowWs) {
+      const cred = resolveEnvKey(
+        env,
+        config.provider === "gemini" && explicitVar ? [explicitVar] : ["GEMINI_API_KEY"],
+      );
+      if (cred) {
+        const gemBaseUrl =
+          config.provider === "gemini" && baseUrl ? baseUrl : DEFAULT_GEMINI_LIVE_BASE_URL;
+        models.push(
+          {
+            id: "gemini:gemini-3.8-live",
+            label: "Gemini 3.8 Live",
+            provider: "gemini",
+            upstreamModel: "models/gemini-3.8-live",
+            transports: ["websocket"],
+            voices: GEMINI_LIVE_VOICES,
+            defaultVoice: "Aoede",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: gemBaseUrl,
+          },
+          {
+            id: "gemini:gemini-2.5-flash-native-audio-preview-12-2025",
+            label: "Gemini 2.5 Flash Live",
+            provider: "gemini",
+            upstreamModel: "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            transports: ["websocket"],
+            voices: GEMINI_LIVE_VOICES,
+            defaultVoice: "Aoede",
+            apiKey: cred.apiKey,
+            envVar: cred.envVar,
+            baseUrl: gemBaseUrl,
+          },
+        );
+      }
+    }
+
+    if (includeXai && allowWs) {
+      const cred = resolveEnvKey(
+        env,
+        config.provider === "xai" && explicitVar ? [explicitVar] : ["XAI_API_KEY"],
+      );
+      if (cred) {
+        const xaiUrl = config.provider === "xai" && baseUrl ? baseUrl : DEFAULT_XAI_REALTIME_WS_URL;
+        const upstream =
+          config.provider === "xai" && configuredModel ? configuredModel : "grok-2-voice";
+        models.push({
+          id: "xai:grok-voice",
+          label: "xAI Grok Voice",
+          provider: "xai",
+          upstreamModel: upstream,
+          transports: ["websocket"],
+          voices: XAI_LIVE_VOICES,
+          defaultVoice: "Ara",
+          apiKey: cred.apiKey,
+          envVar: cred.envVar,
+          baseUrl: xaiUrl,
+          inputAudioTranscription: null,
+        });
+      }
+    }
+  }
+
+  if (models.length === 0) return null;
+
+  const defaultModel =
+    (configuredModel
+      ? models.find((m) => m.id === configuredModel || m.upstreamModel === configuredModel)
+      : undefined) ?? models[0];
+  if (!defaultModel) return null;
+
+  const defaultVoice =
+    defaultModel.voices.length === 0
+      ? undefined
+      : (defaultModel.voices.find((v) => v.id === config.voice)?.id ??
+        defaultModel.defaultVoice ??
+        defaultModel.voices[0]?.id);
+
+  const transports: LiveVoiceTransport[] = [];
+  for (const t of config.transports) {
+    if (models.some((m) => m.transports.includes(t))) {
+      transports.push(t);
+    }
+  }
+  if (transports.length === 0) return null;
+
+  const envVars = [...new Set(models.map((m) => m.envVar).filter((v): v is string => Boolean(v)))];
+
+  return {
+    models,
+    defaultModel,
+    ...(defaultVoice ? { defaultVoice } : {}),
+    transports,
+    envVars,
+  };
+}
+
+/** Construct a `LiveVoiceProvider` for one resolved catalog model. */
+export function createLiveVoiceProviderForModel(
+  config: UnharnessLiveVoiceConfig,
+  model: ResolvedLiveVoiceModel,
+): LiveVoiceProvider {
+  if (model.provider === "gemini") {
+    return new GeminiLiveProvider({
+      ...(model.apiKey ? { apiKey: model.apiKey } : {}),
+      ...(model.baseUrl ? { baseUrl: model.baseUrl } : {}),
+      model: model.upstreamModel,
+    });
+  }
+
+  if (model.provider === "openai") {
+    const apiKey = model.apiKey ?? "";
+    const wsBaseUrl =
+      model.baseUrl && (model.baseUrl.startsWith("ws://") || model.baseUrl.startsWith("wss://"))
+        ? model.baseUrl
+        : DEFAULT_OPENAI_REALTIME_WS_URL;
+    const httpBaseUrl =
+      model.baseUrl && (model.baseUrl.startsWith("http://") || model.baseUrl.startsWith("https://"))
+        ? model.baseUrl
+        : undefined;
+
+    const wsProvider = model.transports.includes("websocket")
+      ? new RealtimeWebSocketProvider({
+          baseUrl: wsBaseUrl,
+          apiKey,
+          model: model.upstreamModel,
+          sampleRate: config.sample_rate,
+          inputAudioTranscription: model.inputAudioTranscription ?? {
+            model: "gpt-4o-mini-transcribe",
+          },
+          noiseReduction: model.noiseReduction ?? { type: "near_field" },
+          turnDetection: model.turnDetection ?? { type: "semantic_vad", eagerness: "auto" },
+          awaitSessionUpdatedMs: 2_000,
+        })
+      : null;
+
+    const webRtcProvider = model.transports.includes("webrtc")
+      ? new GptLiveProvider({
+          apiKey,
+          ...(httpBaseUrl ? { baseUrl: httpBaseUrl } : {}),
+          model: model.upstreamModel,
+        })
+      : null;
+
+    return {
+      id: model.id,
+      transports: [...model.transports],
+      ...(wsProvider
+        ? {
+            startWebSocketCall(input: StartWebSocketCallInput): Promise<StartWebSocketCallResult> {
+              return wsProvider.startWebSocketCall(input);
+            },
+          }
+        : {}),
+      ...(webRtcProvider
+        ? {
+            startWebRtcCall(input: StartWebRtcCallInput): Promise<StartWebRtcCallResult> {
+              return webRtcProvider.startWebRtcCall(input);
+            },
+          }
+        : {}),
+    };
+  }
+
+  // openrouter, xai, realtime_ws, self_hosted -> OpenAI-Realtime-compatible WebSocket
+  const wsProvider = new RealtimeWebSocketProvider({
+    baseUrl: model.baseUrl,
+    ...(model.apiKey ? { apiKey: model.apiKey } : {}),
+    ...(model.upstreamModel ? { model: model.upstreamModel } : {}),
+    sampleRate: config.sample_rate,
+    ...(model.inputAudioTranscription !== undefined
+      ? { inputAudioTranscription: model.inputAudioTranscription }
+      : {}),
+    ...(model.noiseReduction !== undefined ? { noiseReduction: model.noiseReduction } : {}),
+    ...(model.turnDetection !== undefined ? { turnDetection: model.turnDetection } : {}),
+    ...(model.provider === "openrouter" ? { awaitSessionUpdatedMs: 2_000 } : {}),
+  });
+
+  return {
+    id: model.id,
+    transports: ["websocket"],
+    startWebSocketCall(input: StartWebSocketCallInput): Promise<StartWebSocketCallResult> {
+      return wsProvider.startWebSocketCall(input);
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Credential & provider resolution (shared by UnharnessChannel and doctor.ts)
@@ -27,6 +556,7 @@ export interface ResolvedLiveVoiceCredentials {
   readonly envVar?: string;
   readonly baseUrl?: string;
   readonly reason?: string;
+  readonly catalog?: ResolvedLiveVoiceCatalog;
 }
 
 /**
@@ -40,7 +570,7 @@ export function resolveLiveVoiceCredentials(
   const transports: LiveVoiceTransport[] = [];
   for (const transport of config.transports) {
     if (transport === "webrtc") {
-      if (config.allow_webrtc && config.provider === "openai") {
+      if (config.allow_webrtc && (config.provider === "openai" || config.provider === "auto")) {
         transports.push("webrtc");
       }
     } else if (transport === "websocket") {
@@ -58,134 +588,94 @@ export function resolveLiveVoiceCredentials(
   }
 
   const baseUrl = config.base_url.trim() || undefined;
-
-  if (config.provider === "self_hosted") {
-    if (!baseUrl) {
-      return {
-        ok: false,
-        provider: config.provider,
-        transports,
-        reason: "provider=self_hosted requires channels.unharness.live_voice.base_url",
-      };
-    }
-    const explicitVar = config.api_key_env.trim();
-    if (explicitVar) {
-      const apiKey = env[explicitVar]?.trim();
-      if (!apiKey) {
-        return {
-          ok: false,
-          provider: config.provider,
-          transports,
-          envVar: explicitVar,
-          baseUrl,
-          reason: `missing ${explicitVar}`,
-        };
-      }
-      return {
-        ok: true,
-        provider: config.provider,
-        transports,
-        apiKey,
-        envVar: explicitVar,
-        baseUrl,
-      };
-    }
-    const optionalKey = env.LIVE_VOICE_API_KEY?.trim() || undefined;
+  const catalog = resolveLiveVoiceCatalog(config, env);
+  if (catalog) {
+    const def = catalog.defaultModel;
     return {
       ok: true,
       provider: config.provider,
-      transports,
-      ...(optionalKey ? { apiKey: optionalKey, envVar: "LIVE_VOICE_API_KEY" } : {}),
-      baseUrl,
+      transports: catalog.transports,
+      ...(def.apiKey ? { apiKey: def.apiKey } : {}),
+      ...(catalog.envVars.length > 0 ? { envVar: catalog.envVars.join(", ") } : {}),
+      ...(def.baseUrl ? { baseUrl: def.baseUrl } : {}),
+      catalog,
     };
   }
 
-  if (config.provider === "realtime_ws") {
-    if (!baseUrl) {
-      return {
-        ok: false,
-        provider: config.provider,
-        transports,
-        reason: "provider=realtime_ws requires channels.unharness.live_voice.base_url",
-      };
-    }
-    const envVar = config.api_key_env.trim() || "LIVE_VOICE_API_KEY";
-    const apiKey = env[envVar]?.trim();
-    if (!apiKey) {
-      return {
-        ok: false,
-        provider: config.provider,
-        transports,
-        envVar,
-        baseUrl,
-        reason: `missing ${envVar}`,
-      };
-    }
+  if (config.provider === "self_hosted") {
     return {
-      ok: true,
+      ok: false,
       provider: config.provider,
       transports,
-      apiKey,
+      ...(baseUrl ? { baseUrl } : {}),
+      reason: !baseUrl
+        ? "provider=self_hosted requires channels.unharness.live_voice.base_url"
+        : `missing ${config.api_key_env.trim() || "credentials"}`,
+    };
+  }
+  if (config.provider === "realtime_ws") {
+    const envVar = config.api_key_env.trim() || "LIVE_VOICE_API_KEY";
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
       envVar,
-      baseUrl,
+      ...(baseUrl ? { baseUrl } : {}),
+      reason: !baseUrl
+        ? "provider=realtime_ws requires channels.unharness.live_voice.base_url"
+        : `missing ${envVar}`,
+    };
+  }
+  if (config.provider === "openrouter") {
+    const envVar = config.api_key_env.trim() || "OPENROUTER_API_KEY";
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
+      envVar,
+      reason: `missing ${envVar}`,
+    };
+  }
+  if (config.provider === "gemini") {
+    const envVar = config.api_key_env.trim() || "GEMINI_API_KEY";
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
+      envVar,
+      reason: `missing ${envVar}`,
+    };
+  }
+  if (config.provider === "xai") {
+    const envVar = config.api_key_env.trim() || "XAI_API_KEY";
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
+      envVar,
+      reason: `missing ${envVar}`,
+    };
+  }
+  if (config.provider === "auto") {
+    return {
+      ok: false,
+      provider: config.provider,
+      transports,
+      envVar: "OPENROUTER_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or XAI_API_KEY",
+      reason: "missing OPENROUTER_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or XAI_API_KEY",
     };
   }
 
   // provider === "openai"
   const explicitVar = config.api_key_env.trim();
-  if (explicitVar) {
-    const apiKey = env[explicitVar]?.trim();
-    if (!apiKey) {
-      return {
-        ok: false,
-        provider: config.provider,
-        transports,
-        envVar: explicitVar,
-        ...(baseUrl ? { baseUrl } : {}),
-        reason: `missing ${explicitVar}`,
-      };
-    }
-    return {
-      ok: true,
-      provider: config.provider,
-      transports,
-      apiKey,
-      envVar: explicitVar,
-      ...(baseUrl ? { baseUrl } : {}),
-    };
-  }
-
-  const liveKey = env.LIVE_VOICE_API_KEY?.trim();
-  if (liveKey) {
-    return {
-      ok: true,
-      provider: config.provider,
-      transports,
-      apiKey: liveKey,
-      envVar: "LIVE_VOICE_API_KEY",
-      ...(baseUrl ? { baseUrl } : {}),
-    };
-  }
-
-  const openaiKey = env.OPENAI_API_KEY?.trim();
-  if (openaiKey) {
-    return {
-      ok: true,
-      provider: config.provider,
-      transports,
-      apiKey: openaiKey,
-      envVar: "OPENAI_API_KEY",
-      ...(baseUrl ? { baseUrl } : {}),
-    };
-  }
-
+  const envVar = explicitVar || "LIVE_VOICE_API_KEY or OPENAI_API_KEY";
   return {
     ok: false,
     provider: config.provider,
     transports,
-    envVar: "LIVE_VOICE_API_KEY or OPENAI_API_KEY",
+    envVar,
     ...(baseUrl ? { baseUrl } : {}),
-    reason: "missing LIVE_VOICE_API_KEY or OPENAI_API_KEY",
+    reason: `missing ${envVar}`,
   };
 }
 
@@ -194,76 +684,12 @@ export function createLiveVoiceProvider(
   config: UnharnessLiveVoiceConfig,
   resolved: ResolvedLiveVoiceCredentials,
 ): LiveVoiceProvider {
-  if (!resolved.ok) {
+  if (!resolved.ok || !resolved.catalog) {
     throw new Error(
       `Cannot initialize Live Voice provider "${resolved.provider}": ${resolved.reason ?? "unresolved credentials"}`,
     );
   }
-
-  const configuredModel = config.model.trim() || undefined;
-  const transports = [...resolved.transports];
-
-  if (config.provider === "self_hosted" || config.provider === "realtime_ws") {
-    return new RealtimeWebSocketProvider({
-      baseUrl: resolved.baseUrl,
-      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
-      ...(configuredModel ? { model: configuredModel } : {}),
-      sampleRate: config.sample_rate,
-    });
-  }
-
-  // provider === "openai"
-  const apiKey = resolved.apiKey ?? "";
-  const wsBaseUrl =
-    resolved.baseUrl &&
-    (resolved.baseUrl.startsWith("ws://") || resolved.baseUrl.startsWith("wss://"))
-      ? resolved.baseUrl
-      : "wss://api.openai.com/v1/realtime";
-  const httpBaseUrl =
-    resolved.baseUrl &&
-    (resolved.baseUrl.startsWith("http://") || resolved.baseUrl.startsWith("https://"))
-      ? resolved.baseUrl
-      : undefined;
-
-  const wsProvider = transports.includes("websocket")
-    ? new RealtimeWebSocketProvider({
-        baseUrl: wsBaseUrl,
-        apiKey,
-        model: configuredModel ?? "gpt-realtime",
-        sampleRate: config.sample_rate,
-        inputAudioTranscription: { model: "gpt-4o-mini-transcribe" },
-        noiseReduction: { type: "near_field" },
-        turnDetection: { type: "semantic_vad", eagerness: "auto" },
-        awaitSessionUpdatedMs: 2_000,
-      })
-    : null;
-
-  const webRtcProvider = transports.includes("webrtc")
-    ? new GptLiveProvider({
-        apiKey,
-        ...(httpBaseUrl ? { baseUrl: httpBaseUrl } : {}),
-        ...(configuredModel ? { model: configuredModel } : {}),
-      })
-    : null;
-
-  return {
-    id: "openai",
-    transports,
-    ...(wsProvider
-      ? {
-          startWebSocketCall(input: StartWebSocketCallInput): Promise<StartWebSocketCallResult> {
-            return wsProvider.startWebSocketCall(input);
-          },
-        }
-      : {}),
-    ...(webRtcProvider
-      ? {
-          startWebRtcCall(input: StartWebRtcCallInput): Promise<StartWebRtcCallResult> {
-            return webRtcProvider.startWebRtcCall(input);
-          },
-        }
-      : {}),
-  };
+  return createLiveVoiceProviderForModel(config, resolved.catalog.defaultModel);
 }
 
 // ---------------------------------------------------------------------------

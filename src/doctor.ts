@@ -473,10 +473,13 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       const credNote = resolved.envVar
         ? `credentials=resolved (${resolved.envVar})`
         : "credentials=none required (self_hosted)";
+      const modelNote = resolved.catalog
+        ? `; models=${resolved.catalog.models.length} (default=${resolved.catalog.defaultModel.id})`
+        : "";
       checks.push({
         name: "unharness:live_voice",
         status: "pass",
-        detail: `provider=${resolved.provider}; transports=${transportList}; ${credNote}`,
+        detail: `provider=${resolved.provider}; transports=${transportList}; ${credNote}${modelNote}`,
       });
     }
   } else if (config.channels.unharness.enabled) {

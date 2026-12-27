@@ -48,8 +48,11 @@ import {
   type AgentLiveContextPolicy,
   buildLiveVoiceInstructions,
   createAgentLiveContextPolicy,
-  createLiveVoiceProvider,
-  resolveLiveVoiceCredentials,
+  createLiveVoiceProviderForModel,
+  type ResolvedLiveVoiceCatalog,
+  type ResolvedLiveVoiceModel,
+  resolveLiveVoiceCatalog,
+  toUspLiveVoiceModels,
 } from "../live-voice.ts";
 import {
   ACCEPTED_ATTACHMENT_TYPES,
@@ -192,6 +195,8 @@ export class UnharnessLiveVoiceManager {
 
   private readonly liveVoiceConfig: UnharnessLiveVoiceConfig | null;
   private readonly liveVoiceProvider: LiveVoiceProvider | null;
+  private readonly liveVoiceCatalog: ResolvedLiveVoiceCatalog | null;
+  private readonly liveVoiceProvidersByModel = new Map<string, LiveVoiceProvider>();
   private readonly liveVoiceTransports: readonly LiveVoiceTransport[];
   private readonly liveMeteringIntervalMs?: number | null;
   private readonly deps: UnharnessLiveVoiceDeps;
@@ -219,24 +224,43 @@ export class UnharnessLiveVoiceManager {
         }
         this.liveVoiceTransports = permitted;
         this.liveVoiceProvider = permitted.length > 0 ? deps.liveVoiceProvider : null;
+        this.liveVoiceCatalog = null;
       } else {
-        const resolved = resolveLiveVoiceCredentials(
+        const catalog = resolveLiveVoiceCatalog(
           deps.liveVoiceConfig,
           deps.liveVoiceEnv ?? process.env,
         );
-        if (resolved.ok) {
-          this.liveVoiceProvider = createLiveVoiceProvider(deps.liveVoiceConfig, resolved);
-          this.liveVoiceTransports = [...resolved.transports];
+        if (catalog) {
+          this.liveVoiceCatalog = catalog;
+          this.liveVoiceProvider = createLiveVoiceProviderForModel(
+            deps.liveVoiceConfig,
+            catalog.defaultModel,
+          );
+          this.liveVoiceProvidersByModel.set(catalog.defaultModel.id, this.liveVoiceProvider);
+          this.liveVoiceTransports = [...catalog.transports];
         } else {
+          this.liveVoiceCatalog = null;
           this.liveVoiceProvider = null;
           this.liveVoiceTransports = [];
         }
       }
     } else {
       this.liveVoiceConfig = null;
+      this.liveVoiceCatalog = null;
       this.liveVoiceProvider = null;
       this.liveVoiceTransports = [];
     }
+  }
+
+  private getProviderForCatalogModel(model: ResolvedLiveVoiceModel): LiveVoiceProvider {
+    const existing = this.liveVoiceProvidersByModel.get(model.id);
+    if (existing) return existing;
+    const created = createLiveVoiceProviderForModel(
+      this.liveVoiceConfig as UnharnessLiveVoiceConfig,
+      model,
+    );
+    this.liveVoiceProvidersByModel.set(model.id, created);
+    return created;
   }
 
   isVoiceSttEnabled(): boolean {
@@ -254,6 +278,21 @@ export class UnharnessLiveVoiceManager {
   getLiveVoiceCapability(): LiveVoiceCapability | null {
     if (!this.isLiveVoiceEnabled() || !this.liveVoiceConfig) {
       return null;
+    }
+    if (this.liveVoiceCatalog) {
+      const def = this.liveVoiceCatalog.defaultModel;
+      return {
+        transports: [...this.liveVoiceCatalog.transports],
+        models: toUspLiveVoiceModels(this.liveVoiceCatalog.models),
+        default_model: def.id,
+        ...(def.voices.length > 0
+          ? { voices: def.voices.map((v) => ({ id: v.id, label: v.label })) }
+          : {}),
+        ...(this.liveVoiceCatalog.defaultVoice
+          ? { default_voice: this.liveVoiceCatalog.defaultVoice }
+          : {}),
+        context_staging: this.liveVoiceConfig.context_staging,
+      };
     }
     return {
       transports: [...this.liveVoiceTransports],
@@ -554,14 +593,46 @@ export class UnharnessLiveVoiceManager {
     }
     const req = parsed.data;
 
-    if (!this.liveVoiceTransports.includes(req.transport)) {
+    const lvConfig = this.liveVoiceConfig;
+    let provider = this.liveVoiceProvider;
+    let resolvedVoice: string | undefined = req.voice ?? lvConfig.voice;
+
+    if (this.liveVoiceCatalog) {
+      const targetModelId = req.model ?? this.liveVoiceCatalog.defaultModel.id;
+      const selectedModel = this.liveVoiceCatalog.models.find((m) => m.id === targetModelId);
+      if (!selectedModel) {
+        return problemResponse(400, "invalid_request", {
+          detail: `Unsupported Live Voice model "${targetModelId}"`,
+        });
+      }
+      if (!selectedModel.transports.includes(req.transport)) {
+        return problemResponse(501, "capability_unsupported", {
+          detail: `Live Voice transport "${req.transport}" is not enabled for model "${selectedModel.id}"`,
+        });
+      }
+      if (selectedModel.voices.length === 0) {
+        resolvedVoice = undefined;
+      } else {
+        if (req.voice !== undefined && !selectedModel.voices.some((v) => v.id === req.voice)) {
+          return problemResponse(400, "invalid_request", {
+            detail: `Unsupported Live Voice voice "${req.voice}" for model "${selectedModel.id}"`,
+          });
+        }
+        resolvedVoice =
+          req.voice ??
+          (selectedModel.id === this.liveVoiceCatalog.defaultModel.id
+            ? this.liveVoiceCatalog.defaultVoice
+            : undefined) ??
+          selectedModel.defaultVoice ??
+          selectedModel.voices[0]?.id;
+      }
+      provider = this.getProviderForCatalogModel(selectedModel);
+    } else if (!this.liveVoiceTransports.includes(req.transport)) {
       return problemResponse(501, "capability_unsupported", {
         detail: `Live Voice transport "${req.transport}" is not enabled on this backend`,
       });
     }
 
-    const lvConfig = this.liveVoiceConfig;
-    const provider = this.liveVoiceProvider;
     const dailyBudgetCheck = this.deps.checkLiveVoiceDailyBudget(
       this.deps.now(),
       lvConfig.daily_budget_minutes,
@@ -592,7 +663,7 @@ export class UnharnessLiveVoiceManager {
           }
 
           const callId = `call_${randomBase64Url(12)}`;
-          const voice = req.voice ?? lvConfig.voice;
+          const voice = resolvedVoice;
           const baseInstructions = buildLiveVoiceInstructions(this.deps.soulPrompt, {
             allowSpokenQuestionAnswers: lvConfig.allow_spoken_question_answers,
           });

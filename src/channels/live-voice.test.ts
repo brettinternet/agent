@@ -20,7 +20,7 @@ import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { handleSlashCommand } from "./commands.ts";
-import { createAgentLiveContextPolicy } from "./live-voice.ts";
+import { createAgentLiveContextPolicy, resolveLiveVoiceCatalog } from "./live-voice.ts";
 import { UnharnessChannel } from "./unharness.ts";
 
 const SAMPLE_SDP_OFFER = [
@@ -838,6 +838,133 @@ describe("Live Voice integration (BL-50)", () => {
         );
         expect(fs.closed).toBe(true);
       }
+    } finally {
+      await channel.stop();
+      await service.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves multi-provider Live Voice catalog from available keys and enforces model/voice/transport allowlists fail-closed", async () => {
+    const autoConfig = UnharnessLiveVoiceConfigSchema.parse({
+      enabled: true,
+      provider: "auto",
+      model: "elevenlabs/realtime-v1-max",
+      voice: "george",
+      transports: ["websocket", "webrtc"],
+      allow_webrtc: true,
+    });
+
+    // Fail closed with no keys.
+    expect(resolveLiveVoiceCatalog(autoConfig, {})).toBeNull();
+
+    // Multi-key discovery unlocks OpenRouter, OpenAI, Gemini, and xAI models with per-model transports.
+    const fullCatalog = resolveLiveVoiceCatalog(autoConfig, {
+      OPENROUTER_API_KEY: "or-test",
+      OPENAI_API_KEY: "oa-test",
+      GEMINI_API_KEY: "gm-test",
+      XAI_API_KEY: "xa-test",
+    });
+    expect(fullCatalog).not.toBeNull();
+    expect(fullCatalog?.defaultModel.id).toBe("elevenlabs/realtime-v1-max");
+    expect(fullCatalog?.defaultVoice).toBe("george");
+    expect(fullCatalog?.transports).toEqual(["websocket", "webrtc"]);
+    const ids = fullCatalog?.models.map((m) => m.id) ?? [];
+    expect(ids).toContain("elevenlabs/realtime-v1-max");
+    expect(ids).toContain("openai:gpt-realtime-2.1");
+    expect(ids).toContain("gemini:gemini-3.8-live");
+    expect(ids).toContain("xai:grok-voice");
+    expect(
+      fullCatalog?.models.find((m) => m.id === "elevenlabs/realtime-v1-max")?.transports,
+    ).toEqual(["websocket"]);
+    expect(fullCatalog?.models.find((m) => m.id === "openai:gpt-realtime-2.1")?.transports).toEqual(
+      ["websocket", "webrtc"],
+    );
+
+    // When only GEMINI_API_KEY is present, default falls back cleanly to Gemini Live.
+    const geminiOnly = resolveLiveVoiceCatalog(autoConfig, { GEMINI_API_KEY: "gm-test" });
+    expect(geminiOnly?.defaultModel.id).toBe("gemini:gemini-3.8-live");
+    expect(geminiOnly?.defaultVoice).toBe("Aoede");
+    expect(geminiOnly?.transports).toEqual(["websocket"]);
+
+    // End-to-end UnharnessChannel capability + fail-closed model/voice/transport checks.
+    const dir = await testDirectory();
+    const faux = fake();
+    const service = await openService({
+      directory: dir,
+      model: faux.model,
+      buildModels: () => faux.models,
+      platform: "linux",
+      config: AgentConfigSchema.parse({}),
+    });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      liveVoiceConfig: autoConfig,
+      liveVoiceEnv: {
+        OPENROUTER_API_KEY: "or-test",
+        OPENAI_API_KEY: "oa-test",
+      },
+    });
+    channel.start();
+
+    try {
+      const { token } = await pairBearer(channel);
+      const infoRes = await fetch(`${channel.url}${USP_BASE_PATH}/info`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const info = (await infoRes.json()) as InfoResponse;
+      expect(typeof info.capabilities.live_voice).toBe("object");
+      if (typeof info.capabilities.live_voice === "object") {
+        expect(info.capabilities.live_voice.default_model).toBe("elevenlabs/realtime-v1-max");
+        expect(info.capabilities.live_voice.default_voice).toBe("george");
+        expect(info.capabilities.live_voice.models?.length).toBeGreaterThanOrEqual(8);
+      }
+
+      const callUrl = `${channel.url}${USP_BASE_PATH}/sessions/${DEFAULT_SESSION_ID}/live/calls`;
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      // Unknown model -> 400
+      const badModel = await fetch(callUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          transport: "websocket",
+          model: "gemini:gemini-3.8-live",
+        }),
+      });
+      expect(badModel.status).toBe(400);
+
+      // Unknown voice for ElevenLabs -> 400
+      const badVoice = await fetch(callUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          transport: "websocket",
+          model: "elevenlabs/realtime-v1-max",
+          voice: "marin",
+        }),
+      });
+      expect(badVoice.status).toBe(400);
+
+      // WebRTC requested for WebSocket-only OpenRouter model -> 501
+      const badTransport = await fetch(callUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          transport: "webrtc",
+          model: "elevenlabs/realtime-v1-max",
+          sdp_offer: SAMPLE_SDP_OFFER,
+        }),
+      });
+      expect(badTransport.status).toBe(501);
     } finally {
       await channel.stop();
       await service.close();

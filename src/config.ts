@@ -641,7 +641,15 @@ export const TellEscalationConfigSchema = z.object({
 
 export type TellEscalationConfig = z.infer<typeof TellEscalationConfigSchema>;
 
-export const LIVE_VOICE_PROVIDERS = ["openai", "realtime_ws", "self_hosted"] as const;
+export const LIVE_VOICE_PROVIDERS = [
+  "auto",
+  "openai",
+  "openrouter",
+  "gemini",
+  "xai",
+  "realtime_ws",
+  "self_hosted",
+] as const;
 export type LiveVoiceProviderKind = (typeof LIVE_VOICE_PROVIDERS)[number];
 
 export const LIVE_VOICE_TRANSPORTS = ["websocket", "webrtc"] as const;
@@ -662,11 +670,11 @@ export const DEFAULT_OPENAI_REALTIME_VOICES = [
 
 export const DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG = {
   enabled: false,
-  provider: "openai" as LiveVoiceProviderKind,
+  provider: "auto" as LiveVoiceProviderKind,
   model: "",
   base_url: "",
   api_key_env: "",
-  voice: "marin",
+  voice: "george",
   voices: DEFAULT_OPENAI_REALTIME_VOICES.map((v) => ({ ...v })),
   transports: ["websocket"] as LiveVoiceTransportConfig[],
   allow_webrtc: false,
@@ -684,7 +692,7 @@ export const DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG = {
 export const UnharnessLiveVoiceConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
-    provider: z.enum(LIVE_VOICE_PROVIDERS).default("openai"),
+    provider: z.enum(LIVE_VOICE_PROVIDERS).default("auto"),
     model: z.string().max(128).default(""),
     base_url: z.string().max(512).default(""),
     api_key_env: z
@@ -695,7 +703,7 @@ export const UnharnessLiveVoiceConfigSchema = z
         "api_key_env must be empty or an uppercase environment variable name",
       )
       .default(""),
-    voice: z.string().min(1).max(64).default("marin"),
+    voice: z.string().min(1).max(64).default("george"),
     voices: z
       .array(
         z.object({
@@ -734,7 +742,7 @@ export const UnharnessLiveVoiceConfigSchema = z
           "webrtc transport sends call audio over classical DTLS-SRTP directly from the device; set allow_webrtc: true to opt in explicitly",
       });
     }
-    if (val.transports.includes("webrtc") && val.provider !== "openai") {
+    if (val.transports.includes("webrtc") && val.provider !== "openai" && val.provider !== "auto") {
       ctx.addIssue({
         code: "custom",
         path: ["transports"],
