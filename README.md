@@ -140,7 +140,8 @@ task traces -- --shadow-summary --days 7                     # inspect policy.la
 task init                    # install pinned tools, deps, git hooks, .env.local, agent.local.yaml
 task chat                    # interactive local REPL (faux provider by default)
 task start                   # foreground daemon (Unharness / Inbox / Watch / Herdr / Telegram)
-task pair                    # mint a single-use 90s Unharness #pair=<code> link
+task pair                    # mint a single-use 90s Unharness #pair=<code> link (-- --name "Phone")
+task devices                 # list, rename, or revoke paired Unharness devices
 task doctor                  # offline & live checks for config, env, trust profiles, and channels
 ```
 

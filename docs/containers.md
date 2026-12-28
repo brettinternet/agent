@@ -50,10 +50,11 @@ Hardening baked into `Dockerfile`:
   `cap_drop: ALL`, and `no-new-privileges: true` using read-only mounted SSH
   keys, `config`, and `known_hosts`.
 - **Unified `agent` CLI:** `/usr/local/bin/agent` is installed on `PATH`
-  (`agent serve`, `agent pair`, `agent doctor`, `agent healthcheck`,
-  `agent watch-pull`, `agent migrate-state`, `agent backup`,
-  `agent reset-history`, `agent version`, `agent help`), using `exec bun` so the
-  daemon stays PID 1 with zero wrapper overhead.
+  (`agent serve`, `agent login`, `agent pair`, `agent devices`, `agent doctor`,
+  `agent traces`, `agent healthcheck`, `agent watch-pull`,
+  `agent migrate-state`, `agent backup`, `agent reset-history`, `agent version`,
+  `agent help`), using `exec bun` so the daemon stays PID 1 with zero wrapper
+  overhead.
 - **Healthcheck:** `agent healthcheck` probes `GET /healthz` when an HTTP
   channel is enabled (Unharness, Watch ingest, or Inbox), or checks the
   `.state/owner.sqlite` daemon lock in headless/Telegram-only mode.
