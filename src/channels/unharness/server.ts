@@ -48,9 +48,13 @@ import {
   type VoiceTtsCapability,
 } from "@unharness/protocol";
 import {
+  type AttentionWebhookAuth,
+  type AttentionWebhookConfig,
+  attentionWebhookToDoorbellInput,
   buildClearCookieHeader,
   buildRefreshCookieHeader,
   buildSessionCookieHeader,
+  type ContentFreeAttentionPayload,
   constantTimeEqual,
   createStaticBundleHandler,
   DevicePresenceRegistry,
@@ -71,14 +75,22 @@ import {
   PushSubscriptionRegistry,
   type PushSubscriptionStore,
   type PushTransport,
+  postAttentionWebhook,
   problemResponse,
   randomBase64Url,
   type StaticBundleHandler,
   UspSessionHub,
+  validateAttentionWebhookUrl,
   validateCookieOrigin,
   validateVapidSubject,
+  verifyAttentionWebhookRequest,
 } from "@unharness/protocol/server";
-import type { UnharnessLiveVoiceConfig, UnharnessTtsConfig } from "../../config.ts";
+import type {
+  UnharnessAttentionRelayConfig,
+  UnharnessAttentionWebhookConfig,
+  UnharnessLiveVoiceConfig,
+  UnharnessTtsConfig,
+} from "../../config.ts";
 import { parseClientContext } from "../../context.ts";
 import { type MessagePart as BusMessagePart, DEFAULT_SESSION_ID } from "../../events/types.ts";
 import { ProactiveResolutionStore } from "../../feedback/resolutions.ts";
@@ -633,7 +645,91 @@ export interface UnharnessChannelOptions {
   ) => boolean | undefined;
   /** Explicitly enable or disable Web Push (auto-enabled when a valid VAPID subject is available). */
   pushEnabled?: boolean;
+  /** Optional inbound content-free attention_webhook relay (`POST /usp/v1/attention-relay`). */
+  attentionRelay?: {
+    auth: AttentionWebhookAuth;
+    backendNames?: Readonly<Record<string, string>>;
+  };
+  /** Optional outbound content-free attention_webhooks posted on doorbell-worthy events. */
+  attentionWebhooks?: readonly AttentionWebhookConfig[];
+  /** Optional fetch implementation override for outbound attention_webhooks (tests). */
+  attentionWebhookFetch?: NonNullable<Parameters<typeof postAttentionWebhook>[2]>;
   now?: () => number;
+}
+
+const MIN_ATTENTION_WEBHOOK_SECRET_CHARS = 16;
+
+export type AttentionRelayResolution =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly ok: false; readonly reason: string }
+  | {
+      readonly enabled: true;
+      readonly ok: true;
+      readonly auth: AttentionWebhookAuth;
+      readonly backendNames: Readonly<Record<string, string>>;
+    };
+
+export function resolveAttentionRelayConfig(
+  cfg: UnharnessAttentionRelayConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): AttentionRelayResolution {
+  if (!cfg.enabled) {
+    return { enabled: false };
+  }
+  const secret = env[cfg.secret_env]?.trim() ?? "";
+  if (secret.length < MIN_ATTENTION_WEBHOOK_SECRET_CHARS) {
+    return {
+      enabled: true,
+      ok: false,
+      reason: `${cfg.secret_env} must be set and at least ${MIN_ATTENTION_WEBHOOK_SECRET_CHARS} characters`,
+    };
+  }
+  const auth: AttentionWebhookAuth =
+    cfg.auth_type === "bearer" ? { type: "bearer", token: secret } : { type: "hmac", secret };
+  return {
+    enabled: true,
+    ok: true,
+    auth,
+    backendNames: { ...cfg.backend_names },
+  };
+}
+
+export interface AttentionWebhooksResolution {
+  readonly webhooks: readonly AttentionWebhookConfig[];
+  readonly errors: readonly string[];
+}
+
+export function resolveAttentionWebhooksConfig(
+  entries: readonly UnharnessAttentionWebhookConfig[],
+  env: NodeJS.ProcessEnv = process.env,
+): AttentionWebhooksResolution {
+  const webhooks: AttentionWebhookConfig[] = [];
+  const errors: string[] = [];
+  entries.forEach((entry, index) => {
+    try {
+      validateAttentionWebhookUrl(entry.url);
+    } catch (err) {
+      errors.push(
+        `attention_webhooks[${index}]: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+    const secret = env[entry.secret_env]?.trim() ?? "";
+    if (secret.length < MIN_ATTENTION_WEBHOOK_SECRET_CHARS) {
+      errors.push(
+        `attention_webhooks[${index}]: ${entry.secret_env} must be set and at least ${MIN_ATTENTION_WEBHOOK_SECRET_CHARS} characters`,
+      );
+      return;
+    }
+    const auth: AttentionWebhookAuth =
+      entry.auth_type === "bearer" ? { type: "bearer", token: secret } : { type: "hmac", secret };
+    webhooks.push({
+      url: entry.url,
+      auth,
+      timeout_ms: entry.timeout_ms,
+    });
+  });
+  return { webhooks, errors };
 }
 
 export function isPrivateOrLoopbackIp(raw: string): boolean {
@@ -723,6 +819,10 @@ export class UnharnessChannel {
   readonly presenceRegistry: DevicePresenceRegistry;
   private readonly pushDispatcher: PushDispatcher | null;
   private readonly vapidPublicKey: string | null;
+  private readonly attentionRelayAuth: AttentionWebhookAuth | null;
+  private readonly attentionRelayBackendNames: Readonly<Record<string, string>>;
+  private readonly attentionWebhooks: readonly AttentionWebhookConfig[];
+  private readonly attentionWebhookFetch?: NonNullable<Parameters<typeof postAttentionWebhook>[2]>;
   private readonly pairRateLimiter: SlidingWindowPairRateLimiter;
   private readonly idempotency: IdempotencyStore;
   readonly hub: UspSessionHub;
@@ -820,6 +920,16 @@ export class UnharnessChannel {
       this.vapidPublicKey = null;
       this.pushDispatcher = null;
     }
+
+    this.attentionRelayAuth = options.attentionRelay?.auth ?? null;
+    this.attentionRelayBackendNames = options.attentionRelay?.backendNames
+      ? { ...options.attentionRelay.backendNames }
+      : {};
+    this.attentionWebhooks = options.attentionWebhooks ? [...options.attentionWebhooks] : [];
+    for (const webhook of this.attentionWebhooks) {
+      validateAttentionWebhookUrl(webhook.url);
+    }
+    this.attentionWebhookFetch = options.attentionWebhookFetch;
 
     this.idempotency = new IdempotencyStore({ now: this.now });
     this.hub = new UspSessionHub({ now: this.now });
@@ -1101,51 +1211,86 @@ export class UnharnessChannel {
     return total;
   }
 
+  private dispatchAttentionWebhooks(payload: ContentFreeAttentionPayload): void {
+    if (!this.hydrated || this.attentionWebhooks.length === 0) return;
+    const suppression = this.presenceRegistry.evaluatePushSuppression(payload.session_id);
+    if (suppression.suppressAll) return;
+    for (const webhook of this.attentionWebhooks) {
+      void postAttentionWebhook(webhook, payload, this.attentionWebhookFetch).catch((error) => {
+        console.error("[unharness] attention webhook dispatch failed:", error);
+      });
+    }
+  }
+
   private dispatchApprovalPush(request: ApprovalRequest): void {
-    if (!this.hydrated || !this.pushDispatcher) return;
+    if (!this.hydrated || (!this.pushDispatcher && this.attentionWebhooks.length === 0)) return;
     const runtime = this.getSessionRuntime(request.session_id);
     if (runtime?.log.isArchived()) return;
     const badge = this.getAttentionBadgeCount();
     const hostSuffix = request.host_badge ? ` (${request.host_badge})` : "";
-    void this.pushDispatcher
-      .sendDoorbell({
-        kind: "approval",
-        session_id: request.session_id,
-        target_id: request.approval_id,
-        tag: `approval:${request.approval_id}`,
-        urgency: "high",
-        expires_at: request.expires_at,
-        badge,
-        preview: {
-          title: request.title,
-          body: `${request.tool_name}${hostSuffix} — review approval`,
-        },
-      })
-      .catch((error) => {
-        console.error("[unharness] approval push dispatch failed:", error);
-      });
+    if (this.pushDispatcher) {
+      void this.pushDispatcher
+        .sendDoorbell({
+          kind: "approval",
+          session_id: request.session_id,
+          target_id: request.approval_id,
+          tag: `approval:${request.approval_id}`,
+          urgency: "high",
+          expires_at: request.expires_at,
+          badge,
+          preview: {
+            title: request.title,
+            body: `${request.tool_name}${hostSuffix} — review approval`,
+          },
+        })
+        .catch((error) => {
+          console.error("[unharness] approval push dispatch failed:", error);
+        });
+    }
+    this.dispatchAttentionWebhooks({
+      kind: "approval.requested",
+      backend_id: this.backendId,
+      session_id: request.session_id,
+      target_id: request.approval_id,
+      urgency: "high",
+      expires_at: request.expires_at,
+      badge,
+    });
   }
 
   private dispatchQuestionPush(request: QuestionRequest): void {
-    if (!this.hydrated || !this.pushDispatcher) return;
+    if (!this.hydrated || (!this.pushDispatcher && this.attentionWebhooks.length === 0)) return;
+    const runtime = this.getSessionRuntime(request.session_id);
+    if (runtime?.log.isArchived()) return;
     const badge = this.getAttentionBadgeCount();
-    void this.pushDispatcher
-      .sendDoorbell({
-        kind: "question",
-        session_id: request.session_id,
-        target_id: request.question_id,
-        tag: `question:${request.question_id}`,
-        urgency: "high",
-        ...(request.expires_at !== undefined ? { expires_at: request.expires_at } : {}),
-        badge,
-        preview: {
-          title: `Question · ${this.displayName}`,
-          body: request.prompt,
-        },
-      })
-      .catch((error) => {
-        console.error("[unharness] question push dispatch failed:", error);
-      });
+    if (this.pushDispatcher) {
+      void this.pushDispatcher
+        .sendDoorbell({
+          kind: "question",
+          session_id: request.session_id,
+          target_id: request.question_id,
+          tag: `question:${request.question_id}`,
+          urgency: "high",
+          ...(request.expires_at !== undefined ? { expires_at: request.expires_at } : {}),
+          badge,
+          preview: {
+            title: `Question · ${this.displayName}`,
+            body: request.prompt,
+          },
+        })
+        .catch((error) => {
+          console.error("[unharness] question push dispatch failed:", error);
+        });
+    }
+    this.dispatchAttentionWebhooks({
+      kind: "question.requested",
+      backend_id: this.backendId,
+      session_id: request.session_id,
+      target_id: request.question_id,
+      urgency: "high",
+      ...(request.expires_at !== undefined ? { expires_at: request.expires_at } : {}),
+      badge,
+    });
   }
 
   private dispatchAttentionSupersedePush(input: {
@@ -1229,7 +1374,7 @@ export class UnharnessChannel {
     parts: readonly MessagePart[],
     options?: { urgency?: "low" | "normal" | "high"; tag?: string },
   ): void {
-    if (!this.hydrated || !this.pushDispatcher) return;
+    if (!this.hydrated || (!this.pushDispatcher && this.attentionWebhooks.length === 0)) return;
     const runtime = this.getSessionRuntime(sessionId);
     if (runtime?.log.isArchived()) return;
     const sessionTitle = runtime?.log.getSummary().title || this.displayName;
@@ -1239,22 +1384,34 @@ export class UnharnessChannel {
     const rawTag = options?.tag?.trim();
     const tag =
       rawTag && rawTag.length <= 128 && /^[A-Za-z0-9._:/-]+$/.test(rawTag) ? rawTag : undefined;
-    void this.pushDispatcher
-      .sendDoorbell({
-        kind: "message",
+    if (this.pushDispatcher) {
+      void this.pushDispatcher
+        .sendDoorbell({
+          kind: "message",
+          session_id: sessionId,
+          target_id: messageId,
+          urgency,
+          ...(tag ? { tag } : {}),
+          badge,
+          preview: {
+            title: origin === "schedule" ? `Scheduled · ${sessionTitle}` : sessionTitle,
+            body: previewBody,
+          },
+        })
+        .catch((error) => {
+          console.error("[unharness] message push dispatch failed:", error);
+        });
+    }
+    if (urgency !== "low") {
+      this.dispatchAttentionWebhooks({
+        kind: "run.finished",
+        backend_id: this.backendId,
         session_id: sessionId,
         target_id: messageId,
         urgency,
-        ...(tag ? { tag } : {}),
         badge,
-        preview: {
-          title: origin === "schedule" ? `Scheduled · ${sessionTitle}` : sessionTitle,
-          body: previewBody,
-        },
-      })
-      .catch((error) => {
-        console.error("[unharness] message push dispatch failed:", error);
       });
+    }
   }
 
   /** Revokes a device credential and cascades deletion of its push subscriptions & preview keys. */
@@ -1517,6 +1674,11 @@ export class UnharnessChannel {
     // Only POST /pair is unauthenticated (gated by its single-use pairing code).
     if (method === "POST" && subPath === "/pair") {
       return this.handlePair(request);
+    }
+
+    // Server-to-server content-free attention webhook relay (authenticated via shared HMAC or bearer secret).
+    if (method === "POST" && subPath === "/attention-relay") {
+      return this.handleAttentionRelay(request);
     }
 
     const allowedOrigins = this.getAllowedOrigins();
@@ -1957,6 +2119,33 @@ export class UnharnessChannel {
     const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
     if (!auth.ok) return auth.response();
     return problemResponse(404, "not_found", { detail: `Unknown USP route: ${method} ${subPath}` });
+  }
+
+  private async handleAttentionRelay(request: Request): Promise<Response> {
+    if (!this.attentionRelayAuth) {
+      return problemResponse(404, "not_found", {
+        detail: "Attention relay is not enabled on this backend",
+      });
+    }
+    const verified = await verifyAttentionWebhookRequest(request, this.attentionRelayAuth);
+    if (!verified.ok) {
+      const code: ErrorCode =
+        verified.status === 413
+          ? "payload_too_large"
+          : verified.status === 401
+            ? "unauthorized"
+            : "invalid_request";
+      return problemResponse(verified.status, code, { detail: verified.error });
+    }
+    if (!this.pushDispatcher) {
+      return jsonResponse({ ok: true, relayed: false }, 202);
+    }
+    const displayName = this.attentionRelayBackendNames[verified.payload.backend_id];
+    const doorbellInput = attentionWebhookToDoorbellInput(verified.payload, {
+      ...(displayName !== undefined ? { displayName } : {}),
+    });
+    const delivery = await this.pushDispatcher.sendDoorbell(doorbellInput);
+    return jsonResponse({ ok: true, relayed: true, delivery }, 202);
   }
 
   private async handlePair(request: Request): Promise<Response> {

@@ -1,5 +1,9 @@
 export {
+  type AttentionRelayResolution,
+  type AttentionWebhooksResolution,
   type PairRateLimitOptions,
+  resolveAttentionRelayConfig,
+  resolveAttentionWebhooksConfig,
   SlidingWindowPairRateLimiter,
   SqliteDeviceStore,
   SqlitePairingCodeStore,

@@ -30,6 +30,8 @@ import {
 } from "@unharness/protocol";
 import { generateUuidV7, runConformanceSuite } from "@unharness/protocol/conformance";
 import {
+  ATTENTION_WEBHOOK_EVENT_HEADER,
+  ATTENTION_WEBHOOK_SIGNATURE_HEADER,
   base64UrlToBytes,
   bytesToBase64Url,
   computeActionHash,
@@ -39,6 +41,7 @@ import {
   randomBase64Url,
   randomBytes,
   STRICT_CSP_HEADER,
+  signAttentionWebhookPayload,
 } from "@unharness/protocol/server";
 import { AgentConfigSchema } from "../config.ts";
 import {
@@ -6911,6 +6914,345 @@ describe("UnharnessChannel (USP v0)", () => {
     } finally {
       await channel.stop();
       await service.close();
+    }
+  });
+
+  test("relays strictly content-free attention_webhooks end-to-end from a secondary UnharnessChannel to a home UnharnessChannel with auth, extra-field refusal, and presence suppression", async () => {
+    const homeDir = await testDirectory();
+    const secondaryDir = await testDirectory();
+    const { models: homeModels, model: homeModel } = fake([
+      fauxAssistantMessage(fauxText("Home unused.")),
+    ]);
+    const { models: secModels, model: secModel } = fake([
+      fauxAssistantMessage(fauxText("Secondary unused.")),
+    ]);
+    const baseConfig = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false }, telegram: { enabled: false } },
+      extensions: {
+        macos: { calendar: false, reminders: false, contacts: false, notes: false },
+        web: { search_enabled: false, fetch_enabled: false },
+        system: { enabled: false },
+        repos: { enabled: false },
+      },
+    });
+    const homeService = await openService({
+      directory: homeDir,
+      buildModels: () => homeModels,
+      model: homeModel,
+      config: baseConfig,
+    });
+    const secondaryService = await openService({
+      directory: secondaryDir,
+      buildModels: () => secModels,
+      model: secModel,
+      config: baseConfig,
+    });
+
+    const deliveredPushes: PushSendInput[] = [];
+    const hmacSecret = "household-relay-hmac-secret-256-bit-key";
+    const bearerToken = "household-relay-bearer-token-256-bit-key";
+
+    const homeChannel = new UnharnessChannel({
+      service: homeService,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "member-a-agent",
+      displayName: "Member A Assistant",
+      publicOrigin: "https://agent-a.example.com",
+      vapidKeys: generateVapidKeyPairSync(),
+      pushTransport: async (input) => {
+        deliveredPushes.push(input);
+        return { ok: true, status: 201 };
+      },
+      attentionRelay: {
+        auth: { type: "hmac", secret: hmacSecret },
+        backendNames: { "household-assistant": "Household Assistant" },
+      },
+    });
+    homeChannel.start();
+
+    // Separate bearer-auth home instance check (no relay on disabled instance).
+    const disabledRelayChannel = new UnharnessChannel({
+      service: homeService,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "no-relay",
+      pushEnabled: false,
+    });
+    disabledRelayChannel.start();
+
+    const bearerRelayPushes: PushSendInput[] = [];
+    const bearerRelayChannel = new UnharnessChannel({
+      service: homeService,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "bearer-home",
+      publicOrigin: "https://bearer-home.example.com",
+      vapidKeys: generateVapidKeyPairSync(),
+      pushTransport: async (input) => {
+        bearerRelayPushes.push(input);
+        return { ok: true, status: 201 };
+      },
+      attentionRelay: {
+        auth: { type: "bearer", token: bearerToken },
+      },
+    });
+    bearerRelayChannel.start();
+
+    const capturedOutboundBodies: string[] = [];
+    const secondaryChannel = new UnharnessChannel({
+      service: secondaryService,
+      bind: "127.0.0.1",
+      port: 0,
+      backendId: "household-assistant",
+      displayName: "Household Assistant",
+      pushEnabled: false,
+      attentionWebhooks: [
+        {
+          url: `${homeChannel.url}/usp/v1/attention-relay`,
+          auth: { type: "hmac", secret: hmacSecret },
+          timeout_ms: 5_000,
+        },
+      ],
+      attentionWebhookFetch: async (input, init) => {
+        if (typeof init?.body === "string") {
+          capturedOutboundBodies.push(init.body);
+        }
+        return fetch(input, init);
+      },
+    });
+    secondaryChannel.start();
+
+    const waitForCondition = async (pred: () => boolean, label: string): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await Bun.sleep(10);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    try {
+      // 1. Pair a device and register a Web Push subscription on homeChannel.
+      const pairHome = async (ch: UnharnessChannel): Promise<string> => {
+        const minted = await ch.mintPairingCode({ scopes: ["read", "send", "approve"] });
+        const pairRes = await fetch(`${ch.url}/usp/v1/pair`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            code: minted.code,
+            device_name: "Phone",
+            credential: "bearer",
+          }),
+        });
+        expect(pairRes.status).toBe(200);
+        const token = ((await pairRes.json()) as { token: string }).token;
+        const subRes = await fetch(`${ch.url}/usp/v1/push/subscriptions`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            endpoint: "https://push.example.test/sub-phone",
+            keys: {
+              p256dh: bytesToBase64Url(randomBytes(65)),
+              auth: bytesToBase64Url(randomBytes(16)),
+            },
+          }),
+        });
+        expect(subRes.status).toBe(200);
+        return token;
+      };
+      await pairHome(homeChannel);
+
+      // Pair a device on secondaryChannel so we can toggle presence suppression.
+      const secMinted = await secondaryChannel.mintPairingCode({
+        scopes: ["read", "send", "approve"],
+      });
+      const secPairRes = await fetch(`${secondaryChannel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code: secMinted.code,
+          device_name: "Desktop",
+          credential: "bearer",
+        }),
+      });
+      const secToken = ((await secPairRes.json()) as { token: string }).token;
+
+      // 2. Disabled relay fails closed with 404.
+      const disabledRes = await fetch(`${disabledRelayChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(disabledRes.status).toBe(404);
+
+      // 3. Bad HMAC signature -> 401; extra non-content-free field -> 400; oversized body -> 413.
+      const validPayload = {
+        kind: "approval.requested",
+        backend_id: "household-assistant",
+        session_id: DEFAULT_SESSION_ID,
+        target_id: "appr_manual",
+        urgency: "high",
+        badge: 1,
+      };
+      const badSigRes = await fetch(`${homeChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [ATTENTION_WEBHOOK_SIGNATURE_HEADER]: "sha256=deadbeef",
+        },
+        body: JSON.stringify(validPayload),
+      });
+      expect(badSigRes.status).toBe(401);
+
+      const extraFieldBody = JSON.stringify({
+        ...validPayload,
+        prompt: "SECRET PRIVATE TEXT MUST NEVER PASS",
+      });
+      const extraFieldRes = await fetch(`${homeChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [ATTENTION_WEBHOOK_EVENT_HEADER]: "approval.requested",
+          [ATTENTION_WEBHOOK_SIGNATURE_HEADER]: signAttentionWebhookPayload(
+            hmacSecret,
+            extraFieldBody,
+          ),
+        },
+        body: extraFieldBody,
+      });
+      expect(extraFieldRes.status).toBe(400);
+
+      const hugeBody = "x".repeat(5_000);
+      const hugeRes = await fetch(`${homeChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [ATTENTION_WEBHOOK_SIGNATURE_HEADER]: signAttentionWebhookPayload(hmacSecret, hugeBody),
+        },
+        body: hugeBody,
+      });
+      expect(hugeRes.status).toBe(413);
+
+      // 4. Bearer auth relay rejects wrong token (401) and relays valid token (202).
+      const badBearerRes = await fetch(`${bearerRelayChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer wrong-token",
+        },
+        body: JSON.stringify(validPayload),
+      });
+      expect(badBearerRes.status).toBe(401);
+
+      const goodBearerRes = await fetch(`${bearerRelayChannel.url}/usp/v1/attention-relay`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${bearerToken}`,
+          [ATTENTION_WEBHOOK_EVENT_HEADER]: "approval.requested",
+        },
+        body: JSON.stringify(validPayload),
+      });
+      expect(goodBearerRes.status).toBe(202);
+      expect(bearerRelayPushes).toHaveLength(1);
+      expect(bearerRelayPushes[0]?.message.notification.navigate).toBe(
+        "https://bearer-home.example.com/b/household-assistant/s/main/appr_manual",
+      );
+
+      // 5. End-to-end relay from secondaryChannel -> homeChannel across all 3 doorbell kinds:
+      // 5a. approval.requested (must NOT leak private summary/args)
+      const approvalSecretText = "PRIVATE_APPROVAL_BODY_XYZ";
+      const appr = secondaryService.policy.requestApproval(
+        "ha_call_service",
+        { entity_id: "light.kitchen", note: approvalSecretText },
+        approvalSecretText,
+        Date.now(),
+        { sessionId: DEFAULT_SESSION_ID },
+      );
+      secondaryChannel.syncPendingApprovals();
+      await waitForCondition(() => deliveredPushes.length >= 1, "relayed approval push");
+
+      expect(deliveredPushes[0]?.message.notification.navigate).toBe(
+        `https://agent-a.example.com/b/household-assistant/s/main/${appr.id}`,
+      );
+      expect(deliveredPushes[0]?.message.notification.title).toContain("Household Assistant");
+      expect(JSON.stringify(deliveredPushes[0]?.message)).not.toContain(approvalSecretText);
+      expect(capturedOutboundBodies[0]).not.toContain(approvalSecretText);
+
+      // 5b. question.requested (must NOT leak question prompt)
+      const questionSecretText = "PRIVATE_QUESTION_PROMPT_ABC";
+      const question = secondaryService.questions.create({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: questionSecretText,
+        options: [{ id: "yes", label: "Yes" }],
+        allowText: true,
+        now: Date.now(),
+      });
+      secondaryChannel.syncOpenQuestions();
+      await waitForCondition(() => deliveredPushes.length >= 2, "relayed question push");
+      expect(deliveredPushes[1]?.message.notification.navigate).toBe(
+        `https://agent-a.example.com/b/household-assistant/s/main/${question.id}`,
+      );
+      expect(JSON.stringify(deliveredPushes[1]?.message)).not.toContain(questionSecretText);
+
+      // 5c. proactive run.finished (must NOT leak proactive message body)
+      const proactiveSecretText = "PRIVATE_PROACTIVE_MESSAGE_999";
+      secondaryService.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_proactive_relay_1",
+          role: "assistant",
+          origin: "proactive",
+          parts: [{ type: "text", text: proactiveSecretText }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      await waitForCondition(() => deliveredPushes.length >= 3, "relayed proactive push");
+      expect(deliveredPushes[2]?.message.notification.navigate).toBe(
+        "https://agent-a.example.com/b/household-assistant/s/main/msg_proactive_relay_1",
+      );
+      expect(JSON.stringify(deliveredPushes[2]?.message)).not.toContain(proactiveSecretText);
+
+      // 6. Presence suppression on secondaryChannel prevents outbound webhook when a device is focused.
+      const countBeforeFocus = capturedOutboundBodies.length;
+      const presenceRes = await fetch(`${secondaryChannel.url}/usp/v1/presence`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          session_id: DEFAULT_SESSION_ID,
+          state: "focused",
+          ttl_seconds: 60,
+        }),
+      });
+      expect(presenceRes.status).toBe(200);
+
+      secondaryService.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: "msg_proactive_suppressed",
+          role: "assistant",
+          origin: "proactive",
+          parts: [{ type: "text", text: "Should be suppressed while focused" }],
+        },
+        DEFAULT_SESSION_ID,
+      );
+      await Bun.sleep(80);
+      expect(capturedOutboundBodies.length).toBe(countBeforeFocus);
+      expect(deliveredPushes).toHaveLength(3);
+    } finally {
+      await secondaryChannel.stop();
+      await bearerRelayChannel.stop();
+      await disabledRelayChannel.stop();
+      await homeChannel.stop();
+      await secondaryService.close();
+      await homeService.close();
     }
   });
 });

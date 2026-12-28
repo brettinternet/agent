@@ -254,6 +254,17 @@ channels:
     max_attachment_mb: 10
     # Advertise and accept thumbs up/down (+ optional note) on proactive assistant messages (usp/1 message_feedback).
     message_feedback: true
+    # Optional inbound content-free attention_webhook relay on a home backend (`POST /usp/v1/attention-relay`).
+    # Receives strictly content-free wake doorbells from secondary backends (e.g. a shared Household Assistant or bridge)
+    # and relays Web Push deep-linked to `/b/<backend_id>/s/<session_id>`. Secret comes from Varlock/env (>= 16 chars).
+    attention_relay:
+      enabled: false
+      auth_type: hmac # hmac | bearer
+      secret_env: UNHARNESS_ATTENTION_RELAY_SECRET
+      backend_names: {}
+    # Optional outbound content-free attention_webhooks posted when running as a secondary backend
+    # (HTTPS or loopback HTTP URL, auth_type: hmac | bearer, secret_env >= 16 chars).
+    attention_webhooks: []
     # Read Aloud TTS (usp/1 voice_tts) for assistant replies.
     # Models and voices are advertised dynamically based on available API keys (OPENROUTER_API_KEY / OPENAI_API_KEY);
     # clients can switch models/voices in Settings while falling back to these defaults.
