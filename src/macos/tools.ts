@@ -1372,8 +1372,23 @@ function run(argv) {
   const notFound = "Note not found in readable folders: " + req.id;
   if (!note.exists()) throw new Error(notFound);
   const container = note.container();
-  const folder = container ? String(container.name() || "") : "";
-  if (!allowed[norm(folder)]) throw new Error(notFound);
+  let folder = container ? String(container.name() || "") : "";
+  if (!allowed[norm(folder)]) {
+    // Smart Folders do not appear as note.container(); check readable folder membership directly.
+    let matchedFolder = "";
+    for (const f of app.folders()) {
+      const fName = String(f.name() || "");
+      if (!allowed[norm(fName)]) continue;
+      try {
+        if (f.notes.id().includes(req.id)) {
+          matchedFolder = fName;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (!matchedFolder) throw new Error(notFound);
+    folder = matchedFolder;
+  }
   if (note.passwordProtected()) throw new Error("Note is password-protected: " + req.id);
   const text = String(note.plaintext() || "");
   return JSON.stringify({
