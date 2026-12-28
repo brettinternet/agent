@@ -13,6 +13,7 @@ Usage: agent <command> [options]
 
 Commands:
   serve          Start the durable agent daemon
+  login          Sign in with OpenAI ChatGPT subscription OAuth (.state/auth.json)
   pair           Mint a single-use Unharness pairing URL
   doctor         Run configuration and readiness diagnostics
   traces         Inspect SQLite trace trees or export OTLP JSONL
@@ -49,6 +50,9 @@ cd "$APP_ROOT"
 case "$cmd" in
   serve)
     exec bun src/main.ts "$@"
+    ;;
+  login)
+    exec bun src/login.ts "$@"
     ;;
   pair)
     exec bun scripts/pair.ts "$@"

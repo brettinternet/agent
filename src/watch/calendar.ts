@@ -155,6 +155,8 @@ export interface BridgedWatchCalendarSource {
 
 export interface CalendarAgendaOptions {
   macosCalendarEnabled: boolean;
+  /** Optional strict read scope for local macOS Calendar queries (undefined = all calendars). */
+  allowedCalendars?: readonly string[];
   bridgedAppleCalendar?: BridgedAppleCalendarSource | null;
   bridgedWatchCalendars?: readonly BridgedWatchCalendarSource[];
   localWatchPath?: string | null;
@@ -838,6 +840,9 @@ export async function queryUnifiedCalendarAgenda(
                   fromIso: rangeStart.toISOString(),
                   toIso: rangeEnd.toISOString(),
                   calendar: query.calendar,
+                  ...(options.allowedCalendars !== undefined
+                    ? { allowedCalendars: options.allowedCalendars }
+                    : {}),
                   limit: 100,
                 })
               : options.bridgedAppleCalendar

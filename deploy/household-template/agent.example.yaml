@@ -1,0 +1,217 @@
+# Public-safe starter config for a shared Household / Family Assistant container.
+# Copy to a gitignored config directory (e.g. `deploy/household/agent.local.yaml`),
+# customize hostnames/allowlists, and run `agent login` for OpenAI ChatGPT subscription OAuth.
+# Never share `.state/`, personal SSH keys, personal calendars/lists, or developer bridges.
+
+schema_version: 2
+
+models:
+  primary:
+    # Uses stored ChatGPT subscription OAuth (`agent login`) or OPENAI_API_KEY.
+    provider: openai
+    id: gpt-5.4
+    thinking: low
+  deep:
+    provider: openai
+    id: gpt-5.4
+    thinking: high
+  compaction:
+    provider: openai
+    id: gpt-5.4-mini
+    thinking: off
+
+budgets:
+  per_turn_usd: 0.35
+  per_deep_job_usd: 1.0
+  daily_usd: 5.0
+  max_tool_steps_per_turn: 20
+  live_voice_daily_minutes: 30
+
+policy:
+  # Keep personal/admin tools disabled; external mutations stay Tier-2 approval-gated
+  # unless explicitly allowlisted below (e.g. family calendar/reminders/notes).
+  deny: []
+
+channels:
+  telegram:
+    enabled: false
+  tell:
+    enabled: false
+  unharness:
+    enabled: true
+    bind: 0.0.0.0
+    port: 4174
+    backend_id: household-assistant
+    display_name: Family Assistant
+    when_busy: steer
+    message_feedback: true
+    tts:
+      enabled: true
+    live_voice:
+      enabled: false
+    # Optional content-free doorbell relay so this shared secondary backend wakes
+    # household members' phones through their home Unharness backends:
+    # attention_webhooks:
+    #   - url: https://agent-a.example.com/usp/v1/attention-relay
+    #     auth_type: hmac
+    #     secret_env: HOUSEHOLD_RELAY_SECRET_MEMBER_A
+
+# Voice dictation (uses OpenAI when OPENAI_API_KEY is set, or local Whisper if present).
+voice:
+  stt:
+    enabled: true
+    provider: auto
+    allow_cloud_fallback: false
+
+extensions:
+  # Disable native macOS (Linux container), developer, and homelab admin extensions.
+  macos:
+    calendar: false
+    reminders: false
+    contacts: false
+    notes: false
+    mail: false
+    imessage_read: false
+    imessage_send: false
+  herdr:
+    enabled: false
+  repos:
+    enabled: false
+  github:
+    enabled: false
+  homelab:
+    enabled: false
+  system:
+    enabled: false
+  sparkyfitness:
+    enabled: false
+  miniflux:
+    enabled: false
+  linkding:
+    enabled: false
+  watch:
+    ingest_enabled: false
+    proactive_triage: false
+    pull_interval_seconds: 0
+    pull_sources: []
+  skills:
+    allow: []
+
+  # Uses OpenAI Responses web_search via stored ChatGPT OAuth (zero OpenRouter key needed).
+  web:
+    search_enabled: true
+    fetch_enabled: true
+    search_provider: openai
+    search_model: gpt-5.4-mini
+    fetch_fallback_engine: "off"
+
+  # Allowlisted family Apple Calendar, Reminders, and Notes targets (Tier-1 auto-allow
+  # for create/add/complete/append via the scoped Mac bridge; calendar_delete and
+  # notes replace still require Tier-2 approval).
+  calendar:
+    allow_calendars:
+      - Family
+
+  reminders:
+    allow_lists:
+      - Family Todo
+      - Grocery
+      - Costco
+      - Trader Joe's
+
+  notes:
+    read_folders:
+      - Family
+    write_folders:
+      - Family
+    default_folder: Family
+
+  # Scoped Mac Host MCP Bridge pointing at `host-mcp-bridge-family.sock` via a dedicated
+  # forced-command PQ SSH key. Configure `extensions.macos.bridge_profiles.family` on the Mac
+  # so personal calendars, personal reminder lists, personal notes, mail, and iMessage are
+  # strictly unreachable at the bridge layer.
+  family_mac_bridge:
+    type: mcp_remote
+    enabled: false
+    host: mac-host
+    trust_profile: standard
+    macos_bridge: true
+    lazy: true
+    command:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - KexAlgorithms=mlkem768x25519-sha256
+      - -i
+      - /home/bun/.ssh/id_ed25519_family
+      - mac-host.example.ts.net
+    allow_tools:
+      - host_time
+      - calendar_list
+      - calendar_events
+      - calendar_search
+      - calendar_create
+      - calendar_update
+      - calendar_delete
+      - reminders_list
+      - reminders_add
+      - reminders_complete
+      - notes_search
+      - notes_read
+      - notes_write
+    approve_tools:
+      - calendar_delete
+
+  # Shared Mealie recipes, meal plans, and shopping lists (use a dedicated household API token).
+  mealie:
+    enabled: false
+    base_url: https://recipes.example.com
+    token_env: MEALIE_API_TOKEN
+    allow_mutations: true
+
+  # Scoped Home Assistant (read sensors/status; Tier-2 approval-gated light/climate/scene controls).
+  home_assistant:
+    enabled: false
+    base_url: https://home.example.com
+    token_env: HOME_ASSISTANT_TOKEN
+    allowed_domains:
+      - light
+      - climate
+      - switch
+      - sensor
+      - binary_sensor
+      - scene
+      - weather
+    allow_services:
+      - light.turn_on
+      - light.turn_off
+      - climate.set_temperature
+      - climate.set_hvac_mode
+      - scene.turn_on
+
+  # Family media lookup (Plex library + Seerr movie/TV requests; admin *arr/NZBGet disabled).
+  media:
+    enabled: false
+    plex:
+      enabled: true
+      base_url: https://plex.example.com
+      token_env: PLEX_TOKEN
+      allow_mutations: false
+    seerr:
+      enabled: true
+      base_url: https://requests.example.com
+      token_env: SEERR_API_KEY
+      allow_mutations: true
+    tautulli:
+      enabled: false
+    sonarr:
+      enabled: false
+    radarr:
+      enabled: false
+    prowlarr:
+      enabled: false
+    nzbget:
+      enabled: false

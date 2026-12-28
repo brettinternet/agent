@@ -24,6 +24,7 @@ import {
   resolveHostTrustProfile,
   resolveLocalPath,
 } from "./config.ts";
+import { inspectStoredOAuthProviders } from "./credentials.ts";
 import { AGENT_EXTENSIONS, runExtensionDoctorChecks } from "./extensions/registry.ts";
 import type { AgentExtension } from "./extensions/types.ts";
 import { isUnconstrainedAllowRule } from "./herdr/approval-rules.ts";
@@ -225,36 +226,70 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
 
   // 4. Model provider & credentials
   try {
-    const primary = resolveModelSelection(env, config.models.primary);
-    const { model, thinkingLevel } = primary;
-    if (model.provider === "faux") {
-      checks.push({
-        name: "model",
-        status: "warn",
-        detail:
-          "provider=faux (synthetic responses; set models.primary.provider in agent.local.yaml)",
-      });
-    } else if (model.provider === "openai-codex") {
-      const credPath = join(stateDir, "credentials.json");
-      const hasOAuth = existsSync(credPath);
-      checks.push({
-        name: "model",
-        status: hasOAuth ? "pass" : "fail",
-        detail: hasOAuth
-          ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, OAuth present)`
-          : `${model.provider}/${model.modelId} missing OAuth credentials (run \`task login\`)`,
-      });
-    } else {
+    const oauthInspection = inspectStoredOAuthProviders(stateDir);
+    const checkModelProfile = (
+      name: string,
+      selection: {
+        readonly model: { readonly provider: string; readonly modelId: string };
+        readonly thinkingLevel: string;
+      },
+      warnOnFaux = false,
+    ) => {
+      const { model, thinkingLevel } = selection;
+      if (model.provider === "faux") {
+        checks.push({
+          name,
+          status: warnOnFaux ? "warn" : "pass",
+          detail: warnOnFaux
+            ? "provider=faux (synthetic responses; set models.primary.provider in agent.local.yaml)"
+            : `${model.provider}/${model.modelId} (thinking=${thinkingLevel})`,
+        });
+        return;
+      }
+      if (model.provider === "openai-codex") {
+        const hasOAuth = oauthInspection.providers.has("openai-codex");
+        checks.push({
+          name,
+          status: hasOAuth ? "pass" : "fail",
+          detail: hasOAuth
+            ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, OAuth present)`
+            : `${model.provider}/${model.modelId} missing OAuth credentials (${oauthInspection.error ?? "run `agent login openai-codex`"})`,
+        });
+        return;
+      }
+      if (model.provider === "openai") {
+        const hasOAuth = oauthInspection.providers.has("openai");
+        const hasKey = Boolean(env.OPENAI_API_KEY?.trim());
+        const ok = hasOAuth || hasKey;
+        const authLabel = hasOAuth
+          ? "ChatGPT OAuth present"
+          : hasKey
+            ? "OPENAI_API_KEY set"
+            : (oauthInspection.error ??
+              "missing OPENAI_API_KEY or ChatGPT OAuth (run `agent login`)");
+        checks.push({
+          name,
+          status: ok ? "pass" : "fail",
+          detail: ok
+            ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, ${authLabel})`
+            : `${model.provider}/${model.modelId} ${authLabel}`,
+        });
+        return;
+      }
       const envKey = PROVIDER_ENV_KEY[model.provider];
       const hasKey = Boolean(envKey && env[envKey]?.trim());
       checks.push({
-        name: "model",
+        name,
         status: hasKey ? "pass" : "fail",
         detail: hasKey
           ? `${model.provider}/${model.modelId} (thinking=${thinkingLevel}, ${envKey} set)`
           : `${model.provider}/${model.modelId} missing ${envKey} in .env.local`,
       });
-    }
+    };
+
+    const primary = resolveModelSelection(env, config.models.primary);
+    const { model } = primary;
+    checkModelProfile("model", primary, true);
 
     const deep = resolveDeepModelSelection(env, primary, config.models.deep);
     if (
@@ -262,27 +297,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       deep.model.provider !== model.provider ||
       deep.model.modelId !== model.modelId
     ) {
-      if (deep.model.provider === "faux" || deep.model.provider === "openai-codex") {
-        const hasCred =
-          deep.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
-        checks.push({
-          name: "deep_model",
-          status: hasCred ? "pass" : "fail",
-          detail: hasCred
-            ? `${deep.model.provider}/${deep.model.modelId} (thinking=${deep.thinkingLevel})`
-            : `${deep.model.provider}/${deep.model.modelId} missing OAuth credentials`,
-        });
-      } else {
-        const envKey = PROVIDER_ENV_KEY[deep.model.provider];
-        const hasKey = Boolean(envKey && env[envKey]?.trim());
-        checks.push({
-          name: "deep_model",
-          status: hasKey ? "pass" : "fail",
-          detail: hasKey
-            ? `${deep.model.provider}/${deep.model.modelId} (thinking=${deep.thinkingLevel}, ${envKey} set)`
-            : `${deep.model.provider}/${deep.model.modelId} missing ${envKey} in .env.local`,
-        });
-      }
+      checkModelProfile("deep_model", deep);
     }
 
     if (
@@ -292,27 +307,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       env.AGENT_TRIAGE_MODEL
     ) {
       const triage = resolveTriageModelSelection(env, primary, config.models.triage);
-      if (triage.model.provider === "faux" || triage.model.provider === "openai-codex") {
-        const hasCred =
-          triage.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
-        checks.push({
-          name: "triage_model",
-          status: hasCred ? "pass" : "fail",
-          detail: hasCred
-            ? `${triage.model.provider}/${triage.model.modelId} (thinking=${triage.thinkingLevel})`
-            : `${triage.model.provider}/${triage.model.modelId} missing OAuth credentials`,
-        });
-      } else {
-        const envKey = PROVIDER_ENV_KEY[triage.model.provider];
-        const hasKey = Boolean(envKey && env[envKey]?.trim());
-        checks.push({
-          name: "triage_model",
-          status: hasKey ? "pass" : "fail",
-          detail: hasKey
-            ? `${triage.model.provider}/${triage.model.modelId} (thinking=${triage.thinkingLevel}, ${envKey} set)`
-            : `${triage.model.provider}/${triage.model.modelId} missing ${envKey} in .env.local`,
-        });
-      }
+      checkModelProfile("triage_model", triage);
     }
 
     if (
@@ -322,27 +317,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
       env.AGENT_COMPACTION_THINKING
     ) {
       const compaction = resolveCompactionModelSelection(env, primary, config.models.compaction);
-      if (compaction.model.provider === "faux" || compaction.model.provider === "openai-codex") {
-        const hasCred =
-          compaction.model.provider === "faux" || existsSync(join(stateDir, "credentials.json"));
-        checks.push({
-          name: "compaction_model",
-          status: hasCred ? "pass" : "fail",
-          detail: hasCred
-            ? `${compaction.model.provider}/${compaction.model.modelId} (thinking=${compaction.thinkingLevel})`
-            : `${compaction.model.provider}/${compaction.model.modelId} missing OAuth credentials`,
-        });
-      } else {
-        const envKey = PROVIDER_ENV_KEY[compaction.model.provider];
-        const hasKey = Boolean(envKey && env[envKey]?.trim());
-        checks.push({
-          name: "compaction_model",
-          status: hasKey ? "pass" : "fail",
-          detail: hasKey
-            ? `${compaction.model.provider}/${compaction.model.modelId} (thinking=${compaction.thinkingLevel}, ${envKey} set)`
-            : `${compaction.model.provider}/${compaction.model.modelId} missing ${envKey} in .env.local`,
-        });
-      }
+      checkModelProfile("compaction_model", compaction);
     }
   } catch (error) {
     checks.push({

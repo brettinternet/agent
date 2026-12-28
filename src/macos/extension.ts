@@ -4,6 +4,45 @@ import { resolveLocalPath } from "../config-primitives.ts";
 import type { AgentExtension, DoctorCheck } from "../extensions/types.ts";
 import { createMacosTools } from "./tools.ts";
 
+export const BRIDGE_PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export const MacosBridgeProfileSchema = z
+  .object({
+    allow_tools: z.array(z.string().min(1)).optional(),
+    calendars: z.array(z.string().min(1)).default([]),
+    write_calendars: z.array(z.string().min(1)).default([]),
+    reminder_lists: z.array(z.string().min(1)).default([]),
+    notes_read_folders: z.array(z.string().min(1)).default([]),
+    notes_write_folders: z.array(z.string().min(1)).default([]),
+    notes_default_folder: z.string().default(""),
+  })
+  .strict()
+  .superRefine((profile, ctx) => {
+    const readCals = new Set(profile.calendars.map((c) => c.trim().toLowerCase()));
+    for (const cal of profile.write_calendars) {
+      if (!readCals.has(cal.trim().toLowerCase())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["write_calendars"],
+          message: `write_calendars entry "${cal}" must also be listed in calendars`,
+        });
+      }
+    }
+    const defFolder = profile.notes_default_folder.trim();
+    if (defFolder) {
+      const writeFolders = new Set(profile.notes_write_folders.map((f) => f.trim().toLowerCase()));
+      if (!writeFolders.has(defFolder.toLowerCase())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["notes_default_folder"],
+          message: `notes_default_folder "${defFolder}" must also be listed in notes_write_folders`,
+        });
+      }
+    }
+  });
+
+export type MacosBridgeProfileConfig = z.infer<typeof MacosBridgeProfileSchema>;
+
 export const MacosConfigSchema = z.object({
   app_name: z
     .string()
@@ -19,6 +58,12 @@ export const MacosConfigSchema = z.object({
   mail: z.boolean().default(false),
   imessage_read: z.boolean().default(false),
   imessage_send: z.boolean().default(false),
+  bridge_profiles: z
+    .record(
+      z.string().regex(BRIDGE_PROFILE_NAME_RE, "invalid bridge profile name"),
+      MacosBridgeProfileSchema,
+    )
+    .optional(),
 });
 
 export type MacosConfig = z.infer<typeof MacosConfigSchema>;

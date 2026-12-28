@@ -21,7 +21,12 @@ import {
   mapHerdrWatchAlertToInboxEvent,
   type WatchAlertHandler,
 } from "../herdr/watcher.ts";
-import { macosExtension } from "../macos/extension.ts";
+import {
+  BRIDGE_PROFILE_NAME_RE,
+  type MacosBridgeProfileConfig,
+  type MacosConfig,
+  macosExtension,
+} from "../macos/extension.ts";
 import { notesExtension, resolveNotesVaultDir } from "../macos/notes-extension.ts";
 import { NOTES_INDEX_FILE, NotesIndex } from "../macos/notes-index.ts";
 import { bunCommandRunner, type CommandRunner } from "../macos/runner.ts";
@@ -134,11 +139,14 @@ export interface HostBridgeOptions {
   serverName?: string;
   /** MCP serverInfo.version (default: "0.1.0"). */
   serverVersion?: string;
+  /** Optional strict scoped macOS profile (exposes only scoped macOS tools, never personal/host groups). */
+  macosProfile?: { readonly name: string; readonly config: MacosBridgeProfileConfig } | null;
 }
 
 export interface HostBridgeCliArgs {
   groups: HostBridgeToolGroup[];
   allowTools: string[] | null;
+  profile: string | null;
   rootDir: string;
   stateDbPath: string | null;
   listenSocket: string | null;
@@ -147,6 +155,16 @@ export interface HostBridgeCliArgs {
   inboxToken: string | null;
   watchHerdr: boolean;
   help: boolean;
+}
+
+export function resolveBridgeProfileSocketPath(
+  primarySocketPath: string,
+  profileName: string,
+): string {
+  if (!BRIDGE_PROFILE_NAME_RE.test(profileName)) {
+    throw new Error(`Invalid bridge profile name: "${profileName}"`);
+  }
+  return join(dirname(resolve(primarySocketPath)), `host-mcp-bridge-${profileName}.sock`);
 }
 
 export interface HostMcpBridge {
@@ -189,6 +207,7 @@ export function parseHostBridgeCliArgs(
 ): HostBridgeCliArgs {
   const rawGroups: string[] = [];
   let allowTools: string[] | null = null;
+  let profile: string | null = null;
   let rootDir = process.cwd();
   let stateDbPath: string | null = null;
   let listenSocket: string | null = null;
@@ -221,6 +240,10 @@ export function parseHostBridgeCliArgs(
         .map((s) => s.trim())
         .filter(Boolean);
       allowTools = [...(allowTools ?? []), ...items];
+    } else if (arg === "--profile" && argv[i + 1] !== undefined) {
+      profile = (argv[++i] ?? "").trim() || null;
+    } else if (arg?.startsWith("--profile=")) {
+      profile = arg.slice("--profile=".length).trim() || null;
     } else if (arg === "--root" && argv[i + 1] !== undefined) {
       rootDir = argv[++i] ?? rootDir;
     } else if (arg?.startsWith("--root=")) {
@@ -279,8 +302,9 @@ export function parseHostBridgeCliArgs(
   }
 
   return {
-    groups: connectSocket ? [] : parseHostBridgeGroups(rawGroups),
+    groups: connectSocket || profile ? [] : parseHostBridgeGroups(rawGroups),
     allowTools,
+    profile,
     rootDir,
     stateDbPath,
     listenSocket,
@@ -438,7 +462,13 @@ function boundToolContent(
  * host containment invariants locally inside the bridge process.
  */
 export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
-  const groups = parseHostBridgeGroups(options.groups);
+  const macosProfile = options.macosProfile ?? null;
+  if (macosProfile && !BRIDGE_PROFILE_NAME_RE.test(macosProfile.name)) {
+    throw new Error(`Invalid bridge profile name: "${macosProfile.name}"`);
+  }
+  const groups: HostBridgeToolGroup[] = macosProfile
+    ? ["macos"]
+    : parseHostBridgeGroups(options.groups);
   const selectedGroups = new Set<HostBridgeToolGroup>(groups);
   const rootDir = options.rootDir ?? process.cwd();
   const platform = options.platform ?? process.platform;
@@ -454,15 +484,22 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
   const restrictedHosts = collectRestrictedHosts(config);
   const localWatchPath = resolveLocalPath(rootDir, watchConfig.local_path);
   const deniedTools = new Set(config.policy.deny);
-  const allowToolsFilter =
+  const profileAllowTools = macosProfile?.config.allow_tools
+    ? new Set(macosProfile.config.allow_tools.map((t) => t.trim()).filter(Boolean))
+    : null;
+  const explicitAllowTools =
     options.allowTools !== undefined && options.allowTools !== null
       ? new Set(options.allowTools.map((t) => t.trim()).filter(Boolean))
       : null;
+  const allowToolsFilter =
+    profileAllowTools && explicitAllowTools
+      ? new Set([...profileAllowTools].filter((t) => explicitAllowTools.has(t)))
+      : (profileAllowTools ?? explicitAllowTools);
 
-  const herdrInboxHandler = options.herdrInbox
-    ? createHerdrInboxForwarder(options.herdrInbox)
-    : undefined;
+  const herdrInboxHandler =
+    !macosProfile && options.herdrInbox ? createHerdrInboxForwarder(options.herdrInbox) : undefined;
   const wantHerdrWatcher =
+    !macosProfile &&
     herdrConfig.enabled &&
     (selectedGroups.has("herdr") ||
       Boolean(herdrInboxHandler) ||
@@ -484,38 +521,88 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     db = ownedDb;
   }
 
-  // Shares the agent's owner-only Notes index file when the bridge state DB lives in the state dir.
+  // Shares the agent's owner-only Notes index file when the bridge state DB lives in the state dir;
+  // scoped profiles use their own isolated Notes index file so personal and scoped notes never mix.
   const bridgeStateDbPath = options.stateDbPath?.trim();
+  const notesIndexFile = macosProfile
+    ? `notes-index-${macosProfile.name}.sqlite`
+    : NOTES_INDEX_FILE;
   const notesIndex =
     bridgeStateDbPath && bridgeStateDbPath !== ":memory:"
-      ? new NotesIndex(join(dirname(bridgeStateDbPath), NOTES_INDEX_FILE))
+      ? new NotesIndex(join(dirname(bridgeStateDbPath), notesIndexFile))
       : undefined;
 
   const candidateTools: AnyHostTool[] = [];
 
   if (selectedGroups.has("macos")) {
-    const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
-    const notesCfg = getExtensionConfig(config.extensions, notesExtension);
-    const remindersCfg = getExtensionConfig(config.extensions, remindersExtension);
-    const calendarCfg = getExtensionConfig(config.extensions, calendarExtension);
-    candidateTools.push(
-      ...createMacosTools({
-        config: macosConfig,
-        platform,
-        allowReminderLists: remindersCfg.allow_lists,
-        allowCalendars: calendarCfg.allow_calendars,
-        notesVaultDir,
-        notesReadFolders: notesCfg.read_folders,
-        notesWriteFolders: notesCfg.write_folders,
-        notesDefaultFolder: notesCfg.default_folder,
-        notesIndex,
-        chatDbPath: options.chatDbPath,
-        runner,
-      }),
-    );
+    if (macosProfile) {
+      const profileCfg = macosProfile.config;
+      const scopedMacosConfig: MacosConfig = {
+        ...macosConfig,
+        calendar: macosConfig.calendar && profileCfg.calendars.length > 0,
+        reminders: macosConfig.reminders && profileCfg.reminder_lists.length > 0,
+        notes:
+          macosConfig.notes &&
+          (profileCfg.notes_read_folders.length > 0 || profileCfg.notes_write_folders.length > 0),
+        contacts: false,
+        mail: false,
+        imessage_read: false,
+        imessage_send: false,
+      };
+      candidateTools.push(
+        ...createMacosTools({
+          config: scopedMacosConfig,
+          platform,
+          allowReminderLists: profileCfg.reminder_lists,
+          allowCalendars: profileCfg.write_calendars,
+          scopeCalendars: profileCfg.calendars,
+          scopeWriteCalendars: profileCfg.write_calendars,
+          scopeReminderLists: profileCfg.reminder_lists,
+          notesVaultDir: null,
+          notesReadFolders: profileCfg.notes_read_folders,
+          notesWriteFolders: profileCfg.notes_write_folders,
+          notesDefaultFolder: profileCfg.notes_default_folder,
+          notesIndex,
+          runner,
+        }),
+      );
+      if (isDarwin && scopedMacosConfig.calendar) {
+        candidateTools.push(
+          ...createCalendarAgendaTool({
+            macosCalendarEnabled: true,
+            allowedCalendars: profileCfg.calendars,
+            localWatchPath: null,
+            pullSources: [],
+            restrictedHosts,
+            labelOverrides: buildPolicyLabelOverrides(config.policy),
+            runner,
+          }),
+        );
+      }
+    } else {
+      const notesVaultDir = resolveNotesVaultDir(rootDir, config.extensions);
+      const notesCfg = getExtensionConfig(config.extensions, notesExtension);
+      const remindersCfg = getExtensionConfig(config.extensions, remindersExtension);
+      const calendarCfg = getExtensionConfig(config.extensions, calendarExtension);
+      candidateTools.push(
+        ...createMacosTools({
+          config: macosConfig,
+          platform,
+          allowReminderLists: remindersCfg.allow_lists,
+          allowCalendars: calendarCfg.allow_calendars,
+          notesVaultDir,
+          notesReadFolders: notesCfg.read_folders,
+          notesWriteFolders: notesCfg.write_folders,
+          notesDefaultFolder: notesCfg.default_folder,
+          notesIndex,
+          chatDbPath: options.chatDbPath,
+          runner,
+        }),
+      );
+    }
   }
 
-  if (selectedGroups.has("macos") || selectedGroups.has("watch")) {
+  if (!macosProfile && (selectedGroups.has("macos") || selectedGroups.has("watch"))) {
     candidateTools.push(
       ...createCalendarAgendaTool({
         macosCalendarEnabled: selectedGroups.has("macos") && isDarwin && macosConfig.calendar,
@@ -744,7 +831,8 @@ export function createHostMcpBridge(options: HostBridgeOptions): HostMcpBridge {
     return await handleMessage(parsed);
   }
 
-  const shouldReportPresence = Boolean(options.herdrInbox) && (options.reportPresence ?? isDarwin);
+  const shouldReportPresence =
+    !macosProfile && Boolean(options.herdrInbox) && (options.reportPresence ?? isDarwin);
   const presenceEndpoint =
     shouldReportPresence && options.herdrInbox
       ? normalizeInboxPresenceUrl(options.herdrInbox.url)

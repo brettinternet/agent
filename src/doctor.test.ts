@@ -1039,4 +1039,69 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates openai ChatGPT OAuth and openai-codex credentials against .state/auth.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-oauth-"));
+    try {
+      const stateDir = join(dir, ".state");
+      await mkdir(stateDir, { mode: 0o700 });
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: openai",
+          "    id: gpt-5.4",
+          "    thinking: low",
+          "channels:",
+          "  tell:",
+          "    enabled: false",
+        ].join("\n"),
+      );
+
+      // Missing both OPENAI_API_KEY and .state/auth.json fails closed.
+      const missingChecks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        platform: "linux",
+        env: { AGENT_STATE_DIR: stateDir },
+      });
+      const missingModel = missingChecks.find((c) => c.name === "model");
+      expect(missingModel?.status).toBe("fail");
+      expect(missingModel?.detail).toContain("agent login");
+
+      // Stored openai OAuth in .state/auth.json passes without OPENAI_API_KEY.
+      const authPath = join(stateDir, "auth.json");
+      await writeFile(
+        authPath,
+        JSON.stringify({
+          version: 2,
+          providers: {
+            openai: {
+              type: "oauth",
+              access: "synthetic-access",
+              refresh: "synthetic-refresh",
+              expires: Date.now() + 3_600_000,
+              clientId: "synthetic-client",
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      await chmod(authPath, 0o600);
+
+      const passChecks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        platform: "linux",
+        env: { AGENT_STATE_DIR: stateDir },
+      });
+      const passModel = passChecks.find((c) => c.name === "model");
+      expect(passModel?.status).toBe("pass");
+      expect(passModel?.detail).toContain("ChatGPT OAuth present");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

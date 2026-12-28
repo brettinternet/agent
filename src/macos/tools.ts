@@ -140,6 +140,9 @@ function run(argv) {
   const req = JSON.parse(argv[0]);
   const from = new Date(req.fromIso);
   const to = new Date(req.toIso);
+  const allowedSet = Array.isArray(req.allowedCalendars)
+    ? new Set(req.allowedCalendars.map((s) => String(s || "").trim().toLowerCase()))
+    : null;
   const out = [];
   // Prefer EventKit when Full Calendar Access (status 3) is granted: <100ms and handles recurring events.
   try {
@@ -155,7 +158,9 @@ function run(argv) {
       for (let i = 0; i < Number(allCals.count); i++) {
         const c = allCals.objectAtIndex(i);
         const title = String(ObjC.unwrap(c.title) || "");
-        if (!req.calendar || title.toLowerCase() === req.calendar.toLowerCase()) {
+        const lower = title.trim().toLowerCase();
+        if (allowedSet && !allowedSet.has(lower)) continue;
+        if (!req.calendar || lower === req.calendar.trim().toLowerCase()) {
           filtered.addObject(c);
         }
       }
@@ -173,7 +178,9 @@ function run(argv) {
   const app = Application("Calendar");
   for (const cal of app.calendars()) {
     const calName = cal.name();
-    if (req.calendar && calName.toLowerCase() !== req.calendar.toLowerCase()) continue;
+    const calLower = String(calName || "").trim().toLowerCase();
+    if (allowedSet && !allowedSet.has(calLower)) continue;
+    if (req.calendar && calLower !== req.calendar.trim().toLowerCase()) continue;
     let events;
     try {
       events = cal.events.whose({ _and: [{ startDate: { _greaterThanEquals: from } }, { startDate: { _lessThanEquals: to } }] })();
@@ -214,6 +221,9 @@ function run(argv) {
   const req = JSON.parse(argv[0]);
   const from = new Date(req.fromIso);
   const to = new Date(req.toIso);
+  const allowedSet = Array.isArray(req.allowedCalendars)
+    ? new Set(req.allowedCalendars.map((s) => String(s || "").trim().toLowerCase()))
+    : null;
   const needle = String(req.query || "").trim().toLowerCase();
   const matchesQuery = (item) => {
     if (!needle) return true;
@@ -239,7 +249,9 @@ function run(argv) {
       for (let i = 0; i < Number(allCals.count); i++) {
         const c = allCals.objectAtIndex(i);
         const title = String(ObjC.unwrap(c.title) || "");
-        if (!req.calendar || title.toLowerCase() === req.calendar.toLowerCase()) {
+        const lower = title.trim().toLowerCase();
+        if (allowedSet && !allowedSet.has(lower)) continue;
+        if (!req.calendar || lower === req.calendar.trim().toLowerCase()) {
           filtered.addObject(c);
         }
       }
@@ -258,7 +270,9 @@ function run(argv) {
   const app = Application("Calendar");
   for (const cal of app.calendars()) {
     const calName = cal.name();
-    if (req.calendar && calName.toLowerCase() !== req.calendar.toLowerCase()) continue;
+    const calLower = String(calName || "").trim().toLowerCase();
+    if (allowedSet && !allowedSet.has(calLower)) continue;
+    if (req.calendar && calLower !== req.calendar.trim().toLowerCase()) continue;
     let events;
     try {
       events = cal.events.whose({ _and: [{ startDate: { _greaterThanEquals: from } }, { startDate: { _lessThanEquals: to } }] })();
@@ -325,19 +339,45 @@ export interface AppleCalendarInfo {
 /** Reads macOS Calendar.app events in [fromIso, toIso] via argv-only JXA. */
 export async function queryAppleCalendarEvents(
   runner: CommandRunner,
-  options: { fromIso: string; toIso: string; calendar?: string; limit?: number },
+  options: {
+    fromIso: string;
+    toIso: string;
+    calendar?: string;
+    allowedCalendars?: readonly string[];
+    limit?: number;
+  },
 ): Promise<AppleCalendarEvent[]> {
-  return runJxa<AppleCalendarEvent[]>(
+  const allowedSet =
+    options.allowedCalendars !== undefined
+      ? new Set(options.allowedCalendars.map((name) => name.trim().toLowerCase()).filter(Boolean))
+      : null;
+  if (allowedSet) {
+    if (allowedSet.size === 0) return [];
+    if (options.calendar && !allowedSet.has(options.calendar.trim().toLowerCase())) {
+      throw new Error(`Calendar "${options.calendar}" is not accessible in this scope`);
+    }
+  }
+  const events = await runJxa<AppleCalendarEvent[]>(
     runner,
     JXA_CALENDAR_EVENTS,
     {
       fromIso: options.fromIso,
       toIso: options.toIso,
       calendar: options.calendar,
+      ...(allowedSet ? { allowedCalendars: [...allowedSet] } : {}),
       limit: options.limit ?? 30,
     },
     CALENDAR_JXA_TIMEOUT_MS,
   );
+  return allowedSet
+    ? events.filter((ev) =>
+        allowedSet.has(
+          String(ev.calendar || "")
+            .trim()
+            .toLowerCase(),
+        ),
+      )
+    : events;
 }
 
 const JXA_CALENDAR_CREATE = `
@@ -888,6 +928,9 @@ function run(argv) {
 const JXA_REMINDERS_LIST = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
+  const allowedSet = Array.isArray(req.allowedLists)
+    ? new Set(req.allowedLists.map((s) => String(s || "").trim().toLowerCase()))
+    : null;
   // Prefer EventKit when Full Reminders Access (status 3) is granted: ~100ms even on large lists,
   // whereas Application("Reminders") Apple Events can time out on lists with 1,000+ items.
   let useEventKit = false;
@@ -905,7 +948,9 @@ function run(argv) {
     for (let i = 0; i < Number(allCals.count); i++) {
       const c = allCals.objectAtIndex(i);
       const title = c.title ? String(ObjC.unwrap(c.title) || "") : "";
-      if (!needle || title.trim().toLowerCase() === needle) {
+      const lower = title.trim().toLowerCase();
+      if (allowedSet && !allowedSet.has(lower)) continue;
+      if (!needle || lower === needle) {
         filtered.addObject(c);
       }
     }
@@ -957,6 +1002,7 @@ function run(argv) {
   for (const list of lists) {
     if (!list.exists()) continue;
     const listName = list.name();
+    if (allowedSet && !allowedSet.has(String(listName || "").trim().toLowerCase())) continue;
     let ids, names, completed, dueDates, priorities;
     try {
       ids = list.reminders.id();
@@ -1991,6 +2037,12 @@ export interface MacosToolsOptions {
   platform?: NodeJS.Platform;
   allowReminderLists?: readonly string[];
   allowCalendars?: readonly string[];
+  /** Strict read confinement for calendars (undefined = all calendars; empty = none). */
+  scopeCalendars?: readonly string[];
+  /** Strict write confinement for calendar create/update/delete (undefined = unrestricted; empty = read-only). */
+  scopeWriteCalendars?: readonly string[];
+  /** Strict read+write confinement for reminder lists (undefined = all lists; empty = none). */
+  scopeReminderLists?: readonly string[];
   notesVaultDir?: string | null;
   /** Apple Notes folders `notes_search` / `notes_read` may access. Empty = no Apple Notes reads. */
   notesReadFolders?: readonly string[];
@@ -2050,6 +2102,39 @@ export function createMacosTools(options: MacosToolsOptions) {
   const tools = includeDomain("host_time") ? [hostTime] : [];
 
   if (includeDomain("calendar") && cfg.calendar) {
+    const scopeCals =
+      options.scopeCalendars !== undefined
+        ? options.scopeCalendars.map((name) => name.trim()).filter(Boolean)
+        : null;
+    const scopeCalSet = scopeCals ? new Set(scopeCals.map((name) => name.toLowerCase())) : null;
+    const scopeWriteCals =
+      options.scopeWriteCalendars !== undefined
+        ? options.scopeWriteCalendars.map((name) => name.trim()).filter(Boolean)
+        : null;
+    const scopeWriteCalSet = scopeWriteCals
+      ? new Set(scopeWriteCals.map((name) => name.toLowerCase()))
+      : null;
+    const assertReadableCalendar = (name: string | undefined) => {
+      if (!scopeCalSet || !name) return;
+      if (!scopeCalSet.has(name.trim().toLowerCase())) {
+        throw new Error(`Calendar "${name}" is not accessible in this scope`);
+      }
+    };
+    const resolveWritableCalendar = (name: string | undefined): string | undefined => {
+      const trimmed = name?.trim() || undefined;
+      if (!scopeWriteCalSet || !scopeWriteCals) return trimmed;
+      if (scopeWriteCalSet.size === 0) {
+        throw new Error("Calendar writes are disabled in this scope");
+      }
+      const candidate = trimmed ?? (scopeWriteCals.length === 1 ? scopeWriteCals[0] : undefined);
+      if (!candidate || !scopeWriteCalSet.has(candidate.toLowerCase())) {
+        throw new Error(
+          `Calendar "${candidate ?? "(unspecified)"}" is not writable in this scope. Writable calendars: ${scopeWriteCals.join(", ")}`,
+        );
+      }
+      return candidate;
+    };
+
     const allowCals = options.allowCalendars?.filter((name) => name.trim().length > 0) ?? [];
     const calAllowHint =
       allowCals.length > 0
@@ -2162,13 +2247,27 @@ export function createMacosTools(options: MacosToolsOptions) {
         ),
         replay: "safe",
         async execute(args) {
+          if (scopeCalSet && scopeCalSet.size === 0) {
+            return { content: [{ type: "text", text: "[]" }] };
+          }
           const calendars = await runJxa<AppleCalendarInfo[]>(
             runner,
             JXA_CALENDAR_LIST,
             { writableOnly: args.writable_only === true },
             CALENDAR_JXA_TIMEOUT_MS,
           );
-          return { content: [{ type: "text", text: JSON.stringify(calendars) }] };
+          const filtered = calendars
+            .filter((cal) => !scopeCalSet || scopeCalSet.has(cal.name.trim().toLowerCase()))
+            .map((cal) =>
+              scopeWriteCalSet
+                ? {
+                    ...cal,
+                    writable: cal.writable && scopeWriteCalSet.has(cal.name.trim().toLowerCase()),
+                  }
+                : cal,
+            )
+            .filter((cal) => !args.writable_only || cal.writable);
+          return { content: [{ type: "text", text: JSON.stringify(filtered) }] };
         },
       }),
       defineTool({
@@ -2198,6 +2297,7 @@ export function createMacosTools(options: MacosToolsOptions) {
             fromIso: new Date(from).toISOString(),
             toIso: new Date(to).toISOString(),
             calendar: args.calendar,
+            ...(scopeCals ? { allowedCalendars: scopeCals } : {}),
             limit: args.limit ?? 30,
           });
           return { content: [{ type: "text", text: JSON.stringify(events) }] };
@@ -2228,6 +2328,10 @@ export function createMacosTools(options: MacosToolsOptions) {
           if (to - from > 730 * 86_400_000) {
             throw new Error("Calendar search range cannot exceed 730 days");
           }
+          assertReadableCalendar(args.calendar);
+          if (scopeCalSet && scopeCalSet.size === 0) {
+            return { content: [{ type: "text", text: "[]" }] };
+          }
           const events = await runJxa<AppleCalendarEvent[]>(
             runner,
             JXA_CALENDAR_SEARCH,
@@ -2236,11 +2340,21 @@ export function createMacosTools(options: MacosToolsOptions) {
               fromIso: new Date(from).toISOString(),
               toIso: new Date(to).toISOString(),
               calendar: args.calendar,
+              ...(scopeCals ? { allowedCalendars: scopeCals } : {}),
               limit: args.limit ?? 20,
             },
             CALENDAR_JXA_TIMEOUT_MS,
           );
-          return { content: [{ type: "text", text: JSON.stringify(events) }] };
+          const filtered = scopeCalSet
+            ? events.filter((ev) =>
+                scopeCalSet.has(
+                  String(ev.calendar || "")
+                    .trim()
+                    .toLowerCase(),
+                ),
+              )
+            : events;
+          return { content: [{ type: "text", text: JSON.stringify(filtered) }] };
         },
       }),
       defineTool({
@@ -2315,7 +2429,7 @@ export function createMacosTools(options: MacosToolsOptions) {
               title: item.title,
               startIso: new Date(start).toISOString(),
               endIso: new Date(end).toISOString(),
-              calendar: item.calendar ?? args.calendar,
+              calendar: resolveWritableCalendar(item.calendar ?? args.calendar),
               location: item.location,
               notes: item.notes,
               allDay: item.all_day === true ? true : undefined,
@@ -2438,13 +2552,18 @@ export function createMacosTools(options: MacosToolsOptions) {
           if (startIso && endIso && Date.parse(endIso) <= Date.parse(startIso)) {
             throw new Error("end_iso must be after start_iso");
           }
+          const scopedCalendar = resolveWritableCalendar(args.calendar);
+          const scopedTargetCalendar =
+            args.target_calendar !== undefined
+              ? resolveWritableCalendar(args.target_calendar)
+              : undefined;
           const result = await runJxa(
             runner,
             JXA_CALENDAR_UPDATE,
             {
               id: args.id,
-              calendar: args.calendar,
-              targetCalendar: args.target_calendar,
+              calendar: scopedCalendar,
+              targetCalendar: scopedTargetCalendar,
               occurrenceStartIso,
               span: args.span ?? "this",
               title: args.title,
@@ -2483,12 +2602,13 @@ export function createMacosTools(options: MacosToolsOptions) {
             if (!Number.isFinite(ms)) throw new Error("Invalid occurrence_start_iso timestamp");
             occurrenceStartIso = new Date(ms).toISOString();
           }
+          const scopedCalendar = resolveWritableCalendar(args.calendar);
           const result = await runJxa(
             runner,
             JXA_CALENDAR_DELETE,
             {
               id: args.id,
-              calendar: args.calendar,
+              calendar: scopedCalendar,
               occurrenceStartIso,
               span: args.span ?? "this",
             },
@@ -2501,6 +2621,19 @@ export function createMacosTools(options: MacosToolsOptions) {
   }
 
   if (includeDomain("reminders") && cfg.reminders) {
+    const scopeLists =
+      options.scopeReminderLists !== undefined
+        ? options.scopeReminderLists.map((name) => name.trim()).filter(Boolean)
+        : null;
+    const scopeListSet = scopeLists ? new Set(scopeLists.map((name) => name.toLowerCase())) : null;
+    const assertAllowedList = (list: string | undefined) => {
+      if (!scopeListSet || !list) return;
+      if (!scopeListSet.has(list.trim().toLowerCase())) {
+        throw new Error(
+          `Reminder list "${list}" is not accessible in this scope. Allowed lists: ${scopeLists?.join(", ") || "(none)"}`,
+        );
+      }
+    };
     const allowLists = options.allowReminderLists?.filter((name) => name.trim().length > 0) ?? [];
     const allowHint =
       allowLists.length > 0
@@ -2520,12 +2653,26 @@ export function createMacosTools(options: MacosToolsOptions) {
         ),
         replay: "safe",
         async execute(args) {
-          const items = await runJxa<unknown[]>(runner, JXA_REMINDERS_LIST, {
+          assertAllowedList(args.list);
+          if (scopeListSet && scopeListSet.size === 0) {
+            return { content: [{ type: "text", text: "[]" }] };
+          }
+          const items = await runJxa<Array<{ list?: string }>>(runner, JXA_REMINDERS_LIST, {
             list: args.list,
+            ...(scopeLists ? { allowedLists: scopeLists } : {}),
             includeCompleted: args.include_completed ?? false,
             limit: args.limit ?? 30,
           });
-          return { content: [{ type: "text", text: JSON.stringify(items) }] };
+          const filtered = scopeListSet
+            ? items.filter((item) =>
+                scopeListSet.has(
+                  String(item.list || "")
+                    .trim()
+                    .toLowerCase(),
+                ),
+              )
+            : items;
+          return { content: [{ type: "text", text: JSON.stringify(filtered) }] };
         },
       }),
       defineTool({
@@ -2542,6 +2689,7 @@ export function createMacosTools(options: MacosToolsOptions) {
         ),
         replay: "unsafe",
         async execute(args) {
+          assertAllowedList(args.list);
           let dueIso: string | undefined;
           if (args.due_iso) {
             const parsed = Date.parse(args.due_iso);
@@ -2569,6 +2717,7 @@ export function createMacosTools(options: MacosToolsOptions) {
         ),
         replay: "safe",
         async execute(args) {
+          assertAllowedList(args.list);
           const result = await runJxa(runner, JXA_REMINDERS_COMPLETE, {
             list: args.list,
             id: args.id,

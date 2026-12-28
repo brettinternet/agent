@@ -31,8 +31,9 @@ tasks:
 
   login:
     desc:
-      Log in with ChatGPT/Codex OAuth device flow (stored privately in .state/)
-    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/login.ts"
+      Log in with OpenAI ChatGPT subscription OAuth (stored privately in
+      .state/auth.json)
+    cmd: "{{.ENV_RUN}} -- mise exec -- bun src/login.ts {{.CLI_ARGS}}"
 
   pair:
     desc: Mint a single-use 90s Unharness USP pairing link (#pair=<code>)

@@ -211,9 +211,53 @@ Notes:
 ### Optional shared Household Assistant (secondary backend + `attention_webhook` relay)
 
 If you want a shared assistant for joint household tasks (family calendar,
-Mealie meal plans, Home Assistant routines) with **zero** personal email, DMs,
-or workstation bridges, run it as its own isolated container (`household-agent`)
-and pair it as a **secondary backend** in each member's Unharness client.
+grocery/family reminders, Mealie meal plans, Home Assistant routines, Plex/Seerr
+requests) with **zero** personal email, DMs, or workstation bridges, scaffold
+from `deploy/household-template/` (`agent.example.yaml` + `SOUL.example.md`),
+run it as its own isolated container (`household-agent`), and pair it as a
+**secondary backend** in each member's Unharness client.
+
+**OpenAI ChatGPT subscription login (`provider: openai`):** stop the container
+so it releases `.state/owner.sqlite`, run an interactive login, and start it
+again (tokens and stable installation UUID are stored privately in
+`/app/.state/auth.json` mode `0600`):
+
+```sh
+docker compose stop agent-family
+docker compose run --rm -it agent-family agent login
+docker compose up -d agent-family
+```
+
+When running over SSH or in Docker, open the printed `https://auth.openai.com`
+URL in your local browser, complete sign-in, and paste the final
+`http://127.0.0.1:1455/auth/callback?...` URL into the prompt. Setting
+`extensions.web.search_provider: openai` lets `web_search` reuse the same OpenAI
+subscription auth without an OpenRouter key.
+
+**Scoped Mac Host MCP Bridge profiles (`extensions.macos.bridge_profiles`):** to
+share only family Apple Calendars, Reminder lists, and Notes folders from a Mac
+bridge while hiding personal calendars, personal lists, Mail, iMessage, and
+Contacts at the EventKit/bridge layer, define a profile in the Mac's
+`agent.local.yaml`:
+
+```yaml
+extensions:
+  macos:
+    bridge_profiles:
+      family:
+        calendars: [Family, Birthdays, US Holidays]
+        write_calendars: [Family]
+        reminder_lists: [Family Todo, Grocery, Costco, Trader Joe's]
+        notes_read_folders: [Family]
+        notes_write_folders: [Family]
+        notes_default_folder: Family
+```
+
+The Mac's Aqua LaunchAgent opens a separate `0600` socket at
+`<repo>/.state/host-mcp-bridge-family.sock` inside the same signed `.app`
+process. Pin a dedicated SSH key in `~/.ssh/authorized_keys` to
+`--connect-socket <repo>/.state/host-mcp-bridge-family.sock` so the household
+container can never reach the primary personal socket.
 
 Because a phone PWA receives Web Push only from its **home backend**, wire
 content-free `attention_webhook` doorbell relay so the shared container wakes

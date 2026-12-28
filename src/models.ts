@@ -363,7 +363,6 @@ function registerProvider(
       models.setProvider(anthropicProvider());
       return;
     case "openai":
-      if (!env.OPENAI_API_KEY) throw new Error("Explicit OPENAI_API_KEY required");
       models.setProvider(openaiProvider());
       return;
     case "openrouter":

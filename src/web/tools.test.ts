@@ -7,7 +7,9 @@ import {
   isLikelyBlockedOrJsShell,
   isPrivateIp,
   parseTweetUrl,
+  resolveOpenAISearchModel,
   runOpenRouterWebSearch,
+  runWebSearch,
 } from "./tools.ts";
 
 describe("web_search and SSRF-safe web_fetch", () => {
@@ -378,5 +380,62 @@ describe("web_search and SSRF-safe web_fetch", () => {
       }),
     ).rejects.toThrow(/private/);
     expect(openRouterCalled).toBe(false);
+  });
+
+  it("falls back to OpenAI Responses web_search via OAuth when OpenRouter key is absent or search_provider=openai", async () => {
+    expect(resolveOpenAISearchModel(undefined)).toBe("gpt-5.4-mini");
+    expect(resolveOpenAISearchModel("openai/gpt-4o-mini")).toBe("gpt-5.4-mini");
+    expect(resolveOpenAISearchModel("openai/gpt-5.4")).toBe("gpt-5.4");
+    expect(resolveOpenAISearchModel("perplexity/sonar")).toBe("gpt-5.4-mini");
+
+    let capturedUrl = "";
+    let capturedAuth = "";
+    let capturedBody: Record<string, unknown> = {};
+    const results = await runWebSearch(["best banana bread recipe"], {
+      searchProvider: "auto",
+      apiKey: "",
+      model: "openai/gpt-4o-mini",
+      resolveOpenAIAuth: async () => "synthetic-chatgpt-oauth-token",
+      fetchImpl: async (url, init) => {
+        capturedUrl = url;
+        capturedAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+        capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            output: [
+              {
+                type: "message",
+                content: [
+                  {
+                    type: "output_text",
+                    text: "Use 3 ripe bananas and bake at 350F for 55 minutes.",
+                    annotations: [
+                      {
+                        type: "url_citation",
+                        url: "https://recipes.example.com/banana-bread",
+                        title: "Banana Bread",
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    expect(capturedUrl).toBe("https://api.openai.com/v1/responses");
+    expect(capturedAuth).toBe("Bearer synthetic-chatgpt-oauth-token");
+    expect(capturedBody.model).toBe("gpt-5.4-mini");
+    expect(capturedBody.tools).toEqual([{ type: "web_search" }]);
+    expect(results).toEqual([
+      {
+        query: "best banana bread recipe",
+        answer: "Use 3 ripe bananas and bake at 350F for 55 minutes.",
+        urls: ["https://recipes.example.com/banana-bread"],
+      },
+    ]);
   });
 });

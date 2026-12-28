@@ -4,10 +4,12 @@ import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentConfigSchema } from "../config.ts";
+import { getExtensionConfig } from "../extensions/registry.ts";
 import { startMockHerdrCoreServer } from "../herdr/test-mock.ts";
 import { DeskPresenceTracker } from "../inbox/presence.ts";
 import { parseInboxTokens, startInboxServer } from "../inbox/server.ts";
 import { InboxStore } from "../inbox/store.ts";
+import { macosExtension } from "../macos/extension.ts";
 import type { CommandExecOptions, CommandResult, CommandRunner } from "../macos/runner.ts";
 import { classifyMcpTool, openMcpBridge } from "./bridge.ts";
 import {
@@ -1496,5 +1498,277 @@ describe("Host MCP Bridge", () => {
       await inboxServer.stop();
       inboxDb.close();
     }
+  });
+
+  it("strictly confines macos bridge profiles to scoped calendars, reminder lists, and notes while hiding personal data", async () => {
+    const jxaPayloads: Array<Record<string, unknown>> = [];
+    const runner: CommandRunner = {
+      async exec(argv) {
+        if (argv[0] === "/usr/bin/osascript") {
+          const payload = JSON.parse(argv[argv.length - 1] ?? "{}") as Record<string, unknown>;
+          jxaPayloads.push(payload);
+          if ("writableOnly" in payload) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  id: "c1",
+                  name: "Family",
+                  account: "iCloud",
+                  type: "caldav",
+                  writable: true,
+                  is_default: true,
+                },
+                {
+                  id: "c2",
+                  name: "Personal",
+                  account: "iCloud",
+                  type: "caldav",
+                  writable: true,
+                  is_default: false,
+                },
+                {
+                  id: "c3",
+                  name: "Birthdays",
+                  account: "Other",
+                  type: "birthday",
+                  writable: true,
+                  is_default: false,
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          if ("fromIso" in payload) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  id: "e1",
+                  calendar: "Family",
+                  summary: "Soccer Practice",
+                  start: "2026-04-20T17:00:00.000Z",
+                  end: "2026-04-20T18:00:00.000Z",
+                  location: "",
+                  all_day: false,
+                },
+                {
+                  id: "e2",
+                  calendar: "Personal",
+                  summary: "Private Appointment",
+                  start: "2026-04-20T19:00:00.000Z",
+                  end: "2026-04-20T20:00:00.000Z",
+                  location: "",
+                  all_day: false,
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          if ("events" in payload) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                created_count: 1,
+                skipped_count: 0,
+                created: [
+                  {
+                    id: "e3",
+                    calendar: "Family",
+                    title: "Family Dinner",
+                    start: "2026-04-21T18:00:00.000Z",
+                    end: "2026-04-21T19:00:00.000Z",
+                  },
+                ],
+                skipped: [],
+              }),
+              stderr: "",
+            };
+          }
+          if ("includeCompleted" in payload) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  id: "r1",
+                  list: "Grocery",
+                  title: "Milk",
+                  completed: false,
+                  due: null,
+                  priority: 0,
+                },
+                {
+                  id: "r2",
+                  list: "To Do",
+                  title: "Private Task",
+                  completed: false,
+                  due: null,
+                  priority: 0,
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          if ("list" in payload && "title" in payload) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ id: "r3", list: payload.list, title: payload.title }),
+              stderr: "",
+            };
+          }
+        }
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    };
+
+    const config = AgentConfigSchema.parse({
+      schema_version: 2,
+      extensions: {
+        macos: {
+          calendar: true,
+          reminders: true,
+          contacts: true,
+          notes: true,
+          mail: true,
+          imessage_read: true,
+          imessage_send: true,
+          bridge_profiles: {
+            family: {
+              calendars: ["Family", "Birthdays"],
+              write_calendars: ["Family"],
+              reminder_lists: ["Family Todo", "Grocery", "Costco", "Trader Joe's"],
+              notes_read_folders: ["Family"],
+              notes_write_folders: ["Family"],
+              notes_default_folder: "Family",
+            },
+          },
+        },
+      },
+    });
+    const familyProfile = getExtensionConfig(config.extensions, macosExtension).bridge_profiles
+      ?.family;
+    expect(familyProfile).toBeDefined();
+    if (!familyProfile) return;
+
+    const bridge = createHostMcpBridge({
+      groups: ["macos", "herdr", "watch", "system"],
+      platform: "darwin",
+      runner,
+      config,
+      macosProfile: { name: "family", config: familyProfile },
+    });
+
+    try {
+      // Personal/developer/comms tools must never register on a scoped macOS profile.
+      expect(bridge.toolNames).not.toContain("contacts_search");
+      expect(bridge.toolNames).not.toContain("mail_search");
+      expect(bridge.toolNames).not.toContain("imessage_recent");
+      expect(bridge.toolNames).not.toContain("imessage_send");
+      expect(bridge.toolNames).not.toContain("herdr_snapshot");
+      expect(bridge.toolNames).not.toContain("system_info");
+      expect(bridge.toolNames).toContain("calendar_list");
+      expect(bridge.toolNames).toContain("reminders_list");
+      expect(bridge.toolNames).toContain("notes_search");
+
+      const call = async (name: string, args: Record<string, unknown> = {}) => {
+        const res = await bridge.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        return res?.result as { isError?: boolean; content: Array<{ type: string; text: string }> };
+      };
+
+      // calendar_list hides Personal and marks Birthdays read-only.
+      const calListRes = await call("calendar_list");
+      expect(calListRes.isError).toBeUndefined();
+      const cals = JSON.parse(calListRes.content[0]?.text ?? "[]") as Array<{
+        name: string;
+        writable: boolean;
+      }>;
+      expect(cals.map((c) => c.name)).toEqual(["Family", "Birthdays"]);
+      expect(cals.find((c) => c.name === "Family")?.writable).toBe(true);
+      expect(cals.find((c) => c.name === "Birthdays")?.writable).toBe(false);
+
+      // calendar_events rejects Personal and filters out Personal events defensively.
+      const blockedCal = await call("calendar_events", {
+        from_iso: "2026-04-20T00:00:00.000Z",
+        to_iso: "2026-04-21T00:00:00.000Z",
+        calendar: "Personal",
+      });
+      expect(blockedCal.isError).toBe(true);
+      expect(blockedCal.content[0]?.text).toContain("not accessible");
+
+      const allowedCal = await call("calendar_events", {
+        from_iso: "2026-04-20T00:00:00.000Z",
+        to_iso: "2026-04-21T00:00:00.000Z",
+      });
+      expect(allowedCal.isError).toBeUndefined();
+      const evs = JSON.parse(allowedCal.content[0]?.text ?? "[]") as Array<{ calendar: string }>;
+      expect(evs.map((e) => e.calendar)).toEqual(["Family"]);
+
+      // calendar_create blocks Personal and read-only Birthdays, allows Family (and defaults omitted calendar to Family).
+      const blockedCreate = await call("calendar_create", {
+        title: "Sneaky",
+        start_iso: "2026-04-21T18:00:00.000Z",
+        end_iso: "2026-04-21T19:00:00.000Z",
+        calendar: "Personal",
+      });
+      expect(blockedCreate.isError).toBe(true);
+      expect(blockedCreate.content[0]?.text).toContain("not writable");
+
+      const blockedReadOnlyCreate = await call("calendar_create", {
+        title: "Sneaky",
+        start_iso: "2026-04-21T18:00:00.000Z",
+        end_iso: "2026-04-21T19:00:00.000Z",
+        calendar: "Birthdays",
+      });
+      expect(blockedReadOnlyCreate.isError).toBe(true);
+
+      const allowedCreate = await call("calendar_create", {
+        title: "Family Dinner",
+        start_iso: "2026-04-21T18:00:00.000Z",
+        end_iso: "2026-04-21T19:00:00.000Z",
+      });
+      expect(allowedCreate.isError).toBeUndefined();
+      const lastCreatePayload = jxaPayloads.at(-1) as { events?: Array<{ calendar?: string }> };
+      expect(lastCreatePayload.events?.[0]?.calendar).toBe("Family");
+
+      // reminders_list and reminders_add hide/block To Do while allowing Grocery.
+      const blockedRemList = await call("reminders_list", { list: "To Do" });
+      expect(blockedRemList.isError).toBe(true);
+      expect(blockedRemList.content[0]?.text).toContain("not accessible");
+
+      const remList = await call("reminders_list");
+      expect(remList.isError).toBeUndefined();
+      const rems = JSON.parse(remList.content[0]?.text ?? "[]") as Array<{ list: string }>;
+      expect(rems.map((r) => r.list)).toEqual(["Grocery"]);
+
+      const blockedRemAdd = await call("reminders_add", { list: "To Do", title: "Private" });
+      expect(blockedRemAdd.isError).toBe(true);
+
+      const allowedRemAdd = await call("reminders_add", { list: "Costco", title: "Paper towels" });
+      expect(allowedRemAdd.isError).toBeUndefined();
+    } finally {
+      bridge.close();
+    }
+
+    // Schema rejects write_calendars not in calendars.
+    expect(() =>
+      AgentConfigSchema.parse({
+        schema_version: 2,
+        extensions: {
+          macos: {
+            bridge_profiles: {
+              bad: {
+                calendars: ["Family"],
+                write_calendars: ["Personal"],
+              },
+            },
+          },
+        },
+      }),
+    ).toThrow(/write_calendars/);
   });
 });

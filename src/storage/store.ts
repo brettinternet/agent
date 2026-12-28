@@ -52,6 +52,7 @@ export interface OwnedStore {
   readonly storage: SqliteStorage;
   readonly appDb: Database;
   readonly credentials: ReturnType<typeof credentialsForOwnedStore>["credentials"];
+  ensureDeviceId(): Promise<string>;
   release(): Promise<void>;
 }
 
@@ -112,6 +113,7 @@ export async function openStore(directory: string): Promise<OwnedStore> {
         storage,
         appDb,
         credentials: auth.credentials,
+        ensureDeviceId: auth.ensureDeviceId,
         async release() {
           try {
             await Promise.allSettled([auth.close()]);
