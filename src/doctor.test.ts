@@ -977,4 +977,66 @@ describe("doctor health checks", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("validates unharness attention_relay and attention_webhooks secrets fail-closed without leaking values", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-doctor-attention-relay-"));
+    try {
+      await writeFile(
+        join(dir, "agent.yaml"),
+        [
+          "schema_version: 2",
+          "models:",
+          "  primary:",
+          "    provider: faux",
+          "channels:",
+          "  tell:",
+          "    enabled: false",
+          "  unharness:",
+          "    enabled: true",
+          "    attention_relay:",
+          "      enabled: true",
+          "      auth_type: hmac",
+          "      secret_env: TEST_RELAY_SECRET",
+          "    attention_webhooks:",
+          "      - url: https://agent-a.example.com/usp/v1/attention-relay",
+          "        auth_type: bearer",
+          "        secret_env: TEST_WEBHOOK_TOKEN",
+        ].join("\n"),
+      );
+
+      // Missing / short secrets fail closed without echoing the secret.
+      const shortSecret = "too-short-secret";
+      const failChecks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        platform: "linux",
+        env: { TEST_RELAY_SECRET: "short", TEST_WEBHOOK_TOKEN: "" },
+      });
+      const failByName = new Map(failChecks.map((c) => [c.name, c]));
+      expect(failByName.get("unharness:attention_relay")?.status).toBe("fail");
+      expect(failByName.get("unharness:attention_relay")?.detail).toContain("TEST_RELAY_SECRET");
+      expect(failByName.get("unharness:attention_relay")?.detail).not.toContain("short");
+      expect(failByName.get("unharness:attention_webhooks")?.status).toBe("fail");
+      expect(failByName.get("unharness:attention_webhooks")?.detail).toContain(
+        "TEST_WEBHOOK_TOKEN",
+      );
+
+      // Valid >=16-char secrets pass cleanly without echoing secret values.
+      const validSecret = `relay-${shortSecret}-256-bit-key`;
+      const validToken = `token-${shortSecret}-256-bit-key`;
+      const passChecks = await runDoctorChecks({
+        rootDir: dir,
+        offline: true,
+        platform: "linux",
+        env: { TEST_RELAY_SECRET: validSecret, TEST_WEBHOOK_TOKEN: validToken },
+      });
+      const passByName = new Map(passChecks.map((c) => [c.name, c]));
+      expect(passByName.get("unharness:attention_relay")?.status).toBe("pass");
+      expect(passByName.get("unharness:attention_relay")?.detail).not.toContain(validSecret);
+      expect(passByName.get("unharness:attention_webhooks")?.status).toBe("pass");
+      expect(passByName.get("unharness:attention_webhooks")?.detail).not.toContain(validToken);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -824,6 +824,67 @@ export const UnharnessTtsConfigSchema = z
 
 export type UnharnessTtsConfig = z.infer<typeof UnharnessTtsConfigSchema>;
 
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+const BACKEND_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+function validateAttentionWebhookUrlString(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `invalid attention_webhook url: "${rawUrl}"`;
+  }
+  if (parsed.username || parsed.password) {
+    return "attention_webhook url must not include embedded credentials";
+  }
+  if (parsed.protocol === "https:") return null;
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) return null;
+  return `attention_webhook url must use https:// (or loopback http:// for local testing), got "${rawUrl}"`;
+}
+
+export const UnharnessAttentionRelayConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    auth_type: z.enum(["hmac", "bearer"]).default("hmac"),
+    secret_env: z
+      .string()
+      .regex(ENV_VAR_NAME_RE, "invalid secret_env name")
+      .default("UNHARNESS_ATTENTION_RELAY_SECRET"),
+    backend_names: z
+      .record(
+        z.string().regex(BACKEND_ID_RE, "invalid backend_id"),
+        z.string().trim().min(1).max(80),
+      )
+      .default({}),
+  })
+  .strict();
+
+export type UnharnessAttentionRelayConfig = z.infer<typeof UnharnessAttentionRelayConfigSchema>;
+
+export const DEFAULT_UNHARNESS_ATTENTION_RELAY_CONFIG: UnharnessAttentionRelayConfig = {
+  enabled: false,
+  auth_type: "hmac",
+  secret_env: "UNHARNESS_ATTENTION_RELAY_SECRET",
+  backend_names: {},
+};
+
+export const UnharnessAttentionWebhookConfigSchema = z
+  .object({
+    url: z.string().trim().min(1).max(512),
+    auth_type: z.enum(["hmac", "bearer"]).default("hmac"),
+    secret_env: z.string().regex(ENV_VAR_NAME_RE, "invalid secret_env name"),
+    timeout_ms: z.number().int().min(500).max(30_000).default(5_000),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    const err = validateAttentionWebhookUrlString(entry.url);
+    if (err !== null) {
+      ctx.addIssue({ code: "custom", path: ["url"], message: err });
+    }
+  });
+
+export type UnharnessAttentionWebhookConfig = z.infer<typeof UnharnessAttentionWebhookConfigSchema>;
+
 export const UnharnessChannelConfigSchema = z.object({
   enabled: z.boolean().default(false),
   bind: z.string().min(1).default("127.0.0.1"),
@@ -832,7 +893,7 @@ export const UnharnessChannelConfigSchema = z.object({
     .string()
     .min(1)
     .max(64)
-    .regex(/^[a-zA-Z0-9._-]+$/, "invalid backend_id")
+    .regex(BACKEND_ID_RE, "invalid backend_id")
     .default("personal-agent"),
   display_name: z.string().min(1).max(80).default("Personal Assistant"),
   public_origin: z.string().max(256).default(""),
@@ -843,6 +904,11 @@ export const UnharnessChannelConfigSchema = z.object({
   when_busy: z.enum(["steer", "follow_up"]).default("steer"),
   max_attachment_mb: z.number().int().min(1).max(20).default(10),
   message_feedback: z.boolean().default(true),
+  attention_relay: UnharnessAttentionRelayConfigSchema.default(() => ({
+    ...DEFAULT_UNHARNESS_ATTENTION_RELAY_CONFIG,
+    backend_names: {},
+  })),
+  attention_webhooks: z.array(UnharnessAttentionWebhookConfigSchema).max(8).default([]),
   tts: UnharnessTtsConfigSchema.default(() => ({ ...DEFAULT_UNHARNESS_TTS_CONFIG })),
   live_voice: UnharnessLiveVoiceConfigSchema.default(() => ({
     ...DEFAULT_UNHARNESS_LIVE_VOICE_CONFIG,

@@ -208,6 +208,61 @@ Notes:
   it is owned by UID `1000` and `chmod 0700` — `openStore` fails closed
   otherwise.
 
+### Optional shared Household Assistant (secondary backend + `attention_webhook` relay)
+
+If you want a shared assistant for joint household tasks (family calendar,
+Mealie meal plans, Home Assistant routines) with **zero** personal email, DMs,
+or workstation bridges, run it as its own isolated container (`household-agent`)
+and pair it as a **secondary backend** in each member's Unharness client.
+
+Because a phone PWA receives Web Push only from its **home backend**, wire
+content-free `attention_webhook` doorbell relay so the shared container wakes
+closed phones through each member's home container without leaking message text
+or sharing credentials:
+
+1. **On each member's home backend (`deploy/member-a/agent.local.yaml`):**
+   enable inbound `attention_relay` with a dedicated per-member shared secret
+   (>= 16 chars, managed via Varlock/env, never reused across members):
+
+```yaml
+channels:
+  unharness:
+    attention_relay:
+      enabled: true
+      auth_type: hmac
+      secret_env: UNHARNESS_ATTENTION_RELAY_SECRET
+      backend_names:
+        household-assistant: Household Assistant
+```
+
+2. **On the shared container (`deploy/household/agent.local.yaml`):** point
+   `attention_webhooks` at each paired member's home
+   `POST /usp/v1/attention-relay` endpoint (HTTPS or loopback HTTP):
+
+```yaml
+channels:
+  unharness:
+    backend_id: household-assistant
+    display_name: Household Assistant
+    attention_webhooks:
+      - url: https://agent-a.example.com/usp/v1/attention-relay
+        auth_type: hmac
+        secret_env: HOUSEHOLD_RELAY_SECRET_MEMBER_A
+      - url: https://agent-b.example.com/usp/v1/attention-relay
+        auth_type: hmac
+        secret_env: HOUSEHOLD_RELAY_SECRET_MEMBER_B
+```
+
+3. **Verify fail-closed configuration:** run `agent doctor --offline` on both
+   containers (`unharness:attention_relay` and `unharness:attention_webhooks`
+   fail closed if any secret env var is unset or shorter than 16 characters).
+   When an approval, question, or proactive alert fires on `household-assistant`
+   and no device is focused on that session, the shared container POSTs an
+   HMAC-signed, strictly content-free payload (`kind`, `backend_id`,
+   `session_id`, `target_id`, `urgency`, `expires_at`, `badge`) and each home
+   backend relays a generic Web Push doorbell deep-linked to
+   `/b/household-assistant/s/<session_id>/<target_id>`.
+
 ## Read-only Markdown notes vault
 
 Mount a read-only Markdown knowledge base directly into `/app/notes` so

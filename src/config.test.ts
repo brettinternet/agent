@@ -1493,4 +1493,94 @@ describe("config loading and merging", () => {
     expect(deadmanA?.networks).toEqual(["edge_member_a"]);
     expect(deadmanB?.networks).toEqual(["edge_member_b"]);
   });
+
+  it("validates channels.unharness attention_relay and attention_webhooks fail-closed", () => {
+    const defaults = AgentConfigSchema.parse({ schema_version: 2 });
+    expect(defaults.channels.unharness.attention_relay).toEqual({
+      enabled: false,
+      auth_type: "hmac",
+      secret_env: "UNHARNESS_ATTENTION_RELAY_SECRET",
+      backend_names: {},
+    });
+    expect(defaults.channels.unharness.attention_webhooks).toEqual([]);
+
+    const valid = AgentConfigSchema.parse({
+      schema_version: 2,
+      channels: {
+        unharness: {
+          enabled: true,
+          attention_relay: {
+            enabled: true,
+            auth_type: "bearer",
+            secret_env: "HOME_RELAY_TOKEN",
+            backend_names: { "household-assistant": "Household Assistant" },
+          },
+          attention_webhooks: [
+            {
+              url: "https://agent-a.example.com/usp/v1/attention-relay",
+              auth_type: "hmac",
+              secret_env: "RELAY_SECRET_A",
+              timeout_ms: 4000,
+            },
+            {
+              url: "http://127.0.0.1:4174/usp/v1/attention-relay",
+              auth_type: "bearer",
+              secret_env: "RELAY_TOKEN_LOCAL",
+            },
+          ],
+        },
+      },
+    });
+    expect(valid.channels.unharness.attention_relay.enabled).toBe(true);
+    expect(valid.channels.unharness.attention_webhooks).toHaveLength(2);
+
+    // Plaintext non-loopback HTTP URL rejected.
+    expect(() =>
+      AgentConfigSchema.parse({
+        schema_version: 2,
+        channels: {
+          unharness: {
+            attention_webhooks: [
+              {
+                url: "http://agent-a.example.com/usp/v1/attention-relay",
+                secret_env: "RELAY_SECRET_A",
+              },
+            ],
+          },
+        },
+      }),
+    ).toThrow(/https:\/\//);
+
+    // Embedded credentials in webhook URL rejected.
+    expect(() =>
+      AgentConfigSchema.parse({
+        schema_version: 2,
+        channels: {
+          unharness: {
+            attention_webhooks: [
+              {
+                url: "https://user:pass@agent-a.example.com/usp/v1/attention-relay",
+                secret_env: "RELAY_SECRET_A",
+              },
+            ],
+          },
+        },
+      }),
+    ).toThrow(/credentials/);
+
+    // Invalid env variable name rejected.
+    expect(() =>
+      AgentConfigSchema.parse({
+        schema_version: 2,
+        channels: {
+          unharness: {
+            attention_relay: {
+              enabled: true,
+              secret_env: "not-a-valid-env",
+            },
+          },
+        },
+      }),
+    ).toThrow(/secret_env/);
+  });
 });

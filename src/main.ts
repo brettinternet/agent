@@ -10,7 +10,11 @@ import {
 } from "./channels/commands.ts";
 import { buildUserInput } from "./channels/media.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
-import { UnharnessChannel } from "./channels/unharness.ts";
+import {
+  resolveAttentionRelayConfig,
+  resolveAttentionWebhooksConfig,
+  UnharnessChannel,
+} from "./channels/unharness.ts";
 import { transcribeAudioFile } from "./channels/voice.ts";
 import {
   collectRestrictedHosts,
@@ -904,6 +908,19 @@ async function main() {
   if (config.channels.unharness.enabled) {
     const uhCfg = config.channels.unharness;
     const staticDir = uhCfg.static_dir ? resolveLocalPath(process.cwd(), uhCfg.static_dir) : null;
+    const attentionRelayRes = resolveAttentionRelayConfig(uhCfg.attention_relay, process.env);
+    if (attentionRelayRes.enabled && !attentionRelayRes.ok) {
+      console.error(
+        `[unharness] attention_relay disabled at startup (fail-closed): ${attentionRelayRes.reason}`,
+      );
+    }
+    const attentionWebhooksRes = resolveAttentionWebhooksConfig(
+      uhCfg.attention_webhooks,
+      process.env,
+    );
+    for (const err of attentionWebhooksRes.errors) {
+      console.error(`[unharness] skipping misconfigured attention_webhook: ${err}`);
+    }
     unharness = new UnharnessChannel({
       service,
       bind: uhCfg.bind,
@@ -922,6 +939,15 @@ async function main() {
       feedbackStore,
       resolutionStore,
       inboxStore: inboxStore ?? undefined,
+      attentionRelay:
+        attentionRelayRes.enabled && attentionRelayRes.ok
+          ? {
+              auth: attentionRelayRes.auth,
+              backendNames: attentionRelayRes.backendNames,
+            }
+          : undefined,
+      attentionWebhooks:
+        attentionWebhooksRes.webhooks.length > 0 ? attentionWebhooksRes.webhooks : undefined,
       ownsBrokerQuestion: questionBroker
         ? (questionId) => questionBroker?.ownsQuestion(questionId) === true
         : undefined,

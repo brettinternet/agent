@@ -10,6 +10,10 @@ import {
 import { resolveLiveVoiceCredentials } from "./channels/live-voice.ts";
 import { parseAllowedUsers } from "./channels/telegram.ts";
 import { resolveAvailableTtsCatalog } from "./channels/tts.ts";
+import {
+  resolveAttentionRelayConfig,
+  resolveAttentionWebhooksConfig,
+} from "./channels/unharness.ts";
 import { resolveAvailableSttCatalog } from "./channels/voice.ts";
 import {
   type AgentConfig,
@@ -507,6 +511,55 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           detail: `default=${catalog.defaultModel} (voice=${catalog.defaultVoice}); ${catalog.entries.length} model(s) advertised`,
         });
       }
+    }
+  }
+
+  // 5d-2. Unharness Attention Relay & Outbound Attention Webhooks (content-free doorbells)
+  const relayCfg = config.channels.unharness.attention_relay;
+  if (relayCfg.enabled) {
+    const resolvedRelay = resolveAttentionRelayConfig(relayCfg, env);
+    if (!config.channels.unharness.enabled) {
+      checks.push({
+        name: "unharness:attention_relay",
+        status: "warn",
+        detail: `auth=${relayCfg.auth_type}; channels.unharness is disabled`,
+      });
+    } else if (resolvedRelay.enabled && !resolvedRelay.ok) {
+      checks.push({
+        name: "unharness:attention_relay",
+        status: "fail",
+        detail: resolvedRelay.reason,
+      });
+    } else {
+      checks.push({
+        name: "unharness:attention_relay",
+        status: "pass",
+        detail: `POST /usp/v1/attention-relay (auth=${relayCfg.auth_type}; env=${relayCfg.secret_env})`,
+      });
+    }
+  }
+
+  const webhookEntries = config.channels.unharness.attention_webhooks;
+  if (webhookEntries.length > 0) {
+    const resolvedWebhooks = resolveAttentionWebhooksConfig(webhookEntries, env);
+    if (!config.channels.unharness.enabled) {
+      checks.push({
+        name: "unharness:attention_webhooks",
+        status: "warn",
+        detail: `${webhookEntries.length} configured; channels.unharness is disabled`,
+      });
+    } else if (resolvedWebhooks.errors.length > 0) {
+      checks.push({
+        name: "unharness:attention_webhooks",
+        status: "fail",
+        detail: resolvedWebhooks.errors.join("; "),
+      });
+    } else {
+      checks.push({
+        name: "unharness:attention_webhooks",
+        status: "pass",
+        detail: `${resolvedWebhooks.webhooks.length} content-free webhook target(s) configured`,
+      });
     }
   }
 
