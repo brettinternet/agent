@@ -15,6 +15,7 @@ import {
   parseCalendarDate,
   queryUnifiedCalendarAgenda,
   resolveBridgedAppleCalendarSource,
+  resolveBridgedWatchCalendarSources,
 } from "./calendar.ts";
 
 describe("unified calendar_agenda across Apple Calendar and Watch Outlook sources", () => {
@@ -958,5 +959,208 @@ describe("unified calendar_agenda across Apple Calendar and Watch Outlook source
     } finally {
       db.close();
     }
+  });
+
+  it("resolveBridgedWatchCalendarSources discovers only enabled non-macos_bridge MCP servers with read-allowed calendar_agenda", () => {
+    const servers = {
+      mac_host: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "mac-host",
+        macos_bridge: true,
+        command: ["ssh", "mac-bridge"],
+        allow_tools: ["calendar_events", "calendar_agenda"],
+      }),
+      work_a: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "work-a",
+        command: ["ssh", "work-a-mcp"],
+        allow_tools: ["calendar_agenda"],
+      }),
+      work_b: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "work-b",
+        trust_profile: "restricted",
+        command: ["ssh", "work-b-mcp"],
+        allow_tools: ["calendar_agenda"],
+      }),
+      denied: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "work-denied",
+        command: ["ssh", "work-denied-mcp"],
+        allow_tools: ["calendar_agenda"],
+      }),
+      approval: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "work-approval",
+        command: ["ssh", "work-approval-mcp"],
+        allow_tools: ["calendar_agenda"],
+        approve_tools: ["calendar_agenda"],
+      }),
+      missing: McpServerConfigSchema.parse({
+        enabled: true,
+        host: "work-missing",
+        command: ["ssh", "work-missing-mcp"],
+        allow_tools: ["calendar_agenda"],
+      }),
+      disabled: McpServerConfigSchema.parse({
+        enabled: false,
+        host: "work-off",
+        command: ["ssh", "work-off-mcp"],
+        allow_tools: ["calendar_agenda"],
+      }),
+    };
+    const mockBridge = {
+      hasTool: (serverName: string, toolName: string) =>
+        toolName === "calendar_agenda" && serverName !== "missing",
+      callTool: async () => "[]",
+    };
+
+    const resolved = resolveBridgedWatchCalendarSources(
+      servers,
+      ["mcp_denied_calendar_agenda"],
+      new Map([["work-b", "restricted"]]),
+      mockBridge,
+    );
+    expect(
+      resolved.map((s) => ({
+        serverName: s.serverName,
+        host: s.host,
+        trustProfile: s.trustProfile,
+      })),
+    ).toEqual([
+      { serverName: "work_a", host: "work-a", trustProfile: undefined },
+      { serverName: "work_b", host: "work-b", trustProfile: "restricted" },
+    ]);
+  });
+
+  it("federates bridged Watch MCP calendar_agenda sources alongside bridged Apple Calendar with restricted-host isolation", async () => {
+    const mcpCalls: Array<{ server: string; args: Record<string, unknown> }> = [];
+    const bridgedWatchCalendars = [
+      {
+        serverName: "work_a",
+        host: "work-a",
+        trustProfile: "standard" as const,
+        queryAgenda: async (args: { date: string; source?: string }) => {
+          mcpCalls.push({ server: "work_a", args });
+          return `[host=work-a server=work_a]\n${JSON.stringify({
+            date: args.date,
+            sources: ["acme"],
+            count: 1,
+            meetings: [
+              {
+                title: "Engineering Sync",
+                start: `${args.date}T15:00:00Z`,
+                end: `${args.date}T15:30:00Z`,
+                calendar: "Work",
+                source: "acme",
+                joinUrl: "https://meet.example.com/eng",
+              },
+            ],
+          })}`;
+        },
+      },
+      {
+        serverName: "work_b",
+        host: "work-b",
+        trustProfile: "restricted" as const,
+        queryAgenda: async (args: { date: string; source?: string }) => {
+          mcpCalls.push({ server: "work_b", args });
+          return `[host=work-b server=work_b]\n${JSON.stringify({
+            date: args.date,
+            sources: ["beta"],
+            count: 1,
+            meetings: [
+              {
+                title: "Confidential Review",
+                start: `${args.date}T17:00:00Z`,
+                end: `${args.date}T17:30:00Z`,
+                calendar: "Work-B",
+                source: "beta",
+              },
+            ],
+          })}`;
+        },
+      },
+    ];
+
+    const opts = {
+      macosCalendarEnabled: false,
+      bridgedAppleCalendar: {
+        serverName: "mac_host",
+        host: "mac-host",
+        trustProfile: "standard" as const,
+        queryEvents: async () =>
+          JSON.stringify([
+            {
+              id: "apple-1",
+              calendar: "Personal",
+              summary: "Dentist",
+              start: "2026-12-14T16:00:00Z",
+              end: "2026-12-14T16:30:00Z",
+              all_day: false,
+            },
+          ]),
+      },
+      bridgedWatchCalendars,
+      pullSources: [],
+      restrictedHosts: new Set(["work-b"]),
+    };
+
+    const [agendaTool] = createCalendarAgendaTool(opts);
+    if (!agendaTool) throw new Error("Expected calendar_agenda tool");
+
+    // 1. Default query queries apple + work-a + work-b, scrubbing restricted work-b and keeping private confidentiality.
+    const defaultRes = await agendaTool.execute(
+      { date: "2026-12-14" } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const defaultBody = JSON.parse(
+      (defaultRes.content?.[0] as { type: "text"; text: string } | undefined)?.text ?? "{}",
+    );
+    expect(defaultBody.sources_queried).toEqual(["apple", "work-a", "work-b"]);
+    expect(
+      defaultBody.events.map((e: { source: string; title: string }) => [e.source, e.title]),
+    ).toEqual([
+      ["work-a", "Engineering Sync"],
+      ["apple", "Dentist"],
+      ["work-b", "Busy (restricted)"],
+    ]);
+    expect(
+      (defaultRes.details as { contentLabel: { confidentiality: string } }).contentLabel
+        .confidentiality,
+    ).toBe("private");
+
+    // 2. Explicit sources with workspace filter and restricted host exposes full details and taints restricted.
+    mcpCalls.length = 0;
+    const explicitRes = await agendaTool.execute(
+      { date: "2026-12-14", days: 2, sources: ["work-a:acme", "watch:work-b"] } as never,
+      undefined as never,
+      undefined as never,
+    );
+    const explicitBody = JSON.parse(
+      (explicitRes.content?.[0] as { type: "text"; text: string } | undefined)?.text ?? "{}",
+    );
+    expect(explicitBody.sources_queried).toEqual(["work-a:acme", "work-b"]);
+    expect(
+      explicitBody.events.some((e: { title: string }) => e.title === "Confidential Review"),
+    ).toBe(true);
+    expect(mcpCalls.filter((c) => c.server === "work_a")).toEqual([
+      { server: "work_a", args: { date: "2026-12-14", source: "acme" } },
+      { server: "work_a", args: { date: "2026-12-15", source: "acme" } },
+    ]);
+    expect(mcpCalls.filter((c) => c.server === "work_b")).toEqual([
+      { server: "work_b", args: { date: "2026-12-14" } },
+      { server: "work_b", args: { date: "2026-12-15" } },
+    ]);
+    expect(
+      explicitRes.details as {
+        contentLabel: { confidentiality: string };
+        restrictedSources?: string[];
+      },
+    ).toMatchObject({
+      contentLabel: { confidentiality: "restricted" },
+      restrictedSources: ["mcp:work-b:calendar_agenda"],
+    });
   });
 });

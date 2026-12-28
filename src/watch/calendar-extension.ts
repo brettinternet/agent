@@ -6,7 +6,11 @@ import { type MacosConfig, MacosConfigSchema } from "../macos/extension.ts";
 import { createMacosTools } from "../macos/tools.ts";
 import { getMcpRemoteServers } from "../mcp/config.ts";
 import { buildPolicyLabelOverrides } from "../policy/labels.ts";
-import { createCalendarAgendaTool, resolveBridgedAppleCalendarSource } from "./calendar.ts";
+import {
+  createCalendarAgendaTool,
+  resolveBridgedAppleCalendarSource,
+  resolveBridgedWatchCalendarSources,
+} from "./calendar.ts";
 import { type WatchConfig, WatchConfigSchema } from "./extension.ts";
 
 export const CalendarConfigSchema = z.object({
@@ -168,21 +172,31 @@ export const calendarExtension: AgentExtension<CalendarConfig> = {
         (ctx.fullConfig.extensions.macos as MacosConfig | undefined) ?? MacosConfigSchema.parse({});
       const watchConfig =
         (ctx.fullConfig.extensions.watch as WatchConfig | undefined) ?? WatchConfigSchema.parse({});
+      const mcpServers = getMcpRemoteServers(ctx.fullConfig.extensions);
       const bridgedAppleCalendar =
         isDarwin && macosConfig.calendar
           ? null
           : ctx.mcpBridge
             ? resolveBridgedAppleCalendarSource(
-                getMcpRemoteServers(ctx.fullConfig.extensions),
+                mcpServers,
                 ctx.fullConfig.policy.deny,
                 ctx.hostTrustProfiles ?? new Map(),
                 ctx.mcpBridge,
               )
             : null;
+      const bridgedWatchCalendars = ctx.mcpBridge
+        ? resolveBridgedWatchCalendarSources(
+            mcpServers,
+            ctx.fullConfig.policy.deny,
+            ctx.hostTrustProfiles ?? new Map(),
+            ctx.mcpBridge,
+          )
+        : [];
       tools.push(
         ...createCalendarAgendaTool({
           macosCalendarEnabled: isDarwin && macosConfig.calendar,
           bridgedAppleCalendar,
+          bridgedWatchCalendars,
           localWatchPath: ctx.localWatchPath ?? null,
           pullSources: watchConfig.pull_sources,
           restrictedHosts: ctx.restrictedHosts,

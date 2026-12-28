@@ -46,6 +46,18 @@ const WatchAgendaItemSchema = z.object({
 
 const WatchAgendaOutputSchema = z.array(WatchAgendaItemSchema).max(200);
 
+const BridgedWatchAgendaOutputSchema = z.union([
+  WatchAgendaOutputSchema,
+  z.object({
+    date: z.string().optional(),
+    sources: z.array(z.string()).optional(),
+    count: z.number().optional(),
+    meetings: WatchAgendaOutputSchema,
+  }),
+]);
+
+const WATCH_CALENDAR_AGENDA_TOOL = "calendar_agenda";
+
 const BridgedAppleCalendarEventSchema = z.object({
   id: z.string().optional(),
   calendar: z.string().optional(),
@@ -134,9 +146,17 @@ export interface BridgedAppleCalendarSource {
   }): Promise<string>;
 }
 
+export interface BridgedWatchCalendarSource {
+  serverName: string;
+  host: string;
+  trustProfile?: TrustProfile;
+  queryAgenda(args: { date: string; source?: string }): Promise<string>;
+}
+
 export interface CalendarAgendaOptions {
   macosCalendarEnabled: boolean;
   bridgedAppleCalendar?: BridgedAppleCalendarSource | null;
+  bridgedWatchCalendars?: readonly BridgedWatchCalendarSource[];
   localWatchPath?: string | null;
   pullSources: readonly WatchPullSource[];
   restrictedHosts?: ReadonlySet<string>;
@@ -180,6 +200,26 @@ function resolveCalendarSourceLabel(
   }
 
   const hostPart = trimmed.split(":")[0]?.trim() ?? trimmed;
+  const bridgedWatch = options.bridgedWatchCalendars?.find(
+    (s) => s.host.trim().toLowerCase() === hostPart.toLowerCase(),
+  );
+  if (bridgedWatch) {
+    const host = bridgedWatch.host.trim();
+    const sourceTag = `mcp:${host}:calendar_agenda`;
+    const isRestricted =
+      bridgedWatch.trustProfile === "restricted" ||
+      restrictedHosts.has(host.toLowerCase()) ||
+      restrictedHosts.has(bridgedWatch.serverName.trim().toLowerCase());
+    return {
+      label: applyLabelOverrides(
+        { integrity: "untrusted", confidentiality: isRestricted ? "restricted" : "private" },
+        { host, capability: "calendar", sourceTags: [sourceTag, `watch:${host}`] },
+        options.labelOverrides,
+      ),
+      sourceTag,
+    };
+  }
+
   const pullSource = options.pullSources.find(
     (s) => s.host.trim().toLowerCase() === hostPart.toLowerCase(),
   );
@@ -325,6 +365,48 @@ export function resolveBridgedAppleCalendarSource(
   return null;
 }
 
+/**
+ * Discovers every enabled non-macOS-bridge MCP server exposing a read-allowed `calendar_agenda`
+ * tool (e.g. remote Watch relays) so unified `calendar_agenda` and `calendar_free_slots` can query
+ * Outlook calendars over MCP without requiring legacy SSH `pull_sources`.
+ */
+export function resolveBridgedWatchCalendarSources(
+  servers: Record<string, McpServerConfig>,
+  policyDeny: readonly string[],
+  hostTrustProfiles: ReadonlyMap<string, TrustProfile>,
+  mcpBridge: Pick<McpBridgeHandle, "hasTool" | "callTool">,
+): BridgedWatchCalendarSource[] {
+  const denySet = new Set(policyDeny);
+  const sources: BridgedWatchCalendarSource[] = [];
+  const seenHosts = new Set<string>();
+  for (const [serverName, srv] of Object.entries(servers)) {
+    if (!srv.enabled || srv.macos_bridge) continue;
+    if (!srv.allow_tools.includes(WATCH_CALENDAR_AGENDA_TOOL)) continue;
+    const normalized = normalizeMcpToolName(serverName, WATCH_CALENDAR_AGENDA_TOOL);
+    if (denySet.has(normalized)) continue;
+    const host = (srv.host ?? serverName).trim();
+    const hostKey = host.toLowerCase();
+    if (!host || hostKey === "apple" || hostKey === "local" || seenHosts.has(hostKey)) continue;
+    const resolvedPolicy = resolveMcpToolPolicy(
+      serverName,
+      srv,
+      WATCH_CALENDAR_AGENDA_TOOL,
+      hostTrustProfiles.get(hostKey),
+    );
+    if (resolvedPolicy.tier !== "allow") continue;
+    if (!mcpBridge.hasTool(serverName, WATCH_CALENDAR_AGENDA_TOOL)) continue;
+    const trustProfile = hostTrustProfiles.get(hostKey) ?? srv.trust_profile;
+    seenHosts.add(hostKey);
+    sources.push({
+      serverName,
+      host,
+      trustProfile,
+      queryAgenda: (args) => mcpBridge.callTool(serverName, WATCH_CALENDAR_AGENDA_TOOL, args),
+    });
+  }
+  return sources;
+}
+
 /** Parses a strict YYYY-MM-DD date string into local noon and rejects impossible calendar dates. */
 export function parseCalendarDate(input: string): Date {
   const match = ISO_DATE_RE.exec(input.trim());
@@ -364,14 +446,15 @@ export function expandDateRange(startDate: string, days: number): string[] {
 }
 
 function localWatchHasSlackSources(localWatchPath: string): boolean {
-  for (const filename of ["triage.local.yaml", "triage.yaml"]) {
+  for (const filename of ["relay.local.yaml", "relay.yaml", "triage.local.yaml", "triage.yaml"]) {
     const full = join(localWatchPath, filename);
     if (!existsSync(full)) continue;
     try {
       const parsed = Bun.YAML.parse(readFileSync(full, "utf8")) as {
+        collectors?: { slack?: Record<string, unknown> };
         sources?: { slack?: Record<string, unknown> };
       } | null;
-      const slack = parsed?.sources?.slack;
+      const slack = parsed?.collectors?.slack ?? parsed?.sources?.slack;
       if (slack && typeof slack === "object" && Object.keys(slack).length > 0) {
         return true;
       }
@@ -453,7 +536,29 @@ interface ResolvedTarget {
   source: string;
   kind: "macos_calendar" | "watch_outlook";
   workspace?: string;
+  bridgedWatchSource?: BridgedWatchCalendarSource;
   pullSource?: WatchPullSource;
+}
+
+function parseBridgedWatchAgendaOutput(
+  stdout: string,
+  serverName: string,
+): z.infer<typeof WatchAgendaOutputSchema> {
+  const cleaned = stripMcpProvenance(stdout);
+  if (!cleaned) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(cleaned);
+  } catch (error) {
+    throw new Error(
+      `MCP "${serverName}" calendar_agenda returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const parsed = BridgedWatchAgendaOutputSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(`MCP "${serverName}" calendar_agenda returned unexpected agenda payload`);
+  }
+  return Array.isArray(parsed.data) ? parsed.data : parsed.data.meetings;
 }
 
 function parseBridgedAppleCalendarOutput(
@@ -497,6 +602,7 @@ function describeAvailableSources(options: CalendarAgendaOptions): {
 
   const defaultNames: string[] = [];
   const allAllowedNames: string[] = [];
+  const seenRemote = new Set<string>();
   if (hasAppleCalendarSource(options)) {
     defaultNames.push("apple");
     allAllowedNames.push("apple");
@@ -505,7 +611,17 @@ function describeAvailableSources(options: CalendarAgendaOptions): {
     allAllowedNames.push("local");
     if (localHasSlack) defaultNames.push("local");
   }
+  for (const bw of options.bridgedWatchCalendars ?? []) {
+    const hostKey = bw.host.toLowerCase();
+    if (seenRemote.has(hostKey)) continue;
+    seenRemote.add(hostKey);
+    defaultNames.push(bw.host);
+    allAllowedNames.push(bw.host);
+  }
   for (const ps of options.pullSources) {
+    const hostKey = ps.host.toLowerCase();
+    if (seenRemote.has(hostKey)) continue;
+    seenRemote.add(hostKey);
     defaultNames.push(ps.host);
     allAllowedNames.push(ps.host);
   }
@@ -517,6 +633,9 @@ function resolveTargets(
   requested: readonly string[] | undefined,
 ): ResolvedTarget[] {
   const { defaultNames, allAllowedNames, hasLocalAgenda } = describeAvailableSources(options);
+  const bridgedWatchByHost = new Map(
+    (options.bridgedWatchCalendars ?? []).map((bw) => [bw.host.toLowerCase(), bw]),
+  );
   const pullByHost = new Map(options.pullSources.map((ps) => [ps.host, ps]));
 
   const rawList =
@@ -529,7 +648,7 @@ function resolveTargets(
     const trimmed = entry.trim();
     if (!trimmed) continue;
     const normalized =
-      trimmed.startsWith("watch:") && !pullByHost.has("watch")
+      trimmed.startsWith("watch:") && !pullByHost.has("watch") && !bridgedWatchByHost.has("watch")
         ? trimmed.slice("watch:".length)
         : trimmed;
     const colonIdx = normalized.indexOf(":");
@@ -566,6 +685,23 @@ function resolveTargets(
       continue;
     }
 
+    const bridgedWatchSource = bridgedWatchByHost.get(base.toLowerCase());
+    if (bridgedWatchSource) {
+      const canonicalKey = workspace
+        ? `${bridgedWatchSource.host}:${workspace}`
+        : bridgedWatchSource.host;
+      if (seen.has(canonicalKey)) continue;
+      seen.add(canonicalKey);
+      targets.push({
+        key: canonicalKey,
+        source: bridgedWatchSource.host,
+        kind: "watch_outlook",
+        workspace,
+        bridgedWatchSource,
+      });
+      continue;
+    }
+
     const pullSource = pullByHost.get(base);
     if (!pullSource) {
       throw new Error(
@@ -588,7 +724,14 @@ async function queryWatchSourceDates(
   const events: UnifiedCalendarEvent[] = [];
   // Run sequentially per watch host so multi-day queries never race on the same Slack Home tab.
   for (const date of dates) {
-    if (target.source === "local") {
+    if (target.bridgedWatchSource) {
+      const stdout = await target.bridgedWatchSource.queryAgenda({
+        date,
+        ...(target.workspace ? { source: target.workspace } : {}),
+      });
+      const parsed = parseBridgedWatchAgendaOutput(stdout, target.bridgedWatchSource.serverName);
+      for (const item of parsed) events.push(toUnifiedWatchEvent(target.source, date, item));
+    } else if (target.source === "local") {
       if (!localWatchPath) throw new Error("Local watch path is not configured");
       const argv = [
         "./scripts/agenda",
