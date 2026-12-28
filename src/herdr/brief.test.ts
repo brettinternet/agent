@@ -1,13 +1,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { AutopilotConfigSchema } from "../config.ts";
+import { AutopilotConfigSchema, FleetAttentionConfigSchema } from "../config.ts";
 import { DeskPresenceTracker, SupervisionController } from "../inbox/presence.ts";
 import { PolicyGate } from "../policy/gate.ts";
 import { ClaudeApprovalBroker } from "./approval-broker.ts";
 import { AutopilotApprovals } from "./approval-rules.ts";
-import type { FleetAttentionEntry } from "./attention.ts";
+import {
+  FleetAttention,
+  type FleetAttentionEntry,
+  FleetAttentionMonitor,
+  type FleetAttentionNotice,
+} from "./attention.ts";
 import { ReturnBrief, type ReturnBriefResult } from "./brief.ts";
-import type { FleetNode, FleetStatus } from "./fleet.ts";
+import { createFleet, type FleetNode, type FleetStatus, type FleetTerminal } from "./fleet.ts";
 
 const T0 = 1_700_000_000_000;
 const MIN = 60_000;
@@ -291,14 +296,119 @@ describe("ReturnBrief", () => {
       branch: null,
     };
     const withAttention = harness({ attention: [entry, unnamed], hosts: FLEET.hosts });
-    expect((await withAttention.brief.onDemand()).text).toContain(
+    const withAttentionText = (await withAttention.brief.onDemand()).text;
+    expect(withAttentionText).toContain(
       [
         "**Needs you**",
         "- `worker` · local · auth 12m · BL-2 · waits on auth",
         "- Backlog supervisor · `~/dev/acme` · work-a · done 30m",
       ].join("\n"),
     );
+    // Agents already surfaced under Needs you are not repeated under Agents.
+    expect(withAttentionText).not.toContain("- `worker` · BL-2 · blocked");
     const without = harness(FLEET);
     expect((await without.brief.onDemand()).text).not.toContain("Needs you");
+  });
+
+  test("return brief omits agents already in Needs you, adds Focus-in-Herdr links, and defers duplicate desk notices for renudge_seconds", async () => {
+    const clock = { now: T0 };
+    const now = () => clock.now;
+    const db = new Database(":memory:");
+    const attentionConfig = FleetAttentionConfigSchema.parse({});
+    const attention = new FleetAttention(db, attentionConfig, {
+      doneMinWorkingSeconds: 300,
+      now,
+    });
+    const agent: FleetTerminal = {
+      address: "t1n5",
+      name: null,
+      title: "Refactor auth flow",
+      cwd: "/Users/example/dev/acme",
+      kind: "pi",
+      status: "working",
+      blockedKind: null,
+      statusMs: T0,
+      turn: 1,
+      parent: null,
+      focused: false,
+      labels: {},
+    };
+    let terminals: FleetTerminal[] = [agent];
+    const fleet = createFleet(
+      [
+        {
+          host: "mac_host",
+          machine: "work-a",
+          restricted: false,
+          snapshot: async () => ({ agents: terminals, live: ["t1n5"] }),
+        },
+      ],
+      { now, attention },
+    );
+    if (!fleet) throw new Error("expected fleet");
+    const brief = new ReturnBrief({
+      db,
+      fleet,
+      herdrFocusBaseUrl: "https://herdr.example.com",
+      now,
+    });
+    const delivered: Array<Promise<ReturnBriefResult | null>> = [];
+    const presence = new DeskPresenceTracker({ now, autoScheduleTimers: false });
+    presence.report("desk", { state: "active", ttl_seconds: 3_600 });
+    const supervision = new SupervisionController({
+      db,
+      presence,
+      now,
+      autoScheduleTimers: false,
+      events: {
+        emitDurable: ((event: { from: "desk"; to: "desk" }) => {
+          delivered.push(brief.handleModeChange(event.from, event.to));
+        }) as never,
+      },
+    });
+    const notices: FleetAttentionNotice[] = [];
+    const monitor = new FleetAttentionMonitor({
+      fleet,
+      attention,
+      mode: () => supervision.getStatus().mode,
+      herdrFocusBaseUrl: "https://herdr.example.com",
+      notify: (n) => {
+        notices.push(n);
+      },
+      withdraw: () => {},
+    });
+
+    // Observe working episode, leave desk, and let the agent finish while away.
+    await monitor.refresh();
+    supervision.setOverride("away", null);
+    clock.now = T0 + 10 * MIN;
+    terminals = [{ ...agent, status: "done", statusMs: clock.now, turn: 8 }];
+    await monitor.refresh();
+    clock.now = T0 + 8 * 60 * MIN;
+    await monitor.refresh();
+    expect(notices).toHaveLength(0);
+
+    // Return to desk: brief includes Needs you with Focus link and no duplicate Agents section.
+    presence.report("desk", { state: "active", ttl_seconds: 3_600 });
+    supervision.clearOverride();
+    const briefs = (await Promise.all(delivered)).filter((b): b is ReturnBriefResult => b !== null);
+    expect(briefs).toHaveLength(1);
+    expect(briefs[0]?.text).not.toContain("**Agents**");
+    expect(briefs[0]?.text).toContain(
+      "- Refactor auth flow · `~/dev/acme` · mac_host · done 7h · [Focus in Herdr](https://herdr.example.com/focus/herdr?machine=work-a&terminal=t1n5)",
+    );
+
+    // Two minutes later on the next attention poll, no duplicate desk notice is sent.
+    clock.now += 2 * MIN;
+    await monitor.refresh();
+    expect(notices).toHaveLength(0);
+
+    // After renudge_seconds elapses while still at desk and unreviewed, a renudge fires.
+    clock.now += attentionConfig.renudge_seconds * 1000;
+    presence.report("desk", { state: "active", ttl_seconds: 3_600 });
+    await monitor.refresh();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.entry.id).toBe("mac_host/t1n5");
+    db.close();
   });
 });

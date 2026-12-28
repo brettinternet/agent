@@ -340,6 +340,26 @@ export class FleetAttention {
     for (const tag of toWithdraw) sink.withdraw(tag);
     for (const entry of toNotify) sink.notify(entry, attentionNoticeTag(entry.id));
   }
+
+  /**
+   * Records that the listed attention entries were already surfaced (for example in a Return
+   * brief), so desk notices wait a full `renudge_seconds` before nudging again.
+   */
+  markNotified(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const nowMs = this.now();
+    const update = this.db.prepare(
+      "UPDATE fleet_attention SET notices = ?, last_notified_ms = ? WHERE id = ?",
+    );
+    const tx = this.db.transaction(() => {
+      for (const id of ids) {
+        const row = this.get(id);
+        if (!row) continue;
+        update.run(Math.min(row.notices + 1, MAX_ATTENTION_NOTICES), nowMs, id);
+      }
+    });
+    tx();
+  }
 }
 
 export interface FleetAttentionNotice {

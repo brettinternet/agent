@@ -536,6 +536,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     db: stores.store.appDb,
     fleet,
     runs: runReporter,
+    herdrFocusBaseUrl: config.inbox.herdr_focus_base_url,
     minAwayMinutes: config.supervision.brief_min_away_minutes,
     now: nowFn,
   });

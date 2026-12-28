@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SupervisionMode } from "../inbox/presence.ts";
-import { redactInboxText } from "../inbox/store.ts";
-import { supervisedNodeIds } from "./attention.ts";
+import { buildHerdrFocusUrl, redactInboxText } from "../inbox/store.ts";
+import { type FleetAttentionEntry, supervisedNodeIds } from "./attention.ts";
 import {
   type Fleet,
   type FleetHostNode,
@@ -33,9 +33,10 @@ export interface ReturnBriefResult {
 
 export interface ReturnBriefOptions {
   readonly db: Database;
-  readonly fleet?: Pick<Fleet, "query"> | null;
+  readonly fleet?: (Pick<Fleet, "query"> & Partial<Pick<Fleet, "attention" | "machineFor">>) | null;
   /** Runs that started, stopped, or closed in the period. */
   readonly runs?: Pick<RunReporter, "periodReports"> | null;
+  readonly herdrFocusBaseUrl?: string;
   readonly minAwayMinutes?: number;
   readonly now?: () => number;
 }
@@ -100,8 +101,11 @@ function plural(count: number, word: string): string {
  */
 export class ReturnBrief {
   private readonly db: Database;
-  private readonly fleet: Pick<Fleet, "query"> | null;
+  private readonly fleet:
+    | (Pick<Fleet, "query"> & Partial<Pick<Fleet, "attention" | "machineFor">>)
+    | null;
   private readonly runs: Pick<RunReporter, "periodReports"> | null;
+  private readonly herdrFocusBaseUrl?: string;
   private readonly minAwayMs: number;
   private readonly now: () => number;
 
@@ -109,6 +113,7 @@ export class ReturnBrief {
     this.db = options.db;
     this.fleet = options.fleet ?? null;
     this.runs = options.runs ?? null;
+    this.herdrFocusBaseUrl = options.herdrFocusBaseUrl;
     this.minAwayMs = (options.minAwayMinutes ?? DEFAULT_BRIEF_MIN_AWAY_MINUTES) * 60_000;
     this.now = options.now ?? Date.now;
     this.db.exec(`
@@ -153,8 +158,9 @@ export class ReturnBrief {
       .get(prevDesk.id ?? 0, id) as { at: number | null };
     if (away.at === null || nowMs - away.at < this.minAwayMs) return null;
     const since = Math.max(away.at, this.lastBriefAt() ?? 0);
-    const brief = await this.compose(since, nowMs);
+    const { result: brief, attentionIds } = await this.composeWithAttention(since, nowMs);
     if (!brief.eventful) return null;
+    this.fleet?.attention?.markNotified(attentionIds);
     this.markBriefed(nowMs);
     return brief;
   }
@@ -162,7 +168,11 @@ export class ReturnBrief {
   /** `/brief`: the brief since the previous one (or the last 24 hours), always returned. */
   async onDemand(): Promise<ReturnBriefResult> {
     const nowMs = this.now();
-    const brief = await this.compose(this.lastBriefAt() ?? nowMs - FIRST_BRIEF_WINDOW_MS, nowMs);
+    const { result: brief, attentionIds } = await this.composeWithAttention(
+      this.lastBriefAt() ?? nowMs - FIRST_BRIEF_WINDOW_MS,
+      nowMs,
+    );
+    this.fleet?.attention?.markNotified(attentionIds);
     this.markBriefed(nowMs);
     return brief;
   }
@@ -365,6 +375,22 @@ export class ReturnBrief {
 
   /** Composes the brief for `[since, until)`. */
   async compose(since: number, until: number): Promise<ReturnBriefResult> {
+    return (await this.composeWithAttention(since, until)).result;
+  }
+
+  private focusUrlFor(entry: FleetAttentionEntry): string | null {
+    if (!this.herdrFocusBaseUrl || !this.fleet?.machineFor) return null;
+    const machine = this.fleet.machineFor(entry.host);
+    if (!machine) return null;
+    const prefix = `${entry.host}/`;
+    const paneId = entry.id.startsWith(prefix) ? entry.id.slice(prefix.length) : entry.id;
+    return buildHerdrFocusUrl({ machine, pane_id: paneId }, this.herdrFocusBaseUrl);
+  }
+
+  private async composeWithAttention(
+    since: number,
+    until: number,
+  ): Promise<{ readonly result: ReturnBriefResult; readonly attentionIds: readonly string[] }> {
     const modes = this.modesCovered(since, until);
     const auto = this.autoDecisions(since, until);
     const relayed = this.relayed(since, until);
@@ -381,6 +407,12 @@ export class ReturnBrief {
     const supervised = fleet ? supervisedNodeIds(fleet) : new Set<string>();
     const attention = (fleet?.attention ?? []).filter(
       (entry) => entry.class === "auth" || !supervised.has(entry.id),
+    );
+    const attentionIds = attention.map((entry) => entry.id);
+    const attentionIdSet = new Set(attentionIds);
+    const agentLines = formatChangedAgents(
+      hosts,
+      (node) => isChanged(node) && !attentionIdSet.has(node.id),
     );
     const autoCount = auto.reduce((sum, g) => sum + g.count, 0);
     const keepaliveCount = keepalive.reduce((sum, g) => sum + g.count, 0);
@@ -411,13 +443,18 @@ export class ReturnBrief {
       lines.push("", "**Runs**");
       lines.push(...runs.map(formatPeriodRun));
     }
-    if (changedCount > 0) {
+    if (agentLines.length > 0) {
       lines.push("", "**Agents**");
-      lines.push(...formatChangedAgents(hosts, isChanged));
+      lines.push(...agentLines);
     }
     if (attention.length > 0) {
       lines.push("", "**Needs you**");
-      for (const entry of attention) lines.push(`- ${formatAttentionLine(entry)}`);
+      for (const entry of attention) {
+        const focusUrl = this.focusUrlFor(entry);
+        lines.push(
+          `- ${formatAttentionLine(entry)}${focusUrl ? ` · [Focus in Herdr](${focusUrl})` : ""}`,
+        );
+      }
     }
     if (keepalive.length > 0) {
       lines.push("", "**Keepalive actions**");
@@ -442,11 +479,14 @@ export class ReturnBrief {
       .filter(Boolean)
       .join(" · ");
     return {
-      text: lines.join("\n"),
-      summary: summary || "Nothing happened",
-      since,
-      until,
-      eventful,
+      result: {
+        text: lines.join("\n"),
+        summary: summary || "Nothing happened",
+        since,
+        until,
+        eventful,
+      },
+      attentionIds,
     };
   }
 }

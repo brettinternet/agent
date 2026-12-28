@@ -299,15 +299,15 @@ demand for the period since the previous brief (the last 24 hours when there is
 none). The brief covers the time since the operator left or since the previous
 brief, whichever is later.
 
-| Section           | Contents                                                                                                      |
-| ----------------- | ------------------------------------------------------------------------------------------------------------- |
-| Header            | The period and the modes it covered                                                                           |
-| Decided for you   | Autopilot allows and denies by rule, with counts and the most recent redacted example                         |
-| Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ...                  |
-| Runs              | Runs that started, stopped, or closed in the period, with their `bl` items' status and criteria now           |
-| Agents            | Agents whose state changed in the period, with their title or directory, backlog item (if any), and state now |
-| Needs you         | Unsupervised (and `auth`) `fleet_status` attention entries, when not empty                                    |
-| Keepalive actions | Keepalive actions in the period by action, when any                                                           |
+| Section           | Contents                                                                                                                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Header            | The period and the modes it covered                                                                                                                                                                              |
+| Decided for you   | Autopilot allows and denies by rule, with counts and the most recent redacted example                                                                                                                            |
+| Decided by you    | Relayed approvals and questions with their outcome: approved, denied, answered, expired, ...                                                                                                                     |
+| Runs              | Runs that started, stopped, or closed in the period, with their `bl` items' status and criteria now                                                                                                              |
+| Agents            | Agents whose state changed in the period (excluding entries already shown under Needs you), with their title or directory, backlog item (if any), and state now                                                  |
+| Needs you         | Unsupervised (and `auth`) `fleet_status` attention entries with Focus-in-Herdr links when configured; delivering a brief counts as a notice for `renudge_seconds` so desk notices do not repeat them immediately |
+| Keepalive actions | Keepalive actions in the period by action, when any                                                                                                                                                              |
 
 The brief is composed from stored records and one fleet snapshot with no model
 call. Inputs appear only as the redacted previews already in the autopilot
