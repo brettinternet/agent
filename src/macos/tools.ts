@@ -888,6 +888,69 @@ function run(argv) {
 const JXA_REMINDERS_LIST = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
+  // Prefer EventKit when Full Reminders Access (status 3) is granted: ~100ms even on large lists,
+  // whereas Application("Reminders") Apple Events can time out on lists with 1,000+ items.
+  let useEventKit = false;
+  try {
+    ObjC.import("EventKit");
+    ObjC.import("Foundation");
+    useEventKit = Number($.EKEventStore.authorizationStatusForEntityType(1)) === 3;
+  } catch (e) {}
+
+  if (useEventKit) {
+    const store = $.EKEventStore.alloc.init;
+    const allCals = store.calendarsForEntityType(1);
+    const filtered = $.NSMutableArray.array;
+    const needle = req.list ? String(req.list).trim().toLowerCase() : "";
+    for (let i = 0; i < Number(allCals.count); i++) {
+      const c = allCals.objectAtIndex(i);
+      const title = c.title ? String(ObjC.unwrap(c.title) || "") : "";
+      if (!needle || title.trim().toLowerCase() === needle) {
+        filtered.addObject(c);
+      }
+    }
+    if (Number(filtered.count) === 0) return "[]";
+    const pred = req.includeCompleted
+      ? store.predicateForRemindersInCalendars(filtered)
+      : store.predicateForIncompleteRemindersWithDueDateStartingEndingCalendars($(), $(), filtered);
+    const cal = $.NSCalendar.currentCalendar;
+    const out = [];
+    let done = false;
+    store.fetchRemindersMatchingPredicateCompletion(pred, (rems) => {
+      if (rems) {
+        const total = Number(rems.count);
+        for (let i = 0; i < total && out.length < req.limit; i++) {
+          const r = rems.objectAtIndex(i);
+          const isCompleted = Boolean(r.completed);
+          if (!req.includeCompleted && isCompleted) continue;
+          let due = null;
+          const comps = r.dueDateComponents;
+          if (comps && !comps.isNil()) {
+            const d = cal.dateFromComponents(comps);
+            if (d && !d.isNil()) {
+              due = new Date(Number(d.timeIntervalSince1970) * 1000).toISOString();
+            }
+          }
+          out.push({
+            id: r.calendarItemIdentifier ? String(ObjC.unwrap(r.calendarItemIdentifier) || "") : "",
+            list: r.calendar && r.calendar.title ? String(ObjC.unwrap(r.calendar.title) || "") : "",
+            title: r.title ? String(ObjC.unwrap(r.title) || "") : "",
+            completed: isCompleted,
+            due,
+            priority: Number(r.priority || 0),
+          });
+        }
+      }
+      done = true;
+    });
+    const deadline = Date.now() + 10000;
+    while (!done && Date.now() < deadline) {
+      $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.01));
+    }
+    if (!done) throw new Error("Timed out fetching reminders from EventKit");
+    return JSON.stringify(out.slice(0, req.limit));
+  }
+
   const app = Application("Reminders");
   const lists = req.list ? [app.lists.byName(req.list)] : app.lists();
   const out = [];
@@ -923,6 +986,62 @@ function run(argv) {
 const JXA_REMINDERS_ADD = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
+  let useEventKit = false;
+  try {
+    ObjC.import("EventKit");
+    ObjC.import("Foundation");
+    useEventKit = Number($.EKEventStore.authorizationStatusForEntityType(1)) === 3;
+  } catch (e) {}
+
+  if (useEventKit) {
+    const store = $.EKEventStore.alloc.init;
+    const allCals = store.calendarsForEntityType(1);
+    const needle = String(req.list || "").trim().toLowerCase();
+    let target = null;
+    const names = [];
+    for (let i = 0; i < Number(allCals.count); i++) {
+      const c = allCals.objectAtIndex(i);
+      const title = c.title ? String(ObjC.unwrap(c.title) || "") : "";
+      if (title) names.push(title);
+      if (!target && title.trim().toLowerCase() === needle) target = c;
+    }
+    if (!target) {
+      throw new Error(
+        "Reminder list not found: " + req.list + (names.length ? ". Existing lists: " + names.join(", ") : ""),
+      );
+    }
+    const rem = $.EKReminder.reminderWithEventStore(store);
+    rem.calendar = target;
+    rem.title = req.title;
+    if (req.notes) rem.notes = req.notes;
+    if (req.dueIso) {
+      const due = new Date(req.dueIso);
+      const dueNs = $.NSDate.dateWithTimeIntervalSince1970(due.getTime() / 1000);
+      const units =
+        $.NSCalendarUnitYear |
+        $.NSCalendarUnitMonth |
+        $.NSCalendarUnitDay |
+        $.NSCalendarUnitHour |
+        $.NSCalendarUnitMinute |
+        $.NSCalendarUnitSecond;
+      const comps = $.NSCalendar.currentCalendar.componentsFromDate(units, dueNs);
+      comps.timeZone = $.NSTimeZone.defaultTimeZone;
+      rem.dueDateComponents = comps;
+      rem.addAlarm($.EKAlarm.alarmWithAbsoluteDate(dueNs));
+    }
+    const err = Ref();
+    const saved = store.saveReminderCommitError(rem, true, err);
+    if (!saved) {
+      const msg = err[0] && err[0].localizedDescription ? String(ObjC.unwrap(err[0].localizedDescription)) : "unknown error";
+      throw new Error("EventKit reminder save failed: " + msg);
+    }
+    return JSON.stringify({
+      id: rem.calendarItemIdentifier ? String(ObjC.unwrap(rem.calendarItemIdentifier) || "") : "",
+      list: target.title ? String(ObjC.unwrap(target.title) || req.list) : req.list,
+      title: req.title,
+    });
+  }
+
   const app = Application("Reminders");
   const list = app.lists.byName(req.list);
   if (!list.exists()) {
@@ -944,6 +1063,34 @@ function run(argv) {
 const JXA_REMINDERS_COMPLETE = `
 function run(argv) {
   const req = JSON.parse(argv[0]);
+  let useEventKit = false;
+  try {
+    ObjC.import("EventKit");
+    ObjC.import("Foundation");
+    useEventKit = Number($.EKEventStore.authorizationStatusForEntityType(1)) === 3;
+  } catch (e) {}
+
+  if (useEventKit) {
+    const store = $.EKEventStore.alloc.init;
+    const cleanId = String(req.id || "").replace(/^x-apple-reminder:\\/\\//i, "");
+    const item = store.calendarItemWithIdentifier(cleanId);
+    if (!item || item.isNil() || !item.isKindOfClass($.EKReminder)) {
+      throw new Error("Reminder not found: " + req.id);
+    }
+    const itemList = item.calendar && item.calendar.title ? String(ObjC.unwrap(item.calendar.title) || "") : "";
+    if (req.list && itemList.trim().toLowerCase() !== String(req.list).trim().toLowerCase()) {
+      throw new Error("Reminder not found: " + req.id);
+    }
+    item.completed = true;
+    const err = Ref();
+    const saved = store.saveReminderCommitError(item, true, err);
+    if (!saved) {
+      const msg = err[0] && err[0].localizedDescription ? String(ObjC.unwrap(err[0].localizedDescription)) : "unknown error";
+      throw new Error("EventKit reminder complete failed: " + msg);
+    }
+    return JSON.stringify({ id: req.id, list: itemList || req.list, completed: true });
+  }
+
   const app = Application("Reminders");
   const list = app.lists.byName(req.list);
   if (!list.exists()) throw new Error("Reminder list not found: " + req.list);
