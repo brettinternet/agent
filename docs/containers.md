@@ -64,18 +64,103 @@ Hardening baked into `Dockerfile`:
 
 ## Household isolation (1 container per member)
 
-Give each household member their own container, `.state/` volume, persona,
-provider key, HTTPS origin, and scoped MCP server list so transcripts, memory,
-credentials, and external tool access never cross members:
+Give each household member their own container, `.state/` volume, Docker
+networks, persona, provider key, HTTPS origin, and scoped MCP server list so
+transcripts, memory, credentials, sidecars, and external tool access never cross
+members:
 
 ```text
 deploy/
-  member-a/
+  member-template/     # Tracked public-safe non-developer starter template
+    agent.example.yaml
+    SOUL.example.md
+  member-a/            # Gitignored (*.local.yaml, *.local.md)
     agent.local.yaml   # Member A model, policy, and scoped MCP servers
     SOUL.local.md      # Member A persona
-  member-b/
+  member-b/            # Gitignored (*.local.yaml, *.local.md)
     agent.local.yaml   # Member B model, policy, and scoped MCP servers
     SOUL.local.md      # Member B persona
+```
+
+Network & sidecar isolation in
+[docker-compose.example.yaml](../docker-compose.example.yaml):
+
+- `agent-member-a` and `agent-member-b` share **zero** Docker networks: Traefik
+  joins `edge`, `edge_member_a`, and `edge_member_b`, while each member attaches
+  only to its own `edge_member_*` and `notify_member_*` (`internal: true`)
+  bridges. Neither container can reach the other's port `4174` or `8766`.
+- `compute-sandbox` (`sandbox`) and `playwright-browser` (`browser_internal`)
+  attach only to `agent-member-a`. If Member B later needs compute or browser
+  sidecars, add dedicated Member B sidecars on member-B-only internal networks
+  rather than sharing sidecar processes.
+- `--profile deadman` runs independent `deadman-member-a` and `deadman-member-b`
+  healthcheck monitors on each member's own `edge_member_*` network.
+
+### Onboarding a second household member (checklist)
+
+1. **Scaffold private config from the non-developer template** (automatically
+   gitignored by `*.local.yaml` / `*.local.md`):
+
+```sh
+mkdir -p deploy/member-b
+cp deploy/member-template/agent.example.yaml deploy/member-b/agent.local.yaml
+cp deploy/member-template/SOUL.example.md deploy/member-b/SOUL.local.md
+```
+
+Customize `channels.unharness.backend_id` / `display_name`, model provider,
+budgets, and any shared household integrations (Home Assistant with scoped
+entities/services, Mealie with Member B's own API token, or a shared Calendar
+MCP server). Keep workstation/dev extensions (`herdr`, `repos`, `github`,
+`homelab`, `macos`, `system`) disabled.
+
+2. **Provision isolated secrets and HTTPS origin:**
+   - Set distinct `MEMBER_B_ANTHROPIC_API_KEY` (or
+     `MEMBER_B_OPENROUTER_API_KEY`), optional `MEMBER_B_INBOX_TOKENS`, and
+     optional `MEMBER_B_DEADMAN_PING_URL`.
+   - Route `agent-b.example.com` in Cloudflare Tunnel to `http://traefik:80` (or
+     a dedicated Tailscale Serve origin).
+
+3. **Start Member B and verify config & permissions:**
+
+```sh
+docker compose -f docker-compose.example.yaml up -d agent-member-b
+docker compose -f docker-compose.example.yaml exec agent-member-b \
+  agent doctor --offline
+```
+
+4. **Verify cross-member network isolation:**
+
+```sh
+# Confirm zero shared Docker networks between agent-member-a and agent-member-b
+docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+  $(docker compose -f docker-compose.example.yaml ps -q agent-member-a)
+docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+  $(docker compose -f docker-compose.example.yaml ps -q agent-member-b)
+```
+
+5. **Pair Member B's phone/browser and install the Home Screen PWA:**
+
+```sh
+docker compose -f docker-compose.example.yaml exec agent-member-b \
+  agent pair --name "Member B iPhone"
+```
+
+Open the single-use `https://agent-b.example.com/#pair=...` link, add to Home
+Screen, and enable Web Push notifications in Settings.
+
+6. **Schedule independent backups, restore drill, and dead-man monitoring:**
+
+```sh
+# Per-member backup snapshot (never mix Member A and Member B backup directories)
+docker compose -f docker-compose.example.yaml exec -T agent-member-b \
+  agent backup --output-dir /backups/member-b
+
+# Verify restore integrity without mutating live state
+docker compose -f docker-compose.example.yaml exec -T agent-member-b \
+  agent backup --restore --dry-run --output-dir /backups/member-b
+
+# Optional independent dead-man monitor for both members
+docker compose -f docker-compose.example.yaml --profile deadman up -d
 ```
 
 Example scoped `deploy/member-a/agent.local.yaml`:
@@ -1685,10 +1770,12 @@ outage still pages the operator.
 ### 1. Internal Docker / Tailnet ingress (zero public exposure)
 
 [docker-compose.example.yaml](../docker-compose.example.yaml) attaches each
-member container to an internal-only Docker bridge network (`notify`,
-`internal: true`) alongside `edge`. Self-hosted LAN and Compose services (Uptime
-Kuma, Proxmox/backup runners, Home Assistant) on `notify` POST directly to the
-container's internal hostname with zero public exposure:
+member container to its own internal-only Docker bridge network
+(`notify_member_a` / `notify_member_b`, `internal: true`) alongside its
+dedicated `edge_member_*` bridge. Self-hosted LAN and Compose services (Uptime
+Kuma, Proxmox/backup runners, Home Assistant) on `notify_member_a` POST directly
+to Member A's internal hostname with zero public exposure and zero visibility
+into Member B's container:
 
 - Gotify: `http://agent-member-a:8766/gotify/message` (`X-Gotify-Key: <token>`)
 - ntfy: `http://agent-member-a:8766/ntfy/<topic>`
@@ -1792,13 +1879,16 @@ Pushover, email, or SMS) with zero LLM involvement.
 
 **Option A — Compose sidecar (`--profile deadman`):**
 
-[docker-compose.example.yaml](../docker-compose.example.yaml) includes a
-hardened `deadman-member-a` sidecar (`read_only: true`, `cap_drop: ALL`) that
-checks `http://agent-member-a:4174/healthz` every 60 seconds and pings an
-external Healthchecks.io monitor URL (`MEMBER_A_DEADMAN_PING_URL`):
+[docker-compose.example.yaml](../docker-compose.example.yaml) includes hardened
+`deadman-member-a` and `deadman-member-b` sidecars (`read_only: true`,
+`cap_drop: ALL`) on each member's isolated `edge_member_*` network. Each checks
+its member's `http://agent-member-*:4174/healthz` every 60 seconds and pings an
+independent external Healthchecks.io monitor URL (`MEMBER_A_DEADMAN_PING_URL` /
+`MEMBER_B_DEADMAN_PING_URL`):
 
 ```sh
-MEMBER_A_DEADMAN_PING_URL="https://hc-ping.com/00000000-0000-0000-0000-000000000000" \
+MEMBER_A_DEADMAN_PING_URL="https://hc-ping.com/00000000-0000-0000-0000-000000000001" \
+MEMBER_B_DEADMAN_PING_URL="https://hc-ping.com/00000000-0000-0000-0000-000000000002" \
   docker compose -f docker-compose.example.yaml --profile deadman up -d
 ```
 
