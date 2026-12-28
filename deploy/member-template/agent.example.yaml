@@ -1,0 +1,116 @@
+# Public-safe starter config for a second (non-developer) household member container.
+# Copy to gitignored `deploy/member-b/agent.local.yaml` and customize names, model, and
+# shared household integrations. Never share `.state/`, secrets, or workstation SSH bridges
+# across household members.
+
+schema_version: 2
+
+models:
+  primary:
+    provider: anthropic
+    thinking: medium
+  # Optional fast/cheap models for compaction and inbox triage:
+  # compaction:
+  #   provider: openrouter
+  #   id: google/gemini-2.5-flash
+  #   thinking: off
+
+# Conservative per-member spend and step caps (independent of other household containers).
+budgets:
+  per_turn_usd: 0.35
+  per_deep_job_usd: 1.0
+  daily_usd: 5.0
+  max_tool_steps_per_turn: 20
+  live_voice_daily_minutes: 30
+
+# Inherit Tier-2 approval defaults from agent.yaml for all external writes
+# (Home Assistant service calls, Mealie writes, calendar mutations, schedules).
+policy:
+  deny: []
+
+channels:
+  telegram:
+    enabled: false
+  tell:
+    enabled: false
+  unharness:
+    enabled: true
+    bind: 0.0.0.0
+    port: 4174
+    backend_id: member-b-agent
+    display_name: Personal Assistant
+    when_busy: steer
+    message_feedback: true
+    tts:
+      enabled: true
+    live_voice:
+      enabled: false
+
+# Disable workstation, developer, and homelab extensions for a non-developer member.
+extensions:
+  macos:
+    calendar: false
+    reminders: false
+    contacts: false
+    notes: false
+    mail: false
+    imessage_read: false
+    imessage_send: false
+  herdr:
+    enabled: false
+  repos:
+    enabled: false
+  github:
+    enabled: false
+  homelab:
+    enabled: false
+  system:
+    enabled: false
+  watch:
+    ingest_enabled: false
+    proactive_triage: false
+    pull_interval_seconds: 0
+    pull_sources: []
+  skills:
+    allow: []
+  web:
+    search_enabled: true
+    fetch_enabled: true
+
+  # Optional read-only Markdown notes vault bind-mounted into /app/notes:
+  # notes:
+  #   vault_dir: /app/notes
+
+  # Optional shared Home Assistant access (scoped token & allowlisted entities/services;
+  # ha_call_service remains Tier-2 approval-gated by default):
+  # home_assistant:
+  #   enabled: true
+  #   base_url: https://ha.example.com
+  #   token_env: HOME_ASSISTANT_TOKEN
+  #   allowed_domains: [light, climate, switch, sensor, binary_sensor]
+  #   allow_services:
+  #     - light.turn_on
+  #     - light.turn_off
+  #     - climate.set_temperature
+
+  # Optional shared Mealie recipes, meal plan, and shopping list (own per-member API token;
+  # mutations stay Tier-2 approval-gated by default):
+  # mealie:
+  #   enabled: true
+  #   base_url: https://mealie.example.com
+  #   token_env: MEALIE_API_TOKEN
+  #   allow_mutations: true
+
+  # Optional shared or personal Calendar MCP server (OAuth or scoped token;
+  # writes stay Tier-2 approval-gated):
+  # home_calendar:
+  #   type: mcp_remote
+  #   enabled: true
+  #   url: https://calendar-mcp.acme.example.com/mcp
+  #   auth:
+  #     type: oauth
+  #   allow_tools:
+  #     - list_events
+  #     - create_event
+  #   approve_tools:
+  #     - create_event

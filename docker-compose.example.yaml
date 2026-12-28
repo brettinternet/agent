@@ -4,11 +4,14 @@
 #   - One container, one 0700 `.state/` volume (`app.sqlite`), one `agent.local.yaml`
 #     (with scoped MCP servers), one `AGENT_INBOX_TOKENS` secret, and one HTTPS origin
 #     per household member.
-#   - Internal `notify` Docker bridge network (`internal: true`) lets LAN/Compose monitors
-#     (Uptime Kuma, Proxmox/backup runners, Home Assistant) POST directly to
-#     `http://agent-member-a:8766/gotify/message` or `/ntfy/<topic>` with zero public exposure.
-#   - Optional zero-LLM dead-man switch (`--profile deadman`) probes `/healthz` and pings an
-#     external Healthchecks.io monitor whose alert channel bypasses `agent` completely.
+#   - Strictly disjoint Docker networks per member (`edge_member_a` / `notify_member_a` vs.
+#     `edge_member_b` / `notify_member_b`): `traefik` bridges each member to `cloudflared`,
+#     while member containers share zero networks and cannot reach each other's port 4174 or 8766.
+#   - Compute and Playwright sidecars attach ONLY to Member A's internal networks (`sandbox`,
+#     `browser_internal`). If Member B also needs sidecars, add dedicated Member B sidecars
+#     on member-B-only internal networks rather than sharing sidecar processes.
+#   - Optional per-member zero-LLM dead-man switches (`--profile deadman`) probe `/healthz` and
+#     ping independent external Healthchecks.io monitors whose alert channel bypasses `agent`.
 #   - Same-origin Unharness PWA served read-only from `/srv/unharness-web`.
 #   - For Tailscale Serve HTTPS instead of Traefik + Cloudflare Tunnel, see docs/containers.md.
 #
@@ -28,6 +31,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - edge
+      - edge_member_a
+      - edge_member_b
 
   cloudflared:
     image: cloudflare/cloudflared:2026.10.0
@@ -86,12 +91,13 @@ services:
       # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/known_hosts:/home/bun/.ssh/known_hosts:ro"
       # - "${MEMBER_A_SSH_DIR:-./deploy/member-a/ssh}/id_ed25519:/home/bun/.ssh/id_ed25519:ro"
     networks:
-      - edge
-      - notify
+      - edge_member_a
+      - notify_member_a
       - sandbox
       - browser_internal
     labels:
       traefik.enable: "true"
+      # Set `traefik.docker.network: <compose_project>_edge_member_a` if your Traefik build does not auto-select the shared edge network.
 
       # Primary router: static PWA + /usp/v1/* API & resumable SSE (keep /healthz local-only)
       traefik.http.routers.agent-member-a.rule:
@@ -131,7 +137,10 @@ services:
       # traefik.http.middlewares.agent-webhook-ratelimit.ratelimit.period: "1m"
       # traefik.http.services.agent-member-a-inbox.loadbalancer.server.port: "8766"
 
-  # Second household member: fully isolated container, .state/ volume, MCP config, and subdomain.
+  # Second household member: fully isolated container, .state/ volume, MCP config, networks, and subdomain.
+  # Shares zero Docker networks with agent-member-a (no cross-member reachability on 4174 or 8766,
+  # and no shared compute-sandbox or playwright-browser sidecars). If Member B needs compute or
+  # browser sidecars later, add dedicated per-member sidecar services on member-B-only internal networks.
   agent-member-b:
     image: "${AGENT_IMAGE:-personal-agent:local}"
     restart: unless-stopped
@@ -161,12 +170,11 @@ services:
       - "${MEMBER_B_CONFIG_DIR:-./deploy/member-b}/SOUL.local.md:/app/SOUL.local.md:ro"
       - "${UNHARNESS_WEB_DIST_DIR:-../unharness/apps/web/dist}:/srv/unharness-web:ro"
     networks:
-      - edge
-      - notify
-      - sandbox
-      - browser_internal
+      - edge_member_b
+      - notify_member_b
     labels:
       traefik.enable: "true"
+      # Set `traefik.docker.network: <compose_project>_edge_member_b` if your Traefik build does not auto-select the shared edge network.
 
       traefik.http.routers.agent-member-b.rule:
         "Host(`agent-b.${PUBLIC_DOMAIN:-example.com}`) && !Path(`/healthz`)"
@@ -323,24 +331,65 @@ services:
     depends_on:
       - agent-member-a
     networks:
-      - edge
-      - notify
+      - edge_member_a
+
+  # Independent zero-LLM dead-man switch for Member B (`docker compose --profile deadman up -d`).
+  deadman-member-b:
+    image: curlimages/curl:8.13.0
+    profiles:
+      - deadman
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HEALTHZ_URL: "http://agent-member-b:4174/healthz"
+      DEADMAN_PING_URL:
+        "${MEMBER_B_DEADMAN_PING_URL:?set MEMBER_B_DEADMAN_PING_URL}"
+      PING_INTERVAL_SECONDS: "60"
+    entrypoint:
+      - /bin/sh
+      - -c
+    command:
+      - |
+        while true; do
+          if curl -fsS --max-time 5 "$$HEALTHZ_URL" >/dev/null; then
+            curl -fsS --max-time 10 --retry 2 "$$DEADMAN_PING_URL" >/dev/null || true
+          fi
+          sleep "$$PING_INTERVAL_SECONDS"
+        done
+    depends_on:
+      - agent-member-b
+    networks:
+      - edge_member_b
 
 networks:
+  # Tunnel ingress bridge shared ONLY by traefik and cloudflared.
   edge:
     driver: bridge
-  # Internal-only bridge network for LAN/Compose notification producers (Uptime Kuma,
-  # Proxmox/backup runners, Home Assistant) -> http://agent-member-a:8766/{gotify,ntfy,pushover}.
-  # Zero public ingress or internet egress on this bridge.
-  notify:
+  # Per-member edge bridges: traefik joins each member bridge individually so member containers
+  # have zero direct Layer-2/3 connectivity to one another while retaining outbound LLM egress.
+  edge_member_a:
+    driver: bridge
+  edge_member_b:
+    driver: bridge
+  # Per-member internal-only bridge networks for LAN/Compose notification producers (Uptime Kuma,
+  # Proxmox/backup runners, Home Assistant) -> http://agent-member-*:8766/{gotify,ntfy,pushover}.
+  # Zero public ingress, zero internet egress, and zero cross-member visibility.
+  notify_member_a:
     driver: bridge
     internal: true
-  # Internal-only bridge network for the compute sidecar (`http://compute-sandbox:8780/mcp`).
-  # Zero outbound internet route; only the agent containers and compute-sandbox attach here.
+  notify_member_b:
+    driver: bridge
+    internal: true
+  # Internal-only bridge network for Member A's compute sidecar (`http://compute-sandbox:8780/mcp`).
+  # Zero outbound internet route; only agent-member-a and compute-sandbox attach here.
   sandbox:
     driver: bridge
     internal: true
-  # Internal-only bridge network for the Playwright MCP sidecar (`http://playwright-browser:8931/mcp`)
+  # Internal-only bridge network for Member A's Playwright MCP sidecar (`http://playwright-browser:8931/mcp`)
   # and the forward egress proxy (`http://browser-egress-proxy:3128`). Zero direct internet route.
   browser_internal:
     driver: bridge

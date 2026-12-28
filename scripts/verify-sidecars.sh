@@ -40,6 +40,7 @@ proxy_cid=""
 
 export CLOUDFLARE_TUNNEL_TOKEN="unused-sidecar-ci"
 export MEMBER_A_DEADMAN_PING_URL="https://hc-ping.example.com/unused"
+export MEMBER_B_DEADMAN_PING_URL="https://hc-ping.example.com/unused"
 
 cleanup() {
   local exit_code=$?

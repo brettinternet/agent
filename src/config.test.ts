@@ -1411,4 +1411,86 @@ describe("config loading and merging", () => {
     expect(helium.cost).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 });
     expect(neon.cost).toEqual({ input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0 });
   });
+
+  it("validates starter non-developer member template and household Compose network isolation", () => {
+    const baseRaw = Bun.YAML.parse(
+      readFileSync(resolve(REPO_ROOT, "agent.yaml"), "utf8"),
+    ) as Record<string, unknown>;
+    const memberTemplateRaw = Bun.YAML.parse(
+      readFileSync(resolve(REPO_ROOT, "deploy/member-template/agent.example.yaml"), "utf8"),
+    ) as Record<string, unknown>;
+    const merged = AgentConfigSchema.parse(deepMerge(baseRaw, memberTemplateRaw));
+
+    expect(merged.schema_version).toBe(2);
+    expect(merged.channels.unharness.enabled).toBe(true);
+    expect(merged.channels.telegram.enabled).toBe(false);
+    expect(merged.channels.tell.enabled).toBe(false);
+    expect(merged.budgets.daily_usd).toBeLessThanOrEqual(5);
+    expect(merged.budgets.per_turn_usd).toBeLessThanOrEqual(0.5);
+
+    const ext = merged.extensions as Record<string, Record<string, unknown>>;
+    expect(ext.herdr?.enabled).toBe(false);
+    expect(ext.repos?.enabled).toBe(false);
+    expect(ext.github?.enabled).toBe(false);
+    expect(ext.homelab?.enabled).toBe(false);
+    expect(ext.system?.enabled).toBe(false);
+    expect(ext.macos).toMatchObject({
+      calendar: false,
+      reminders: false,
+      contacts: false,
+      notes: false,
+      mail: false,
+      imessage_read: false,
+      imessage_send: false,
+    });
+
+    const compose = Bun.YAML.parse(
+      readFileSync(resolve(REPO_ROOT, "docker-compose.example.yaml"), "utf8"),
+    ) as {
+      services: Record<
+        string,
+        {
+          networks?: string[];
+          volumes?: string[];
+          environment?: Record<string, string>;
+          profiles?: string[];
+        }
+      >;
+      networks: Record<string, { internal?: boolean }>;
+    };
+
+    const memberA = compose.services["agent-member-a"];
+    const memberB = compose.services["agent-member-b"];
+    expect(memberA).toBeDefined();
+    expect(memberB).toBeDefined();
+
+    const netsA = new Set(memberA?.networks ?? []);
+    const netsB = new Set(memberB?.networks ?? []);
+    const sharedNets = [...netsA].filter((n) => netsB.has(n));
+    expect(sharedNets).toEqual([]);
+
+    // Member B must not attach to Member A's compute or browser sidecar networks.
+    expect(netsB.has("sandbox")).toBe(false);
+    expect(netsB.has("browser_internal")).toBe(false);
+
+    // Distinct state volumes and distinct public origins.
+    expect(memberA?.volumes?.some((v) => v.startsWith("agent_member_a_state:"))).toBe(true);
+    expect(memberB?.volumes?.some((v) => v.startsWith("agent_member_b_state:"))).toBe(true);
+    expect(memberA?.environment?.UNHARNESS_PUBLIC_URL).not.toBe(
+      memberB?.environment?.UNHARNESS_PUBLIC_URL,
+    );
+
+    // All notify and sidecar networks stay internal-only.
+    for (const netName of ["notify_member_a", "notify_member_b", "sandbox", "browser_internal"]) {
+      expect(compose.networks[netName]?.internal).toBe(true);
+    }
+
+    // Both members have independent dead-man monitors on their respective isolated edge networks.
+    const deadmanA = compose.services["deadman-member-a"];
+    const deadmanB = compose.services["deadman-member-b"];
+    expect(deadmanA?.profiles).toContain("deadman");
+    expect(deadmanB?.profiles).toContain("deadman");
+    expect(deadmanA?.networks).toEqual(["edge_member_a"]);
+    expect(deadmanB?.networks).toEqual(["edge_member_b"]);
+  });
 });
