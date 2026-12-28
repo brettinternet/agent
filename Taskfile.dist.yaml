@@ -39,6 +39,10 @@ tasks:
     desc: Mint a single-use 90s Unharness USP pairing link (#pair=<code>)
     cmd: mise exec bun -- bun scripts/pair.ts {{.CLI_ARGS}}
 
+  devices:
+    desc: List, rename, or revoke paired Unharness devices
+    cmd: mise exec bun -- bun scripts/devices.ts {{.CLI_ARGS}}
+
   state:export:
     desc:
       Selectively export memory_items, curated memory files, and mcp-auth.json

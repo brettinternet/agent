@@ -8,22 +8,24 @@ import {
   DeviceRegistry,
   formatPairingUrl,
 } from "@unharness/protocol/server";
-import { SqlitePairingCodeStore } from "../src/channels/unharness.ts";
+import { SqlitePairingCodeStore, sanitizeDeviceLabel } from "../src/channels/unharness.ts";
 import { loadConfig } from "../src/config.ts";
 
-interface PairCliArgs {
+export interface PairCliArgs {
   url?: string;
+  name?: string;
   scopes: Scope[];
   ttlSeconds: number;
   stateDir: string;
   help: boolean;
 }
 
-function parseCliArgs(
+export function parseCliArgs(
   argv: readonly string[],
   env: Record<string, string | undefined>,
 ): PairCliArgs {
   let url: string | undefined;
+  let name: string | undefined;
   let scopes: Scope[] = [...ALL_SCOPES];
   let ttlSeconds = Math.round(DEFAULT_PAIRING_CODE_TTL_MS / 1000);
   let stateDir = env.AGENT_STATE_DIR || ".state";
@@ -35,6 +37,11 @@ function parseCliArgs(
       help = true;
     } else if (arg === "--url" && argv[i + 1]) {
       url = argv[++i];
+    } else if (arg === "--name" || arg === "--label") {
+      if (!argv[i + 1]) {
+        throw new Error(`${arg} requires a value`);
+      }
+      name = sanitizeDeviceLabel(argv[++i] ?? "");
     } else if (arg === "--scopes" && argv[i + 1]) {
       const raw = argv[++i] ?? "";
       scopes = raw
@@ -58,7 +65,7 @@ function parseCliArgs(
     }
   }
 
-  return { url, scopes, ttlSeconds, stateDir, help };
+  return { url, name, scopes, ttlSeconds, stateDir, help };
 }
 
 function printUsage(): void {
@@ -69,6 +76,7 @@ function printUsage(): void {
       "Mints a single-use expiring 256-bit USP pairing link (#pair=<code>).",
       "",
       "Options:",
+      "  --name <label>       Operator label bound to the paired device (alias: --label)",
       "  --url <origin>       Base URL for the pairing link (e.g. https://agent.example.ts.net)",
       "  --scopes <list>      Comma-separated scopes: read,send,approve (default: read,send,approve)",
       "  --send-only          Shorthand for --scopes send (e.g. iOS Shortcuts)",
@@ -100,23 +108,30 @@ async function main(): Promise<void> {
   const db = new Database(dbPath, { create: true });
   try {
     db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    const registry = new DeviceRegistry({ pairingStore: new SqlitePairingCodeStore(db) });
+    const pairingStore = new SqlitePairingCodeStore(db);
+    const registry = new DeviceRegistry({ pairingStore });
     const minted = await registry.mintPairingCode({
       scopes: args.scopes,
       ttlMs: args.ttlSeconds * 1000,
     });
+    if (args.name) {
+      pairingStore.setLabelForCode(minted.code, args.name);
+    }
     const pairUrl = formatPairingUrl(baseUrl, minted.code);
     process.stdout.write(`${pairUrl}\n`);
+    const namePrefix = args.name ? `Name: ${args.name} · ` : "";
     process.stderr.write(
-      `Scopes: ${minted.scopes.join(", ")} · Single-use · Expires: ${minted.expires_at}\n`,
+      `${namePrefix}Scopes: ${minted.scopes.join(", ")} · Single-use · Expires: ${minted.expires_at}\n`,
     );
   } finally {
     db.close();
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`Pairing failed: ${message}\n`);
-  process.exitCode = 1;
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`Pairing failed: ${message}\n`);
+    process.exitCode = 1;
+  });
+}

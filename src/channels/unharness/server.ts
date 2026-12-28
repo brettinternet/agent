@@ -147,6 +147,19 @@ import {
   THINKING_OPTION_ID,
   UNHARNESS_COMMANDS,
 } from "./commands.ts";
+import {
+  type DevicePairMetadata,
+  type DeviceSeenMetadata,
+  MAX_DEVICE_IP_LENGTH,
+  MAX_DEVICE_ORIGIN_LENGTH,
+  MAX_DEVICE_UA_LENGTH,
+  type StoredDeviceDetails,
+  sanitizeCountryCode,
+  sanitizeDeviceLabel,
+  sanitizeMetadataValue,
+  sha256Hex,
+  summarizeUserAgent,
+} from "./devices.ts";
 import { type LiveAudioSocketData, UnharnessLiveVoiceManager } from "./live-voice.ts";
 import {
   extractMessagePreviewText,
@@ -179,18 +192,49 @@ const MAX_TRACKED_RATE_LIMIT_IPS = 1_000;
 interface DeviceRow {
   device_id: string;
   device_name: string;
+  label: string | null;
   token_hash: string;
   scopes_json: string;
   credential: "cookie" | "bearer";
   created_at: string;
   last_seen_at: string | null;
   revoked_at: string | null;
+  paired_ip: string | null;
+  last_seen_ip: string | null;
+  paired_country: string | null;
+  last_seen_country: string | null;
+  paired_ua: string | null;
+  last_seen_ua: string | null;
+  paired_origin: string | null;
 }
 
 interface PairingCodeRow {
   code_hash: string;
   scopes_json: string;
   expires_at_ms: number;
+  label: string | null;
+}
+
+export type ResolveDeviceResult =
+  | { ok: true; device: StoredDeviceDetails }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "ambiguous"; matches: StoredDeviceDetails[] };
+
+function ensureTableColumns(
+  db: Database,
+  tableName: "usp_devices" | "usp_pairing_codes",
+  columns: ReadonlyArray<readonly [string, string]>,
+): void {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  for (const [name, definition] of columns) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${name} ${definition}`);
+    }
+  }
 }
 
 function parseScopesJson(raw: string): Scope[] {
@@ -223,16 +267,34 @@ export class SqliteDeviceStore implements DeviceStore {
       CREATE TABLE IF NOT EXISTS usp_devices (
         device_id TEXT PRIMARY KEY,
         device_name TEXT NOT NULL,
+        label TEXT,
         token_hash TEXT NOT NULL,
         scopes_json TEXT NOT NULL,
         credential TEXT NOT NULL,
         created_at TEXT NOT NULL,
         last_seen_at TEXT,
-        revoked_at TEXT
+        revoked_at TEXT,
+        paired_ip TEXT,
+        last_seen_ip TEXT,
+        paired_country TEXT,
+        last_seen_country TEXT,
+        paired_ua TEXT,
+        last_seen_ua TEXT,
+        paired_origin TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_usp_devices_active
         ON usp_devices (revoked_at);
     `);
+    ensureTableColumns(this.db, "usp_devices", [
+      ["label", "TEXT"],
+      ["paired_ip", "TEXT"],
+      ["last_seen_ip", "TEXT"],
+      ["paired_country", "TEXT"],
+      ["last_seen_country", "TEXT"],
+      ["paired_ua", "TEXT"],
+      ["last_seen_ua", "TEXT"],
+      ["paired_origin", "TEXT"],
+    ]);
   }
 
   private rowToRecord(row: DeviceRow): DeviceRecord {
@@ -251,14 +313,42 @@ export class SqliteDeviceStore implements DeviceStore {
     return record;
   }
 
+  private rowToDetails(row: DeviceRow): StoredDeviceDetails {
+    return {
+      device_id: row.device_id,
+      device_name: row.device_name,
+      label: row.label ?? null,
+      scopes: parseScopesJson(row.scopes_json),
+      credential: row.credential,
+      created_at: row.created_at,
+      last_seen_at: row.last_seen_at ?? null,
+      revoked_at: row.revoked_at ?? null,
+      paired_ip: row.paired_ip ?? null,
+      last_seen_ip: row.last_seen_ip ?? null,
+      paired_country: row.paired_country ?? null,
+      last_seen_country: row.last_seen_country ?? null,
+      paired_ua: row.paired_ua ?? null,
+      last_seen_ua: row.last_seen_ua ?? null,
+      paired_origin: row.paired_origin ?? null,
+    };
+  }
+
   save(record: DeviceRecord): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO usp_devices (
+        `INSERT INTO usp_devices (
            device_id, device_name, token_hash, scopes_json,
            credential, created_at, last_seen_at, revoked_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET
+           device_name = excluded.device_name,
+           token_hash = excluded.token_hash,
+           scopes_json = excluded.scopes_json,
+           credential = excluded.credential,
+           created_at = excluded.created_at,
+           last_seen_at = excluded.last_seen_at,
+           revoked_at = excluded.revoked_at`,
       )
       .run(
         record.device_id,
@@ -272,11 +362,69 @@ export class SqliteDeviceStore implements DeviceStore {
       );
   }
 
+  recordPairMetadata(deviceId: string, meta: DevicePairMetadata): void {
+    const label = meta.label ? sanitizeDeviceLabel(meta.label) : null;
+    const ip = sanitizeMetadataValue(meta.ip, MAX_DEVICE_IP_LENGTH);
+    const country = sanitizeCountryCode(meta.country);
+    const ua = sanitizeMetadataValue(meta.userAgent, MAX_DEVICE_UA_LENGTH);
+    const origin = sanitizeMetadataValue(meta.origin, MAX_DEVICE_ORIGIN_LENGTH);
+    this.db
+      .prepare(
+        `UPDATE usp_devices
+         SET label = COALESCE(?, label),
+             paired_ip = ?,
+             last_seen_ip = ?,
+             paired_country = ?,
+             last_seen_country = ?,
+             paired_ua = ?,
+             last_seen_ua = ?,
+             paired_origin = ?
+         WHERE device_id = ?`,
+      )
+      .run(label, ip, ip, country, country, ua, ua, origin, deviceId);
+  }
+
+  touchSeenMetadata(deviceId: string, meta: DeviceSeenMetadata): void {
+    const ip = sanitizeMetadataValue(meta.ip, MAX_DEVICE_IP_LENGTH);
+    const country = sanitizeCountryCode(meta.country);
+    const ua = sanitizeMetadataValue(meta.userAgent, MAX_DEVICE_UA_LENGTH);
+    this.db
+      .prepare(
+        `UPDATE usp_devices
+         SET last_seen_ip = COALESCE(?, last_seen_ip),
+             last_seen_country = COALESCE(?, last_seen_country),
+             last_seen_ua = COALESCE(?, last_seen_ua)
+         WHERE device_id = ?
+           AND revoked_at IS NULL
+           AND (
+             (? IS NOT NULL AND last_seen_ip IS NOT ?) OR
+             (? IS NOT NULL AND last_seen_country IS NOT ?) OR
+             (? IS NOT NULL AND last_seen_ua IS NOT ?)
+           )`,
+      )
+      .run(ip, country, ua, deviceId, ip, ip, country, country, ua, ua);
+  }
+
+  setLabel(deviceId: string, label: string | null): boolean {
+    const normalized = label === null ? null : sanitizeDeviceLabel(label);
+    const res = this.db
+      .prepare("UPDATE usp_devices SET label = ? WHERE device_id = ?")
+      .run(normalized, deviceId);
+    return res.changes === 1;
+  }
+
   get(deviceId: string): DeviceRecord | null {
     const row = this.db
       .prepare("SELECT * FROM usp_devices WHERE device_id = ?")
       .get(deviceId) as DeviceRow | null;
     return row ? this.rowToRecord(row) : null;
+  }
+
+  getDetailed(deviceId: string): StoredDeviceDetails | null {
+    const row = this.db
+      .prepare("SELECT * FROM usp_devices WHERE device_id = ?")
+      .get(deviceId) as DeviceRow | null;
+    return row ? this.rowToDetails(row) : null;
   }
 
   list(includeRevoked = false): DeviceRecord[] {
@@ -288,6 +436,34 @@ export class SqliteDeviceStore implements DeviceStore {
             .all()
     ) as DeviceRow[];
     return rows.map((row) => this.rowToRecord(row));
+  }
+
+  listDetailed(includeRevoked = false): StoredDeviceDetails[] {
+    const rows = (
+      includeRevoked
+        ? this.db.prepare("SELECT * FROM usp_devices ORDER BY created_at ASC").all()
+        : this.db
+            .prepare("SELECT * FROM usp_devices WHERE revoked_at IS NULL ORDER BY created_at ASC")
+            .all()
+    ) as DeviceRow[];
+    return rows.map((row) => this.rowToDetails(row));
+  }
+
+  /** Resolves an exact `device_id` or a unique prefix (for CLI convenience). */
+  resolveDevice(idOrPrefix: string, includeRevoked = true): ResolveDeviceResult {
+    const needle = idOrPrefix.trim();
+    if (!needle) return { ok: false, reason: "not_found" };
+    const candidates = this.listDetailed(includeRevoked);
+    const exact = candidates.find((device) => device.device_id === needle);
+    if (exact) return { ok: true, device: exact };
+    const prefixMatches = candidates.filter((device) => device.device_id.startsWith(needle));
+    if (prefixMatches.length === 1 && prefixMatches[0]) {
+      return { ok: true, device: prefixMatches[0] };
+    }
+    if (prefixMatches.length > 1) {
+      return { ok: false, reason: "ambiguous", matches: prefixMatches };
+    }
+    return { ok: false, reason: "not_found" };
   }
 
   revoke(deviceId: string, revokedAt: string): boolean {
@@ -311,6 +487,7 @@ export class SqliteDeviceStore implements DeviceStore {
  */
 export class SqlitePairingCodeStore implements PairingCodeStore {
   private readonly db: Database;
+  private readonly consumedLabels = new Map<string, string>();
 
   constructor(db: Database) {
     this.db = db;
@@ -319,20 +496,44 @@ export class SqlitePairingCodeStore implements PairingCodeStore {
         code_hash TEXT PRIMARY KEY,
         scopes_json TEXT NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        created_at_ms INTEGER NOT NULL
+        created_at_ms INTEGER NOT NULL,
+        label TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_usp_pairing_codes_expires
         ON usp_pairing_codes (expires_at_ms);
     `);
+    ensureTableColumns(this.db, "usp_pairing_codes", [["label", "TEXT"]]);
   }
 
   save(record: PairingCodeRecord): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO usp_pairing_codes (code_hash, scopes_json, expires_at_ms, created_at_ms)
-         VALUES (?, ?, ?, ?)`,
+        `INSERT INTO usp_pairing_codes (code_hash, scopes_json, expires_at_ms, created_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(code_hash) DO UPDATE SET
+           scopes_json = excluded.scopes_json,
+           expires_at_ms = excluded.expires_at_ms`,
       )
       .run(record.code_hash, JSON.stringify([...record.scopes]), record.expires_at_ms, Date.now());
+  }
+
+  /** Associates an operator-chosen label with a freshly minted single-use pairing code. */
+  setLabelForCode(code: string, label: string): boolean {
+    const normalized = sanitizeDeviceLabel(label);
+    const codeHash = sha256Hex(code);
+    const res = this.db
+      .prepare("UPDATE usp_pairing_codes SET label = ? WHERE code_hash = ?")
+      .run(normalized, codeHash);
+    return res.changes === 1;
+  }
+
+  /** Retrieves and clears the operator label captured when `code` was atomically consumed. */
+  takeConsumedLabelForCode(code: string): string | null {
+    if (!code) return null;
+    const codeHash = sha256Hex(code);
+    const label = this.consumedLabels.get(codeHash) ?? null;
+    this.consumedLabels.delete(codeHash);
+    return label;
   }
 
   /** Atomically locates and consumes a matching pairing code hash in constant time. */
@@ -341,7 +542,7 @@ export class SqlitePairingCodeStore implements PairingCodeStore {
 
     const tx = this.db.transaction((): PairingCodeRecord | null => {
       const rows = this.db
-        .prepare("SELECT code_hash, scopes_json, expires_at_ms FROM usp_pairing_codes")
+        .prepare("SELECT code_hash, scopes_json, expires_at_ms, label FROM usp_pairing_codes")
         .all() as PairingCodeRow[];
 
       let matched: PairingCodeRow | null = null;
@@ -362,6 +563,13 @@ export class SqlitePairingCodeStore implements PairingCodeStore {
       }
       const scopes = parseScopesJson(matched.scopes_json);
       if (scopes.length === 0) return null;
+      if (matched.label) {
+        if (this.consumedLabels.size >= 256) {
+          const oldest = this.consumedLabels.keys().next().value;
+          if (oldest !== undefined) this.consumedLabels.delete(oldest);
+        }
+        this.consumedLabels.set(matched.code_hash, matched.label);
+      }
       return {
         code_hash: matched.code_hash,
         scopes,
@@ -1533,6 +1741,43 @@ export class UnharnessChannel {
     return peerIp;
   }
 
+  private extractDeviceRequestMetadata(request: Request): {
+    ip: string;
+    country: string | null;
+    userAgent: string | null;
+    origin: string | null;
+  } {
+    const peerIp = this.server?.requestIP(request)?.address ?? "direct";
+    const peerIsTrustedProxy = peerIp === "direct" || isPrivateOrLoopbackIp(peerIp);
+    const ip = this.extractClientIp(request);
+    const country =
+      this.trustProxy && this.trustCloudflareHeaders && peerIsTrustedProxy
+        ? sanitizeCountryCode(request.headers.get("cf-ipcountry"))
+        : null;
+    const userAgent = sanitizeMetadataValue(
+      request.headers.get("user-agent"),
+      MAX_DEVICE_UA_LENGTH,
+    );
+    const origin = sanitizeMetadataValue(request.headers.get("origin"), MAX_DEVICE_ORIGIN_LENGTH);
+    return { ip, country, userAgent, origin };
+  }
+
+  private async authenticate(
+    request: Request,
+    options?: Parameters<DeviceRegistry["authenticateRequest"]>[1],
+  ) {
+    const auth = await this.devices.authenticateRequest(request, options);
+    if (auth.ok) {
+      const meta = this.extractDeviceRequestMetadata(request);
+      this.deviceStore.touchSeenMetadata(auth.device.device_id, {
+        ip: meta.ip === "direct" ? null : meta.ip,
+        country: meta.country,
+        userAgent: meta.userAgent,
+      });
+    }
+    return auth;
+  }
+
   get url(): string {
     const port = this.server?.port ?? this.requestedPort;
     return `http://${this.bind}:${port}`;
@@ -1543,12 +1788,22 @@ export class UnharnessChannel {
   }
 
   /** Mint a single-use expiring 256-bit pairing code (stored hashed in SQLite via `DeviceRegistry`). */
-  async mintPairingCode(options: MintPairingCodeOptions = {}): Promise<MintedPairingCode> {
-    return this.devices.mintPairingCode({ ...options, now: options.now ?? this.now() });
+  async mintPairingCode(
+    options: MintPairingCodeOptions & { name?: string } = {},
+  ): Promise<MintedPairingCode> {
+    const label = options.name !== undefined ? sanitizeDeviceLabel(options.name) : null;
+    const minted = await this.devices.mintPairingCode({
+      ...options,
+      now: options.now ?? this.now(),
+    });
+    if (label) {
+      this.pairingStore.setLabelForCode(minted.code, label);
+    }
+    return minted;
   }
 
   /** Mint a full `#pair=<code>` pairing URL using `publicOrigin` or the local server URL. */
-  async mintPairingUrl(options: MintPairingCodeOptions = {}): Promise<{
+  async mintPairingUrl(options: MintPairingCodeOptions & { name?: string } = {}): Promise<{
     url: string;
     minted: MintedPairingCode;
   }> {
@@ -1684,7 +1939,7 @@ export class UnharnessChannel {
     const allowedOrigins = this.getAllowedOrigins();
 
     if (method === "GET" && subPath === "/info") {
-      const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
+      const auth = await this.authenticate(request, { allowedOrigins });
       if (!auth.ok) return auth.response();
       const refreshCookie =
         auth.authMode === "cookie"
@@ -1694,7 +1949,7 @@ export class UnharnessChannel {
     }
 
     if (method === "DELETE" && subPath === "/devices/current") {
-      const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
+      const auth = await this.authenticate(request, { allowedOrigins });
       if (!auth.ok) return auth.response();
       this.revokeDevice(auth.device.device_id);
       const headers: Record<string, string> = {};
@@ -1705,7 +1960,7 @@ export class UnharnessChannel {
     }
 
     if (method === "GET" && subPath === "/sessions") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -1718,7 +1973,7 @@ export class UnharnessChannel {
     }
 
     if (method === "POST" && subPath === "/sessions") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "send",
         allowedOrigins,
       });
@@ -1728,7 +1983,7 @@ export class UnharnessChannel {
 
     const sessionRenameMatch = /^\/sessions\/([^/]+)$/.exec(subPath);
     if (method === "PATCH" && sessionRenameMatch?.[1]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "send",
         allowedOrigins,
       });
@@ -1736,7 +1991,7 @@ export class UnharnessChannel {
       return this.handleRenameSession(request, decodeURIComponent(sessionRenameMatch[1]));
     }
     if (method === "DELETE" && sessionRenameMatch?.[1]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1746,7 +2001,7 @@ export class UnharnessChannel {
 
     const sessionLifecycleMatch = /^\/sessions\/([^/]+)\/(archive|restore)$/.exec(subPath);
     if (method === "POST" && sessionLifecycleMatch?.[1] && sessionLifecycleMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "send",
         allowedOrigins,
       });
@@ -1758,7 +2013,7 @@ export class UnharnessChannel {
     }
 
     if (method === "GET" && subPath === "/attention") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -1771,7 +2026,7 @@ export class UnharnessChannel {
     }
 
     if (method === "GET" && subPath === "/events") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -1788,7 +2043,7 @@ export class UnharnessChannel {
 
     const messageFeedbackMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)\/feedback$/.exec(subPath);
     if (method === "PUT" && messageFeedbackMatch?.[1] && messageFeedbackMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1805,7 +2060,7 @@ export class UnharnessChannel {
       subPath,
     );
     if (method === "PUT" && messageResolutionMatch?.[1] && messageResolutionMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1820,7 +2075,7 @@ export class UnharnessChannel {
 
     const messageSpeechMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)\/speech$/.exec(subPath);
     if (method === "POST" && messageSpeechMatch?.[1] && messageSpeechMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -1834,7 +2089,7 @@ export class UnharnessChannel {
 
     const messageDeleteMatch = /^\/sessions\/([^/]+)\/messages\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && messageDeleteMatch?.[1] && messageDeleteMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1852,7 +2107,7 @@ export class UnharnessChannel {
 
     const questionDismissMatch = /^\/sessions\/([^/]+)\/questions\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && questionDismissMatch?.[1] && questionDismissMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1874,7 +2129,7 @@ export class UnharnessChannel {
 
     const liveCallsMatch = /^\/sessions\/([^/]+)\/live\/calls$/.exec(subPath);
     if (method === "POST" && liveCallsMatch?.[1]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1890,7 +2145,7 @@ export class UnharnessChannel {
       subPath,
     );
     if (method === "POST" && liveCallContextMatch?.[1] && liveCallContextMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1911,7 +2166,7 @@ export class UnharnessChannel {
       liveCallContextItemMatch[2] &&
       liveCallContextItemMatch[3]
     ) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1927,7 +2182,7 @@ export class UnharnessChannel {
       subPath,
     );
     if (method === "PUT" && liveCallComposerMatch?.[1] && liveCallComposerMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1941,7 +2196,7 @@ export class UnharnessChannel {
 
     const liveCallEndMatch = /^\/sessions\/([^/]+)\/live\/calls\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && liveCallEndMatch?.[1] && liveCallEndMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScopes: ["read", "send"],
         allowedOrigins,
       });
@@ -1956,7 +2211,7 @@ export class UnharnessChannel {
     if (sessionOptionsMatch?.[1]) {
       const optionId = sessionOptionsMatch[2];
       if (method === "GET" && !optionId) {
-        const auth = await this.devices.authenticateRequest(request, {
+        const auth = await this.authenticate(request, {
           requiredScope: "read",
           allowedOrigins,
         });
@@ -1964,7 +2219,7 @@ export class UnharnessChannel {
         return this.handleGetSessionOptions(decodeURIComponent(sessionOptionsMatch[1]));
       }
       if (method === "PUT" && optionId) {
-        const auth = await this.devices.authenticateRequest(request, {
+        const auth = await this.authenticate(request, {
           requiredScope: "send",
           allowedOrigins,
         });
@@ -1986,7 +2241,7 @@ export class UnharnessChannel {
 
       const requiredScope: Scope =
         action === "events" || action === "history" || action === "read" ? "read" : "send";
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope,
         allowedOrigins,
       });
@@ -2036,7 +2291,7 @@ export class UnharnessChannel {
 
     const runTraceMatch = /^\/sessions\/([^/]+)\/runs\/([^/]+)\/trace$/.exec(subPath);
     if (method === "GET" && runTraceMatch?.[1] && runTraceMatch[2]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2048,7 +2303,7 @@ export class UnharnessChannel {
     }
 
     if (method === "GET" && subPath === "/usage") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2057,7 +2312,7 @@ export class UnharnessChannel {
     }
 
     if (method === "POST" && subPath === "/approvals/resolve") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "approve",
         allowedOrigins,
       });
@@ -2067,7 +2322,7 @@ export class UnharnessChannel {
 
     const artifactMatch = /^\/artifacts\/([^/]+)$/.exec(subPath);
     if (method === "GET" && artifactMatch?.[1]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2076,7 +2331,7 @@ export class UnharnessChannel {
     }
 
     if (method === "POST" && subPath === "/transcribe") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "send",
         allowedOrigins,
       });
@@ -2085,7 +2340,7 @@ export class UnharnessChannel {
     }
 
     if (method === "POST" && subPath === "/presence") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2094,7 +2349,7 @@ export class UnharnessChannel {
     }
 
     if (method === "POST" && subPath === "/push/subscriptions") {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2104,7 +2359,7 @@ export class UnharnessChannel {
 
     const pushDeleteMatch = /^\/push\/subscriptions\/([^/]+)$/.exec(subPath);
     if (method === "DELETE" && pushDeleteMatch?.[1]) {
-      const auth = await this.devices.authenticateRequest(request, {
+      const auth = await this.authenticate(request, {
         requiredScope: "read",
         allowedOrigins,
       });
@@ -2116,7 +2371,7 @@ export class UnharnessChannel {
     }
 
     // Fail closed with 401 on any unknown /usp/v1/* route before returning 404.
-    const auth = await this.devices.authenticateRequest(request, { allowedOrigins });
+    const auth = await this.authenticate(request, { allowedOrigins });
     if (!auth.ok) return auth.response();
     return problemResponse(404, "not_found", { detail: `Unknown USP route: ${method} ${subPath}` });
   }
@@ -2201,7 +2456,21 @@ export class UnharnessChannel {
       }
     }
 
-    const regResult = await this.devices.exchangePairingCode(rawBody, { now: nowMs });
+    const rawCode =
+      typeof rawBody === "object" &&
+      rawBody !== null &&
+      "code" in rawBody &&
+      typeof (rawBody as { code?: unknown }).code === "string"
+        ? (rawBody as { code: string }).code
+        : "";
+
+    let regResult: Awaited<ReturnType<DeviceRegistry["exchangePairingCode"]>>;
+    let operatorLabel: string | null = null;
+    try {
+      regResult = await this.devices.exchangePairingCode(rawBody, { now: nowMs });
+    } finally {
+      operatorLabel = rawCode ? this.pairingStore.takeConsumedLabelForCode(rawCode) : null;
+    }
     if (!regResult.ok) {
       console.warn(
         `[unharness] pairing rejected status=${regResult.status} code=${regResult.problem.code} ip=${clientIp}`,
@@ -2211,6 +2480,29 @@ export class UnharnessChannel {
         detail: regResult.problem.detail,
       });
     }
+
+    const reqMeta = this.extractDeviceRequestMetadata(request);
+    this.deviceStore.recordPairMetadata(regResult.device.device_id, {
+      label: operatorLabel,
+      ip: reqMeta.ip === "direct" ? null : reqMeta.ip,
+      country: reqMeta.country,
+      userAgent: reqMeta.userAgent,
+      origin: reqMeta.origin,
+    });
+    console.info(
+      JSON.stringify({
+        event: "unharness.device.paired",
+        device_id: regResult.device.device_id,
+        label: operatorLabel,
+        device_name: regResult.device.device_name,
+        credential: regResult.device.credential,
+        scopes: [...regResult.device.scopes],
+        ip: reqMeta.ip === "direct" ? null : reqMeta.ip,
+        country: reqMeta.country,
+        ua: summarizeUserAgent(reqMeta.userAgent),
+        origin: reqMeta.origin,
+      }),
+    );
 
     if (regResult.device.credential === "cookie") {
       const secure = this.isSecureRequest(request);

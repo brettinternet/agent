@@ -1,7 +1,23 @@
 export {
+  type DevicePairMetadata,
+  type DeviceSeenMetadata,
+  formatDeviceDisplayName,
+  MAX_DEVICE_IP_LENGTH,
+  MAX_DEVICE_LABEL_LENGTH,
+  MAX_DEVICE_ORIGIN_LENGTH,
+  MAX_DEVICE_UA_LENGTH,
+  type StoredDeviceDetails,
+  sanitizeCountryCode,
+  sanitizeDeviceLabel,
+  sanitizeMetadataValue,
+  sha256Hex,
+  summarizeUserAgent,
+} from "./unharness/devices.ts";
+export {
   type AttentionRelayResolution,
   type AttentionWebhooksResolution,
   type PairRateLimitOptions,
+  type ResolveDeviceResult,
   resolveAttentionRelayConfig,
   resolveAttentionWebhooksConfig,
   SlidingWindowPairRateLimiter,

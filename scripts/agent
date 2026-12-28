@@ -14,7 +14,8 @@ Usage: agent <command> [options]
 Commands:
   serve          Start the durable agent daemon
   login          Sign in with OpenAI ChatGPT subscription OAuth (.state/auth.json)
-  pair           Mint a single-use Unharness pairing URL
+  pair           Mint a single-use Unharness pairing URL (--name <label>)
+  devices        List, rename, or revoke paired Unharness devices
   doctor         Run configuration and readiness diagnostics
   traces         Inspect SQLite trace trees or export OTLP JSONL
   healthcheck    Probe daemon health (container HEALTHCHECK)
@@ -56,6 +57,9 @@ case "$cmd" in
     ;;
   pair)
     exec bun scripts/pair.ts "$@"
+    ;;
+  devices)
+    exec bun scripts/devices.ts "$@"
     ;;
   doctor)
     exec bun src/doctor.ts "$@"
