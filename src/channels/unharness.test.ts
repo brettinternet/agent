@@ -4266,12 +4266,31 @@ describe("UnharnessChannel (USP v0)", () => {
       );
       expect(readRes.status).toBe(200);
 
-      // Archiving main is rejected with 409.
+      // Main is exposed as durable: true (secondary sessions are not); archive and delete both reject with 409.
+      const beforeGuardList = (await (
+        await fetch(`${channel1.url}/usp/v1/sessions`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { sessions: Array<{ id: string; default?: boolean; durable?: boolean }> };
+      expect(beforeGuardList.sessions.find((s) => s.id === DEFAULT_SESSION_ID)).toMatchObject({
+        default: true,
+        durable: true,
+      });
+      expect(beforeGuardList.sessions.find((s) => s.id === createdSessionId)?.durable).not.toBe(
+        true,
+      );
+
       const archiveMain = await fetch(`${channel1.url}/usp/v1/sessions/main/archive`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}` },
       });
       expect(archiveMain.status).toBe(409);
+
+      const deleteMain = await fetch(`${channel1.url}/usp/v1/sessions/main`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(deleteMain.status).toBe(409);
 
       // Add a pending approval to secondary session, then archive -> approval withdrawn & unread_count=0.
       const pendingAppr = service1.policy.requestApproval(

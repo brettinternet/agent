@@ -306,6 +306,7 @@ export class UnharnessStreamBridge {
       title,
       customTitle: record.titleSource === "user",
       default: record.isDefault,
+      durable: record.isDefault,
       archived: record.archived,
       ...(record.archived && record.archivedAt !== null
         ? { archivedAt: new Date(record.archivedAt).toISOString() }

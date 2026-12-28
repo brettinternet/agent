@@ -2333,9 +2333,9 @@ export class UnharnessChannel {
         detail: `Session "${sessionId}" not found`,
       });
     }
-    if (runtime.log.isDefaultSession()) {
+    if (runtime.log.isDurableSession()) {
       return problemResponse(409, "invalid_request", {
-        detail: `Default session "${sessionId}" cannot be archived`,
+        detail: `Durable session "${sessionId}" cannot be archived`,
       });
     }
     if (runtime.log.isArchived()) {
@@ -2397,9 +2397,9 @@ export class UnharnessChannel {
         detail: `Session "${sessionId}" not found`,
       });
     }
-    if (runtime.log.isDefaultSession()) {
+    if (runtime.log.isDurableSession()) {
       return problemResponse(409, "invalid_request", {
-        detail: `Default session "${sessionId}" cannot be deleted`,
+        detail: `Durable session "${sessionId}" cannot be deleted`,
       });
     }
 
