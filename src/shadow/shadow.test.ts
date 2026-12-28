@@ -329,13 +329,18 @@ describe("BL-82 Shadow-run candidate models", () => {
       const statuses = runs.map((r) => r.status).sort();
       expect(statuses).toEqual(["budget_exceeded", "completed"]);
 
-      // Verify spend_ledger attributes shadow spend under caller="shadow" separately from "main".
-      const callers =
-        service.getUsageSummary(1).groups?.find((g) => g.dimension === "caller")?.rows ?? [];
+      // Verify spend_ledger attributes shadow spend under caller="shadow" separately from "main"
+      // and exposes shadow_daily_usd alongside daily_usd in budgets.
+      const usageSummary = service.getUsageSummary(1);
+      const callers = usageSummary.groups?.find((g) => g.dimension === "caller")?.rows ?? [];
       const shadowBucket = callers.find((b) => b.key === "shadow");
       const mainBucket = callers.find((b) => b.key === "main");
       expect(shadowBucket?.cost_usd ?? 0).toBeGreaterThanOrEqual(0.01);
       expect(mainBucket?.cost_usd ?? 0).toBeGreaterThanOrEqual(0.01);
+      const shadowBudget = usageSummary.budgets?.find((b) => b.key === "shadow_daily_usd");
+      expect(shadowBudget?.unit).toBe("usd");
+      expect(shadowBudget?.limit).toBe(0.01);
+      expect(shadowBudget?.used ?? 0).toBeGreaterThanOrEqual(0.01);
     } finally {
       await service.close();
     }

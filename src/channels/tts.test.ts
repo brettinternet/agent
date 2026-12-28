@@ -261,6 +261,22 @@ describe("src/channels/tts", () => {
         voice: "aura-2-apollo-en",
         input: "System checks are green.",
       });
+
+      // Read Aloud TTS usage must be recorded in spend_ledger and attributed to the session.
+      const summary = service.getUsageSummary(1);
+      const ttsCaller = summary.groups
+        ?.find((g) => g.dimension === "caller")
+        ?.rows.find((r) => r.key === "tts");
+      const ttsModel = summary.groups
+        ?.find((g) => g.dimension === "model")
+        ?.rows.find((r) => r.key === "openrouter/deepgram/aura-2");
+      const mainSession = summary.groups
+        ?.find((g) => g.dimension === "session")
+        ?.rows.find((r) => r.key === "main");
+      expect(ttsCaller?.requests).toBe(1);
+      expect(ttsCaller?.cost_usd ?? 0).toBeGreaterThan(0);
+      expect(ttsModel?.cost_usd).toBeCloseTo(ttsCaller?.cost_usd ?? 0, 9);
+      expect(mainSession?.cost_usd ?? 0).toBeGreaterThanOrEqual(ttsCaller?.cost_usd ?? 0);
     } finally {
       await channel.stop();
       await service.close();

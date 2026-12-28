@@ -608,12 +608,37 @@ describe("STT model catalog and direct cloud adapters", () => {
       calls.push({ url, init });
       if (url.includes("deepgram")) {
         return Response.json({
+          metadata: { duration: 30 },
           results: { channels: [{ alternatives: [{ transcript: " deepgram text " }] }] },
         });
       }
-      return Response.json({ text: "elevenlabs text" });
+      if (url.includes("openrouter.ai")) {
+        return Response.json({
+          text: "openrouter text",
+          usage: { seconds: 15, input_tokens: 120, output_tokens: 24, cost: 0.0042 },
+        });
+      }
+      return Response.json({
+        text: "elevenlabs text",
+        words: [{ end: 12 }],
+      });
     };
-    const deps = { tempRoot, which: () => null, env: allKeys, fetchImpl };
+    const recordedUsage: Array<{
+      provider: string;
+      model: string;
+      durationSeconds: number;
+      costUsd: number;
+      costSource: string;
+      inputTokens?: number;
+      outputTokens?: number;
+    }> = [];
+    const deps = {
+      tempRoot,
+      which: () => null,
+      env: allKeys,
+      fetchImpl,
+      onUsage: (u: (typeof recordedUsage)[number]) => recordedUsage.push(u),
+    };
     const config = { ...baseConfig, allow_cloud_fallback: true };
     const audio = { bytes: new Uint8Array([1, 2, 3]), contentType: "audio/x-m4a" };
 
@@ -636,7 +661,39 @@ describe("STT model catalog and direct cloud adapters", () => {
       expect((el.init.headers as Record<string, string>)["xi-api-key"]).toBe("el-synthetic");
       expect((el.init.body as FormData).get("model_id")).toBe("scribe_v2");
       expect(el.init.signal).toBeInstanceOf(AbortSignal);
-      expect(calls.length).toBe(2);
+
+      expect(
+        await transcribeAudioBuffer(audio, config, deps, {
+          model: "openrouter:openai/whisper-large-v3-turbo",
+        }),
+      ).toBe("openrouter text");
+      expect(calls.length).toBe(3);
+
+      expect(recordedUsage).toEqual([
+        {
+          provider: "deepgram",
+          model: "nova-3",
+          durationSeconds: 30,
+          costUsd: (30 / 60) * 0.0043,
+          costSource: "estimate",
+        },
+        {
+          provider: "elevenlabs",
+          model: "scribe_v2",
+          durationSeconds: 12,
+          costUsd: (12 / 60) * 0.0067,
+          costSource: "estimate",
+        },
+        {
+          provider: "openrouter",
+          model: "openai/whisper-large-v3-turbo",
+          durationSeconds: 15,
+          inputTokens: 120,
+          outputTokens: 24,
+          costUsd: 0.0042,
+          costSource: "provider",
+        },
+      ]);
 
       // Unknown or cloud-gated models fail closed before any request.
       await expect(
@@ -645,7 +702,7 @@ describe("STT model catalog and direct cloud adapters", () => {
       await expect(
         transcribeAudioBuffer(audio, baseConfig, deps, { model: "deepgram:nova-3" }),
       ).rejects.toMatchObject({ code: "invalid_model" });
-      expect(calls.length).toBe(2);
+      expect(calls.length).toBe(3);
       expect(await readdir(tempRoot)).toEqual([]);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });

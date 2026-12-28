@@ -19,6 +19,16 @@ import { extractTranscriptAnchors, serializeEntriesForCompaction } from "./compa
 import { redactSecretText } from "./logs.ts";
 import { isSensitiveRelativePath } from "./sensitive-paths.ts";
 import {
+  AGENT_ATTRS,
+  computeCacheHitRatio,
+  extractCacheMissReason,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeSpanAttributes,
+} from "./telemetry/conventions.ts";
+import type { SpendGuard } from "./telemetry/spend-guard.ts";
+import type { SqliteTelemetryContext } from "./telemetry/sqlite-adapter.ts";
+import {
   buildRestrictedMatchers,
   type CompiledRestrictedMatchers,
   matchesAnyRestrictedMatcher,
@@ -116,6 +126,8 @@ export interface BuildHandoffFromContextOptions {
   readonly maxTokens?: number;
   readonly now?: () => number;
   readonly abortSignal?: AbortSignal;
+  readonly telemetry?: SqliteTelemetryContext;
+  readonly spendGuard?: SpendGuard;
 }
 
 function scrubSecrets(text: string, explicitSecrets: readonly (string | undefined)[] = []): string {
@@ -626,8 +638,9 @@ export async function buildHandoffFromContext(
 
   let parsedModelDraft: Partial<HandoffDraftInput> | null = null;
 
-  if (serialized.trim().length > 0 && options.models) {
-    const model = options.models.getModel(options.modelRef.provider, options.modelRef.modelId);
+  const models = options.models;
+  if (serialized.trim().length > 0 && models) {
+    const model = models.getModel(options.modelRef.provider, options.modelRef.modelId);
     if (model) {
       const focusPart = instructions ? `\n\nFocus / instructions: ${instructions}` : "";
       const restrictedNote = restricted
@@ -643,24 +656,97 @@ export async function buildHandoffFromContext(
         : timeoutSignal;
 
       try {
-        const response = await options.models.completeSimple(
-          model,
-          {
-            systemPrompt: HANDOFF_SYSTEM_PROMPT,
-            messages: [
+        const nowFn = options.now ?? Date.now;
+        const callModel = (
+          telemetryContext?: Parameters<Models["completeSimple"]>[2] extends infer O
+            ? O extends { telemetryContext?: infer T }
+              ? T
+              : never
+            : never,
+        ) =>
+          models.completeSimple(
+            model,
+            {
+              systemPrompt: HANDOFF_SYSTEM_PROMPT,
+              messages: [
+                {
+                  role: "user",
+                  content: [{ type: "text", text: userPrompt }],
+                  timestamp: nowFn(),
+                },
+              ],
+            },
+            {
+              cacheRetention: "none",
+              maxTokens,
+              signal,
+              ...(telemetryContext ? { telemetryContext } : {}),
+            },
+          );
+
+        const response = options.telemetry
+          ? await options.telemetry.startSpan(
               {
-                role: "user",
-                content: [{ type: "text", text: userPrompt }],
-                timestamp: (options.now ?? Date.now)(),
+                name: "agent.handoff",
+                attributes: sanitizeSpanAttributes({
+                  [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+                  [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+                  [GEN_AI_ATTRS.SYSTEM]: model.provider,
+                  [GEN_AI_ATTRS.REQUEST_MODEL]: model.id,
+                  [AGENT_ATTRS.CALLER]: "handoff",
+                  ...(options.sourceSessionId
+                    ? { [AGENT_ATTRS.SESSION_ID]: options.sourceSessionId }
+                    : {}),
+                }),
               },
-            ],
-          },
-          {
-            cacheRetention: "none",
-            maxTokens,
-            signal,
-          },
-        );
+              async (span) => {
+                const res = await callModel(span);
+                const resolved = options.spendGuard
+                  ? options.spendGuard.recordModelUsage({
+                      caller: "handoff",
+                      provider: res.provider,
+                      modelId: res.responseModel ?? res.model,
+                      usage: res.usage,
+                      nowMs: nowFn(),
+                    })
+                  : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
+                const cacheRatio = res.usage
+                  ? computeCacheHitRatio(res.usage.input, res.usage.cacheRead, res.usage.cacheWrite)
+                  : null;
+                const missReason = extractCacheMissReason(res);
+                span.setAttributes(
+                  sanitizeSpanAttributes({
+                    [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
+                    [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],
+                    [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,
+                    [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: res.usage?.output ?? 0,
+                    [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: res.usage?.cacheRead ?? 0,
+                    [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: res.usage?.cacheWrite ?? 0,
+                    ...(res.usage?.reasoning !== undefined
+                      ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: res.usage.reasoning }
+                      : {}),
+                    [AGENT_ATTRS.COST_USD]: resolved.costUsd,
+                    [AGENT_ATTRS.COST_SOURCE]: resolved.source,
+                    ...(cacheRatio !== null ? { [AGENT_ATTRS.CACHE_HIT_RATIO]: cacheRatio } : {}),
+                    ...(missReason ? { [AGENT_ATTRS.CACHE_MISS_REASON]: missReason } : {}),
+                  }),
+                );
+                return res;
+              },
+            )
+          : await (async () => {
+              const res = await callModel();
+              if (options.spendGuard && res.usage) {
+                options.spendGuard.recordModelUsage({
+                  caller: "handoff",
+                  provider: res.provider,
+                  modelId: res.responseModel ?? res.model,
+                  usage: res.usage,
+                  nowMs: nowFn(),
+                });
+              }
+              return res;
+            })();
         const text = extractModelText(response);
         if (text) {
           parsedModelDraft = parseModelHandoffJson(text);

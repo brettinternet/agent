@@ -1273,6 +1273,11 @@ export class LiveVoiceUsageStore {
       nowMs: number,
       costUsd: number,
     ) => void,
+    private readonly onRecordCallStart?: (
+      provider: string,
+      transport: string,
+      nowMs: number,
+    ) => void,
   ) {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS live_voice_usage (
@@ -1298,6 +1303,7 @@ export class LiveVoiceUsageStore {
            updated_at = excluded.updated_at`,
       )
       .run(day, provider, transport, nowMs);
+    this.onRecordCallStart?.(provider, transport, nowMs);
   }
 
   recordSeconds(

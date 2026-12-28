@@ -119,9 +119,11 @@ packages provide.
   `pi-ai` requests; where Pi Durable does not thread a context through, spans
   are recorded from `GenerationTask` and `ToolTask` hooks. Callers are not
   instrumented by hand.
-- **Usage source of truth:** tokens, cache, and USD come from `pi-ai` `Usage`
-  and the `pi.usage` document. `spend_ledger` is a per-UTC-day rollup by caller
-  (`main`, `deep_worker`, `triage`, `compaction`, `live_voice`).
+- **Usage source of truth:** tokens, reasoning tokens, cache, and USD come from
+  `pi-ai` `Usage`, paid tool responses (`web_search`, `web_fetch` fallback), and
+  audio/voice metering. `spend_ledger` is a per-UTC-day rollup by caller
+  (`main`, `deep_worker`, `triage`, `reader`, `compaction`, `handoff`,
+  `auto_title`, `live_voice`, `stt`, `tts`, `schedule`, `shadow`, `eval`).
 - **Vocabulary:** attribute names follow the OpenTelemetry GenAI conventions
   pinned at v0.1.0 where one exists (`gen_ai.operation.name`,
   `gen_ai.request.model`, `gen_ai.usage.input_tokens`). Those conventions are
@@ -138,19 +140,21 @@ packages provide.
   `task traces -- --last 10 | --run <id> | --session <id> | --day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N | --shadow-summary | --export jsonl`
   (OTLP-compatible JSONL, plus `--shadow-summary` to summarize
   `policy.label.shadow` spans by rule, tool, and would-be tier).
-- **Usage summary (`BL-132`):** one read-only module
+- **Usage summary (`BL-132`, `BL-143`):** one read-only module
   (`src/telemetry/usage-summary.ts`) builds a backend-wide summary for a UTC-day
-  window. Totals, the per-day series, and the `caller` and `model` groups come
+  window. Totals, the per-day series (including `reasoning_tokens` and
+  `duration_seconds` when non-zero), and the `caller` and `model` groups come
   from `spend_ledger`; the `session` and `tool` groups (cost and tokens per
-  session; calls, errors, `p50_ms`, `p95_ms` per tool) come from `trace_spans`
-  through a covering index; `budgets` report `daily_usd` and
-  `live_voice_daily_minutes` from `SpendGuard` with the next UTC reset. Spans
-  with no session and sessions that are no longer listed fold into one `other`
-  row, restricted tool, host, MCP server, and path names collapse, and span
-  groups carry their own `from` when span retention covers fewer days than the
-  ledger. `GET /usp/v1/usage?days=N` (`capabilities.usage_summary`, read scope)
-  and `/usage [today|7d|30d]` serve the same summary; a 30-day read at the
-  retention cap stays well under 100 ms.
+  session, including Live Voice call spans and Read Aloud TTS; calls, errors,
+  `p50_ms`, `p95_ms` per tool) come from `trace_spans` through a covering index;
+  `budgets` report `daily_usd`, `live_voice_daily_minutes`, and (when shadow
+  mode is enabled with a daily cap) `shadow_daily_usd` from `SpendGuard` with
+  the next UTC reset. Spans with no session and sessions that are no longer
+  listed fold into one `other` row, restricted tool, host, MCP server, and path
+  names collapse, and span groups carry their own `from` when span retention
+  covers fewer days than the ledger. `GET /usp/v1/usage?days=N`
+  (`capabilities.usage_summary`, read scope) and `/usage [today|7d|30d]` serve
+  the same summary; a 30-day read at the retention cap stays well under 100 ms.
 
 Span attributes are bounded and secret-free: never raw arguments, outputs,
 prompts, or tokens. There is no collector, daemon, or external database.

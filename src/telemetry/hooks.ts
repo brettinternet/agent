@@ -366,6 +366,9 @@ export class TelemetryHookCoordinator {
               [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: result.usage.output,
               [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: result.usage.cacheRead,
               [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: result.usage.cacheWrite,
+              ...(result.usage.reasoning !== undefined
+                ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: result.usage.reasoning }
+                : {}),
               [AGENT_ATTRS.COST_USD]: resolved.costUsd,
               [AGENT_ATTRS.COST_SOURCE]: resolved.source,
             }),

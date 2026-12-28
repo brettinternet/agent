@@ -356,11 +356,27 @@ function usageTokens(t: UsageTotals): number {
   );
 }
 
+function usageDurationSeconds(row: Record<string, unknown>): number {
+  return typeof row.duration_seconds === "number" && Number.isFinite(row.duration_seconds)
+    ? row.duration_seconds
+    : 0;
+}
+
+function usageReasoningTokens(row: Record<string, unknown>): number {
+  return typeof row.reasoning_tokens === "number" && Number.isFinite(row.reasoning_tokens)
+    ? row.reasoning_tokens
+    : 0;
+}
+
 function formatUsageTokenParts(t: UsageTotals): string[] {
   const parts = [
     `In \`${formatCompactNumber(t.input_tokens ?? 0)}\``,
     `Out \`${formatCompactNumber(t.output_tokens ?? 0)}\``,
   ];
+  const reasoning = usageReasoningTokens(t);
+  if (reasoning > 0) {
+    parts.push(`Reasoning \`${formatCompactNumber(reasoning)}\``);
+  }
   const cacheRead = t.cache_read_tokens ?? 0;
   const cacheWrite = t.cache_write_tokens ?? 0;
   if (cacheRead > 0 || cacheWrite > 0) {
@@ -409,10 +425,12 @@ export function formatUsageCommand(summary: UsageSummaryResponse): string {
   const lines = [`**Usage** — **${formatCost(totals.cost_usd ?? 0)}** · ${range}`];
 
   const groups = (summary.groups ?? []).filter((g) => g.rows.length > 0);
-  if (usageTokens(totals) > 0) {
-    const parts = formatUsageTokenParts(totals);
+  const totalSeconds = usageDurationSeconds(totals);
+  if (usageTokens(totals) > 0 || totalSeconds > 0) {
+    const parts = usageTokens(totals) > 0 ? formatUsageTokenParts(totals) : [];
     if ((totals.requests ?? 0) > 0) parts.push(pluralize(totals.requests ?? 0, "request"));
-    lines.push("", parts.join(" · "));
+    if (totalSeconds > 0) parts.push(`Audio \`${formatCallDuration(totalSeconds)}\``);
+    if (parts.length > 0) lines.push("", parts.join(" · "));
   }
 
   if ((summary.budgets ?? []).length > 0) {
@@ -420,12 +438,14 @@ export function formatUsageCommand(summary: UsageSummaryResponse): string {
   }
 
   const activeDays = (summary.days ?? []).filter(
-    (d) => (d.cost_usd ?? 0) > 0 || usageTokens(d) > 0,
+    (d) => (d.cost_usd ?? 0) > 0 || usageTokens(d) > 0 || usageDurationSeconds(d) > 0,
   );
   if (summary.from !== summary.to && activeDays.length > 0) {
     lines.push("", "**By day**");
     for (const day of activeDays) {
-      lines.push(`- ${day.date} — **${formatCost(day.cost_usd ?? 0)}**`);
+      const daySeconds = usageDurationSeconds(day);
+      const duration = daySeconds > 0 ? ` · \`${formatCallDuration(daySeconds)}\`` : "";
+      lines.push(`- ${day.date} — **${formatCost(day.cost_usd ?? 0)}**${duration}`);
     }
   }
 
@@ -439,7 +459,13 @@ export function formatUsageCommand(summary: UsageSummaryResponse): string {
     if (hidden > 0) lines.push(`- +${hidden}${group.truncated ? "+" : ""} more`);
   }
 
-  if (groups.length === 0 && usageTokens(totals) === 0 && (totals.cost_usd ?? 0) === 0) {
+  if (
+    groups.length === 0 &&
+    usageTokens(totals) === 0 &&
+    (totals.cost_usd ?? 0) === 0 &&
+    totalSeconds === 0 &&
+    (totals.requests ?? 0) === 0
+  ) {
     lines.push("", "No usage recorded in this window.");
   }
   return lines.join("\n");

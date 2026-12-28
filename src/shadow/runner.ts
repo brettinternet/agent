@@ -493,6 +493,9 @@ export class ShadowRunner {
     let candidateCostUsd = 0;
     let candidateInputTokens = 0;
     let candidateOutputTokens = 0;
+    let candidateCacheReadTokens = 0;
+    let candidateCacheWriteTokens = 0;
+    let candidateReasoningTokens = 0;
     let status: ShadowRunStatus = "completed";
     let errorMessage: string | null = null;
     let resolvedCandidateModel = candidateModelLabel;
@@ -564,6 +567,9 @@ export class ShadowRunner {
             candidateCostUsd += cost.costUsd;
             candidateInputTokens += response.usage?.input ?? 0;
             candidateOutputTokens += response.usage?.output ?? 0;
+            candidateCacheReadTokens += response.usage?.cacheRead ?? 0;
+            candidateCacheWriteTokens += response.usage?.cacheWrite ?? 0;
+            candidateReasoningTokens += response.usage?.reasoning ?? 0;
 
             const cacheMissReason = extractCacheMissReason(response);
             const cacheHitRatio = response.usage
@@ -579,6 +585,11 @@ export class ShadowRunner {
                 [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [response.stopReason],
                 [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: candidateInputTokens,
                 [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: candidateOutputTokens,
+                [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: candidateCacheReadTokens,
+                [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: candidateCacheWriteTokens,
+                ...(candidateReasoningTokens > 0
+                  ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: candidateReasoningTokens }
+                  : {}),
                 [AGENT_ATTRS.COST_USD]: candidateCostUsd,
                 [AGENT_ATTRS.COST_SOURCE]: cost.source,
                 ...(cacheHitRatio !== null ? { [AGENT_ATTRS.CACHE_HIT_RATIO]: cacheHitRatio } : {}),
@@ -880,6 +891,11 @@ export class ShadowRunner {
               [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [response.stopReason],
               [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: candidateInputTokens,
               [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: candidateOutputTokens,
+              [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: response.usage?.cacheRead ?? 0,
+              [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: response.usage?.cacheWrite ?? 0,
+              ...(response.usage?.reasoning !== undefined
+                ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: response.usage.reasoning }
+                : {}),
               [AGENT_ATTRS.COST_USD]: candidateCostUsd,
               [AGENT_ATTRS.COST_SOURCE]: cost.source,
             }),

@@ -859,6 +859,8 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
         restrictedSources: labels.restrictedSources,
         sessionTouchedRestricted,
         instructions: input.instructions,
+        telemetry: deps.telemetry,
+        spendGuard: deps.spendGuard,
         now: deps.now,
       });
     }

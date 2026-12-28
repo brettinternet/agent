@@ -11,7 +11,13 @@ import {
   type TelemetryContext,
   type TelemetrySpan,
 } from "@earendil-works/pi-telemetry";
-import { AGENT_ATTRS, GEN_AI_ATTRS, utcDayKey } from "./conventions.ts";
+import {
+  AGENT_ATTRS,
+  GEN_AI_ATTRS,
+  OTEL_GENAI_CONVENTION_VERSION,
+  sanitizeSpanAttributes,
+  utcDayKey,
+} from "./conventions.ts";
 
 export interface StoredTraceSpan {
   readonly id: number;
@@ -81,6 +87,13 @@ export interface SpendLedgerEntryInput {
   readonly costUsd?: number;
   readonly durationSeconds?: number;
   readonly nowMs?: number;
+}
+
+export interface ExternalUsageEntryInput extends SpendLedgerEntryInput {
+  readonly operation: string;
+  readonly spanName?: string;
+  readonly sessionId?: string;
+  readonly costSource?: "provider" | "estimate" | "local" | "none";
 }
 
 export interface TelemetryRetentionPolicy {
@@ -394,7 +407,8 @@ export class SqliteTelemetryContext implements TelemetryContext {
       -- span cap scans index pages only.
       CREATE INDEX IF NOT EXISTS idx_trace_spans_usage ON trace_spans (
         utc_day, operation, session_id, tool_name, status, duration_ms,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+        cost_usd
       );
 
       CREATE TABLE IF NOT EXISTS spend_ledger (
@@ -1027,6 +1041,42 @@ export class SqliteTelemetryContext implements TelemetryContext {
         durationSeconds,
         nowMs,
       );
+  }
+
+  /**
+   * Records a non-chat external API call (such as standalone STT or Read Aloud TTS)
+   * into both `spend_ledger` and a settled `trace_spans` row so totals, caller/model
+   * groups, and session attribution stay consistent.
+   */
+  recordExternalUsage(entry: ExternalUsageEntryInput): void {
+    this.recordLedgerUsage(entry);
+    const span = this.openSpan({
+      name: entry.spanName ?? `agent.${entry.operation}`,
+      attributes: sanitizeSpanAttributes({
+        [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+        [GEN_AI_ATTRS.OPERATION_NAME]: entry.operation,
+        [AGENT_ATTRS.CALLER]: entry.caller,
+        ...(entry.sessionId ? { [AGENT_ATTRS.SESSION_ID]: entry.sessionId } : {}),
+        ...(entry.provider ? { [GEN_AI_ATTRS.SYSTEM]: entry.provider } : {}),
+        ...(entry.model ? { [GEN_AI_ATTRS.REQUEST_MODEL]: entry.model } : {}),
+        ...(entry.inputTokens ? { [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: entry.inputTokens } : {}),
+        ...(entry.outputTokens ? { [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: entry.outputTokens } : {}),
+        ...(entry.cacheReadTokens
+          ? { [GEN_AI_ATTRS.USAGE_CACHE_READ_TOKENS]: entry.cacheReadTokens }
+          : {}),
+        ...(entry.cacheWriteTokens
+          ? { [GEN_AI_ATTRS.USAGE_CACHE_WRITE_TOKENS]: entry.cacheWriteTokens }
+          : {}),
+        ...(entry.reasoningTokens
+          ? { [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: entry.reasoningTokens }
+          : {}),
+        [AGENT_ATTRS.COST_USD]: Number.isFinite(entry.costUsd ?? 0)
+          ? Math.max(0, entry.costUsd ?? 0)
+          : 0,
+        ...(entry.costSource ? { [AGENT_ATTRS.COST_SOURCE]: entry.costSource } : {}),
+      }),
+    });
+    span.end({ status: "ok" });
   }
 
   /** Returns total USD recorded in `spend_ledger` for the given UTC day (default: today). */

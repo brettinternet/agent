@@ -115,6 +115,16 @@ describe("portable handoff artifacts (/handoff, create_handoff, and session seed
         "Should unknown top-level keys warn or fail closed in dev mode?",
       ]);
 
+      // Handoff generation must record spend_ledger caller="handoff" and a session-attributed span.
+      const summary = service.getUsageSummary(1);
+      const handoffCaller = summary.groups
+        ?.find((g) => g.dimension === "caller")
+        ?.rows.find((r) => r.key === "handoff");
+      expect(handoffCaller?.requests).toBe(1);
+      const handoffSpan = service.telemetry.querySpans().find((s) => s.name === "agent.handoff");
+      expect(handoffSpan?.caller).toBe("handoff");
+      expect(handoffSpan?.sessionId).toBe("main");
+
       unsub();
     } finally {
       await service.close();

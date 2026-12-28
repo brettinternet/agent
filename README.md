@@ -197,12 +197,14 @@ the full verification gate.
 - **Telegram (optional fallback):** Disabled by default; supports text, voice
   STT, media/PDF attachments, inline approval & question buttons, and copyable
   drafts.
-- **Voice STT (`voice.stt`):** Shared by both channels. Local Whisper
-  (`mlx_whisper`, `whisper-cli`) first; cloud STT (OpenRouter, OpenAI, direct
-  Deepgram `nova-3`, direct ElevenLabs `scribe_v2`) only with
-  `allow_cloud_fallback: true` or a cloud `provider`. Unharness advertises the
-  available models in `voice_stt` and accepts `POST /usp/v1/transcribe?model=`.
-  Legacy `channels.telegram.voice` still loads.
+- **Voice STT (`voice.stt`) & Read Aloud TTS (`channels.unharness.tts`):** STT
+  is shared by both channels (local Whisper `mlx_whisper`/`whisper-cli` first;
+  cloud OpenRouter, OpenAI, Deepgram `nova-3`, ElevenLabs `scribe_v2` only with
+  `allow_cloud_fallback: true` or a cloud `provider`; Unharness advertises
+  `voice_stt` and accepts `POST /usp/v1/transcribe?model=`). Standalone STT,
+  Read Aloud TTS, paid `web_search`/`web_fetch` fallback calls, handoff
+  generation, and Live Voice calls all meter into `/usage` and
+  `GET /usp/v1/usage`. Legacy `channels.telegram.voice` still loads.
 
 | Area                 | Highlights                                                                                                                       |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |

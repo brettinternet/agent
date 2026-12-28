@@ -41,6 +41,7 @@ interface LedgerRow {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  reasoning_tokens: number;
   cost_usd: number;
   duration_seconds: number;
 }
@@ -51,16 +52,21 @@ const LEDGER_SUMS = `
   COALESCE(SUM(output_tokens), 0) AS output_tokens,
   COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+  COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
   COALESCE(SUM(cost_usd), 0) AS cost_usd,
   COALESCE(SUM(duration_seconds), 0) AS duration_seconds`;
 
-function ledgerTotals(row: LedgerRow): UsageTotals & { duration_seconds?: number } {
+function ledgerTotals(
+  row: LedgerRow,
+): UsageTotals & { reasoning_tokens?: number; duration_seconds?: number } {
+  const reasoning = Number(row.reasoning_tokens);
   const seconds = Number(row.duration_seconds);
   return {
     input_tokens: Number(row.input_tokens),
     output_tokens: Number(row.output_tokens),
     cache_read_tokens: Number(row.cache_read_tokens),
     cache_write_tokens: Number(row.cache_write_tokens),
+    ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
     cost_usd: Number(row.cost_usd),
     requests: Number(row.requests),
     ...(seconds > 0 ? { duration_seconds: seconds } : {}),
@@ -129,7 +135,7 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
     )
     .all(from, to) as LedgerRow[];
   const byDay = new Map(dayRows.map((row) => [row.key, row]));
-  const totals = {
+  const totals: UsageTotals & { reasoning_tokens?: number; duration_seconds?: number } = {
     input_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,
@@ -137,19 +143,26 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
     cost_usd: 0,
     requests: 0,
   };
+  let totalReasoningTokens = 0;
+  let totalDurationSeconds = 0;
   const daySeries: UsageDay[] = [];
   for (let i = 0; i < days; i += 1) {
     const date = utcDayKey(fromMs + i * DAY_MS);
     const row = byDay.get(date);
-    const { duration_seconds: _seconds, ...dayTotals } = row ? ledgerTotals(row) : {};
+    const dayTotals = row ? ledgerTotals(row) : {};
     daySeries.push({ date, ...dayTotals });
-    totals.input_tokens += dayTotals.input_tokens ?? 0;
-    totals.output_tokens += dayTotals.output_tokens ?? 0;
-    totals.cache_read_tokens += dayTotals.cache_read_tokens ?? 0;
-    totals.cache_write_tokens += dayTotals.cache_write_tokens ?? 0;
-    totals.cost_usd += dayTotals.cost_usd ?? 0;
-    totals.requests += dayTotals.requests ?? 0;
+    totals.input_tokens = (totals.input_tokens ?? 0) + (dayTotals.input_tokens ?? 0);
+    totals.output_tokens = (totals.output_tokens ?? 0) + (dayTotals.output_tokens ?? 0);
+    totals.cache_read_tokens = (totals.cache_read_tokens ?? 0) + (dayTotals.cache_read_tokens ?? 0);
+    totals.cache_write_tokens =
+      (totals.cache_write_tokens ?? 0) + (dayTotals.cache_write_tokens ?? 0);
+    totalReasoningTokens += dayTotals.reasoning_tokens ?? 0;
+    totals.cost_usd = (totals.cost_usd ?? 0) + (dayTotals.cost_usd ?? 0);
+    totals.requests = (totals.requests ?? 0) + (dayTotals.requests ?? 0);
+    totalDurationSeconds += dayTotals.duration_seconds ?? 0;
   }
+  if (totalReasoningTokens > 0) totals.reasoning_tokens = totalReasoningTokens;
+  if (totalDurationSeconds > 0) totals.duration_seconds = totalDurationSeconds;
 
   const callerRows = db
     .query(
@@ -186,6 +199,7 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
               output_tokens: prev.output_tokens + row.output_tokens,
               cache_read_tokens: prev.cache_read_tokens + row.cache_read_tokens,
               cache_write_tokens: prev.cache_write_tokens + row.cache_write_tokens,
+              reasoning_tokens: prev.reasoning_tokens + row.reasoning_tokens,
               cost_usd: prev.cost_usd + row.cost_usd,
               duration_seconds: prev.duration_seconds + row.duration_seconds,
             }
@@ -214,11 +228,12 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
   const sessionRows = db
     .query(
       `SELECT session_id,
-         COUNT(CASE WHEN operation = 'chat' THEN 1 END) AS requests,
+         COUNT(CASE WHEN operation IN ('chat', 'stt', 'tts', 'live_voice') THEN 1 END) AS requests,
          COALESCE(SUM(input_tokens), 0) AS input_tokens,
          COALESCE(SUM(output_tokens), 0) AS output_tokens,
          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+         COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
          COALESCE(SUM(cost_usd), 0) AS cost_usd
        FROM trace_spans
        WHERE utc_day BETWEEN ?1 AND ?2
@@ -231,7 +246,7 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
   >;
 
   const sessionGroupRows: UsageGroupRow[] = [];
-  const other = {
+  const other: UsageGroupRow & { reasoning_tokens?: number } = {
     key: USAGE_OTHER_SESSION_KEY,
     input_tokens: 0,
     output_tokens: 0,
@@ -240,17 +255,20 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
     cost_usd: 0,
     requests: 0,
   };
+  let otherReasoningTokens = 0;
   let hasOther = false;
   for (const row of sessionRows) {
+    const reasoning = Number(row.reasoning_tokens);
     const title = row.session_id === null ? undefined : input.sessions.get(row.session_id);
     if (row.session_id === null || title === undefined) {
       hasOther = true;
-      other.input_tokens += Number(row.input_tokens);
-      other.output_tokens += Number(row.output_tokens);
-      other.cache_read_tokens += Number(row.cache_read_tokens);
-      other.cache_write_tokens += Number(row.cache_write_tokens);
-      other.cost_usd += Number(row.cost_usd);
-      other.requests += Number(row.requests);
+      other.input_tokens = (other.input_tokens ?? 0) + Number(row.input_tokens);
+      other.output_tokens = (other.output_tokens ?? 0) + Number(row.output_tokens);
+      other.cache_read_tokens = (other.cache_read_tokens ?? 0) + Number(row.cache_read_tokens);
+      other.cache_write_tokens = (other.cache_write_tokens ?? 0) + Number(row.cache_write_tokens);
+      otherReasoningTokens += reasoning;
+      other.cost_usd = (other.cost_usd ?? 0) + Number(row.cost_usd);
+      other.requests = (other.requests ?? 0) + Number(row.requests);
       continue;
     }
     sessionGroupRows.push({
@@ -261,11 +279,15 @@ export function buildUsageSummary(input: UsageSummaryInput): UsageSummaryRespons
       output_tokens: Number(row.output_tokens),
       cache_read_tokens: Number(row.cache_read_tokens),
       cache_write_tokens: Number(row.cache_write_tokens),
+      ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
       cost_usd: Number(row.cost_usd),
       requests: Number(row.requests),
     });
   }
-  if (hasOther) sessionGroupRows.push(other);
+  if (hasOther) {
+    if (otherReasoningTokens > 0) other.reasoning_tokens = otherReasoningTokens;
+    sessionGroupRows.push(other);
+  }
 
   // Reads only `idx_trace_spans_usage` columns so the scan never touches table rows.
   const toolSpans = db

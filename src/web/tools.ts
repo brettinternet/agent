@@ -1,7 +1,8 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { Type } from "@earendil-works/pi-ai";
+import { Type, type Usage } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-durable";
+import { resolveUsageCostUsd } from "../telemetry/conventions.ts";
 import type { OpenRouterFetchEngine, WebConfig, WebSearchProvider } from "./extension.ts";
 
 const OPENROUTER_RESPONSES_URL = "https://openrouter.ai/api/v1/responses";
@@ -730,6 +731,111 @@ function extractOpenRouterWebFetchItem(
   return null;
 }
 
+const OPENAI_WEB_SEARCH_TOOL_CALL_USD = 0.01;
+
+function readNonNegativeNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Extracts normalized `pi-ai` `Usage` from an OpenRouter or OpenAI Responses API payload.
+ * Prefers provider-reported `usage.cost` (OpenRouter includes search/fetch fees there) and
+ * falls back to token rates plus an OpenAI `web_search` tool-call estimate when absent.
+ */
+export function extractResponsesApiUsage(
+  payload: unknown,
+  provider: "openrouter" | "openai",
+  model: string,
+  options: { readonly includeSearchCallFee?: boolean } = {},
+): Usage | null {
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as {
+    usage?: {
+      input_tokens?: unknown;
+      output_tokens?: unknown;
+      total_tokens?: unknown;
+      cost?: unknown;
+      input_tokens_details?: { cached_tokens?: unknown };
+      output_tokens_details?: { reasoning_tokens?: unknown };
+    };
+    output?: unknown;
+  };
+  const raw = record.usage;
+  if (!raw || typeof raw !== "object") return null;
+
+  const input = Math.trunc(readNonNegativeNumber(raw.input_tokens));
+  const output = Math.trunc(readNonNegativeNumber(raw.output_tokens));
+  const cacheRead = Math.trunc(readNonNegativeNumber(raw.input_tokens_details?.cached_tokens));
+  const reasoning = Math.trunc(readNonNegativeNumber(raw.output_tokens_details?.reasoning_tokens));
+  const totalTokens = Math.trunc(readNonNegativeNumber(raw.total_tokens)) || input + output;
+  const reportedCost = readNonNegativeNumber(raw.cost);
+
+  if (input + output + cacheRead + reasoning === 0 && reportedCost === 0) {
+    return null;
+  }
+
+  let totalCost = reportedCost;
+  if (totalCost === 0) {
+    const tokenCost = resolveUsageCostUsd(provider, model, {
+      input,
+      output,
+      cacheRead,
+      cacheWrite: 0,
+      totalTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }).costUsd;
+    let searchFee = 0;
+    if (options.includeSearchCallFee && provider === "openai") {
+      const searchCalls = Array.isArray(record.output)
+        ? record.output.filter(
+            (item) =>
+              item !== null &&
+              typeof item === "object" &&
+              (item as { type?: unknown }).type === "web_search_call",
+          ).length
+        : 0;
+      searchFee = Math.max(1, searchCalls) * OPENAI_WEB_SEARCH_TOOL_CALL_USD;
+    }
+    totalCost = tokenCost + searchFee;
+  }
+
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite: 0,
+    ...(reasoning > 0 ? { reasoning } : {}),
+    totalTokens,
+    cost: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: Number(totalCost.toFixed(9)),
+    },
+  };
+}
+
+function mergeUsage(acc: Usage | null, next: Usage): Usage {
+  if (!acc) return next;
+  const reasoning = (acc.reasoning ?? 0) + (next.reasoning ?? 0);
+  return {
+    input: acc.input + next.input,
+    output: acc.output + next.output,
+    cacheRead: acc.cacheRead + next.cacheRead,
+    cacheWrite: acc.cacheWrite + next.cacheWrite,
+    ...(reasoning > 0 ? { reasoning } : {}),
+    totalTokens: acc.totalTokens + next.totalTokens,
+    cost: {
+      input: acc.cost.input + next.cost.input,
+      output: acc.cost.output + next.cost.output,
+      cacheRead: acc.cost.cacheRead + next.cost.cacheRead,
+      cacheWrite: acc.cost.cacheWrite + next.cost.cacheWrite,
+      total: Number((acc.cost.total + next.cost.total).toFixed(9)),
+    },
+  };
+}
+
 /**
  * Fetches an already SSRF-validated public URL through OpenRouter's `openrouter:web_fetch`
  * server tool (`parallel` / `exa` / `firecrawl` / `auto`), returning verbatim extracted content.
@@ -743,6 +849,7 @@ export async function fetchViaOpenRouterWebFetch(
     maxChars: number;
     fetchImpl: FetchFn;
     timeoutMs: number;
+    onUsage?: (usage: Usage) => void;
   },
 ): Promise<FetchPublicUrlResult | null> {
   const engines = resolveOpenRouterFetchEngines(options.engine);
@@ -788,6 +895,8 @@ export async function fetchViaOpenRouterWebFetch(
       if (!response.ok) continue;
 
       const payload = (await response.json()) as unknown;
+      const usage = extractResponsesApiUsage(payload, "openrouter", model);
+      if (usage) options.onUsage?.(usage);
       const item = extractOpenRouterWebFetchItem(payload);
       if (!item) continue;
       if (isLikelyBlockedOrJsShell(item.title, item.content)) continue;
@@ -823,6 +932,7 @@ export async function fetchPublicUrl(
     fetchImpl?: FetchFn;
     resolveDns?: DnsResolver;
     timeoutMs?: number;
+    onUsage?: (usage: Usage) => void;
   } = {},
 ): Promise<FetchPublicUrlResult> {
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -850,6 +960,7 @@ export async function fetchPublicUrl(
       maxChars,
       fetchImpl,
       timeoutMs,
+      onUsage: options.onUsage,
     });
 
   if (options.render) {
@@ -918,6 +1029,7 @@ export async function runOpenRouterWebSearch(
     model?: string;
     maxResults?: number;
     fetchImpl?: FetchFn;
+    onUsage?: (usage: Usage) => void;
   } = {},
 ): Promise<Array<{ query: string; answer: string; urls: string[] }>> {
   const apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY?.trim();
@@ -963,6 +1075,8 @@ export async function runOpenRouterWebSearch(
           throw new Error(`OpenRouter web search failed (${response.status})`);
         }
         const payload = (await response.json()) as unknown;
+        const usage = extractResponsesApiUsage(payload, "openrouter", model);
+        if (usage) options.onUsage?.(usage);
         const { texts, urls } = collectOpenRouterResponse(payload);
         if (texts.length === 0) {
           throw new Error(`OpenRouter web search returned no answer text for: ${query}`);
@@ -999,6 +1113,7 @@ export async function runOpenAIWebSearch(
     bearerToken?: string;
     model?: string;
     fetchImpl?: FetchFn;
+    onUsage?: (usage: Usage) => void;
   } = {},
 ): Promise<Array<{ query: string; answer: string; urls: string[] }>> {
   const bearerToken = options.bearerToken?.trim() || process.env.OPENAI_API_KEY?.trim();
@@ -1035,6 +1150,10 @@ export async function runOpenAIWebSearch(
           throw new Error(`OpenAI web search failed (${response.status})`);
         }
         const payload = (await response.json()) as unknown;
+        const usage = extractResponsesApiUsage(payload, "openai", model, {
+          includeSearchCallFee: true,
+        });
+        if (usage) options.onUsage?.(usage);
         const { texts, urls } = collectOpenRouterResponse(payload);
         if (texts.length === 0) {
           throw new Error(`OpenAI web search returned no answer text for: ${query}`);
@@ -1060,6 +1179,7 @@ export async function runWebSearch(
     model?: string;
     maxResults?: number;
     fetchImpl?: FetchFn;
+    onUsage?: (usage: Usage) => void;
   } = {},
 ): Promise<Array<{ query: string; answer: string; urls: string[] }>> {
   const provider: WebSearchProvider = options.searchProvider ?? "auto";
@@ -1074,6 +1194,7 @@ export async function runWebSearch(
       model: options.model,
       maxResults: options.maxResults,
       fetchImpl: options.fetchImpl,
+      onUsage: options.onUsage,
     });
   }
 
@@ -1084,6 +1205,7 @@ export async function runWebSearch(
       bearerToken,
       model: options.model,
       fetchImpl: options.fetchImpl,
+      onUsage: options.onUsage,
     });
   }
 
@@ -1093,6 +1215,7 @@ export async function runWebSearch(
       model: options.model,
       maxResults: options.maxResults,
       fetchImpl: options.fetchImpl,
+      onUsage: options.onUsage,
     });
   }
 
@@ -1103,6 +1226,7 @@ export async function runWebSearch(
       bearerToken: openaiToken,
       model: options.model,
       fetchImpl: options.fetchImpl,
+      onUsage: options.onUsage,
     });
   }
 
@@ -1147,6 +1271,7 @@ export function createWebTools(
           if (list.length === 0) {
             throw new Error("Provide either query or queries");
           }
+          let usage: Usage | null = null;
           const results = await runWebSearch(list, {
             searchProvider: config.search_provider,
             apiKey: deps.apiKey,
@@ -1154,8 +1279,14 @@ export function createWebTools(
             model: config.search_model,
             maxResults: args.max_results,
             fetchImpl: deps.fetchImpl,
+            onUsage: (u) => {
+              usage = mergeUsage(usage, u);
+            },
           });
-          return { content: [{ type: "text", text: JSON.stringify({ results }) }] };
+          return {
+            content: [{ type: "text", text: JSON.stringify({ results }) }],
+            ...(usage ? { usage } : {}),
+          };
         },
       }),
     );
@@ -1182,6 +1313,7 @@ export function createWebTools(
         ),
         replay: "safe",
         async execute(args) {
+          let usage: Usage | null = null;
           const result = await fetchPublicUrl(args.url, {
             maxChars: args.max_chars,
             render: args.render,
@@ -1190,8 +1322,14 @@ export function createWebTools(
             apiKey: deps.apiKey,
             fetchImpl: deps.fetchImpl,
             resolveDns: deps.resolveDns,
+            onUsage: (u) => {
+              usage = mergeUsage(usage, u);
+            },
           });
-          return { content: [{ type: "text", text: JSON.stringify(result) }] };
+          return {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+            ...(usage ? { usage } : {}),
+          };
         },
       }),
     );

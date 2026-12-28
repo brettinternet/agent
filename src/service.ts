@@ -323,6 +323,15 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
         nowMs: ts,
       });
     },
+    (provider, transport, ts) => {
+      stores.telemetry.recordLedgerUsage({
+        caller: "live_voice",
+        provider,
+        model: transport,
+        requests: 1,
+        nowMs: ts,
+      });
+    },
   );
 
   const memoryRuntime = createMemoryRuntime(config.extensions, {

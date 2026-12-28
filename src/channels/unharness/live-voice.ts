@@ -106,6 +106,7 @@ export interface ActiveLiveCallState {
   readonly providerSampleRate?: number;
   readonly clientSampleRate?: number;
   readonly encoding?: LiveVoiceAudioEncoding;
+  readonly callSpan?: ReturnType<SqliteTelemetryContext["openSpan"]>;
 }
 
 export interface LiveAudioSocketData {
@@ -172,6 +173,9 @@ export interface UnharnessLiveVoiceDeps {
     nowMs: number,
     costUsd: number,
   ) => void;
+  readonly openCallSpan?: (
+    attributes: ReturnType<typeof sanitizeSpanAttributes>,
+  ) => ReturnType<SqliteTelemetryContext["openSpan"]>;
   readonly openDelegateSpan: (
     attributes: ReturnType<typeof sanitizeSpanAttributes>,
   ) => ReturnType<SqliteTelemetryContext["openSpan"]>;
@@ -404,6 +408,9 @@ export class UnharnessLiveVoiceManager {
     const existing = this.activeLiveCalls.get(callId);
     if (existing) {
       this.closeRelays(existing, 1000, "call_ended");
+      if (existing.callSpan && !existing.callSpan.isSettled()) {
+        existing.callSpan.end();
+      }
       this.activeLiveCalls.delete(callId);
     }
     const sessionCall = this.activeLiveCallBySession.get(sessionId);
@@ -1072,6 +1079,21 @@ export class UnharnessLiveVoiceManager {
             }
           });
 
+          const callSpan = this.deps.openCallSpan?.(
+            sanitizeSpanAttributes({
+              [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
+              [GEN_AI_ATTRS.OPERATION_NAME]: "live_voice",
+              [GEN_AI_ATTRS.SYSTEM]: provider.id,
+              [GEN_AI_ATTRS.REQUEST_MODEL]: req.transport,
+              [AGENT_ATTRS.CALLER]: "live_voice",
+              [AGENT_ATTRS.SESSION_ID]: sessionId,
+              [AGENT_ATTRS.LIVE_VOICE_CALL_ID]: callId,
+              [AGENT_ATTRS.LIVE_VOICE_PROVIDER]: provider.id,
+              [AGENT_ATTRS.LIVE_VOICE_TRANSPORT]: req.transport,
+            }),
+          );
+          let callCostUsd = 0;
+
           const controller = new LiveCallController({
             callId,
             sessionId,
@@ -1111,6 +1133,22 @@ export class UnharnessLiveVoiceManager {
                     `[unharness] live voice call ended call=${callId} provider=${provider.id} reason=${ev.reason} duration=${ev.duration_seconds}s${ev.detail ? ` detail=${ev.detail}` : ""}`,
                   );
                 }
+                if (callSpan && !callSpan.isSettled()) {
+                  callSpan.end(
+                    ev.reason === "error"
+                      ? {
+                          status: "error",
+                          error: {
+                            name: "LiveVoiceCallError",
+                            message:
+                              typeof ev.detail === "string" && ev.detail.trim()
+                                ? ev.detail
+                                : "Live Voice call ended with error",
+                          },
+                        }
+                      : { status: "ok" },
+                  );
+                }
                 runtime.log.emitLiveEnded(ev);
                 this.cleanupLiveCallState(callId, sessionId);
               },
@@ -1122,12 +1160,22 @@ export class UnharnessLiveVoiceManager {
               );
             },
             onMeter: (sample) => {
+              const deltaCostUsd = estimateLiveVoiceCostUsd(selectedModel, sample.deltaSeconds);
+              callCostUsd += deltaCostUsd;
+              if (callSpan && !callSpan.isSettled()) {
+                callSpan.setAttributes(
+                  sanitizeSpanAttributes({
+                    [AGENT_ATTRS.COST_USD]: callCostUsd,
+                    [AGENT_ATTRS.COST_SOURCE]: callCostUsd > 0 ? "estimate" : "none",
+                  }),
+                );
+              }
               this.deps.recordLiveVoiceSeconds(
                 provider.id,
                 req.transport,
                 sample.deltaSeconds,
                 this.deps.now(),
-                estimateLiveVoiceCostUsd(selectedModel, sample.deltaSeconds),
+                deltaCostUsd,
               );
               if (!sample.final) {
                 const meterCheck = this.deps.checkLiveVoiceDailyBudget(
@@ -1156,6 +1204,7 @@ export class UnharnessLiveVoiceManager {
             providerSampleRate,
             clientSampleRate,
             encoding,
+            ...(callSpan ? { callSpan } : {}),
           };
 
           this.liveCallRegistry.startOrTransfer({

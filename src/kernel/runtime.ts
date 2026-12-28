@@ -1233,7 +1233,15 @@ export async function assembleKernelRuntime(
             restrictedMcpServers: options.restrictedMcpServers,
             restrictedReadRoots: options.restrictedReadRoots,
           },
-          budgets: stores.spendGuard.getDailyBudgetUsage(nowMs),
+          budgets: [
+            ...stores.spendGuard.getDailyBudgetUsage(nowMs),
+            ...(shadowRunner?.isEnabled()
+              ? shadowRunner.spendGuard
+                  .getDailyBudgetUsage(nowMs)
+                  .filter((b) => b.key === "daily_usd")
+                  .map((b) => ({ ...b, key: "shadow_daily_usd" as const }))
+              : []),
+          ],
         });
       },
       getSessionArtifactLabels,

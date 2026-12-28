@@ -37,9 +37,21 @@ export interface ResolvedTtsCatalog {
   readonly defaultVoice: string;
 }
 
+export interface TtsUsageRecord {
+  readonly provider: TtsProviderKind;
+  readonly model: string;
+  readonly voice: string;
+  readonly characters: number;
+  readonly chunks: number;
+  readonly costUsd: number;
+  readonly costSource: "estimate";
+}
+
 export interface SpeechSynthesizerDeps {
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
   env?: NodeJS.ProcessEnv;
+  /** Optional hook invoked after a successful synthesis with character/cost usage. */
+  onUsage?: (usage: TtsUsageRecord) => void;
 }
 
 export interface SynthesizeSpeechInput {
@@ -54,6 +66,37 @@ export interface SynthesizedSpeech {
   readonly contentType: string;
   readonly model: string;
   readonly voice: string;
+  readonly usage?: TtsUsageRecord;
+}
+
+/**
+ * Estimated USD for Read Aloud TTS synthesis based on cleaned character count.
+ * Rates are per 1M characters.
+ */
+export function estimateTtsCostUsd(
+  provider: TtsProviderKind,
+  upstreamModel: string,
+  characters: number,
+): number {
+  if (!Number.isFinite(characters) || characters <= 0) return 0;
+  const modelLower = upstreamModel.toLowerCase();
+  let usdPerMillionChars: number;
+  if (provider === "openai") {
+    usdPerMillionChars = modelLower.includes("hd") ? 30 : 15;
+  } else if (modelLower.includes("eleven-v4") || modelLower.includes("eleven-multilingual")) {
+    usdPerMillionChars = 100;
+  } else if (modelLower.includes("eleven")) {
+    usdPerMillionChars = 50;
+  } else if (modelLower.includes("deepgram/")) {
+    usdPerMillionChars = 30;
+  } else if (modelLower.includes("inworld/")) {
+    usdPerMillionChars = 5;
+  } else if (modelLower.includes("kokoro")) {
+    usdPerMillionChars = 0.7;
+  } else {
+    usdPerMillionChars = 30;
+  }
+  return (characters / 1_000_000) * usdPerMillionChars;
 }
 
 const ELEVENLABS_VOICES: readonly VoiceTtsVoice[] = [
@@ -550,10 +593,22 @@ export async function synthesizeSpeech(
     audioChunks.push(bytes);
   }
 
+  const usage: TtsUsageRecord = {
+    provider: entry.provider,
+    model: entry.upstreamModel,
+    voice: voiceId,
+    characters: cleaned.length,
+    chunks: chunks.length,
+    costUsd: estimateTtsCostUsd(entry.provider, entry.upstreamModel, cleaned.length),
+    costSource: "estimate",
+  };
+  deps.onUsage?.(usage);
+
   return {
     bytes: concatBytes(audioChunks),
     contentType: "audio/mpeg",
     model: entry.id,
     voice: voiceId,
+    usage,
   };
 }

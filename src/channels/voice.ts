@@ -44,6 +44,16 @@ export const SUPPORTED_AUDIO_MIME_TYPES: readonly SupportedAudioMimeType[] = [
 export const DEFAULT_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_MAX_AUDIO_DURATION_SECONDS = 300;
 
+export interface SttUsageRecord {
+  readonly provider: SttProviderKind;
+  readonly model: string;
+  readonly durationSeconds: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly costUsd: number;
+  readonly costSource: "provider" | "estimate" | "local";
+}
+
 export interface VoiceTranscriberDeps {
   runner?: CommandRunner;
   which?: (bin: string) => string | null;
@@ -57,6 +67,8 @@ export interface VoiceTranscriberDeps {
   tempRoot?: string;
   /** Per-attempt cloud transcription timeout (defaults to `CLOUD_STT_TIMEOUT_MS`). */
   cloudTimeoutMs?: number;
+  /** Optional hook invoked after a successful transcription with duration/cost usage. */
+  onUsage?: (usage: SttUsageRecord) => void;
 }
 
 export interface AudioTranscriptionOptions {
@@ -423,6 +435,37 @@ export interface CloudTranscriptionOptions {
   fetchImpl?: (url: string, init?: RequestInit) => Promise<Response>;
   timeoutMs?: number;
   maxBytes?: number;
+  durationSeconds?: number;
+  onUsage?: (usage: SttUsageRecord) => void;
+}
+
+/**
+ * Fallback USD/minute estimates for cloud STT providers when the provider response
+ * does not report an explicit USD cost.
+ */
+export function estimateCloudSttCostUsd(
+  provider: CloudSttProvider,
+  model: string,
+  durationSeconds: number,
+): number {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
+  const modelLower = model.toLowerCase();
+  let usdPerMinute: number;
+  switch (provider) {
+    case "openai":
+      usdPerMinute = modelLower.includes("mini") ? 0.003 : 0.006;
+      break;
+    case "openrouter":
+      usdPerMinute = modelLower.includes("mini") ? 0.003 : 0.006;
+      break;
+    case "deepgram":
+      usdPerMinute = 0.0043;
+      break;
+    case "elevenlabs":
+      usdPerMinute = 0.0067;
+      break;
+  }
+  return (durationSeconds / 60) * usdPerMinute;
 }
 
 function buildCloudRequest(
@@ -467,17 +510,66 @@ function buildCloudRequest(
   }
 }
 
-function parseCloudTranscript(provider: CloudSttProvider, json: unknown): string {
+interface ParsedCloudTranscription {
+  readonly text: string;
+  readonly durationSeconds?: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly costUsd?: number;
+}
+
+function readPositiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function parseCloudTranscriptionResult(
+  provider: CloudSttProvider,
+  json: unknown,
+): ParsedCloudTranscription {
   if (provider === "deepgram") {
-    const transcript = (
-      json as {
-        results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown }> }> };
-      }
-    )?.results?.channels?.[0]?.alternatives?.[0]?.transcript;
-    return typeof transcript === "string" ? transcript.trim() : "";
+    const body = json as {
+      metadata?: { duration?: unknown };
+      results?: { channels?: Array<{ alternatives?: Array<{ transcript?: unknown }> }> };
+    };
+    const transcript = body?.results?.channels?.[0]?.alternatives?.[0]?.transcript;
+    const durationSeconds = readPositiveNumber(body?.metadata?.duration);
+    return {
+      text: typeof transcript === "string" ? transcript.trim() : "",
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    };
   }
-  const text = (json as { text?: unknown })?.text;
-  return typeof text === "string" ? text.trim() : "";
+  const body = json as {
+    text?: unknown;
+    duration?: unknown;
+    words?: Array<{ end?: unknown }>;
+    usage?: {
+      seconds?: unknown;
+      input_tokens?: unknown;
+      output_tokens?: unknown;
+      cost?: unknown;
+    };
+  };
+  let durationSeconds =
+    readPositiveNumber(body?.usage?.seconds) ?? readPositiveNumber(body?.duration);
+  if (durationSeconds === undefined && Array.isArray(body?.words)) {
+    for (let i = body.words.length - 1; i >= 0; i -= 1) {
+      const end = readPositiveNumber(body.words[i]?.end);
+      if (end !== undefined) {
+        durationSeconds = end;
+        break;
+      }
+    }
+  }
+  const inputTokens = readPositiveNumber(body?.usage?.input_tokens);
+  const outputTokens = readPositiveNumber(body?.usage?.output_tokens);
+  const costUsd = readPositiveNumber(body?.usage?.cost);
+  return {
+    text: typeof body?.text === "string" ? body.text.trim() : "",
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(inputTokens !== undefined ? { inputTokens: Math.trunc(inputTokens) } : {}),
+    ...(outputTokens !== undefined ? { outputTokens: Math.trunc(outputTokens) } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
 }
 
 /**
@@ -515,7 +607,28 @@ export async function transcribeWithCloudProvider(
           `${label} transcription failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`,
         );
       }
-      return parseCloudTranscript(provider, await response.json());
+      const parsed = parseCloudTranscriptionResult(provider, await response.json());
+      const durationSeconds =
+        parsed.durationSeconds ??
+        (typeof options.durationSeconds === "number" &&
+        Number.isFinite(options.durationSeconds) &&
+        options.durationSeconds > 0
+          ? options.durationSeconds
+          : 0);
+      const hasProviderCost = parsed.costUsd !== undefined && parsed.costUsd > 0;
+      const costUsd = hasProviderCost
+        ? (parsed.costUsd as number)
+        : estimateCloudSttCostUsd(provider, req.model, durationSeconds);
+      options.onUsage?.({
+        provider,
+        model: req.model,
+        durationSeconds,
+        ...(parsed.inputTokens !== undefined ? { inputTokens: parsed.inputTokens } : {}),
+        ...(parsed.outputTokens !== undefined ? { outputTokens: parsed.outputTokens } : {}),
+        costUsd,
+        costSource: hasProviderCost ? "provider" : "estimate",
+      });
+      return parsed.text;
     } catch (error) {
       if (error instanceof VoiceTranscriptionError) throw error;
       if (isTimeoutError(error)) {
@@ -612,11 +725,19 @@ export async function transcribeAudioFile(
   const which = deps.which ?? ((bin: string) => Bun.which(bin));
   const tempRoot = deps.tempRoot ?? tmpdir();
 
+  let resolvedDurationSeconds =
+    typeof options.durationSeconds === "number" &&
+    Number.isFinite(options.durationSeconds) &&
+    options.durationSeconds > 0
+      ? options.durationSeconds
+      : 0;
+
   const ffprobe = which("ffprobe");
   if (ffprobe) {
     const probedDuration = await probeAudioDuration(resolvedPath, ffprobe, runner);
     if (probedDuration !== null) {
       assertDurationWithinBounds(probedDuration, maxDurationSeconds);
+      resolvedDurationSeconds = probedDuration;
     }
   }
 
@@ -647,6 +768,13 @@ export async function transcribeAudioFile(
       const stem = basename(resolvedPath, extname(resolvedPath));
       const txtPath = join(outDir, `${stem}.txt`);
       const text = existsSync(txtPath) ? await readFile(txtPath, "utf8") : res.stdout;
+      deps.onUsage?.({
+        provider: "mlx_whisper",
+        model: config.mlx_model,
+        durationSeconds: resolvedDurationSeconds,
+        costUsd: 0,
+        costSource: "local",
+      });
       return text.trim();
     } finally {
       await rm(outDir, { recursive: true, force: true });
@@ -700,6 +828,9 @@ export async function transcribeAudioFile(
         const wavStat = await stat(wavPath);
         const decodedDurationSeconds = Math.max(0, (wavStat.size - 44) / 32_000);
         assertDurationWithinBounds(decodedDurationSeconds, maxDurationSeconds);
+        if (decodedDurationSeconds > 0 && resolvedDurationSeconds === 0) {
+          resolvedDurationSeconds = decodedDurationSeconds;
+        }
       }
       const res = await runner.exec([bin, "-m", modelPath, "-f", wavPath, "-nt", "--no-prints"], {
         timeoutMs: 120_000,
@@ -710,6 +841,13 @@ export async function transcribeAudioFile(
           `whisper-cli failed (${res.exitCode}): ${res.stderr.trim()}`,
         );
       }
+      deps.onUsage?.({
+        provider: "whisper_cpp",
+        model: basename(modelPath),
+        durationSeconds: resolvedDurationSeconds,
+        costUsd: 0,
+        costSource: "local",
+      });
       return res.stdout.trim();
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -728,7 +866,13 @@ export async function transcribeAudioFile(
         model,
         fileName: basename(resolvedPath),
       },
-      { fetchImpl: deps.fetchImpl, timeoutMs: deps.cloudTimeoutMs, maxBytes },
+      {
+        fetchImpl: deps.fetchImpl,
+        timeoutMs: deps.cloudTimeoutMs,
+        maxBytes,
+        durationSeconds: resolvedDurationSeconds,
+        onUsage: deps.onUsage,
+      },
     );
   };
 

@@ -758,7 +758,17 @@ describe("Live Voice integration (BL-50)", () => {
       );
       expect(budgetRes.status).toBe(429);
 
-      // Call time must appear in `/usage`.
+      // Call time, call count, and session span must appear in `/usage` and `getUsageSummary`.
+      const usageSummary = service.getUsageSummary(1);
+      const lvCaller = usageSummary.groups
+        ?.find((g) => g.dimension === "caller")
+        ?.rows.find((r) => r.key === "live_voice");
+      expect(lvCaller?.requests).toBe(1);
+      expect(lvCaller?.duration_seconds).toBe(65);
+      expect((usageSummary.totals as Record<string, unknown>)?.duration_seconds).toBe(65);
+      const lvCallSpan = service.telemetry.querySpans().find((s) => s.name === "agent.live_voice");
+      expect(lvCallSpan?.sessionId).toBe(DEFAULT_SESSION_ID);
+      expect(lvCallSpan?.settled).toBe(true);
       const usageReply = await handleSlashCommand(service, "usage", "");
       expect(usageReply).toContain("- `live_voice` — `1m 5s`");
       expect(usageReply).toContain("- `live_voice_daily_minutes` — **1m 5s** / 1h 0m 0s");

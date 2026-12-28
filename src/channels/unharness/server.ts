@@ -1197,7 +1197,25 @@ export class UnharnessChannel {
       liveAudioTicketTtlMs: options.liveAudioTicketTtlMs,
       liveMeteringIntervalMs: options.liveMeteringIntervalMs,
       voiceConfig: options.voiceConfig,
-      voiceDeps: options.voiceDeps,
+      voiceDeps: {
+        ...options.voiceDeps,
+        onUsage: (usage) => {
+          this.service.telemetry.recordExternalUsage({
+            caller: "stt",
+            operation: "stt",
+            provider: usage.provider,
+            model: usage.model,
+            requests: 1,
+            ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+            ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+            durationSeconds: usage.durationSeconds,
+            costUsd: usage.costUsd,
+            costSource: usage.costSource,
+            nowMs: this.now(),
+          });
+          options.voiceDeps?.onUsage?.(usage);
+        },
+      },
       transcribeBuffer: options.transcribeBuffer,
       mediaDeps: options.mediaDeps,
       maxAttachmentBytes: this.maxAttachmentBytes,
@@ -1232,6 +1250,11 @@ export class UnharnessChannel {
           nowMs,
           costUsd,
         ),
+      openCallSpan: (attributes) =>
+        this.service.telemetry.openSpan({
+          name: "agent.live_voice",
+          attributes,
+        }),
       openDelegateSpan: (attributes) =>
         this.service.telemetry.openSpan({
           name: "agent.live_voice.delegate",
@@ -4232,6 +4255,19 @@ export class UnharnessChannel {
       const result = this.synthesizeSpeechOverride
         ? await this.synthesizeSpeechOverride(synthInput)
         : await synthesizeSpeech(synthInput, this.ttsConfig as UnharnessTtsConfig, this.ttsDeps);
+      if (result.usage) {
+        this.service.telemetry.recordExternalUsage({
+          caller: "tts",
+          operation: "tts",
+          sessionId,
+          provider: result.usage.provider,
+          model: result.usage.model,
+          requests: 1,
+          costUsd: result.usage.costUsd,
+          costSource: result.usage.costSource,
+          nowMs: this.now(),
+        });
+      }
       return new Response(new Uint8Array(result.bytes), {
         status: 200,
         headers: {

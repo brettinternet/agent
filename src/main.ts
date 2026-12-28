@@ -741,7 +741,32 @@ async function main() {
       debounceMs: config.channels.telegram.debounce_ms,
       adaptiveDebounce: config.channels.telegram.adaptive_debounce,
       transcribeVoice: config.voice.stt.enabled
-        ? (audioPath) => transcribeAudioFile(audioPath, config.voice.stt)
+        ? (audioPath, opts) =>
+            transcribeAudioFile(
+              audioPath,
+              config.voice.stt,
+              {
+                onUsage: (usage) => {
+                  service.telemetry.recordExternalUsage({
+                    caller: "stt",
+                    operation: "stt",
+                    provider: usage.provider,
+                    model: usage.model,
+                    requests: 1,
+                    ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+                    ...(usage.outputTokens !== undefined
+                      ? { outputTokens: usage.outputTokens }
+                      : {}),
+                    durationSeconds: usage.durationSeconds,
+                    costUsd: usage.costUsd,
+                    costSource: usage.costSource,
+                  });
+                },
+              },
+              opts?.durationSeconds !== undefined
+                ? { durationSeconds: opts.durationSeconds }
+                : undefined,
+            )
         : undefined,
       mediaEnabled: config.channels.telegram.media.enabled,
       maxDownloadBytes: config.channels.telegram.media.max_download_mb * 1024 * 1024,

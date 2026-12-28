@@ -160,12 +160,16 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     `allow_restricted_context: true`. Logs never record audio or transcripts.
   - **Limits, metering & drain:** Idle, disconnect, max-duration, and daily
     budget limits (`live_voice_usage` in `.state/app.sqlite`) terminate calls
-    cleanly. Call time and an estimated per-model USD spend (curated blended
-    per-minute rates; none for `realtime_ws`/`self_hosted`) land in the
-    `live_voice` caller rows of `spend_ledger`, so they appear in `/usage` and
-    `GET /usp/v1/usage` and count toward `budgets.daily_usd`. `SIGTERM` drain
-    ends all active calls and closes provider sessions before exit so restarts
-    leave no orphaned provider sessions.
+    cleanly. Call counts, call time, and an estimated per-model USD spend
+    (curated blended per-minute rates; none for `realtime_ws`/`self_hosted`)
+    land in the `live_voice` caller rows of `spend_ledger` and a
+    session-attributed `agent.live_voice` span in `trace_spans`, so they appear
+    in `/usage` and `GET /usp/v1/usage` (including by session) and count toward
+    `budgets.daily_usd`. Standalone STT (`stt`) and Read Aloud TTS (`tts`) also
+    record duration/requests and estimated or provider-reported USD into
+    `spend_ledger` and `trace_spans`. `SIGTERM` drain ends all active calls and
+    closes provider sessions before exit so restarts leave no orphaned provider
+    sessions.
   - **OpenRouter Realtime (Public Alpha):** After boot, the daemon checks
     `GET /api/alpha/realtime/models` (5s timeout, in the background) and drops
     curated OpenRouter models the account cannot use; when offline or the

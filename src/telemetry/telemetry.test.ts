@@ -1005,6 +1005,114 @@ describe("Usage summary", () => {
     db.close();
   });
 
+  it("tracks STT, TTS, reasoning tokens, duration totals/days, and zero-cost audio days in summary and /usage", async () => {
+    const dir = await testDirectory();
+    const db = new Database(join(dir, "app.sqlite"), { create: true });
+    let clock = nowMs;
+    const telemetry = new SqliteTelemetryContext(db, () => clock);
+
+    // Day 1 (two days ago): zero-cost local STT / Live Voice only.
+    clock = nowMs - 2 * 86_400_000;
+    telemetry.recordExternalUsage({
+      caller: "stt",
+      operation: "stt",
+      provider: "mlx_whisper",
+      model: "whisper-large-v3-turbo",
+      requests: 1,
+      durationSeconds: 45,
+      costUsd: 0,
+      costSource: "local",
+      nowMs: clock,
+    });
+
+    // Day 3 (today): cloud STT (session-less -> other), session-attributed TTS, and reasoning chat.
+    clock = nowMs;
+    telemetry.recordExternalUsage({
+      caller: "stt",
+      operation: "stt",
+      provider: "deepgram",
+      model: "nova-3",
+      requests: 1,
+      durationSeconds: 60,
+      costUsd: 0.0043,
+      costSource: "estimate",
+      nowMs: clock,
+    });
+    telemetry.recordExternalUsage({
+      caller: "tts",
+      operation: "tts",
+      sessionId: "main",
+      provider: "openrouter",
+      model: "deepgram/aura-2",
+      requests: 1,
+      costUsd: 0.012,
+      costSource: "estimate",
+      nowMs: clock,
+    });
+    telemetry.recordLedgerUsage({
+      caller: "main",
+      provider: "openrouter",
+      model: "openai/o3",
+      requests: 1,
+      inputTokens: 1_000,
+      outputTokens: 200,
+      reasoningTokens: 450,
+      costUsd: 0.05,
+      nowMs: clock,
+    });
+    telemetry
+      .openSpan({
+        name: "gen_ai.chat",
+        attributes: {
+          [GEN_AI_ATTRS.OPERATION_NAME]: "chat",
+          [AGENT_ATTRS.CALLER]: "main",
+          [AGENT_ATTRS.SESSION_ID]: "main",
+          [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: 1_000,
+          [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: 200,
+          [GEN_AI_ATTRS.USAGE_REASONING_TOKENS]: 450,
+          [AGENT_ATTRS.COST_USD]: 0.05,
+        },
+      })
+      .end();
+
+    const summary = buildUsageSummary({
+      db,
+      days: 3,
+      retentionDays: 30,
+      nowMs,
+      sessions: new Map([["main", "Main"]]),
+      redactor: { restrictedHosts: new Set() },
+      budgets: [{ key: "shadow_daily_usd", unit: "usd", used: 0.01, limit: 0.5 }],
+    });
+
+    expect(summary.totals?.cost_usd).toBeCloseTo(0.0663, 9);
+    expect(summary.totals?.requests).toBe(4);
+    expect((summary.totals as Record<string, unknown>)?.reasoning_tokens).toBe(450);
+    expect((summary.totals as Record<string, unknown>)?.duration_seconds).toBe(105);
+    expect((summary.days?.[0] as Record<string, unknown>)?.duration_seconds).toBe(45);
+    expect((summary.days?.[2] as Record<string, unknown>)?.reasoning_tokens).toBe(450);
+
+    const rows = (dimension: string) =>
+      summary.groups?.find((g) => g.dimension === dimension)?.rows ?? [];
+    expect(
+      rows("caller")
+        .map((r) => r.key)
+        .sort(),
+    ).toEqual(["main", "stt", "tts"]);
+    const mainSession = rows("session").find((r) => r.key === "main");
+    const otherSession = rows("session").find((r) => r.key === "other");
+    expect(mainSession?.cost_usd).toBeCloseTo(0.062, 9);
+    expect((mainSession as Record<string, unknown>)?.reasoning_tokens).toBe(450);
+    expect(otherSession?.cost_usd).toBeCloseTo(0.0043, 9);
+
+    const formatted = formatUsageCommand(summary);
+    expect(formatted).toContain("Reasoning `450`");
+    expect(formatted).toContain("Audio `1m 45s`");
+    expect(formatted).toContain("- 2026-12-23 — **$0.00** · `45s`");
+    expect(formatted).toContain("- `shadow_daily_usd` — **$0.01** / $0.50");
+    db.close();
+  });
+
   it("builds a 30-day summary at the retention cap (50,000 spans, 10,000 ledger rows) in under 100 ms", async () => {
     const dir = await testDirectory();
     const db = new Database(join(dir, "app.sqlite"), { create: true });

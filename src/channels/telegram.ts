@@ -282,7 +282,7 @@ export interface TelegramChannelOptions {
   maxDebounceMs?: number;
   apiBaseUrl?: string;
   fetchImpl?: TelegramFetch;
-  transcribeVoice?: (audioPath: string) => Promise<string>;
+  transcribeVoice?: (audioPath: string, options?: { durationSeconds?: number }) => Promise<string>;
   mediaEnabled?: boolean;
   maxDownloadBytes?: number;
   maxImagesPerMessage?: number;
@@ -410,7 +410,10 @@ export class TelegramChannel implements Channel {
   private readonly maxDebounceMs: number;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: TelegramFetch;
-  private readonly transcribeVoice?: (audioPath: string) => Promise<string>;
+  private readonly transcribeVoice?: (
+    audioPath: string,
+    options?: { durationSeconds?: number },
+  ) => Promise<string>;
   private readonly mediaEnabled: boolean;
   private readonly maxDownloadBytes: number;
   private readonly maxImagesPerMessage: number;
@@ -1438,7 +1441,7 @@ export class TelegramChannel implements Channel {
       }
       try {
         const transcript = await this.withTyping(chatId, () =>
-          this.downloadAndTranscribe(voiceMedia.file_id),
+          this.downloadAndTranscribe(voiceMedia.file_id, voiceMedia.duration),
         );
         if (!transcript) {
           await this.sendText(chatId, "Voice note transcribed to empty text.");
@@ -1614,7 +1617,7 @@ export class TelegramChannel implements Channel {
         }
         if (this.transcribeVoice && (!vn.file_size || vn.file_size <= this.maxDownloadBytes)) {
           try {
-            transcript = await this.downloadAndTranscribe(vn.file_id);
+            transcript = await this.downloadAndTranscribe(vn.file_id, vn.duration);
           } catch {
             // Fall back to visual frame if transcription fails.
           }
@@ -1712,7 +1715,7 @@ export class TelegramChannel implements Channel {
     return { bytes, filePath };
   }
 
-  private async downloadAndTranscribe(fileId: string): Promise<string> {
+  private async downloadAndTranscribe(fileId: string, durationSeconds?: number): Promise<string> {
     if (!this.transcribeVoice) throw new Error("Voice transcriber not configured");
     const { bytes, filePath } = await this.downloadTelegramFile(fileId);
 
@@ -1721,7 +1724,12 @@ export class TelegramChannel implements Channel {
       const ext = extname(filePath) || ".ogg";
       const localPath = join(workDir, `voice${ext}`);
       await writeFile(localPath, bytes, { mode: 0o600 });
-      return (await this.transcribeVoice(localPath)).trim();
+      return (
+        await this.transcribeVoice(
+          localPath,
+          durationSeconds !== undefined ? { durationSeconds } : undefined,
+        )
+      ).trim();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

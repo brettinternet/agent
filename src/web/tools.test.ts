@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   assertSafePublicUrl,
+  createWebTools,
   extractJsonLd,
   fetchPublicUrl,
   htmlToReadableText,
@@ -437,5 +438,133 @@ describe("web_search and SSRF-safe web_fetch", () => {
         urls: ["https://recipes.example.com/banana-bread"],
       },
     ]);
+  });
+
+  it("attaches Responses API token and cost usage to web_search and web_fetch fallback tool results", async () => {
+    const tools = createWebTools(
+      {
+        search_enabled: true,
+        fetch_enabled: true,
+        search_provider: "openrouter",
+        search_model: "openai/gpt-4o-mini",
+        fetch_fallback_engine: "parallel",
+      },
+      {
+        apiKey: "or-synthetic",
+        resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async (url, init) => {
+          if (url === "https://openrouter.ai/api/v1/responses") {
+            const body = JSON.parse(String(init?.body ?? "{}")) as {
+              tools?: Array<{ type?: string }>;
+            };
+            if (body.tools?.[0]?.type === "openrouter:web_fetch") {
+              return Response.json({
+                output: [
+                  {
+                    type: "openrouter:web_fetch",
+                    status: "completed",
+                    url: "https://example.com/protected",
+                    httpStatus: 200,
+                    title: "Protected Article",
+                    content: "Full rendered article body with detailed explanation.",
+                  },
+                ],
+                usage: {
+                  input_tokens: 400,
+                  output_tokens: 40,
+                  cost: 0.0035,
+                },
+              });
+            }
+            return Response.json({
+              output: [
+                {
+                  type: "message",
+                  content: [
+                    {
+                      type: "output_text",
+                      text: "Grounded answer.",
+                      annotations: [{ type: "url_citation", url: "https://example.com/source" }],
+                    },
+                  ],
+                },
+              ],
+              usage: {
+                input_tokens: 500,
+                output_tokens: 150,
+                input_tokens_details: { cached_tokens: 100 },
+                output_tokens_details: { reasoning_tokens: 40 },
+                cost: 0.006,
+              },
+            });
+          }
+          return new Response("Forbidden", { status: 403 });
+        },
+      },
+    );
+
+    const searchTool = tools.find((t) => t.name === "web_search");
+    const fetchTool = tools.find((t) => t.name === "web_fetch");
+    if (!searchTool || !fetchTool) {
+      throw new Error("Expected web_search and web_fetch tools");
+    }
+
+    const runTool = (
+      tool: (typeof tools)[number],
+      args: Record<string, unknown>,
+    ): Promise<{
+      usage?: {
+        input: number;
+        output: number;
+        cacheRead: number;
+        reasoning?: number;
+        cost: { total: number };
+      };
+    }> => (tool.execute as (a: unknown, c: unknown, api: unknown) => Promise<never>)(args, {}, {});
+
+    const searchRes = await runTool(searchTool, { queries: ["q1", "q2"] });
+    expect(searchRes.usage).toMatchObject({
+      input: 1000,
+      output: 300,
+      cacheRead: 200,
+      reasoning: 80,
+      cost: { total: 0.012 },
+    });
+
+    const fetchRes = await runTool(fetchTool, { url: "https://example.com/protected" });
+    expect(fetchRes.usage).toMatchObject({
+      input: 400,
+      output: 40,
+      cost: { total: 0.0035 },
+    });
+
+    // OpenAI Responses API falls back to model token rates plus per-search-call fee.
+    const openaiTools = createWebTools(
+      {
+        search_enabled: true,
+        fetch_enabled: false,
+        search_provider: "openai",
+        search_model: "gpt-4o-mini",
+        fetch_fallback_engine: "off",
+      },
+      {
+        resolveOpenAIAuth: async () => "oa-synthetic",
+        fetchImpl: async () =>
+          Response.json({
+            output: [
+              { type: "web_search_call", status: "completed" },
+              {
+                type: "message",
+                content: [{ type: "output_text", text: "OpenAI grounded answer." }],
+              },
+            ],
+            usage: { input_tokens: 1_000, output_tokens: 500 },
+          }),
+      },
+    );
+    const oaSearch = openaiTools.find((t) => t.name === "web_search");
+    if (!oaSearch) throw new Error("Expected OpenAI web_search tool");
+    const oaRes = await runTool(oaSearch, { query: "q" });
+    expect(oaRes.usage?.cost.total).toBeGreaterThan(0.01);
   });
 });

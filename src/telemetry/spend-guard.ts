@@ -46,7 +46,7 @@ export function stripBudgetExceededPrefix(text: string): string {
 }
 
 export interface DailyBudgetUsage {
-  readonly key: "daily_usd" | "live_voice_daily_minutes";
+  readonly key: "daily_usd" | "shadow_daily_usd" | "live_voice_daily_minutes";
   readonly unit: "usd" | "seconds";
   readonly used: number;
   readonly limit: number;
