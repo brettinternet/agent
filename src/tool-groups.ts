@@ -268,7 +268,7 @@ export function buildToolCatalog(
     renderCatalogPrompt() {
       if (groups.length === 0) return "";
       const lines = [
-        "Tool groups available for `run_deep_task` `tool_groups`:",
+        "Tool groups available for `run_deep_task` / `schedule_create` / `schedule_update` `tool_groups`:",
         ...groups.map((g) => `- \`${g.id}\`: ${g.summary}`),
       ];
       return lines.join("\n");

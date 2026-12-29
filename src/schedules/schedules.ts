@@ -20,12 +20,13 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { extractAssistantText, formatCompactDuration } from "../context.ts";
+import { WORKER_EXCLUDED_TOOLS } from "../deep-worker.ts";
 import { isNoReply } from "../inbox/store.ts";
 import { type ActiveChannels, buildChannelFormattingInstructions } from "../kernel/prefix.ts";
 import { isThinkingLevel } from "../models.ts";
 import type { ContextLabelState } from "../policy/labels.ts";
 import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "../skills/loader.ts";
-import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
+import { SKILL_SCRIPT_APPROVE_TOOL_NAME, type SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
 import {
   computeNextRun,
@@ -61,8 +62,8 @@ export const SCHEDULE_MUTATION_TOOLS = [
 ] as const;
 
 const SCHEDULE_EXCLUDED_TOOLS = new Set<string>([
-  "run_deep_task",
-  "deep_task_status",
+  ...WORKER_EXCLUDED_TOOLS,
+  SKILL_SCRIPT_APPROVE_TOOL_NAME,
   ...SCHEDULE_MUTATION_TOOLS,
 ]);
 

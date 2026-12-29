@@ -1086,6 +1086,10 @@ describe("AgentService core durability, security, and approval gates", () => {
           : undefined;
         const childTools = (await child?.agent(context))?.tools.map((t) => t.name) ?? [];
         expect(childTools).not.toContain("run_deep_task");
+        expect(childTools).not.toContain("schedule_state");
+        expect(childTools).not.toContain("ask_user");
+        expect(childTools).not.toContain("create_handoff");
+        expect(childTools).not.toContain("skill_script_approve");
         if (job.label === "Watch digest") {
           expect(childTools).toContain("watch_inbox");
           expect(childTools).not.toContain("enable_tools");

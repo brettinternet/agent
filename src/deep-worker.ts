@@ -47,17 +47,19 @@ export function buildDeepWorkerInstructions(channels?: ActiveChannels): string {
 
 export const DEEP_WORKER_INSTRUCTIONS = buildDeepWorkerInstructions();
 
-const WORKER_EXCLUDED_TOOLS = new Set([
+export const WORKER_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "ask_user",
   "create_handoff",
   "run_deep_task",
   "deep_task_status",
+  "skill_script_approve",
   "schedule_create",
   "schedule_update",
   "schedule_pause",
   "schedule_resume",
   "schedule_delete",
   "schedule_run_now",
+  "schedule_state",
 ]);
 const WORKER_BASE_CORE_TOOLS = [
   "memory_search",

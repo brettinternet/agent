@@ -16,9 +16,11 @@ import {
 } from "../channels/commands.ts";
 import { TelegramChannel } from "../channels/telegram.ts";
 import { AgentConfigSchema } from "../config.ts";
+import { WORKER_EXCLUDED_TOOLS } from "../deep-worker.ts";
 import { openService } from "../service.ts";
+import { SKILL_SCRIPT_APPROVE_TOOL_NAME } from "../skills/scripts.ts";
 import { fake, testDirectory as makeTestDir } from "../tests/test-support.ts";
-import { type ScheduleRunEvent, SchedulesDoc } from "./schedules.ts";
+import { SCHEDULE_MUTATION_TOOLS, type ScheduleRunEvent, SchedulesDoc } from "./schedules.ts";
 import { SCHEDULE_WORKER_STATE_TOOLS, ScheduleStateStore } from "./state.ts";
 
 const tempDirs: string[] = [];
@@ -188,11 +190,15 @@ describe("durable recurring schedules", () => {
       expect(events[0]?.catchUpDelayMs).toBe(2 * 3_600_000 + 25 * 60_000);
       expect(promptsSeen[0]).toContain("catch-up run");
 
-      // Mutating schedule tools and deep-task tools are excluded from scheduled worker sessions.
+      // Mutating schedule, interactive-only, approval, and deep-task tools are excluded from scheduled worker sessions.
       expect(childToolsSeen[0]?.length).toBeGreaterThan(0);
-      expect(childToolsSeen[0]).not.toContain("schedule_create");
-      expect(childToolsSeen[0]).not.toContain("schedule_delete");
+      for (const toolName of [...SCHEDULE_MUTATION_TOOLS, SKILL_SCRIPT_APPROVE_TOOL_NAME]) {
+        expect(WORKER_EXCLUDED_TOOLS.has(toolName)).toBe(true);
+        expect(childToolsSeen[0]).not.toContain(toolName);
+      }
       expect(childToolsSeen[0]).not.toContain("run_deep_task");
+      expect(childToolsSeen[0]).not.toContain("ask_user");
+      expect(childToolsSeen[0]).not.toContain("create_handoff");
 
       const afterFirst = (await service.listSchedules(true)).find((s) => s.id === "sched-brief");
       // Next run coalesced past 11:25 to 12:00 (not 10:00).
