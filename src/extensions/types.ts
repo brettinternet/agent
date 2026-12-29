@@ -25,9 +25,10 @@ import type { McpDescriptorCacheSummary } from "../mcp/descriptor-cache.ts";
 import type { MemoryStore } from "../memory/store.ts";
 import type { TranscriptIndex } from "../memory/transcript-index.ts";
 import type { ApprovalProvenance } from "../policy/gate.ts";
-import type { ToolLabel } from "../policy/labels.ts";
+import type { ContextLabelState, ToolLabel } from "../policy/labels.ts";
 import type { createReminderTask } from "../reminders.ts";
 import type { createScheduleTask } from "../schedules/schedules.ts";
+import type { ScheduleStateStore } from "../schedules/state.ts";
 import type { SkillCatalog } from "../skills/loader.ts";
 import type { createSkillScriptTask, SkillScriptStore } from "../skills/scripts.ts";
 import type { SystemToolsOptions } from "../system/tools.ts";
@@ -136,6 +137,8 @@ export interface ExtensionRuntimeContext<TConfig = unknown> {
   };
   readonly schedules?: {
     readonly task: ReturnType<typeof createScheduleTask>;
+    readonly stateStore?: ScheduleStateStore;
+    readonly getConversationLabels?: (conversationId: ConversationId) => ContextLabelState;
     readonly getRoot: () => Conversation;
     readonly getCatalog: () => ToolCatalog;
     readonly minIntervalMinutes?: number;
@@ -221,6 +224,11 @@ export interface AgentExtension<TConfig = any> {
   readonly mutatingTools?: readonly string[];
   /** Tool names included in the default `policy.approve` list (may still be conditionally allowlisted). */
   readonly defaultApproveTools?: readonly string[];
+  /**
+   * Tool names registered in Pi Durable and PolicyGate, but omitted from interactive/root sessions
+   * and the shared catalog (bound only to their owning worker runtime).
+   */
+  readonly workerOnlyTools?: readonly string[];
   /** Format approval summary, badge, title, warnings, and bounded preview fields for mutating tools. */
   readonly formatApproval?: (
     toolName: string,

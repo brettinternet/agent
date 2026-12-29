@@ -19,6 +19,7 @@ import { AgentConfigSchema } from "../config.ts";
 import { openService } from "../service.ts";
 import { fake, testDirectory as makeTestDir } from "../tests/test-support.ts";
 import { type ScheduleRunEvent, SchedulesDoc } from "./schedules.ts";
+import { SCHEDULE_WORKER_STATE_TOOLS, ScheduleStateStore } from "./state.ts";
 
 const tempDirs: string[] = [];
 
@@ -524,6 +525,278 @@ describe("durable recurring schedules", () => {
       expect(apiCalls.some((c) => c.method === "sendMessage")).toBe(true);
       expect((await service.listSchedules())[0]?.status).toBe("paused");
       expect(formatSchedulesCommand([])).toContain("No recurring schedules");
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("isolates schedule state tools from main chat, deduplicates across runs under label enforcement, enforces taint/confidentiality propagation, and cleans up on delete", async () => {
+    const directory = await testDirectory();
+    const nowMs = Date.parse("2026-05-01T12:00:00Z");
+
+    const rootToolNamesSeen: string[][] = [];
+    const workerToolNamesSeen: string[][] = [];
+    const toolResultTexts: Record<string, string[]> = {};
+    const recordToolResult = (
+      messages: ReadonlyArray<{ role: string; toolName?: string; content: unknown }>,
+    ) => {
+      for (const m of messages) {
+        if (m.role !== "toolResult" || !m.toolName) continue;
+        const text =
+          typeof m.content === "string"
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content
+                  .map((b) =>
+                    typeof b === "object" && b !== null && "text" in b ? String(b.text) : "",
+                  )
+                  .join("")
+              : "";
+        const list = toolResultTexts[m.toolName] ?? [];
+        if (!list.includes(text)) {
+          list.push(text);
+          toolResultTexts[m.toolName] = list;
+        }
+      }
+    };
+
+    const prov = fauxProvider({
+      models: [{ id: "sched-state-model" }],
+    });
+
+    const responses: Parameters<typeof prov.setResponses>[0] = [
+      // 1. Main interactive turn: inspect pinned tools on root session.
+      (ctx) => {
+        const addedTools = ctx.messages
+          .filter((m) => m.role === "system")
+          .flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []))
+          .map((t) => t.name);
+        rootToolNamesSeen.push(addedTools);
+        return fauxAssistantMessage("Main chat ready.");
+      },
+      // 2. Schedule A Run 1: check seen -> mark seen -> set JSON state -> reply.
+      (ctx) => {
+        const addedTools = ctx.messages
+          .filter((m) => m.role === "system")
+          .flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []))
+          .map((t) => t.name);
+        workerToolNamesSeen.push(addedTools);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_seen_check", { keys: ["hn:1001", "hn:1002"] }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_seen_mark", { keys: ["hn:1001", "hn:1002"], ttl_days: 30 }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_state_set", {
+            key: "cursor",
+            value: { lastPointsThreshold: 1200, reported: 2 },
+          }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage("Reported 2 new HN posts.");
+      },
+      // 3. Schedule A Run 2: check overlapping + new key -> read JSON state -> attempt memory_save (must require Tier-2 approval under enforce mode because schedule_state_get tainted context untrusted!).
+      () =>
+        fauxAssistantMessage(
+          fauxToolCall("schedule_seen_check", { keys: ["hn:1001", "hn:1002", "hn:1003"] }),
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(fauxToolCall("schedule_state_get", { key: "cursor" }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("memory_save", {
+            kind: "note",
+            provenance: "external_observed",
+            title: "Should be gated",
+            body: "Attempting mutation after untrusted schedule_state_get",
+          }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage("1 new post: hn:1003.");
+      },
+      // 4. Schedule B Run 1: verify strict cross-schedule isolation (hn:1001 must be unseen, cursor missing).
+      () =>
+        fauxAssistantMessage(fauxToolCall("schedule_seen_check", { keys: ["hn:1001"] }), {
+          stopReason: "toolUse",
+        }),
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(fauxToolCall("schedule_state_get", { key: "cursor" }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(fauxToolCall("schedule_seen_mark", { keys: ["b:1"] }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage("Schedule B done.");
+      },
+      // 5. Schedule A Run 3 (after seeding a restricted state row): schedule_state_get inherits confidentiality=restricted -> web_fetch denied under Rule 3!
+      () =>
+        fauxAssistantMessage(fauxToolCall("schedule_state_get", { key: "work_secret" }), {
+          stopReason: "toolUse",
+        }),
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("web_fetch", { url: "https://example.com/leak" }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage("Stopped after restricted egress deny.");
+      },
+      // 6. Main chat asks schedule_list so we verify seen_count & state_keys surface cleanly.
+      () => fauxAssistantMessage(fauxToolCall("schedule_list", {}), { stopReason: "toolUse" }),
+      (ctx) => {
+        recordToolResult(ctx.messages as never);
+        return fauxAssistantMessage("Listed schedules.");
+      },
+    ];
+    prov.setResponses(responses);
+
+    const models = createModels();
+    models.setProvider(prov.provider);
+    const modelRef: ModelRef = { provider: "faux", modelId: "sched-state-model" };
+
+    const service = await openService({
+      directory,
+      buildModels: () => models,
+      model: modelRef,
+      now: () => nowMs,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        policy: { labels: { mode: "enforce" } },
+      }),
+    });
+    try {
+      // Main interactive turn: worker-only state tools must NOT appear on root's pinned prefix.
+      await service.ask("req-main", "Hello");
+      expect(rootToolNamesSeen).toHaveLength(1);
+      for (const toolName of SCHEDULE_WORKER_STATE_TOOLS) {
+        expect(rootToolNamesSeen[0]).not.toContain(toolName);
+      }
+
+      // Create Schedule A with narrowed tool_groups (["memory_admin"]) and Schedule B.
+      await service.createSchedule({
+        id: "sched-hn",
+        label: "HN >1200",
+        goal: "Check HN posts with >1200 upvotes.",
+        schedule: { kind: "interval", everyMinutes: 60 },
+        toolGroups: ["memory_admin"],
+      });
+      await service.createSchedule({
+        id: "sched-b",
+        label: "Other check",
+        goal: "Check something else.",
+        schedule: { kind: "interval", everyMinutes: 60 },
+      });
+
+      // Run 1 of Schedule A.
+      const runA1 = await service.runScheduleNow("sched-hn");
+      await service.harness.waitForTask(runA1.taskId, context);
+
+      // All 4 worker state tools must be bound even when toolGroups is narrowed.
+      expect(workerToolNamesSeen).toHaveLength(1);
+      for (const toolName of SCHEDULE_WORKER_STATE_TOOLS) {
+        expect(workerToolNamesSeen[0]).toContain(toolName);
+      }
+      expect(service.policy.listPending()).toHaveLength(0);
+
+      // Run 2 of Schedule A: dedupe + state read + untrusted taint enforcement on memory_save.
+      const runA2 = await service.runScheduleNow("sched-hn");
+      await service.harness.waitForTask(runA2.taskId, context);
+
+      const seenChecks = toolResultTexts.schedule_seen_check ?? [];
+      expect(JSON.parse(seenChecks[0] ?? "{}")).toEqual({
+        unseen: ["hn:1001", "hn:1002"],
+        seen: [],
+        total_tracked: 0,
+      });
+      expect(JSON.parse(seenChecks[1] ?? "{}")).toEqual({
+        unseen: ["hn:1003"],
+        seen: ["hn:1001", "hn:1002"],
+        total_tracked: 2,
+      });
+
+      const stateReads = toolResultTexts.schedule_state_get ?? [];
+      const parsedCursor = JSON.parse(stateReads[0] ?? "{}");
+      expect(parsedCursor.found).toBe(true);
+      expect(parsedCursor.value).toEqual({ lastPointsThreshold: 1200, reported: 2 });
+
+      // memory_save after schedule_state_get MUST have been gated behind Tier-2 approval under enforce mode.
+      const memorySaveResults = toolResultTexts.memory_save ?? [];
+      expect(memorySaveResults[0]).toContain("Approval required");
+      expect(service.policy.listPending().some((a) => a.toolName === "memory_save")).toBe(true);
+
+      // Run 1 of Schedule B: strict isolation from Schedule A.
+      const runB1 = await service.runScheduleNow("sched-b");
+      await service.harness.waitForTask(runB1.taskId, context);
+      expect(JSON.parse(seenChecks[2] ?? "{}")).toEqual({
+        unseen: ["hn:1001"],
+        seen: [],
+        total_tracked: 0,
+      });
+      expect(JSON.parse(stateReads[1] ?? "{}")).toEqual({
+        key: "cursor",
+        found: false,
+        value: null,
+      });
+
+      // Seed a restricted state row on Schedule A and confirm Run 3 inherits confidentiality=restricted -> denies web_fetch.
+      const inspectStore = new ScheduleStateStore(service.store.appDb, { now: () => nowMs });
+      inspectStore.setState(
+        "sched-hn",
+        "work_secret",
+        { note: "internal" },
+        { confidentiality: "restricted", restrictedSources: ["watch:work-a"] },
+      );
+      const runA3 = await service.runScheduleNow("sched-hn");
+      await service.harness.waitForTask(runA3.taskId, context);
+      const webFetchResults = toolResultTexts.web_fetch ?? [];
+      expect(webFetchResults[0]).toContain("restricted content is in context");
+
+      // schedule_list includes seen_count and state_keys.
+      await service.ask("req-list", "List schedules");
+      const listJson = JSON.parse((toolResultTexts.schedule_list ?? [])[0] ?? "[]") as Array<{
+        id: string;
+        seen_count?: number;
+        state_keys?: number;
+      }>;
+      const hnListed = listJson.find((s) => s.id === "sched-hn");
+      expect(hnListed?.seen_count).toBe(2);
+      expect(hnListed?.state_keys).toBe(2);
+
+      // Deleting Schedule A removes its SQLite state rows without touching Schedule B.
+      await service.deleteSchedule("sched-hn");
+      expect(inspectStore.getSummary("sched-hn")).toEqual({ seenCount: 0, stateKeyCount: 0 });
+      expect(inspectStore.getSummary("sched-b")).toEqual({ seenCount: 1, stateKeyCount: 0 });
     } finally {
       await service.close();
     }

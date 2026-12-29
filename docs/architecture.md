@@ -49,8 +49,11 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   active chat ID), `session_event_meta` / `session_events` (channel-neutral Live
   Event Bus durable replay log with monotonic per-session `seq`, indexed
   `seq > lastSeq` replay, bounded retention, and truncated-cursor snapshot
-  fallback), and `artifacts` (channel-neutral Artifact Store metadata with
-  SHA-256 ETags, 4 KiB UTF-8 inline previews, and TTL/count retention).
+  fallback), `schedule_seen` / `schedule_state` (schedule-scoped deduplication
+  sets and bounded JSON checkpoints for recurring workers, isolated from
+  personal memory and cleaned up on schedule deletion), and `artifacts`
+  (channel-neutral Artifact Store metadata with SHA-256 ETags, 4 KiB UTF-8
+  inline previews, and TTL/count retention).
 - `.state/artifacts/` stores immutable owner-only (`0600`) artifact blobs
   (rendered SVG visuals, typed `create_draft` drafts with validated
   `channel`/`to`/`subject` hand-off metadata on `artifact.created.draft`,

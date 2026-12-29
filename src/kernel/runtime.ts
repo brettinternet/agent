@@ -462,6 +462,7 @@ export interface AssembleKernelRuntimeOptions {
   readonly catalog: ToolCatalog;
   readonly baseTools: readonly ToolRegistration[];
   readonly extensionTools: readonly ToolRegistration[];
+  readonly excludeFromRootTools?: ReadonlySet<string>;
   readonly installedExtensions: readonly Extension[];
   // biome-ignore lint/suspicious/noExplicitAny: Pi Durable Task definition variance
   readonly extraCoreTasks?: readonly any[];
@@ -839,7 +840,10 @@ export async function assembleKernelRuntime(
   allToolsRef = allTools;
   const allToolsByName = new Map<string, ToolRegistration>(allTools.map((t) => [t.name, t]));
   policy.setTools(allToolsByName);
-  const rootTools = allTools;
+  const rootTools =
+    options.excludeFromRootTools && options.excludeFromRootTools.size > 0
+      ? allTools.filter((t) => !options.excludeFromRootTools?.has(t.name))
+      : allTools;
 
   const routingInstructions = buildRoutingInstructions({ catalog, channels: activeChannels });
 

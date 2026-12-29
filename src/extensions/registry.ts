@@ -270,6 +270,18 @@ export function getExtensionDefaultApproveToolNames(
   return [...names];
 }
 
+export function collectExtensionWorkerOnlyToolNames(
+  extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,
+): Set<string> {
+  const names = new Set<string>();
+  for (const ext of extensions) {
+    for (const toolName of ext.workerOnlyTools ?? []) {
+      names.add(toolName);
+    }
+  }
+  return names;
+}
+
 export function getExtensionForMutatingTool(
   toolName: string,
   extensions: readonly AgentExtension[] = AGENT_EXTENSIONS,

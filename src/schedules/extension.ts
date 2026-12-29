@@ -18,18 +18,28 @@ import {
   type UpdateScheduleInput,
   updateSchedule,
 } from "./schedules.ts";
+import {
+  createScheduleWorkerStateTools,
+  SCHEDULE_WORKER_STATE_TOOLS,
+  ScheduleStateStore,
+  ScheduleWorkerScopeDoc,
+} from "./state.ts";
 
 export {
   type CreateScheduleInput,
   createSchedule,
   createScheduleTask,
+  createScheduleWorkerStateTools,
   deleteSchedule,
   listSchedules,
   pauseSchedule,
   resumeSchedule,
   runScheduleNow,
+  SCHEDULE_WORKER_STATE_TOOLS,
   type ScheduleRecord,
   type ScheduleRunHandler,
+  ScheduleStateStore,
+  ScheduleWorkerScopeDoc,
   type UpdateScheduleInput,
   updateSchedule,
 };
@@ -122,19 +132,28 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
     }
   },
   defaultApproveTools: ["schedule_create", "schedule_update"],
+  workerOnlyTools: [...SCHEDULE_WORKER_STATE_TOOLS],
   extension(ctx) {
     if (!ctx.schedules) {
       return defineExtension({ name: "schedules", tools: [] });
     }
+    const scheduleTools = createScheduleTools(ctx.schedules.task, {
+      getRoot: ctx.schedules.getRoot,
+      catalog: ctx.schedules.getCatalog,
+      now: ctx.now,
+      minIntervalMinutes: ctx.schedules.minIntervalMinutes,
+      abortTask: ctx.schedules.abortTask,
+      stateStore: ctx.schedules.stateStore,
+    });
+    const workerStateTools = ctx.schedules.stateStore
+      ? createScheduleWorkerStateTools(ctx.schedules.stateStore, {
+          now: ctx.now,
+          getConversationLabels: ctx.schedules.getConversationLabels,
+        })
+      : [];
     return defineExtension({
       name: "schedules",
-      tools: createScheduleTools(ctx.schedules.task, {
-        getRoot: ctx.schedules.getRoot,
-        catalog: ctx.schedules.getCatalog,
-        now: ctx.now,
-        minIntervalMinutes: ctx.schedules.minIntervalMinutes,
-        abortTask: ctx.schedules.abortTask,
-      }),
+      tools: [...scheduleTools, ...workerStateTools],
       tasks: [ctx.schedules.task],
     });
   },
@@ -146,6 +165,10 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
     schedule_resume: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     schedule_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     schedule_run_now: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_seen_check: { integrity: "trusted", confidentiality: "private" },
+    schedule_seen_mark: { integrity: "trusted", confidentiality: "private" },
+    schedule_state_get: { integrity: "untrusted", confidentiality: "private" },
+    schedule_state_set: { integrity: "trusted", confidentiality: "private" },
   },
   toolGroups: [
     {

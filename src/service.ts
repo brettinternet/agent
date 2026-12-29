@@ -36,6 +36,7 @@ import {
   collectExtensionOperatorDestinations,
   collectExtensionRestrictedReadRoots,
   collectExtensionSkills,
+  collectExtensionWorkerOnlyToolNames,
   getExtensionStatusSummary,
   instantiateAgentExtensions,
 } from "./extensions/registry.ts";
@@ -132,6 +133,7 @@ import {
   runScheduleNow,
   type ScheduleRecord,
   type ScheduleRunHandler,
+  ScheduleStateStore,
   type UpdateScheduleInput,
   updateSchedule,
 } from "./schedules/extension.ts";
@@ -813,6 +815,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     config.extensions,
     runtimeExtensions,
   );
+  const workerOnlyToolNames = collectExtensionWorkerOnlyToolNames(runtimeExtensions);
 
   let boundExtractRef: BoundExtractHelper | null = null;
   const {
@@ -827,7 +830,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       policy,
       restrictedHosts,
       operatorSuppliedDestinations: scriptOperatorDestinations,
-      getTools: () => runtimeRef?.allTools ?? [],
+      getTools: () => (runtimeRef?.allTools ?? []).filter((t) => !workerOnlyToolNames.has(t.name)),
       telemetry: stores.telemetry,
       extract: (artifactOrText, question, schema, callOptions) => {
         if (!boundExtractRef) {
@@ -870,6 +873,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
   });
 
+  const scheduleState = new ScheduleStateStore(stores.store.appDb, { now: nowFn });
+
   const scheduleTask = createScheduleTask({
     getPrimaryModel: () => ({
       model: options.model,
@@ -882,6 +887,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       unharness: config.channels.unharness.enabled,
       telegram: config.channels.telegram.enabled,
     },
+    stateStore: scheduleState,
     catalog: () => {
       if (!catalogRef) throw new Error("Tool catalog not initialized");
       return catalogRef;
@@ -1074,6 +1080,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       if (!runtimeRef) throw new Error("Agent harness not initialized");
       return runtimeRef.harness.abortTask(taskId, ctx);
     },
+    stateStore: scheduleState,
   };
 
   const installedAgentExtensions = instantiateAgentExtensions(
@@ -1122,6 +1129,8 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
       },
       schedules: {
         task: scheduleTask,
+        stateStore: scheduleState,
+        getConversationLabels: (conversationId) => policy.getConversationLabels(conversationId),
         getRoot: () => {
           if (!runtimeRef) throw new Error("Agent root conversation not initialized");
           return runtimeRef.root;
@@ -1164,7 +1173,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const catalog = buildToolCatalog(
     [
       ...baseTools.map((t) => t.name),
-      ...extensionTools.map((t) => t.name),
+      ...extensionTools.map((t) => t.name).filter((name) => !workerOnlyToolNames.has(name)),
       "run_deep_task",
       "deep_task_status",
     ],
@@ -1295,6 +1304,7 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     catalog,
     baseTools,
     extensionTools,
+    excludeFromRootTools: workerOnlyToolNames,
     installedExtensions: installedAgentExtensions,
     extraCoreTasks: [escalationTask],
     restrictedHosts,
