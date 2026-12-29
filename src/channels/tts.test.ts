@@ -277,6 +277,39 @@ describe("src/channels/tts", () => {
       expect(ttsCaller?.cost_usd ?? 0).toBeGreaterThan(0);
       expect(ttsModel?.cost_usd).toBeCloseTo(ttsCaller?.cost_usd ?? 0, 9);
       expect(mainSession?.cost_usd ?? 0).toBeGreaterThanOrEqual(ttsCaller?.cost_usd ?? 0);
+
+      // Push the older assistant message past a 200-event history page boundary (e.g. after /new).
+      service.events.emitDurable({
+        type: "marker.created",
+        markerId: "marker_reset_1",
+        kind: "context_reset",
+        label: "New session",
+      });
+      for (let i = 0; i < 210; i += 1) {
+        service.events.emitDurable({
+          type: "message.created",
+          messageId: `msg_newer_${i}`,
+          role: "assistant",
+          origin: "user",
+          parts: [{ type: "text", text: `Newer reply ${i}` }],
+        });
+      }
+
+      const olderOk = await fetch(
+        `${base}/usp/v1/sessions/main/messages/${assistantMsg.data.message_id}/speech`,
+        {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ model: "deepgram/aura-2", voice: "aura-2-apollo-en" }),
+        },
+      );
+      expect(olderOk.status).toBe(200);
+      expect(synthesized).toHaveLength(2);
+      expect(synthesized[1]?.body).toMatchObject({
+        model: "deepgram/aura-2",
+        voice: "aura-2-apollo-en",
+        input: "System checks are green.",
+      });
     } finally {
       await channel.stop();
       await service.close();

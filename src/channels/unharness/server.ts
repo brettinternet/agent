@@ -16,6 +16,7 @@ import {
   DevicePresenceRequestSchema,
   type DevicePresenceResponse,
   type ErrorCode,
+  type HistoryQuery,
   type InfoResponse,
   MessageFeedbackRequestSchema,
   type MessageFeedbackResponse,
@@ -4153,15 +4154,15 @@ export class UnharnessChannel {
   }
 
   private extractSessionMessageText(runtime: UspSessionRuntime, messageId: string): string {
-    let latestText = "";
     let beforeSeq: number | undefined;
-    for (let page = 0; page < 50; page += 1) {
-      const history = runtime.log.getHistory({
-        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
-        limit: 200,
-      });
-      for (const ev of history.events) {
+    while (true) {
+      const query: HistoryQuery =
+        beforeSeq !== undefined ? { before_seq: beforeSeq, limit: 200 } : { limit: 200 };
+      const history = runtime.log.getHistory(query);
+      for (let i = history.events.length - 1; i >= 0; i -= 1) {
+        const ev = history.events[i];
         if (
+          ev &&
           (ev.event === "message.created" || ev.event === "message.updated") &&
           ev.data.message_id === messageId &&
           Array.isArray(ev.data.parts)
@@ -4178,16 +4179,16 @@ export class UnharnessChannel {
             .map((p) => p.text)
             .join("\n")
             .trim();
-          if (text.length > 0) latestText = text;
+          if (text.length > 0) return text;
         }
       }
       if (!history.has_more || history.events.length === 0) break;
       const firstSeq =
         typeof history.events[0]?.data.seq === "number" ? history.events[0].data.seq : undefined;
-      if (firstSeq === undefined || firstSeq === beforeSeq) break;
+      if (firstSeq === undefined || (beforeSeq !== undefined && firstSeq >= beforeSeq)) break;
       beforeSeq = firstSeq;
     }
-    return latestText;
+    return "";
   }
 
   private async handleMessageSpeech(
