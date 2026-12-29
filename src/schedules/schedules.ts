@@ -23,6 +23,7 @@ import { extractAssistantText, formatCompactDuration } from "../context.ts";
 import { isNoReply } from "../inbox/store.ts";
 import { type ActiveChannels, buildChannelFormattingInstructions } from "../kernel/prefix.ts";
 import { isThinkingLevel } from "../models.ts";
+import type { ContextLabelState } from "../policy/labels.ts";
 import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "../skills/loader.ts";
 import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
@@ -36,6 +37,7 @@ import {
   validateScheduleSpec,
 } from "./cron.ts";
 import {
+  createScheduleStateAdminTool,
   SCHEDULE_WORKER_STATE_TOOLS,
   type ScheduleStateStore,
   ScheduleWorkerScopeDoc,
@@ -55,6 +57,7 @@ export const SCHEDULE_MUTATION_TOOLS = [
   "schedule_resume",
   "schedule_delete",
   "schedule_run_now",
+  "schedule_state",
 ] as const;
 
 const SCHEDULE_EXCLUDED_TOOLS = new Set<string>([
@@ -1367,6 +1370,7 @@ export interface ScheduleToolsOptions {
   readonly minIntervalMinutes?: number;
   readonly abortTask?: (taskId: TaskId, ctx: Context) => Promise<"marked" | "terminal">;
   readonly stateStore?: ScheduleStateStore;
+  readonly getConversationLabels?: (conversationId: ConversationId) => ContextLabelState;
 }
 
 export function createScheduleTools(
@@ -1384,7 +1388,7 @@ export function createScheduleTools(
   const scheduleCreate = defineTool({
     name: "schedule_create",
     description:
-      "Create a durable recurring agent activity (survives restarts and sleep/wake with single coalesced catch-up). Runs each occurrence in an isolated session using the primary model by default (or `model: 'deep'` for heavy routines) and stays silent on `NO_REPLY`. Requires Tier-2 operator approval.",
+      "Create a durable recurring agent activity (survives restarts and sleep/wake with single coalesced catch-up). Runs each occurrence in an isolated session using the primary model by default (or `model: 'deep'` for heavy routines) and stays silent on `NO_REPLY`. Worker runs automatically receive schedule-scoped `schedule_seen_check`, `schedule_seen_mark`, `schedule_state_get`, and `schedule_state_set` tools—write goals to use them for cross-run dedup and progress checkpoints instead of personal memory. Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
         label: Type.String({
@@ -1530,7 +1534,7 @@ export function createScheduleTools(
   const scheduleUpdate = defineTool({
     name: "schedule_update",
     description:
-      "Update an existing recurring schedule's cadence, goal, label, model tier, or tool groups. Requires Tier-2 operator approval.",
+      "Update an existing recurring schedule's cadence, goal, label, model tier, or tool groups. Worker runs automatically receive schedule-scoped `schedule_seen_check`, `schedule_seen_mark`, `schedule_state_get`, and `schedule_state_set` tools for cross-run dedup and JSON checkpoints (use `schedule_state` from chat to seed or inspect existing state). Requires Tier-2 operator approval.",
     parameters: Type.Object(
       {
         id: Type.String({ minLength: 1, maxLength: 64 }),
@@ -1759,6 +1763,18 @@ export function createScheduleTools(
     },
   });
 
+  const scheduleStateAdmin = options.stateStore
+    ? createScheduleStateAdminTool({
+        store: options.stateStore,
+        findSchedule: async (id) => {
+          const all = await listSchedules(options.getRoot(), true);
+          return all.find((item) => item.id === id) ?? null;
+        },
+        now: options.now,
+        getConversationLabels: options.getConversationLabels,
+      })
+    : null;
+
   return [
     scheduleCreate,
     scheduleUpdate,
@@ -1767,5 +1783,6 @@ export function createScheduleTools(
     scheduleResume,
     scheduleDelete,
     scheduleRunNow,
+    ...(scheduleStateAdmin ? [scheduleStateAdmin] : []),
   ];
 }

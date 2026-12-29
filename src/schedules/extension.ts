@@ -144,6 +144,7 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
       minIntervalMinutes: ctx.schedules.minIntervalMinutes,
       abortTask: ctx.schedules.abortTask,
       stateStore: ctx.schedules.stateStore,
+      getConversationLabels: ctx.schedules.getConversationLabels,
     });
     const workerStateTools = ctx.schedules.stateStore
       ? createScheduleWorkerStateTools(ctx.schedules.stateStore, {
@@ -165,6 +166,7 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
     schedule_resume: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     schedule_delete: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     schedule_run_now: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
+    schedule_state: { integrity: "trusted", confidentiality: "private", sink: "mutation" },
     schedule_seen_check: { integrity: "trusted", confidentiality: "private" },
     schedule_seen_mark: { integrity: "trusted", confidentiality: "private" },
     schedule_state_get: { integrity: "untrusted", confidentiality: "private" },
@@ -173,7 +175,8 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
   toolGroups: [
     {
       id: "schedules",
-      summary: "List, update, pause, resume, delete, or trigger recurring durable schedules",
+      summary:
+        "List, update, pause, resume, delete, trigger, or manage state for recurring durable schedules",
       tools: [
         "schedule_list",
         "schedule_update",
@@ -181,6 +184,7 @@ export const schedulesExtension: AgentExtension<SchedulesConfig> = {
         "schedule_resume",
         "schedule_delete",
         "schedule_run_now",
+        "schedule_state",
       ],
     },
   ],

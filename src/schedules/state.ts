@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { type ConversationId, defineDoc, defineTool } from "@earendil-works/pi-durable";
 import {
   type ConfidentialityLabel,
@@ -532,20 +532,65 @@ export class ScheduleStateStore {
     return runTx();
   }
 
-  deleteSchedule(scheduleId: string): {
+  clearSchedule(
+    scheduleId: string,
+    scope: "all" | "seen" | "state" = "all",
+  ): {
     readonly seenDeleted: number;
     readonly stateDeleted: number;
   } {
     const id = assertValidScheduleId(scheduleId);
     const runTx = this.db.transaction(() => {
-      const seenRes = this.db.prepare("DELETE FROM schedule_seen WHERE schedule_id = ?").run(id);
-      const stateRes = this.db.prepare("DELETE FROM schedule_state WHERE schedule_id = ?").run(id);
-      return {
-        seenDeleted: seenRes.changes,
-        stateDeleted: stateRes.changes,
-      };
+      const seenDeleted =
+        scope === "all" || scope === "seen"
+          ? this.db.prepare("DELETE FROM schedule_seen WHERE schedule_id = ?").run(id).changes
+          : 0;
+      const stateDeleted =
+        scope === "all" || scope === "state"
+          ? this.db.prepare("DELETE FROM schedule_state WHERE schedule_id = ?").run(id).changes
+          : 0;
+      return { seenDeleted, stateDeleted };
     });
     return runTx();
+  }
+
+  deleteSchedule(scheduleId: string): {
+    readonly seenDeleted: number;
+    readonly stateDeleted: number;
+  } {
+    return this.clearSchedule(scheduleId, "all");
+  }
+
+  listRecentSeen(
+    scheduleId: string,
+    limit = 50,
+    nowMs = this.nowFn(),
+  ): Array<{
+    readonly key: string;
+    readonly seenAtIso: string;
+    readonly expiresAtIso: string | null;
+  }> {
+    const id = assertValidScheduleId(scheduleId);
+    const boundedLimit = Math.min(Math.max(Math.trunc(limit), 1), MAX_SEEN_BATCH_SIZE);
+    this.pruneExpiredSeen(id, nowMs);
+    const rows = this.db
+      .prepare(
+        `SELECT item_key, seen_at, expires_at
+         FROM schedule_seen
+         WHERE schedule_id = ?
+         ORDER BY seen_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(id, boundedLimit) as Array<{
+      item_key: string;
+      seen_at: number;
+      expires_at: number | null;
+    }>;
+    return rows.map((row) => ({
+      key: row.item_key,
+      seenAtIso: new Date(row.seen_at).toISOString(),
+      expiresAtIso: row.expires_at !== null ? new Date(row.expires_at).toISOString() : null,
+    }));
   }
 
   getSummary(scheduleId: string, nowMs = this.nowFn()): ScheduleStateSummary {
@@ -852,4 +897,255 @@ export function createScheduleWorkerStateTools(
   });
 
   return [scheduleSeenCheck, scheduleSeenMark, scheduleStateGet, scheduleStateSet];
+}
+
+export interface ScheduleStateAdminToolOptions {
+  readonly store: ScheduleStateStore;
+  readonly findSchedule: (
+    id: string,
+  ) => Promise<{ readonly id: string; readonly status: string } | null>;
+  readonly now?: () => number;
+  readonly getConversationLabels?: (conversationId: ConversationId) => ContextLabelState;
+}
+
+/**
+ * Interactive-chat management tool (`schedule_state`) for inspecting, seeding,
+ * updating, or clearing a specific schedule's operational dedup/checkpoint state
+ * (for example when migrating an existing schedule off personal memory).
+ * Excluded from schedule workers so workers stay strictly bound to their own ID.
+ */
+export function createScheduleStateAdminTool(options: ScheduleStateAdminToolOptions) {
+  const nowFn = options.now ?? Date.now;
+  return defineTool({
+    name: "schedule_state",
+    description:
+      "Inspect, seed, update, or clear a recurring schedule's operational dedup seen-set and JSON checkpoint state (stored in app.sqlite outside personal memory). Scheduled worker runs automatically receive schedule_seen_check, schedule_seen_mark, schedule_state_get, and schedule_state_set bound to their own schedule ID; use this tool from interactive chat to inspect state, seed already-sent IDs when migrating a schedule, or clear state.",
+    parameters: Type.Object(
+      {
+        id: Type.String({
+          minLength: 1,
+          maxLength: 64,
+          description: "Existing schedule ID (from schedule_list).",
+        }),
+        action: StringEnum(["summary", "get", "seen_mark", "state_set", "clear"] as const, {
+          description:
+            "summary: counts, recent seen keys, and saved state keys; get: read a stored JSON key; seen_mark: seed seen item keys; state_set: save a JSON key (or value: null to delete); clear: wipe seen/state entries.",
+        }),
+        keys: Type.Optional(
+          Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+            minItems: 1,
+            maxItems: MAX_SEEN_BATCH_SIZE,
+            description:
+              "Opaque item keys for action='seen_mark' (1..128 chars, [A-Za-z0-9._:/@+-], e.g. ['hn:43123']).",
+          }),
+        ),
+        key: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: 64,
+            description: "State key for action='get' or action='state_set' ([A-Za-z0-9._:-]).",
+          }),
+        ),
+        value: Type.Optional(JsonStateValueSchema),
+        ttl_days: Type.Optional(
+          Type.Number({
+            minimum: MIN_TTL_DAYS,
+            maximum: MAX_TTL_DAYS,
+            description: "Optional retention in days for action='seen_mark' or action='state_set'.",
+          }),
+        ),
+        scope: Type.Optional(
+          StringEnum(["all", "seen", "state"] as const, {
+            description: "For action='clear': which store to wipe (default 'all').",
+          }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    replay: "safe",
+    async execute(args, api) {
+      const target = await options.findSchedule(args.id);
+      if (!target) {
+        throw new Error(`Schedule not found: ${args.id}`);
+      }
+      const nowMs = nowFn();
+
+      if (args.action === "summary") {
+        const summary = options.store.getSummary(target.id, nowMs);
+        const recentSeen = options.store.listRecentSeen(target.id, 50, nowMs);
+        const stateList = options.store.listState(target.id, nowMs);
+        const labelDetails = stateList.hasRestricted
+          ? {
+              contentLabel: {
+                integrity: "untrusted" as const,
+                confidentiality: "restricted" as const,
+              },
+              ...(stateList.restrictedSources.length > 0
+                ? { restrictedSources: [...stateList.restrictedSources] }
+                : { confidentialitySource: `schedule_state:${target.id}` }),
+            }
+          : undefined;
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                id: target.id,
+                seen_count: summary.seenCount,
+                recent_seen: recentSeen.map((item) => ({
+                  key: item.key,
+                  seen_at_iso: item.seenAtIso,
+                  ...(item.expiresAtIso ? { expires_at_iso: item.expiresAtIso } : {}),
+                })),
+                state_keys: stateList.keys.map((item) => ({
+                  key: item.key,
+                  bytes: item.bytes,
+                  updated_at_iso: item.updatedAtIso,
+                  ...(item.expiresAtIso ? { expires_at_iso: item.expiresAtIso } : {}),
+                })),
+              }),
+            },
+          ],
+          ...(labelDetails ? { details: labelDetails } : {}),
+        };
+      }
+
+      if (args.action === "get") {
+        if (!args.key) {
+          throw new Error("schedule_state action='get' requires `key`.");
+        }
+        const res = options.store.getState(target.id, args.key, nowMs);
+        const labelDetails = res.found
+          ? {
+              contentLabel: {
+                integrity: "untrusted" as const,
+                confidentiality: res.confidentiality,
+              },
+              untrustedSource: `schedule_state:${target.id}:${res.key}`,
+              ...(res.confidentiality === "restricted"
+                ? res.restrictedSources.length > 0
+                  ? { restrictedSources: [...res.restrictedSources] }
+                  : { confidentialitySource: `schedule_state:${target.id}:${res.key}` }
+                : {}),
+            }
+          : undefined;
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                res.found
+                  ? {
+                      id: target.id,
+                      key: res.key,
+                      found: true,
+                      value: res.value,
+                      updated_at_iso: res.updatedAtIso,
+                      ...(res.expiresAtIso ? { expires_at_iso: res.expiresAtIso } : {}),
+                    }
+                  : {
+                      id: target.id,
+                      key: res.key,
+                      found: false,
+                      value: null,
+                    },
+              ),
+            },
+          ],
+          ...(labelDetails ? { details: labelDetails } : {}),
+        };
+      }
+
+      if (args.action === "clear") {
+        const scope = args.scope ?? "all";
+        const cleared = options.store.clearSchedule(target.id, scope);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                id: target.id,
+                scope,
+                seen_deleted: cleared.seenDeleted,
+                state_deleted: cleared.stateDeleted,
+              }),
+            },
+          ],
+        };
+      }
+
+      if (target.status === "cancelled" || target.status === "completed") {
+        throw new Error(`Cannot modify state of ${target.status} schedule: ${target.id}`);
+      }
+
+      if (args.action === "seen_mark") {
+        if (!args.keys || args.keys.length === 0) {
+          throw new Error("schedule_state action='seen_mark' requires non-empty `keys`.");
+        }
+        const res = options.store.markSeen(target.id, args.keys, {
+          ttlDays: args.ttl_days,
+          now: nowMs,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                id: target.id,
+                marked: res.marked,
+                newly_marked: res.newlyMarked,
+                evicted: res.evicted,
+                total_tracked: res.totalTracked,
+                ...(res.expiresAtIso ? { expires_at_iso: res.expiresAtIso } : {}),
+              }),
+            },
+          ],
+        };
+      }
+
+      // action === "state_set"
+      if (!args.key) {
+        throw new Error("schedule_state action='state_set' requires `key`.");
+      }
+      if (args.value === undefined) {
+        throw new Error(
+          "schedule_state action='state_set' requires `value` (pass null to delete).",
+        );
+      }
+      const convLabels = options.getConversationLabels?.(api.conversationId);
+      const res = options.store.setState(target.id, args.key, args.value, {
+        ttlDays: args.ttl_days,
+        now: nowMs,
+        ...(convLabels?.confidentiality === "restricted"
+          ? {
+              confidentiality: "restricted" as const,
+              restrictedSources: convLabels.restrictedSources,
+            }
+          : {}),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              "saved" in res
+                ? {
+                    id: target.id,
+                    key: res.key,
+                    saved: true,
+                    bytes: res.bytes,
+                    updated_at_iso: res.updatedAtIso,
+                    ...(res.expiresAtIso ? { expires_at_iso: res.expiresAtIso } : {}),
+                  }
+                : {
+                    id: target.id,
+                    key: res.key,
+                    deleted: res.deleted,
+                  },
+            ),
+          },
+        ],
+      };
+    },
+  });
 }

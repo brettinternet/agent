@@ -696,9 +696,11 @@ describe("durable recurring schedules", () => {
       }),
     });
     try {
-      // Main interactive turn: worker-only state tools must NOT appear on root's pinned prefix.
+      // Main interactive turn: worker-only state tools must NOT appear on root's pinned prefix,
+      // while the interactive `schedule_state` admin tool IS exposed.
       await service.ask("req-main", "Hello");
       expect(rootToolNamesSeen).toHaveLength(1);
+      expect(rootToolNamesSeen[0]).toContain("schedule_state");
       for (const toolName of SCHEDULE_WORKER_STATE_TOOLS) {
         expect(rootToolNamesSeen[0]).not.toContain(toolName);
       }
@@ -722,8 +724,10 @@ describe("durable recurring schedules", () => {
       const runA1 = await service.runScheduleNow("sched-hn");
       await service.harness.waitForTask(runA1.taskId, context);
 
-      // All 4 worker state tools must be bound even when toolGroups is narrowed.
+      // All 4 worker state tools must be bound even when toolGroups is narrowed,
+      // while cross-schedule `schedule_state` admin tool is excluded from workers.
       expect(workerToolNamesSeen).toHaveLength(1);
+      expect(workerToolNamesSeen[0]).not.toContain("schedule_state");
       for (const toolName of SCHEDULE_WORKER_STATE_TOOLS) {
         expect(workerToolNamesSeen[0]).toContain(toolName);
       }
@@ -797,6 +801,220 @@ describe("durable recurring schedules", () => {
       await service.deleteSchedule("sched-hn");
       expect(inspectStore.getSummary("sched-hn")).toEqual({ seenCount: 0, stateKeyCount: 0 });
       expect(inspectStore.getSummary("sched-b")).toEqual({ seenCount: 1, stateKeyCount: 0 });
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("lets main chat seed, inspect, read (with untrusted taint), and clear a schedule's state via schedule_state", async () => {
+    const directory = await testDirectory();
+    const nowMs = Date.parse("2026-05-01T14:00:00Z");
+
+    const toolResults: Array<{ name: string; text: string; isError?: boolean }> = [];
+    const seenResults = new Set<string>();
+    const captureResults = (
+      messages: ReadonlyArray<{
+        role: string;
+        toolName?: string;
+        content: unknown;
+        isError?: boolean;
+      }>,
+    ) => {
+      for (const m of messages) {
+        if (m?.role !== "toolResult" || !m.toolName) continue;
+        const text =
+          typeof m.content === "string"
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content
+                  .map((b) =>
+                    typeof b === "object" && b !== null && "text" in b ? String(b.text) : "",
+                  )
+                  .join("")
+              : "";
+        const sig = `${m.toolName}\0${text}`;
+        if (seenResults.has(sig)) continue;
+        seenResults.add(sig);
+        toolResults.push({ name: m.toolName, text, isError: m.isError });
+      }
+    };
+
+    const prov = fauxProvider({ models: [{ id: "admin-state-model" }] });
+    prov.setResponses([
+      // Turn 1 (main chat migration): seed seen IDs -> forget old memory (must NOT be tainted!) -> inspect summary -> reply.
+      () =>
+        fauxAssistantMessage(
+          fauxToolCall("schedule_state", {
+            id: "sched-migrate",
+            action: "seen_mark",
+            keys: ["hn:5001", "hn:5002", "hn:5003"],
+          }),
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage(fauxToolCall("memory_forget", { id: "mem_old_hn_1" }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_state", { id: "sched-migrate", action: "summary" }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage("Migrated and pruned.");
+      },
+      // Worker run: checks overlapping + new key -> sees seeded IDs already marked, saves checkpoint.
+      () =>
+        fauxAssistantMessage(
+          fauxToolCall("schedule_seen_check", { keys: ["hn:5001", "hn:5004"] }),
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_state_set", {
+            key: "last_check",
+            value: { note: "from worker run" },
+          }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage("1 new item: hn:5004.");
+      },
+      // Turn 2 (main chat): read worker-saved JSON via schedule_state get (taints main chat untrusted) ->
+      // follow-up memory_forget must now require Tier-2 approval under enforce mode!
+      () =>
+        fauxAssistantMessage(
+          fauxToolCall("schedule_state", {
+            id: "sched-migrate",
+            action: "get",
+            key: "last_check",
+          }),
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage(fauxToolCall("memory_forget", { id: "mem_old_hn_2" }), {
+          stopReason: "toolUse",
+        });
+      },
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage("Waiting for approval.");
+      },
+      // Turn 3 (fresh untainted turn after /new? We'll reset context first): clear seen only + reject unknown ID.
+      () =>
+        fauxAssistantMessage(
+          fauxToolCall("schedule_state", {
+            id: "sched-migrate",
+            action: "clear",
+            scope: "seen",
+          }),
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage(
+          fauxToolCall("schedule_state", {
+            id: "sched-missing",
+            action: "summary",
+          }),
+          { stopReason: "toolUse" },
+        );
+      },
+      (ctx) => {
+        captureResults(ctx.messages as never);
+        return fauxAssistantMessage("Cleared.");
+      },
+    ]);
+
+    const models = createModels();
+    models.setProvider(prov.provider);
+    const modelRef: ModelRef = { provider: "faux", modelId: "admin-state-model" };
+
+    const service = await openService({
+      directory,
+      buildModels: () => models,
+      model: modelRef,
+      now: () => nowMs,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        policy: { labels: { mode: "enforce" } },
+      }),
+    });
+    try {
+      await service.memory.save({
+        id: "mem_old_hn_1",
+        kind: "note",
+        provenance: "user_stated",
+        title: "Old HN post 1",
+        body: "hn:5001",
+      });
+      await service.memory.save({
+        id: "mem_old_hn_2",
+        kind: "note",
+        provenance: "user_stated",
+        title: "Old HN post 2",
+        body: "hn:5002",
+      });
+      await service.createSchedule({
+        id: "sched-migrate",
+        label: "HN >1200",
+        goal: "Check HN posts with >1200 upvotes using schedule_seen_check/schedule_seen_mark.",
+        schedule: { kind: "interval", everyMinutes: 60 },
+      });
+
+      // Turn 1: seed seen IDs + delete old memory cleanly without triggering approval.
+      await service.ask("req-migrate-1", "Migrate sched-migrate and delete mem_old_hn_1");
+      expect(service.memory.get("mem_old_hn_1")).toBeNull();
+      expect(service.policy.listPending()).toHaveLength(0);
+
+      const summaryRes = toolResults.find(
+        (r) => r.name === "schedule_state" && r.text.includes('"recent_seen"'),
+      );
+      expect(summaryRes).toBeDefined();
+      const parsedSummary = JSON.parse(summaryRes?.text ?? "{}") as {
+        seen_count: number;
+        recent_seen: Array<{ key: string }>;
+      };
+      expect(parsedSummary.seen_count).toBe(3);
+      expect(parsedSummary.recent_seen.map((r) => r.key).sort()).toEqual([
+        "hn:5001",
+        "hn:5002",
+        "hn:5003",
+      ]);
+
+      // Worker run immediately sees seeded hn:5001 as seen and only hn:5004 as unseen.
+      const run1 = await service.runScheduleNow("sched-migrate");
+      await service.harness.waitForTask(run1.taskId, context);
+      const workerCheck = toolResults.find((r) => r.name === "schedule_seen_check");
+      expect(JSON.parse(workerCheck?.text ?? "{}")).toEqual({
+        unseen: ["hn:5004"],
+        seen: ["hn:5001"],
+        total_tracked: 3,
+      });
+
+      // Turn 2: reading worker-written JSON via schedule_state get taints main chat untrusted.
+      await service.ask("req-migrate-2", "Inspect last_check and forget mem_old_hn_2");
+      expect(service.memory.get("mem_old_hn_2")).not.toBeNull();
+      expect(service.policy.listPending().some((a) => a.toolName === "memory_forget")).toBe(true);
+
+      // Reset main chat labels and test clear(scope="seen") + unknown schedule rejection.
+      await service.resetContext();
+      await service.ask("req-migrate-3", "Clear seen keys and check missing schedule");
+      const inspectStore = new ScheduleStateStore(service.store.appDb, { now: () => nowMs });
+      expect(inspectStore.getSummary("sched-migrate")).toEqual({ seenCount: 0, stateKeyCount: 1 });
+      const missingRes = toolResults.find(
+        (r) => r.name === "schedule_state" && r.text.includes("Schedule not found: sched-missing"),
+      );
+      expect(missingRes).toBeDefined();
     } finally {
       await service.close();
     }
