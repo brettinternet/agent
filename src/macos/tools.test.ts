@@ -904,6 +904,137 @@ describe("macOS host tools safety and boundaries", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("resolves contact_name and unnamed group chat_name from AddressBook SQLite on general imessage_recent queries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-imsg-ab-"));
+    const dbPath = join(dir, "chat.db");
+    const abDir = join(dir, "AddressBook");
+    const abSourceDir = join(abDir, "Sources", "SRC-1");
+    try {
+      await mkdir(abSourceDir, { recursive: true });
+
+      const abDb = new Database(join(abSourceDir, "AddressBook-v22.abcddb"), { create: true });
+      abDb.exec(`
+        CREATE TABLE ZABCDRECORD (
+          Z_PK INTEGER PRIMARY KEY,
+          ZFIRSTNAME TEXT,
+          ZLASTNAME TEXT,
+          ZNICKNAME TEXT,
+          ZORGANIZATION TEXT,
+          ZDISPLAYFLAGS INTEGER
+        );
+        CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER TEXT);
+        CREATE TABLE ZABCDEMAILADDRESS (
+          Z_PK INTEGER PRIMARY KEY,
+          ZOWNER INTEGER,
+          ZADDRESS TEXT,
+          ZADDRESSNORMALIZED TEXT
+        );
+      `);
+      abDb
+        .prepare(
+          "INSERT INTO ZABCDRECORD (Z_PK, ZFIRSTNAME, ZLASTNAME, ZNICKNAME, ZORGANIZATION, ZDISPLAYFLAGS) VALUES " +
+            "(1, 'Alex', 'Smith', NULL, NULL, 0), " +
+            "(2, 'Sam', 'Lee', NULL, NULL, 0), " +
+            "(3, 'Billing', NULL, NULL, 'Acme Clinic', 1)",
+        )
+        .run();
+      abDb
+        .prepare(
+          "INSERT INTO ZABCDPHONENUMBER (Z_PK, ZOWNER, ZFULLNUMBER) VALUES (1, 1, '(555) 234-5678'), (2, 3, '+15559990001')",
+        )
+        .run();
+      abDb
+        .prepare(
+          "INSERT INTO ZABCDEMAILADDRESS (Z_PK, ZOWNER, ZADDRESS, ZADDRESSNORMALIZED) VALUES (1, 2, 'Sam.Lee@example.com', 'sam.lee@example.com')",
+        )
+        .run();
+      abDb.close();
+
+      const db = new Database(dbPath, { create: true });
+      db.exec(`
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, display_name TEXT);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, handle_id INTEGER, is_from_me INTEGER, date INTEGER, text TEXT);
+      `);
+      db.prepare(
+        "INSERT INTO handle (ROWID, id) VALUES (1, '+15552345678'), (2, 'sam.lee@example.com'), (3, '+15559990001'), (4, '+15558887777')",
+      ).run();
+      db.prepare(
+        "INSERT INTO chat (ROWID, chat_identifier, display_name) VALUES " +
+          "(1, '+15552345678', NULL), " +
+          "(2, 'chat987654321098765', ''), " +
+          "(3, '+15559990001', NULL)",
+      ).run();
+      db.prepare(
+        "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (1, 1), (2, 1), (2, 2), (2, 4), (3, 3)",
+      ).run();
+      db.prepare(
+        "INSERT INTO message (ROWID, handle_id, is_from_me, date, text) VALUES " +
+          "(1, 1, 0, 780000000000000000, 'Dinner at 7?'), " +
+          "(2, 0, 1, 780000060000000000, 'On my way to dinner'), " +
+          "(3, 3, 0, 780000120000000000, 'Appointment reminder')",
+      ).run();
+      db.prepare(
+        "INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 1), (2, 2), (3, 3)",
+      ).run();
+      db.close();
+
+      let jxaCalls = 0;
+      const failIfJxaCalled: CommandRunner = {
+        async exec() {
+          jxaCalls++;
+          return { exitCode: 1, stdout: "", stderr: "unexpected JXA call" };
+        },
+      };
+
+      const tools = createMacosTools({
+        config: {
+          app_name: "Personal Agent",
+          calendar: false,
+          reminders: false,
+          contacts: true,
+          notes: false,
+          mail: false,
+          imessage_read: true,
+          imessage_send: false,
+        },
+        platform: "darwin",
+        chatDbPath: dbPath,
+        addressBookDir: abDir,
+        runner: failIfJxaCalled,
+      });
+      const imsgTool = tools.find((t) => t.name === "imessage_recent");
+      expect(imsgTool).toBeDefined();
+      if (!imsgTool) return;
+
+      const res = await imsgTool.execute({ limit: 10 } as never, {} as never, {} as never);
+      const block = res.content?.[0];
+      const text = block?.type === "text" ? block.text : "[]";
+      const msgs = JSON.parse(text) as Array<{
+        id: number;
+        handle: string;
+        contact_name?: string;
+        chat_name?: string;
+      }>;
+
+      expect(jxaCalls).toBe(0);
+      expect(msgs).toHaveLength(3);
+      expect(msgs[0]).toMatchObject({ id: 3, handle: "+15559990001", contact_name: "Acme Clinic" });
+      expect(msgs[1]).toMatchObject({
+        id: 2,
+        handle: "chat987654321098765",
+        chat_name: "Alex Smith, Sam Lee, +15558887777",
+      });
+      expect(msgs[1]?.contact_name).toBeUndefined();
+      expect(msgs[2]).toMatchObject({ id: 1, handle: "+15552345678", contact_name: "Alex Smith" });
+      expect(msgs[2]?.chat_name).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 interface FakeNote {

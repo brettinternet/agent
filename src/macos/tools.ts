@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, readdirSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -1705,6 +1705,142 @@ function normalizeHandleForLookup(raw: string): string | null {
   return trimmed.toLowerCase();
 }
 
+function isAddressBookLookupHandle(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("@")) return true;
+  if (/\p{L}/u.test(trimmed)) return false;
+  return trimmed.replace(/\D/g, "").length >= 4;
+}
+
+function defaultAddressBookDir(): string {
+  return join(homedir(), "Library", "Application Support", "AddressBook");
+}
+
+function listAddressBookDbPaths(addressBookDir: string): string[] {
+  const paths: string[] = [];
+  const sourcesDir = join(addressBookDir, "Sources");
+  if (existsSync(sourcesDir)) {
+    try {
+      for (const source of readdirSync(sourcesDir)) {
+        const sourceDir = join(sourcesDir, source);
+        try {
+          for (const file of readdirSync(sourceDir)) {
+            if (file.endsWith(".abcddb")) paths.push(join(sourceDir, file));
+          }
+        } catch {
+          // Ignore non-directory or unreadable source entries.
+        }
+      }
+    } catch {
+      // Ignore unreadable Sources directory.
+    }
+  }
+  if (existsSync(addressBookDir)) {
+    try {
+      for (const file of readdirSync(addressBookDir)) {
+        if (file.endsWith(".abcddb")) paths.push(join(addressBookDir, file));
+      }
+    } catch {
+      // Ignore unreadable AddressBook directory.
+    }
+  }
+  return paths;
+}
+
+interface AddressBookNameRow {
+  first_name: string | null;
+  last_name: string | null;
+  nickname: string | null;
+  organization: string | null;
+  display_flags: number | null;
+  value: string | null;
+}
+
+function formatAddressBookName(row: AddressBookNameRow): string {
+  const person = [row.first_name?.trim(), row.last_name?.trim()].filter(Boolean).join(" ");
+  const org = row.organization?.trim() ?? "";
+  const nick = row.nickname?.trim() ?? "";
+  // Bit 0 of ZDISPLAYFLAGS is kABShowAsCompany in Apple's AddressBook schema.
+  if (((row.display_flags ?? 0) & 1) === 1 && org) return org;
+  return person || org || nick;
+}
+
+/**
+ * Resolves only the requested normalized phone/email handle keys from macOS AddressBook SQLite
+ * databases (`*.abcddb`) strictly read-only without launching `Contacts.app`. Best-effort.
+ */
+export function readAddressBookContacts(
+  neededKeys: ReadonlySet<string>,
+  addressBookDir: string = defaultAddressBookDir(),
+): Map<string, string> {
+  const resolved = new Map<string, string>();
+  if (neededKeys.size === 0) return resolved;
+
+  const needEmail = [...neededKeys].some((k) => k.includes("@"));
+  const needPhone = [...neededKeys].some((k) => !k.includes("@"));
+
+  for (const dbPath of listAddressBookDbPaths(addressBookDir)) {
+    if (resolved.size >= neededKeys.size) break;
+    let db: Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true });
+      if (needPhone) {
+        const phoneRows = db
+          .prepare(
+            `SELECT
+               r.ZFIRSTNAME AS first_name,
+               r.ZLASTNAME AS last_name,
+               r.ZNICKNAME AS nickname,
+               r.ZORGANIZATION AS organization,
+               r.ZDISPLAYFLAGS AS display_flags,
+               p.ZFULLNUMBER AS value
+             FROM ZABCDPHONENUMBER p
+             JOIN ZABCDRECORD r ON r.Z_PK = p.ZOWNER
+             WHERE p.ZFULLNUMBER IS NOT NULL AND p.ZFULLNUMBER != ''`,
+          )
+          .all() as AddressBookNameRow[];
+        for (const row of phoneRows) {
+          if (!row.value) continue;
+          const key = normalizeHandleForLookup(row.value);
+          if (!key || !neededKeys.has(key) || resolved.has(key)) continue;
+          const name = formatAddressBookName(row);
+          if (name) resolved.set(key, name);
+        }
+      }
+      if (needEmail && resolved.size < neededKeys.size) {
+        const emailRows = db
+          .prepare(
+            `SELECT
+               r.ZFIRSTNAME AS first_name,
+               r.ZLASTNAME AS last_name,
+               r.ZNICKNAME AS nickname,
+               r.ZORGANIZATION AS organization,
+               r.ZDISPLAYFLAGS AS display_flags,
+               COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) AS value
+             FROM ZABCDEMAILADDRESS e
+             JOIN ZABCDRECORD r ON r.Z_PK = e.ZOWNER
+             WHERE COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) IS NOT NULL
+               AND COALESCE(e.ZADDRESSNORMALIZED, e.ZADDRESS) != ''`,
+          )
+          .all() as AddressBookNameRow[];
+        for (const row of emailRows) {
+          if (!row.value) continue;
+          const key = normalizeHandleForLookup(row.value);
+          if (!key || !neededKeys.has(key) || resolved.has(key)) continue;
+          const name = formatAddressBookName(row);
+          if (name) resolved.set(key, name);
+        }
+      }
+    } catch {
+      // Best-effort: skip unreadable or schema-mismatched AddressBook databases.
+    } finally {
+      db?.close();
+    }
+  }
+  return resolved;
+}
+
 const NSSTRING_MARKER = Buffer.from("NSString");
 
 /**
@@ -1764,24 +1900,23 @@ function parseIMessageDateBound(raw: string, field: "since" | "before"): number 
   return ms;
 }
 
-/**
- * Queries Apple Messages `chat.db` strictly read-only with parameterized SQL.
- * Supports full-history text search (including modern macOS `attributedBody` blobs),
- * chat/handle filtering, and ISO date bounds.
- * Requires Full Disk Access when pointing at ~/Library/Messages/chat.db.
- */
-export function queryRecentIMessages(
+interface RecentIMessageQueryOptions {
+  handle?: string;
+  handles?: readonly string[];
+  chat?: string;
+  query?: string;
+  since?: string;
+  before?: string;
+  limit?: number;
+}
+
+function queryRecentIMessagesInternal(
   chatDbPath: string,
-  options: {
-    handle?: string;
-    handles?: readonly string[];
-    chat?: string;
-    query?: string;
-    since?: string;
-    before?: string;
-    limit?: number;
-  } = {},
-): RecentIMessage[] {
+  options: RecentIMessageQueryOptions = {},
+): {
+  messages: RecentIMessage[];
+  unnamedGroupParticipants: Map<number, string[]>;
+} {
   if (!existsSync(chatDbPath)) {
     throw new Error("Messages database not found or inaccessible (requires Full Disk Access)");
   }
@@ -1798,11 +1933,12 @@ export function queryRecentIMessages(
     const hasAttributedBody = cols.some((c) => c.name === "attributedBody");
     const tables = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('chat', 'chat_message_join')",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('chat', 'chat_message_join', 'chat_handle_join')",
       )
       .all() as Array<{ name: string }>;
     const hasChatJoin =
       tables.some((t) => t.name === "chat") && tables.some((t) => t.name === "chat_message_join");
+    const hasChatHandleJoin = hasChatJoin && tables.some((t) => t.name === "chat_handle_join");
 
     const queryNeedle = options.query?.trim().toLowerCase() ?? "";
     const isAsciiQuery = queryNeedle.length > 0 && /^[\x20-\x7e]+$/.test(queryNeedle);
@@ -1844,7 +1980,7 @@ export function queryRecentIMessages(
     }
 
     if (options.chat?.trim()) {
-      if (!hasChatJoin) return [];
+      if (!hasChatJoin) return { messages: [], unnamedGroupParticipants: new Map() };
       const chatPattern = `%${options.chat.trim().toLowerCase()}%`;
       where.push(
         "(lower(coalesce(c.display_name, '')) LIKE ? OR lower(coalesce(c.chat_identifier, '')) LIKE ?)",
@@ -1906,7 +2042,7 @@ export function queryRecentIMessages(
       ? "\n         LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID\n         LEFT JOIN chat c ON c.ROWID = cmj.chat_id"
       : "";
     const chatNameCol = hasChatJoin
-      ? ",\n           nullif(trim(coalesce(c.display_name, '')), '') AS chat_name"
+      ? ",\n           c.ROWID AS chat_id,\n           nullif(trim(coalesce(c.display_name, '')), '') AS chat_name"
       : "";
 
     const rows = db
@@ -1926,6 +2062,7 @@ export function queryRecentIMessages(
       .all(...params, scanLimit) as Array<{
       id: number;
       handle: string;
+      chat_id?: number | null;
       chat_name?: string | null;
       is_from_me: number;
       raw_date: number;
@@ -1935,6 +2072,7 @@ export function queryRecentIMessages(
 
     const out: RecentIMessage[] = [];
     const seenIds = new Set<number>();
+    const msgToUnnamedChatId = new Map<number, number>();
     for (const r of rows) {
       if (seenIds.has(r.id)) continue;
       const resolvedText =
@@ -1954,12 +2092,57 @@ export function queryRecentIMessages(
         date_iso: dateIso,
         text: resolvedText.slice(0, 1000),
       });
+      if (!r.chat_name && typeof r.chat_id === "number") {
+        msgToUnnamedChatId.set(r.id, r.chat_id);
+      }
       if (out.length >= limit) break;
     }
-    return out;
+
+    const unnamedGroupParticipants = new Map<number, string[]>();
+    if (hasChatHandleJoin && msgToUnnamedChatId.size > 0) {
+      const chatIds = [...new Set(msgToUnnamedChatId.values())];
+      const placeholders = chatIds.map(() => "?").join(", ");
+      const participantRows = db
+        .prepare(
+          `SELECT chj.chat_id AS chat_id, h.id AS handle
+           FROM chat_handle_join chj
+           JOIN handle h ON h.ROWID = chj.handle_id
+           WHERE chj.chat_id IN (${placeholders})
+             AND h.id IS NOT NULL AND h.id != ''
+           ORDER BY chj.chat_id, h.ROWID`,
+        )
+        .all(...chatIds) as Array<{ chat_id: number; handle: string }>;
+      const byChat = new Map<number, string[]>();
+      for (const row of participantRows) {
+        const list = byChat.get(row.chat_id) ?? [];
+        if (!list.includes(row.handle)) list.push(row.handle);
+        byChat.set(row.chat_id, list);
+      }
+      for (const [msgId, chatId] of msgToUnnamedChatId) {
+        const participants = byChat.get(chatId);
+        if (participants && participants.length >= 2) {
+          unnamedGroupParticipants.set(msgId, participants);
+        }
+      }
+    }
+
+    return { messages: out, unnamedGroupParticipants };
   } finally {
     db.close();
   }
+}
+
+/**
+ * Queries Apple Messages `chat.db` strictly read-only with parameterized SQL.
+ * Supports full-history text search (including modern macOS `attributedBody` blobs),
+ * chat/handle filtering, and ISO date bounds.
+ * Requires Full Disk Access when pointing at ~/Library/Messages/chat.db.
+ */
+export function queryRecentIMessages(
+  chatDbPath: string,
+  options: RecentIMessageQueryOptions = {},
+): RecentIMessage[] {
+  return queryRecentIMessagesInternal(chatDbPath, options).messages;
 }
 
 /**
@@ -2068,6 +2251,7 @@ export interface MacosToolsOptions {
   /** FTS5 mirror backing `notes_search` (defaults to an in-memory index). */
   notesIndex?: NotesIndex;
   chatDbPath?: string;
+  addressBookDir?: string;
   runner?: CommandRunner;
   /** Optional subset of macOS tool domains to register (defaults to all domains). */
   domains?: readonly MacosToolDomain[];
@@ -2091,6 +2275,7 @@ export function createMacosTools(options: MacosToolsOptions) {
         imessage_send: false,
       };
   const chatDbPath = options.chatDbPath ?? join(homedir(), "Library/Messages/chat.db");
+  const addressBookDir = options.addressBookDir ?? defaultAddressBookDir();
 
   const hostTime = defineTool({
     name: "host_time",
@@ -3032,7 +3217,7 @@ export function createMacosTools(options: MacosToolsOptions) {
               return { content: [{ type: "text", text: "[]" }] };
             }
           }
-          const messages = queryRecentIMessages(chatDbPath, {
+          const { messages, unnamedGroupParticipants } = queryRecentIMessagesInternal(chatDbPath, {
             handle: args.handle,
             handles: contactHandles.length > 0 ? contactHandles : undefined,
             chat: args.chat,
@@ -3041,11 +3226,45 @@ export function createMacosTools(options: MacosToolsOptions) {
             before: args.before,
             limit: args.limit,
           });
-          if (handleToContactName.size > 0) {
-            for (const msg of messages) {
+          const neededKeys = new Set<string>();
+          const collectNeeded = (raw: string) => {
+            if (!isAddressBookLookupHandle(raw)) return;
+            const norm = normalizeHandleForLookup(raw);
+            if (norm && !handleToContactName.has(norm)) neededKeys.add(norm);
+          };
+          for (const msg of messages) {
+            collectNeeded(msg.handle);
+            const participants = unnamedGroupParticipants.get(msg.id);
+            if (participants) {
+              for (const participant of participants) collectNeeded(participant);
+            }
+          }
+          if (neededKeys.size > 0) {
+            for (const [key, name] of readAddressBookContacts(neededKeys, addressBookDir)) {
+              if (!handleToContactName.has(key)) handleToContactName.set(key, name);
+            }
+          }
+          for (const msg of messages) {
+            if (isAddressBookLookupHandle(msg.handle)) {
               const norm = normalizeHandleForLookup(msg.handle);
               const matchedName = norm ? handleToContactName.get(norm) : undefined;
               if (matchedName) msg.contact_name = matchedName;
+            }
+            if (!msg.chat_name) {
+              const participants = unnamedGroupParticipants.get(msg.id);
+              if (participants && participants.length >= 2) {
+                const labels = [
+                  ...new Set(
+                    participants.map((raw) => {
+                      const norm = isAddressBookLookupHandle(raw)
+                        ? normalizeHandleForLookup(raw)
+                        : null;
+                      return (norm ? handleToContactName.get(norm) : undefined) ?? raw;
+                    }),
+                  ),
+                ];
+                if (labels.length > 0) msg.chat_name = labels.join(", ");
+              }
             }
           }
           return { content: [{ type: "text", text: JSON.stringify(messages) }] };
