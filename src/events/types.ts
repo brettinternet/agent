@@ -23,11 +23,11 @@ export type ArtifactKind =
 
 export const ARTIFACT_DRAFT_CHANNELS = ArtifactDraftChannelSchema.options;
 
-export interface ArtifactDraft {
+export type ArtifactDraft = {
   readonly channel: ArtifactDraftChannel;
   readonly to?: string;
   readonly subject?: string;
-}
+};
 
 export type MessagePart =
   | { type: "text"; text: string }

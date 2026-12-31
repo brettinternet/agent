@@ -7,7 +7,7 @@ export const RUN_TRACE_MAX_SPANS = 500;
 
 export type UspRunTraceSpanStatus = "ok" | "error" | "budget_exceeded" | "denied" | "canceled";
 
-export interface RunUsagePayload {
+export type RunUsagePayload = {
   readonly input_tokens?: number;
   readonly output_tokens?: number;
   readonly cache_read_tokens?: number;
@@ -18,7 +18,7 @@ export interface RunUsagePayload {
   readonly thinking_level?: string;
   readonly tool_calls_count?: number;
   readonly budget_remaining_usd?: number;
-}
+};
 
 export interface UspRunTraceSpan {
   readonly span_id: string;
