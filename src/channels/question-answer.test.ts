@@ -24,6 +24,7 @@ function createHarness() {
 
   const sent: Array<Record<string, unknown>> = [];
   let messageId = 100;
+  let failingSends = 0;
   const channel = new TelegramChannel({
     token: "test-token",
     allowedUsers: ["1001"],
@@ -31,6 +32,10 @@ function createHarness() {
     fetchImpl: (async (_input: URL | RequestInfo, init?: RequestInit) => {
       sent.push(init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {});
       messageId += 1;
+      if (failingSends > 0) {
+        failingSends -= 1;
+        return new Response("{}", { status: 502 });
+      }
       return new Response(JSON.stringify({ ok: true, result: { message_id: messageId } }), {
         headers: { "content-type": "application/json" },
       });
@@ -72,6 +77,9 @@ function createHarness() {
     channel,
     sent,
     submitted,
+    failSends: (count: number) => {
+      failingSends = count;
+    },
     advance: (ms: number) => {
       nowMs += ms;
     },
@@ -139,6 +147,26 @@ describe("stepping a grouped question over Telegram", () => {
         ],
       });
       expect(h.submitted).toHaveLength(0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("a lost next-question prompt is asked again on the next tap", async () => {
+    const h = createHarness();
+    try {
+      const { activeQuestionId } = h.broker.submit("pi", request);
+      const group = h.questions.get(activeQuestionId ?? "");
+      if (!group) throw new Error("Expected a grouped question");
+      await h.channel.sendQuestionPrompt(group, "1001");
+
+      // The callback acknowledgement, the edit, and the second prompt all fail.
+      h.failSends(3);
+      await h.tap(`q:${group.id}:0:0`).catch(() => {});
+      const before = h.sent.length;
+      await h.tap(`q:${group.id}:0:0`);
+
+      expect(h.sent.slice(before).some((body) => String(body.text).startsWith("[2/2]"))).toBe(true);
     } finally {
       await h.close();
     }

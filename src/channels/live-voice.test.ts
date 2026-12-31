@@ -507,6 +507,36 @@ describe("Live Voice integration (BL-50)", () => {
     const artifacts = new Map();
     const baseMeta = { seq: 1, ts: new Date().toISOString(), session_id: "main" };
 
+    // A grouped question speaks every member, offers no id to answer, and is still withheld.
+    const groupRequested = (prompt: string) =>
+      ({
+        event: "question.requested",
+        data: {
+          ...baseMeta,
+          question_id: "q_group",
+          prompt: "Strategy · Checks",
+          options: [],
+          allow_text: false,
+          questions: [
+            { id: "q1", header: "Strategy", prompt, options: [], allow_text: true },
+            { id: "q2", header: "Checks", prompt: "Run which?", options: [], allow_text: true },
+          ],
+        },
+      }) as unknown as KnownDurableEventEnvelope;
+    const spoken = thirdPartyPolicy.evaluateDurableEvent({
+      event: groupRequested("Which rollout?"),
+      artifacts,
+    });
+    expect(spoken?.text).toContain("Strategy: Which rollout?\nChecks: Run which?");
+    expect(spoken?.text).not.toContain("q_group");
+    const restrictedHost = [...restrictedHosts][0] ?? "";
+    expect(
+      thirdPartyPolicy.evaluateDurableEvent({
+        event: groupRequested(`Restart ${restrictedHost}?`),
+        artifacts,
+      }),
+    ).toBeNull();
+
     // 1. Raw tool.completed output is NEVER injected on either third-party or self-hosted.
     const toolCompletedEvent = {
       event: "tool.completed",

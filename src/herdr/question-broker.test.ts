@@ -380,6 +380,17 @@ describe("PiQuestionBroker", () => {
     db.close();
   });
 
+  test("surfaces a group whose member is a bare command label instead of throwing", () => {
+    const { broker, questions } = createTestHarness({ defaultDeskDwellSeconds: 0 });
+    const { activeQuestionId } = broker.submit("pi", {
+      questions: [
+        { header: "Run", question: "Command:" },
+        { header: "Why", question: "Why?" },
+      ],
+    });
+    expect(questions.get(activeQuestionId ?? "")?.items?.[0]?.prompt).toBe("Command:");
+  });
+
   test("cancels open and deferred requests by id and herdr_group_key and tolerates writeDoc errors", async () => {
     const { broker, presence, questions, emitted } = createTestHarness({
       writeDoc: async () => {
