@@ -28,7 +28,10 @@ export interface ScheduleActionEvent {
 
 export interface QuestionAnswerEvent {
   questionId: string;
-  optionIndex: number;
+  /** The tapped quick-reply button. */
+  optionIndex?: number;
+  /** A typed reply to a multi-select question prompt. */
+  text?: string;
   actorId: string;
   chatId: string;
 }
@@ -56,7 +59,8 @@ export interface SubmittedMessage {
 export interface ChannelHandlers {
   onMessage(message: IncomingMessage): Promise<string | SubmittedMessage | null>;
   onApprovalDecision(event: ApprovalDecisionEvent): Promise<string>;
-  onQuestionAnswer?(event: QuestionAnswerEvent): Promise<string>;
+  /** Returns the outcome to show, or null when typed text answers no open question. */
+  onQuestionAnswer?(event: QuestionAnswerEvent): Promise<string | null>;
   onScheduleAction?(event: ScheduleActionEvent): Promise<string>;
   onSlashCommand?(
     command: string,

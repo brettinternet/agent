@@ -61,7 +61,8 @@ export function questionRecordToUspRequest(record: QuestionRecord): QuestionRequ
     session_id: record.sessionId,
     question_id: record.id,
     prompt: record.prompt,
-    options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+    options: record.options.map((opt) => ({ ...opt })),
+    ...(record.multiSelect ? { multi_select: true } : {}),
     allow_text: record.allowText,
     ...(record.expiresAt !== null ? { expires_at: new Date(record.expiresAt).toISOString() } : {}),
     ...(record.runId ? { run_id: record.runId } : {}),
@@ -562,7 +563,7 @@ export class UnharnessStreamBridge {
             ...(event.data.idempotencyKey ? { idempotency_key: event.data.idempotencyKey } : {}),
             ...(event.data.disposition ? { disposition: event.data.disposition } : {}),
             ...(event.data.replyTo ? { reply_to: event.data.replyTo } : {}),
-            ...(event.data.optionId ? { option_id: event.data.optionId } : {}),
+            ...(event.data.optionIds?.length ? { option_ids: event.data.optionIds } : {}),
             parts,
           },
           durableOpts,
@@ -792,7 +793,8 @@ export class UnharnessStreamBridge {
           session_id: event.data.sessionId,
           question_id: event.data.questionId,
           prompt: event.data.prompt,
-          options: event.data.options.map((opt) => ({ id: opt.id, label: opt.label })),
+          options: event.data.options.map((opt) => ({ ...opt })),
+          ...(event.data.multiSelect ? { multi_select: true } : {}),
           allow_text: event.data.allowText,
           ...(event.data.expiresAt !== undefined
             ? { expires_at: new Date(event.data.expiresAt).toISOString() }

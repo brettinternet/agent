@@ -206,7 +206,8 @@ export async function openKernelStores(options: KernelStoresOptions): Promise<Ke
         sessionId: record.sessionId,
         questionId: record.id,
         prompt: record.prompt,
-        options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+        options: record.options.map((opt) => ({ ...opt })),
+        ...(record.multiSelect ? { multiSelect: true } : {}),
         allowText: record.allowText,
         ...(record.expiresAt !== null ? { expiresAt: record.expiresAt } : {}),
         ...(record.runId ? { runId: record.runId } : {}),
@@ -408,6 +409,7 @@ export function createBaseKernelTools(deps: {
         stores.askQuestion({
           prompt: params.prompt,
           options: params.options,
+          multiSelect: params.multiSelect,
           allowText: params.allowText,
           expiresAt: params.expiresAt,
           herdrGroupKey: params.herdrGroupKey,

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { QuestionStore } from "../questions/store.ts";
 import {
   chunkTelegramText,
   parseAllowedUsers,
@@ -1243,7 +1244,8 @@ describe("TelegramChannel", () => {
           createdAt: 1_700_000_000_000,
           expiresAt: null,
           answerMessageId: null,
-          answerOptionId: null,
+          answerOptionIds: [],
+          multiSelect: false,
           answerText: null,
           resolvedBy: null,
           resolvedAt: null,
@@ -1274,7 +1276,8 @@ describe("TelegramChannel", () => {
           createdAt: 1_700_000_000_000,
           expiresAt: null,
           answerMessageId: null,
-          answerOptionId: null,
+          answerOptionIds: [],
+          multiSelect: false,
           answerText: null,
           resolvedBy: null,
           resolvedAt: null,
@@ -1305,7 +1308,7 @@ describe("TelegramChannel", () => {
           onMessage: async () => null,
           onApprovalDecision: async () => "n/a",
           onQuestionAnswer: async (event) => {
-            answered.push({ questionId: event.questionId, optionIndex: event.optionIndex });
+            answered.push({ questionId: event.questionId, optionIndex: event.optionIndex ?? -1 });
             return "Answered: 3:00 PM";
           },
         },
@@ -1313,6 +1316,75 @@ describe("TelegramChannel", () => {
       expect(answered).toEqual([{ questionId: "q_tg_1", optionIndex: 1 }]);
       expect(apiCalls.map((c) => c.method)).toEqual(["answerCallbackQuery", "editMessageText"]);
       expect(String(apiCalls[1]?.body.text)).toContain("✓ Answered: 3:00 PM");
+    } finally {
+      await channel.stop();
+      db.close();
+    }
+  });
+
+  it("answers a multi-select question from a typed reply instead of buttons", async () => {
+    const db = new Database(":memory:");
+    const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = (async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      apiCalls.push({
+        method: url.slice(url.lastIndexOf("/") + 1),
+        body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+      });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 200 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const channel = new TelegramChannel({
+      token: "test-token",
+      allowedUsers: ["1001"],
+      db,
+      fetchImpl: fetchMock,
+    });
+
+    try {
+      await channel.sendQuestionPrompt(
+        new QuestionStore(db).create({
+          id: "q_multi",
+          prompt: "Which checks should run?",
+          options: [
+            { id: "lint", label: "Lint", description: "Static analysis" },
+            { id: "tests", label: "Tests" },
+          ],
+          multiSelect: true,
+        }),
+        "1001",
+      );
+      expect(String(apiCalls[0]?.body.text)).toContain("1. Lint — Static analysis\n2. Tests");
+      expect(apiCalls[0]?.body.reply_markup).toEqual({ force_reply: true });
+
+      const answered: Array<{ questionId: string; text?: string }> = [];
+      await channel.handleUpdate(
+        {
+          update_id: 902,
+          message: {
+            message_id: 201,
+            from: { id: 1001 },
+            chat: { id: 1001, type: "private" },
+            date: 1_700_000_030,
+            text: "1, 2",
+            reply_to_message: { message_id: 200, date: 1_700_000_020 },
+          },
+        },
+        {
+          onMessage: async () => {
+            throw new Error("A question reply must not start an ordinary turn");
+          },
+          onApprovalDecision: async () => "n/a",
+          onQuestionAnswer: async ({ questionId, text }) => {
+            answered.push({ questionId, text });
+            return "Answered: Lint, Tests";
+          },
+        },
+      );
+      expect(answered).toEqual([{ questionId: "q_multi", text: "1, 2" }]);
+      expect(apiCalls.map((c) => JSON.stringify(c.body)).join()).toContain("Answered: Lint, Tests");
     } finally {
       await channel.stop();
       db.close();

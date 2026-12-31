@@ -57,6 +57,7 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
+import { formatQuestionAnswer, parseOptionReply } from "./questions/store.ts";
 import { type AgentService, openService } from "./service.ts";
 import { resolveAgentVersion } from "./version.ts";
 import { watchExtension } from "./watch/extension.ts";
@@ -823,13 +824,21 @@ async function main() {
       },
       onQuestionAnswer: async (event) => {
         const question = service.questions.get(event.questionId);
+        if (event.text !== undefined && question?.state !== "open") return null;
         if (!question) return "Question not found.";
-        const option = question.options[event.optionIndex];
-        if (!option) return "Invalid option.";
+        let reply: { optionIds: string[]; note: string };
+        if (event.text !== undefined) {
+          reply = parseOptionReply(event.text, question.options);
+        } else {
+          const option = question.options[event.optionIndex ?? -1];
+          if (!option) return "Invalid option.";
+          reply = { optionIds: [option.id], note: "" };
+        }
         const messageId = `msg_tg_q_${Date.now().toString(36)}`;
         const answerResult = service.questions.answer(event.questionId, {
           sessionId: DEFAULT_SESSION_ID,
-          optionId: option.id,
+          optionIds: reply.optionIds,
+          text: reply.note,
           answerMessageId: messageId,
           resolvedBy: `telegram:${event.actorId}`,
         });
@@ -849,10 +858,14 @@ async function main() {
           if (answerResult.error === "already_closed") {
             return `Question already ${answerResult.state}.`;
           }
+          if (answerResult.error === "option_required") {
+            return "Reply to the question with its option numbers.";
+          }
           return "Could not answer question.";
         }
 
         const requestId = `tg:q:${messageId}`;
+        const optionIds = answerResult.matchedOptions.map((opt) => opt.id);
         service.events.emitDurable(
           {
             type: "message.created",
@@ -862,7 +875,7 @@ async function main() {
             channel: "telegram",
             disposition: "started",
             replyTo: event.questionId,
-            optionId: option.id,
+            ...(optionIds.length > 0 ? { optionIds } : {}),
             parts: [{ type: "text", text: answerResult.answerText }],
           },
           DEFAULT_SESSION_ID,
@@ -881,14 +894,18 @@ async function main() {
         );
         if (isBrokerOwned && questionBroker) {
           await questionBroker.handleQuestionAnswered(event.questionId, {
-            optionId: option.id,
-            text: answerResult.answerText,
+            optionIds,
+            text: answerResult.note,
             resolvedBy: `telegram:${event.actorId}`,
           });
           return `Answered: ${answerResult.answerText}`;
         }
 
-        const llmText = `[Answer to question ${event.questionId} (option: ${option.id})]: ${answerResult.answerText}`;
+        const llmText = formatQuestionAnswer(
+          event.questionId,
+          answerResult.matchedOptions,
+          answerResult.answerText,
+        );
         const submission = await service.submit(
           requestId,
           llmText,

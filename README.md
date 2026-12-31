@@ -195,8 +195,8 @@ the full verification gate.
   `provider: cascaded` answers with the main model via streaming STT/TTS, see
   [docs/cascaded-live-voice.md](docs/cascaded-live-voice.md)).
 - **Telegram (optional fallback):** Disabled by default; supports text, voice
-  STT, media/PDF attachments, inline approval & question buttons, and copyable
-  drafts.
+  STT, media/PDF attachments, inline approval & question buttons (multi-select
+  questions take a typed reply such as `1, 3`), and copyable drafts.
 - **Voice STT (`voice.stt`) & Read Aloud TTS (`channels.unharness.tts`):** STT
   is shared by both channels (local Whisper `mlx_whisper`/`whisper-cli` first;
   cloud OpenRouter, OpenAI, Deepgram `nova-3`, ElevenLabs `scribe_v2` only with

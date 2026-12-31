@@ -7,10 +7,60 @@ export const MAX_QUESTION_OPTIONS = 6;
 export const MAX_QUESTION_PROMPT_CHARS = 2_000;
 export const MAX_QUESTION_OPTION_ID_CHARS = 64;
 export const MAX_QUESTION_OPTION_LABEL_CHARS = 120;
+export const MAX_QUESTION_OPTION_DESCRIPTION_CHARS = 400;
 
 export interface QuestionOption {
   readonly id: string;
   readonly label: string;
+  readonly description?: string;
+}
+
+/** Finds the option a typed token names: its displayed 1-based number, id, or label. */
+function matchQuestionOption(
+  token: string,
+  options: readonly QuestionOption[],
+): QuestionOption | null {
+  const lower = token.toLowerCase();
+  const byNumber = /^\d+$/.test(token) ? options[Number.parseInt(token, 10) - 1] : undefined;
+  return (
+    byNumber ??
+    options.find((opt) => opt.id.toLowerCase() === lower) ??
+    options.find((opt) => opt.label.toLowerCase() === lower) ??
+    null
+  );
+}
+
+/**
+ * Splits a typed reply such as `1, Tests, skip the slow ones` into selected option ids
+ * and the remaining free-form note.
+ */
+export function parseOptionReply(
+  text: string,
+  options: readonly QuestionOption[],
+): { optionIds: string[]; note: string } {
+  // A label may itself contain a separator, so try the whole reply first.
+  const whole = matchQuestionOption(text.trim(), options);
+  if (whole) return { optionIds: [whole.id], note: "" };
+  const optionIds = new Set<string>();
+  const rest: string[] = [];
+  for (const token of text.split(/[,;\n]+/).map((part) => part.trim())) {
+    if (!token) continue;
+    const matched = matchQuestionOption(token, options);
+    if (matched) optionIds.add(matched.id);
+    else rest.push(token);
+  }
+  return { optionIds: [...optionIds], note: rest.join(", ") };
+}
+
+/** Model-facing text for an answered question. */
+export function formatQuestionAnswer(
+  questionId: string,
+  matchedOptions: readonly QuestionOption[],
+  answerText: string,
+): string {
+  const ids = matchedOptions.map((opt) => opt.id).join(", ");
+  const selected = ids ? ` (${matchedOptions.length > 1 ? "options" : "option"}: ${ids})` : "";
+  return `[Answer to question ${questionId}${selected}]: ${answerText}`;
 }
 
 export type QuestionState = "open" | "answered" | "expired" | "withdrawn";
@@ -20,6 +70,7 @@ export interface QuestionRecord {
   readonly sessionId: string;
   readonly prompt: string;
   readonly options: readonly QuestionOption[];
+  readonly multiSelect: boolean;
   readonly allowText: boolean;
   readonly runId: string | null;
   readonly herdrGroupKey?: string | null;
@@ -27,7 +78,7 @@ export interface QuestionRecord {
   readonly createdAt: number;
   readonly expiresAt: number | null;
   readonly answerMessageId: string | null;
-  readonly answerOptionId: string | null;
+  readonly answerOptionIds: readonly string[];
   readonly answerText: string | null;
   readonly resolvedBy: string | null;
   readonly resolvedAt: number | null;
@@ -38,6 +89,7 @@ export interface CreateQuestionInput {
   readonly sessionId?: string;
   readonly prompt: string;
   readonly options?: readonly QuestionOption[];
+  readonly multiSelect?: boolean;
   readonly allowText?: boolean;
   readonly expiresAt?: number | null;
   readonly runId?: string | null;
@@ -47,7 +99,8 @@ export interface CreateQuestionInput {
 
 export interface AnswerQuestionInput {
   readonly sessionId?: string;
-  readonly optionId?: string;
+  readonly optionIds?: readonly string[];
+  /** The user's own free-form addition; ignored when the question does not allow text. */
   readonly text?: string;
   readonly hasAttachments?: boolean;
   readonly answerMessageId: string;
@@ -59,8 +112,10 @@ export type AnswerQuestionResult =
   | {
       readonly ok: true;
       readonly question: QuestionRecord;
-      readonly matchedOption: QuestionOption | null;
+      readonly matchedOptions: readonly QuestionOption[];
+      /** Selected labels, then the free-form note. */
       readonly answerText: string;
+      readonly note: string;
     }
   | { readonly ok: false; readonly error: "not_found" }
   | {
@@ -100,6 +155,7 @@ interface QuestionRow {
   session_id: string;
   prompt: string;
   options_json: string;
+  multi_select: number;
   allow_text: number;
   run_id: string | null;
   herdr_group_key?: string | null;
@@ -107,33 +163,35 @@ interface QuestionRow {
   created_at: number;
   expires_at: number | null;
   answer_message_id: string | null;
-  answer_option_id: string | null;
+  answer_option_ids_json: string | null;
   answer_text: string | null;
   resolved_by: string | null;
   resolved_at: number | null;
 }
 
-function rowToRecord(row: QuestionRow): QuestionRecord {
-  let options: QuestionOption[] = [];
+function parseJsonList(json: string | null): unknown[] {
   try {
-    const parsed = JSON.parse(row.options_json);
-    if (Array.isArray(parsed)) {
-      options = parsed.filter(
-        (item): item is QuestionOption =>
-          typeof item === "object" &&
-          item !== null &&
-          typeof (item as { id?: unknown }).id === "string" &&
-          typeof (item as { label?: unknown }).label === "string",
-      );
-    }
+    const parsed = JSON.parse(json ?? "[]");
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    options = [];
+    return [];
   }
+}
+
+function rowToRecord(row: QuestionRow): QuestionRecord {
+  const options = parseJsonList(row.options_json).filter(
+    (item): item is QuestionOption =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as { id?: unknown }).id === "string" &&
+      typeof (item as { label?: unknown }).label === "string",
+  );
   return {
     id: row.question_id,
     sessionId: row.session_id,
     prompt: row.prompt,
     options,
+    multiSelect: row.multi_select === 1,
     allowText: row.allow_text === 1,
     runId: row.run_id,
     herdrGroupKey: row.herdr_group_key ?? null,
@@ -141,7 +199,9 @@ function rowToRecord(row: QuestionRow): QuestionRecord {
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     answerMessageId: row.answer_message_id,
-    answerOptionId: row.answer_option_id,
+    answerOptionIds: parseJsonList(row.answer_option_ids_json).filter(
+      (id): id is string => typeof id === "string",
+    ),
     answerText: row.answer_text,
     resolvedBy: row.resolved_by,
     resolvedAt: row.resolved_at,
@@ -180,8 +240,14 @@ export function validateQuestionInput(input: {
     if (seenIds.has(id)) {
       throw new Error(`Duplicate option id "${id}"`);
     }
+    const description = opt.description?.trim();
+    if (description && description.length > MAX_QUESTION_OPTION_DESCRIPTION_CHARS) {
+      throw new Error(
+        `Option description must be at most ${MAX_QUESTION_OPTION_DESCRIPTION_CHARS} characters`,
+      );
+    }
     seenIds.add(id);
-    options.push({ id, label });
+    options.push({ id, label, ...(description ? { description } : {}) });
   }
 
   const allowText = input.allowText ?? true;
@@ -209,13 +275,14 @@ export class QuestionStore {
         session_id TEXT NOT NULL,
         prompt TEXT NOT NULL,
         options_json TEXT NOT NULL,
+        multi_select INTEGER NOT NULL DEFAULT 0,
         allow_text INTEGER NOT NULL,
         run_id TEXT,
         state TEXT NOT NULL CHECK (state IN ('open', 'answered', 'expired', 'withdrawn')),
         created_at INTEGER NOT NULL,
         expires_at INTEGER,
         answer_message_id TEXT,
-        answer_option_id TEXT,
+        answer_option_ids_json TEXT,
         answer_text TEXT,
         resolved_by TEXT,
         resolved_at INTEGER
@@ -235,6 +302,19 @@ export class QuestionStore {
     if (!columns.has("herdr_group_key")) {
       this.db.exec("ALTER TABLE questions ADD COLUMN herdr_group_key TEXT");
     }
+    if (!columns.has("multi_select")) {
+      this.db.exec("ALTER TABLE questions ADD COLUMN multi_select INTEGER NOT NULL DEFAULT 0");
+    }
+    if (columns.has("answer_option_id")) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          ALTER TABLE questions ADD COLUMN answer_option_ids_json TEXT;
+          UPDATE questions SET answer_option_ids_json = json_array(answer_option_id)
+            WHERE answer_option_id IS NOT NULL;
+          ALTER TABLE questions DROP COLUMN answer_option_id;
+        `);
+      })();
+    }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_questions_herdr_group_state ON questions (herdr_group_key, state)",
     );
@@ -251,19 +331,21 @@ export class QuestionStore {
         : null;
     const runId = input.runId?.trim() || null;
     const herdrGroupKey = input.herdrGroupKey?.trim().toLowerCase() || null;
+    const multiSelect = input.multiSelect === true && validated.options.length > 0;
 
     this.db
       .prepare(
         `INSERT INTO questions (
-           question_id, session_id, prompt, options_json, allow_text, run_id,
+           question_id, session_id, prompt, options_json, multi_select, allow_text, run_id,
            herdr_group_key, state, created_at, expires_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
       )
       .run(
         id,
         sessionId,
         validated.prompt,
         JSON.stringify(validated.options),
+        multiSelect ? 1 : 0,
         validated.allowText ? 1 : 0,
         runId,
         herdrGroupKey,
@@ -276,6 +358,7 @@ export class QuestionStore {
       sessionId,
       prompt: validated.prompt,
       options: validated.options,
+      multiSelect,
       allowText: validated.allowText,
       runId,
       herdrGroupKey,
@@ -283,7 +366,7 @@ export class QuestionStore {
       createdAt: nowMs,
       expiresAt,
       answerMessageId: null,
-      answerOptionId: null,
+      answerOptionIds: [],
       answerText: null,
       resolvedBy: null,
       resolvedAt: null,
@@ -349,21 +432,26 @@ export class QuestionStore {
         };
       }
 
-      let matchedOption: QuestionOption | null = null;
-      if (input.optionId !== undefined) {
-        const found = record.options.find((opt) => opt.id === input.optionId);
-        if (!found) {
-          return { ok: false, error: "invalid_option" };
-        }
-        matchedOption = found;
-      } else if (!record.allowText) {
+      const optionIds = [...(input.optionIds ?? [])];
+      const matchedOptions = optionIds.flatMap(
+        (id) => record.options.find((opt) => opt.id === id) ?? [],
+      );
+      if (
+        matchedOptions.length !== optionIds.length ||
+        new Set(optionIds).size !== optionIds.length ||
+        (optionIds.length > 1 && !record.multiSelect)
+      ) {
+        return { ok: false, error: "invalid_option" };
+      }
+      if (optionIds.length === 0 && !record.allowText) {
         return { ok: false, error: "option_required" };
       }
 
-      const answerText =
-        input.text !== undefined && input.text.length > 0
-          ? input.text
-          : (matchedOption?.label ?? "");
+      const labels = matchedOptions.map((opt) => opt.label).join(", ");
+      const typed = record.allowText ? (input.text ?? "") : "";
+      // A reply that only repeats the selected labels adds nothing to them.
+      const note = typed === labels ? "" : typed;
+      const answerText = [labels, note].filter((part) => part.length > 0).join("\n");
       if (answerText.length === 0 && !input.hasAttachments) {
         return { ok: false, error: "empty_answer" };
       }
@@ -374,7 +462,7 @@ export class QuestionStore {
           `UPDATE questions
            SET state = 'answered',
                answer_message_id = ?,
-               answer_option_id = ?,
+               answer_option_ids_json = ?,
                answer_text = ?,
                resolved_by = ?,
                resolved_at = ?
@@ -382,7 +470,7 @@ export class QuestionStore {
         )
         .run(
           input.answerMessageId,
-          matchedOption?.id ?? null,
+          optionIds.length > 0 ? JSON.stringify(optionIds) : null,
           answerText,
           resolvedBy,
           nowMs,
@@ -395,13 +483,14 @@ export class QuestionStore {
 
       return {
         ok: true,
-        matchedOption,
+        matchedOptions,
         answerText,
+        note,
         question: {
           ...record,
           state: "answered",
           answerMessageId: input.answerMessageId,
-          answerOptionId: matchedOption?.id ?? null,
+          answerOptionIds: optionIds,
           answerText,
           resolvedBy,
           resolvedAt: nowMs,

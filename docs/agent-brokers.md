@@ -85,9 +85,14 @@ Each item in `questions`:
 - `options`: array of 0..6 items (`label`: 1..120 chars, optional `description`:
   max 400 chars, optional `preview`: max 1500 chars). At least 1 option is
   required when `allowText` is `false`.
-- `multiSelect`: boolean (default `false`). When `true`, users can reply with
-  comma-separated 1-based indices, option labels, or custom text.
-- `allowText`: boolean (default `true`).
+- `multiSelect`: boolean (default `false`). When `true`, clients can select
+  several options; `selectedOptions` in the answer lists each one.
+- `allowText`: boolean (default `true`). Text typed with a selection is returned
+  as `customText`. A typed reply without a selection may name options by 1-based
+  number or label.
+
+`multiSelect` and option `description` reach clients as question fields.
+`preview` has no field and is appended to the prompt.
 
 ### Herdr Correlation
 
