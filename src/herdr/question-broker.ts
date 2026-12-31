@@ -12,6 +12,7 @@ import {
 } from "../inbox/store.ts";
 import {
   MAX_QUESTION_PROMPT_CHARS,
+  parseOptionReply,
   type QuestionOption,
   type QuestionRecord,
   type QuestionStore,
@@ -218,7 +219,7 @@ export interface PiBrokerSubmitResult {
 }
 
 export interface HandleBrokerAnswerInput {
-  readonly optionId?: string | null;
+  readonly optionIds?: readonly string[];
   readonly text?: string | null;
   readonly resolvedBy?: string | null;
 }
@@ -350,6 +351,7 @@ function buildQuestionStoreOptions(item: PiBrokerQuestionItem): QuestionOption[]
   return item.options.map((opt, idx) => ({
     id: `opt_${idx + 1}`,
     label: opt.label,
+    ...(opt.description ? { description: opt.description } : {}),
   }));
 }
 
@@ -466,27 +468,17 @@ function formatSurfacePrompt(
   lines.push("");
   lines.push(formatQuestionBody(item.question));
 
-  const hasDescriptionsOrPreviews = item.options.some(
-    (opt) => Boolean(opt.description) || Boolean(opt.preview),
-  );
-  if (hasDescriptionsOrPreviews) {
+  // Previews have no question field, so they stay in the prompt.
+  if (item.options.some((opt) => Boolean(opt.preview))) {
     lines.push("");
     for (let idx = 0; idx < item.options.length; idx += 1) {
       const opt = item.options[idx];
-      if (!opt) continue;
-      const desc = opt.description ? ` — ${opt.description}` : "";
-      lines.push(`${idx + 1}. ${opt.label}${desc}`);
-      if (opt.preview) {
-        const compactPreview =
-          opt.preview.length > 300 ? `${opt.preview.slice(0, 299).trimEnd()}…` : opt.preview;
-        lines.push(`   ${compactPreview.replaceAll("\n", "\n   ")}`);
-      }
+      if (!opt?.preview) continue;
+      const compactPreview =
+        opt.preview.length > 300 ? `${opt.preview.slice(0, 299).trimEnd()}…` : opt.preview;
+      lines.push(`${idx + 1}. ${opt.label}`);
+      lines.push(`   ${compactPreview.replaceAll("\n", "\n   ")}`);
     }
-  }
-
-  if (item.multiSelect && item.options.length > 0) {
-    lines.push("");
-    lines.push('Multi-select: reply with comma-separated numbers or labels (e.g. "1, 3").');
   }
 
   if (focusUrl) {
@@ -499,98 +491,31 @@ function formatSurfacePrompt(
   return `${combined.slice(0, MAX_QUESTION_PROMPT_CHARS - 1).trimEnd()}…`;
 }
 
-function matchOptionToken(
-  token: string,
-  options: readonly PiBrokerQuestionOption[],
-): PiBrokerQuestionOption | null {
-  const trimmed = token.trim();
-  if (!trimmed) return null;
-
-  const optIdMatch = /^opt_(\d+)$/i.exec(trimmed);
-  if (optIdMatch?.[1]) {
-    const idx = Number.parseInt(optIdMatch[1], 10) - 1;
-    if (idx >= 0 && idx < options.length) {
-      return options[idx] ?? null;
-    }
-  }
-
-  if (/^\d+$/.test(trimmed)) {
-    const idx = Number.parseInt(trimmed, 10) - 1;
-    if (idx >= 0 && idx < options.length) {
-      return options[idx] ?? null;
-    }
-  }
-
-  const lower = trimmed.toLowerCase();
-  for (const opt of options) {
-    if (opt.label.toLowerCase() === lower) {
-      return opt;
-    }
-  }
-
-  return null;
-}
-
 function parseBrokerAnswer(
   item: PiBrokerQuestionItem,
   index: number,
   answer: HandleBrokerAnswerInput,
   answeredAt: number,
 ): PiBrokerQuestionAnswer {
-  const rawOptionId = answer.optionId?.trim() || null;
+  const options = buildQuestionStoreOptions(item);
   const rawText = answer.text?.trim() || null;
-  const matchedById = rawOptionId ? matchOptionToken(rawOptionId, item.options) : null;
+  let optionIds = answer.optionIds ?? [];
+  let customText = rawText;
 
-  const selectedOptions: string[] = [];
-  const addSelected = (label: string): void => {
-    if (!selectedOptions.includes(label)) {
-      selectedOptions.push(label);
-    }
-  };
-
-  if (matchedById) {
-    addSelected(matchedById.label);
-  }
-
-  let customText: string | null = null;
-
-  if (item.multiSelect) {
-    const customParts: string[] = [];
-    if (rawText) {
-      const sameAsIdLabel =
-        matchedById !== null && rawText.toLowerCase() === matchedById.label.toLowerCase();
-      if (!sameAsIdLabel) {
-        const tokens = rawText
-          .split(/[,;\n]+/)
-          .map((part) => part.trim())
-          .filter((part) => part.length > 0);
-        for (const token of tokens) {
-          const matched = matchOptionToken(token, item.options);
-          if (matched) {
-            addSelected(matched.label);
-          } else {
-            customParts.push(token);
-          }
-        }
-      }
-    }
-    if (customParts.length > 0) {
-      customText = customParts.join(", ");
-    }
-  } else if (rawText) {
-    if (matchedById) {
-      if (rawText.toLowerCase() !== matchedById.label.toLowerCase()) {
-        customText = rawText;
-      }
-    } else {
-      const matchedByText = matchOptionToken(rawText, item.options);
-      if (matchedByText) {
-        addSelected(matchedByText.label);
-      } else {
-        customText = rawText;
-      }
+  // A typed reply with no structured selection may name options by number or label.
+  if (rawText && optionIds.length === 0) {
+    const typed = parseOptionReply(rawText, options);
+    if (item.multiSelect || (typed.optionIds.length === 1 && !typed.note)) {
+      optionIds = typed.optionIds;
+      customText = typed.note || null;
     }
   }
+
+  const selectedOptions = options
+    .filter((opt) => optionIds.includes(opt.id))
+    .map((opt) => opt.label);
+  // Text that only repeats the selection is not a note.
+  if (customText?.toLowerCase() === selectedOptions.join(", ").toLowerCase()) customText = null;
 
   return {
     index,
@@ -734,7 +659,8 @@ export class PiQuestionBroker {
         sessionId: record.sessionId,
         questionId: record.id,
         prompt: record.prompt,
-        options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+        options: record.options.map((opt) => ({ ...opt })),
+        ...(record.multiSelect ? { multiSelect: true } : {}),
         allowText: record.allowText,
         ...(record.expiresAt !== null ? { expiresAt: record.expiresAt } : {}),
         ...(record.runId ? { runId: record.runId } : {}),
@@ -828,7 +754,8 @@ export class PiQuestionBroker {
       sessionId: row.sessionId,
       prompt,
       options,
-      allowText: item.allowText || item.multiSelect,
+      multiSelect: item.multiSelect,
+      allowText: item.allowText,
       expiresAt: row.expiresAt,
       herdrGroupKey: row.herdrGroupKey,
       now: nowMs,

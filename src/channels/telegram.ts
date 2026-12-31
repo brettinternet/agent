@@ -1092,25 +1092,43 @@ export class TelegramChannel implements Channel {
     const targetChat = chatId ?? this.getLastChatId();
     if (!targetChat) return;
 
-    const lines = [question.prompt];
-    const inlineKeyboard: InlineKeyboardButton[][] = question.options.map((opt, idx) => [
-      { text: opt.label, callback_data: `q:${question.id}:${idx}` },
-    ]);
+    // A button tap answers at once, so multi-select is answered by a typed reply instead.
+    const listOptions = question.multiSelect || question.options.some((opt) => opt.description);
+    const optionList = listOptions
+      ? `\n\n${question.options
+          .map(
+            (opt, idx) =>
+              `${idx + 1}. ${opt.label}${opt.description ? ` — ${opt.description}` : ""}`,
+          )
+          .join("\n")}`
+      : "";
+    const inlineKeyboard: InlineKeyboardButton[][] = question.multiSelect
+      ? []
+      : question.options.map((opt, idx) => [
+          { text: opt.label, callback_data: `q:${question.id}:${idx}` },
+        ]);
 
-    if (inlineKeyboard.length > 0) {
-      lines.push(
-        "",
-        question.allowText
-          ? "Tap an option or reply with your answer."
-          : "Tap one of the options below.",
-      );
+    let hint = "";
+    if (question.multiSelect) {
+      hint = `Reply to this message with the numbers, e.g. "1, 2"${question.allowText ? ", plus any note" : ""}.`;
+    } else if (inlineKeyboard.length > 0) {
+      hint = question.allowText
+        ? "Tap an option or reply with your answer."
+        : "Tap one of the options below.";
     }
+    // Telegram rejects messages over 4096 characters; shorten the prompt, never the options.
+    const body = `${question.prompt.slice(0, 3900 - optionList.length)}${optionList}`;
+    const text = hint ? `${body}\n\n${hint}` : body;
 
-    await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
+    const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
       chat_id: targetChat,
-      text: lines.join("\n"),
+      text,
       ...(inlineKeyboard.length > 0 ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
+      ...(question.multiSelect ? { reply_markup: { force_reply: true } } : {}),
     });
+    if (question.multiSelect && sent?.message_id !== undefined) {
+      this.setState(`telegram.question.${targetChat}.${sent.message_id}`, question.id);
+    }
   }
 
   /** Processes one Telegram update (exported for direct deterministic testing). */
@@ -1232,9 +1250,10 @@ export class TelegramChannel implements Channel {
         const baseText = cb.message?.text ?? questionId;
         let outcome: string;
         try {
-          outcome = handlers.onQuestionAnswer
+          const answered = handlers.onQuestionAnswer
             ? await handlers.onQuestionAnswer({ questionId, optionIndex, actorId, chatId })
             : "Question answering is not configured.";
+          outcome = answered ?? "Question already closed.";
         } catch (error) {
           outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
         }
@@ -1394,6 +1413,23 @@ export class TelegramChannel implements Channel {
       }
 
       if (!text && images.length === 0) return;
+
+      const questionId =
+        rawText && !hasInboundMedia(msg) && msg.reply_to_message
+          ? this.getState(`telegram.question.${chatId}.${msg.reply_to_message.message_id}`)
+          : null;
+      if (questionId && handlers.onQuestionAnswer) {
+        const outcome = await handlers.onQuestionAnswer({
+          questionId,
+          text: rawText,
+          actorId: senderId,
+          chatId,
+        });
+        if (outcome !== null) {
+          await this.sendText(chatId, outcome);
+          return;
+        }
+      }
 
       const quotedEntryId = msg.reply_to_message
         ? this.lookupMessageEntry(chatId, msg.reply_to_message.message_id)

@@ -77,7 +77,7 @@ export type DurableEventPayload =
       idempotencyKey?: string;
       disposition?: "started" | "steered" | "queued" | "handled";
       replyTo?: string;
-      optionId?: string;
+      optionIds?: string[];
       source?: string;
       pushUrgency?: "low" | "normal" | "high";
       notificationTag?: string;
@@ -187,6 +187,7 @@ export type DurableEventPayload =
       questionId: string;
       prompt: string;
       options: QuestionOption[];
+      multiSelect?: boolean;
       allowText: boolean;
       expiresAt?: number;
       runId?: string;

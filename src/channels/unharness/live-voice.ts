@@ -36,6 +36,7 @@ import {
 } from "@unharness/protocol/server";
 import type { UnharnessLiveVoiceConfig } from "../../config.ts";
 import type { DurableSessionEvent } from "../../events/types.ts";
+import { formatQuestionAnswer, type QuestionOption } from "../../questions/store.ts";
 import {
   AGENT_ATTRS,
   GEN_AI_ATTRS,
@@ -193,12 +194,12 @@ export interface UnharnessLiveVoiceDeps {
     input: {
       sessionId: string;
       text: string;
-      optionId?: string;
+      optionIds?: readonly string[];
       answerMessageId: string;
       resolvedBy: string;
       now: number;
     },
-  ) => { ok: true; answerText: string; matchedOption?: { id: string } | null } | { ok: false };
+  ) => { ok: true; answerText: string; matchedOptions: readonly QuestionOption[] } | { ok: false };
   readonly countPendingApprovals: (nowMs: number, sessionId: string) => number;
   readonly now: () => number;
 }
@@ -1012,7 +1013,7 @@ export class UnharnessLiveVoiceManager {
                     const answerResult = this.deps.answerQuestion(input.questionId, {
                       sessionId,
                       text: input.answer,
-                      optionId: input.optionId,
+                      optionIds: input.optionId ? [input.optionId] : undefined,
                       answerMessageId: messageId,
                       resolvedBy: deviceId,
                       now: this.deps.now(),
@@ -1020,7 +1021,11 @@ export class UnharnessLiveVoiceManager {
                     if (!answerResult.ok) return;
                     const requestId = `live:${callId}:q:${++this.liveDelegationCounter}`;
                     this.deps.markEmittedRequestId(requestId);
-                    const llmText = `[Answer to question ${input.questionId}${answerResult.matchedOption ? ` (option: ${answerResult.matchedOption.id})` : ""}]: ${answerResult.answerText}`;
+                    const llmText = formatQuestionAnswer(
+                      input.questionId,
+                      answerResult.matchedOptions,
+                      answerResult.answerText,
+                    );
                     const submitted = await this.deps.submitAndWait({
                       requestId,
                       content: llmText,
@@ -1035,8 +1040,8 @@ export class UnharnessLiveVoiceManager {
                             origin: "user",
                             channel: LIVE_VOICE_CHANNEL,
                             replyTo: input.questionId,
-                            ...(answerResult.matchedOption
-                              ? { optionId: answerResult.matchedOption.id }
+                            ...(answerResult.matchedOptions.length > 0
+                              ? { optionIds: answerResult.matchedOptions.map((opt) => opt.id) }
                               : {}),
                             parts: [{ type: "text", text: answerResult.answerText }],
                           },

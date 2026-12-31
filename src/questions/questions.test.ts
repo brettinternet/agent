@@ -7,7 +7,7 @@ import { DEFAULT_SESSION_ID, type DurableSessionEvent } from "../events/types.ts
 import { openService } from "../service.ts";
 import { fake, testDirectory } from "../tests/test-support.ts";
 import { buildToolCatalog } from "../tool-groups.ts";
-import { QuestionStore } from "./store.ts";
+import { parseOptionReply, QuestionStore } from "./store.ts";
 
 describe("QuestionStore", () => {
   test("persists open questions across reopen, resolves atomically, expires, and withdraws", () => {
@@ -29,7 +29,7 @@ describe("QuestionStore", () => {
     // Invalid option_id or missing option_id when allowText=false leaves question open.
     expect(
       store.answer(q1.id, {
-        optionId: "bogus",
+        optionIds: ["bogus"],
         answerMessageId: "msg_bad_1",
       }),
     ).toEqual({ ok: false, error: "invalid_option" });
@@ -43,21 +43,21 @@ describe("QuestionStore", () => {
 
     // First valid answer wins atomically and populates option label when text omitted.
     const first = store.answer(q1.id, {
-      optionId: "pm",
+      optionIds: ["pm"],
       answerMessageId: "msg_ok_1",
       resolvedBy: "dev_1",
     });
     expect(first.ok).toBe(true);
     if (first.ok) {
       expect(first.answerText).toBe("3:00 PM");
-      expect(first.matchedOption?.id).toBe("pm");
+      expect(first.matchedOptions[0]?.id).toBe("pm");
       expect(first.question.state).toBe("answered");
       expect(first.question.resolvedBy).toBe("dev_1");
     }
 
     // Second answer gets already_closed.
     const second = store.answer(q1.id, {
-      optionId: "am",
+      optionIds: ["am"],
       answerMessageId: "msg_ok_2",
       resolvedBy: "dev_2",
     });
@@ -85,6 +85,41 @@ describe("QuestionStore", () => {
     expect(store.get(qOpen.id)?.state).toBe("withdrawn");
 
     db.close();
+  });
+
+  test("migrates single-choice rows, keeping answers and open questions", () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE questions (
+        question_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL,
+        options_json TEXT NOT NULL, allow_text INTEGER NOT NULL, run_id TEXT,
+        state TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER,
+        answer_message_id TEXT, answer_option_id TEXT, answer_text TEXT,
+        resolved_by TEXT, resolved_at INTEGER
+      );
+      INSERT INTO questions VALUES
+        ('q_done', 'main', 'Done?', '[{"id":"yes","label":"Yes"}]', 1, NULL,
+         'answered', 1, NULL, 'msg_1', 'yes', 'Yes', 'dev', 2),
+        ('q_open', 'main', 'Open?', '[{"id":"yes","label":"Yes"}]', 0, NULL,
+         'open', 3, NULL, NULL, NULL, NULL, NULL, NULL);
+    `);
+
+    new QuestionStore(db);
+    const store = new QuestionStore(db);
+
+    expect(store.get("q_done")).toMatchObject({ answerOptionIds: ["yes"], answerText: "Yes" });
+    expect(store.listOpen()).toMatchObject([{ id: "q_open", multiSelect: false }]);
+    expect(store.answer("q_open", { optionIds: ["yes"], answerMessageId: "msg_2" }).ok).toBe(true);
+    db.close();
+  });
+
+  test("reads typed numbers as list positions and keeps labels containing commas", () => {
+    const options = [
+      { id: "1", label: "Yes, delete it" },
+      { id: "0", label: "No" },
+    ];
+    expect(parseOptionReply("1", options).optionIds).toEqual(["1"]);
+    expect(parseOptionReply("Yes, delete it", options)).toEqual({ optionIds: ["1"], note: "" });
   });
 
   test("validates bounds on prompt, options, duplicate IDs, and allowText=false", () => {
@@ -311,7 +346,7 @@ describe("ask_user tool & service integration", () => {
       });
       expect(
         store.answer(answeredQ.id, {
-          optionId: "yes",
+          optionIds: ["yes"],
           answerMessageId: "msg_1",
           resolvedBy: "dev_a",
         }).ok,

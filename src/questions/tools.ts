@@ -6,6 +6,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
+  MAX_QUESTION_OPTION_DESCRIPTION_CHARS,
   MAX_QUESTION_OPTION_ID_CHARS,
   MAX_QUESTION_OPTION_LABEL_CHARS,
   MAX_QUESTION_OPTIONS,
@@ -20,6 +21,7 @@ export const MAX_QUESTION_EXPIRY_SECONDS = 7 * 24 * 60 * 60;
 export interface AskQuestionParams {
   readonly prompt: string;
   readonly options?: readonly QuestionOption[];
+  readonly multiSelect?: boolean;
   readonly allowText?: boolean;
   readonly expiresAt?: number | null;
   readonly herdrGroupKey?: string | null;
@@ -63,12 +65,23 @@ export function createQuestionTools(
               maxLength: MAX_QUESTION_OPTION_LABEL_CHARS,
               description: "Button label shown to the user.",
             }),
+            description: Type.Optional(
+              Type.String({
+                maxLength: MAX_QUESTION_OPTION_DESCRIPTION_CHARS,
+                description: "Short explanation shown with the label.",
+              }),
+            ),
           }),
           {
             maxItems: MAX_QUESTION_OPTIONS,
             description: `Optional quick-reply buttons (up to ${MAX_QUESTION_OPTIONS}).`,
           },
         ),
+      ),
+      multi_select: Type.Optional(
+        Type.Boolean({
+          description: "Let the user pick several options (default: false). Requires options.",
+        }),
       ),
       allow_text: Type.Optional(
         Type.Boolean({
@@ -114,6 +127,7 @@ export function createQuestionTools(
       const record = await askQuestion({
         prompt: params.prompt,
         options: params.options,
+        multiSelect: params.multi_select,
         allowText: params.allow_text,
         expiresAt,
         herdrGroupKey: params.herdr_group_key,
@@ -132,8 +146,9 @@ export function createQuestionTools(
         ],
         details: {
           question_id: record.id,
+          multi_select: record.multiSelect,
           allow_text: record.allowText,
-          options: record.options.map((opt) => ({ id: opt.id, label: opt.label })),
+          options: record.options.map((opt) => ({ ...opt })),
           ...(record.expiresAt !== null
             ? { expires_at: new Date(record.expiresAt).toISOString() }
             : {}),

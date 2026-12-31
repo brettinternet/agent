@@ -269,6 +269,17 @@ describe("UnharnessChannel (USP v0)", () => {
           );
           channel.syncPendingApprovals();
         },
+        createQuestion: async (sessionId, { multiSelect }) => {
+          await service.askQuestion({
+            sessionId,
+            prompt: "Which checks should run?",
+            options: [
+              { id: "lint", label: "Lint" },
+              { id: "tests", label: "Tests" },
+            ],
+            multiSelect,
+          });
+        },
         createExpiredApproval: async () => {
           const pastNow = Date.now() - 20 * 60_000;
           const expired = service.policy.requestApproval(
@@ -3746,7 +3757,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: generateUuidV7(),
           reply_to: questionId,
-          option_id: "nonexistent",
+          option_ids: ["nonexistent"],
         }),
       });
       expect(badOptRes.status).toBe(400);
@@ -3763,7 +3774,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: answerKey,
           reply_to: questionId,
-          option_id: "move_pat",
+          option_ids: ["move_pat"],
         }),
       });
       expect(answerRes.status).toBe(202);
@@ -3780,7 +3791,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: answerKey,
           reply_to: questionId,
-          option_id: "move_pat",
+          option_ids: ["move_pat"],
         }),
       });
       expect(retryRes.status).toBe(202);
@@ -3796,7 +3807,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: generateUuidV7(),
           reply_to: questionId,
-          option_id: "skip_sync",
+          option_ids: ["skip_sync"],
         }),
       });
       expect(lateRes.status).toBe(409);
@@ -3844,7 +3855,7 @@ describe("UnharnessChannel (USP v0)", () => {
       );
       expect(answerMsg?.data).toMatchObject({
         reply_to: questionId,
-        option_id: "move_pat",
+        option_ids: ["move_pat"],
         parts: [{ type: "text", text: "Move Pat's 1:1 to 15:30" }],
       });
       expect(
@@ -3875,7 +3886,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: generateUuidV7(),
           reply_to: expQ.id,
-          option_id: "ok",
+          option_ids: ["ok"],
         }),
       });
       expect(expAnswerRes.status).toBe(409);
@@ -4585,6 +4596,77 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
+  test("a multi-select ask_user answer reaches the model with every label and the note", async () => {
+    const dir = await testDirectory();
+    let seenByModel = "";
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "Which checks should run?",
+          options: [
+            { id: "lint", label: "Lint", description: "Static analysis" },
+            { id: "tests", label: "Tests" },
+          ],
+          multi_select: true,
+        }),
+        { stopReason: "toolUse" },
+      ),
+      (context) => {
+        seenByModel = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage(fauxText("Running both."));
+      },
+    ]);
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode({ scopes: ["read", "send"] });
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Phone", credential: "bearer" }),
+      });
+      const headers = {
+        authorization: `Bearer ${((await pairRes.json()) as { token: string }).token}`,
+        "content-type": "application/json",
+      };
+
+      await service.ask("cli:multi", "Check my branch");
+      const attention = (await (
+        await fetch(`${channel.url}/usp/v1/attention`, { headers })
+      ).json()) as { open_questions: Array<{ question_id: string }> };
+      expect(attention.open_questions).toMatchObject([
+        {
+          multi_select: true,
+          options: [{ id: "lint", description: "Static analysis" }, { id: "tests" }],
+        },
+      ]);
+
+      const answerRes = await fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          idempotency_key: generateUuidV7(),
+          reply_to: attention.open_questions[0]?.question_id,
+          option_ids: ["lint", "tests"],
+          text: "Skip the slow ones.",
+        }),
+      });
+      expect(answerRes.status).toBe(202);
+      await waitFor(() => seenByModel || undefined);
+      expect(seenByModel).toContain("Lint, Tests\\nSkip the slow ones.");
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
   test("scopes ask_user questions, reply_to answers, open_questions counts, and archive withdrawal per session", async () => {
     const dir = await testDirectory();
     const { models, model } = fake([
@@ -4688,7 +4770,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: generateUuidV7(),
           reply_to: questionId,
-          option_id: "kyoto",
+          option_ids: ["kyoto"],
         }),
       });
       expect(wrongSessionRes.status).toBe(404);
@@ -4700,7 +4782,7 @@ describe("UnharnessChannel (USP v0)", () => {
         body: JSON.stringify({
           idempotency_key: generateUuidV7(),
           reply_to: questionId,
-          option_id: "kyoto",
+          option_ids: ["kyoto"],
         }),
       });
       expect(rightSessionRes.status).toBe(202);

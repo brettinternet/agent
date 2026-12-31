@@ -105,6 +105,7 @@ import {
   THINKING_LEVELS,
 } from "../../models.ts";
 import type { ApprovalRecord } from "../../policy/gate.ts";
+import { formatQuestionAnswer } from "../../questions/store.ts";
 import type { AgentService } from "../../service.ts";
 import type { AgentSessionRecord } from "../../sessions.ts";
 import { handleSlashCommand } from "../commands.ts";
@@ -843,7 +844,7 @@ export interface UnharnessChannelOptions {
   ownsBrokerQuestion?: (questionId: string) => boolean;
   onQuestionAnswered?: (
     questionId: string,
-    answer: { optionId?: string | null; text?: string | null; resolvedBy?: string | null },
+    answer: { optionIds?: readonly string[]; text?: string | null; resolvedBy?: string | null },
   ) => Promise<boolean> | boolean;
   /** Optional broker hook invoked when a user dismisses an open question locally in Unharness. */
   onQuestionDismissed?: (questionId: string) => void;
@@ -3038,9 +3039,9 @@ export class UnharnessChannel {
     }
 
     const req = parsed.data;
-    if (req.option_id !== undefined && req.reply_to === undefined) {
+    if (req.option_ids !== undefined && req.reply_to === undefined) {
       return problemResponse(400, "invalid_request", {
-        detail: "reply_to is required when option_id is provided",
+        detail: "reply_to is required when option_ids is provided",
       });
     }
 
@@ -3163,7 +3164,7 @@ export class UnharnessChannel {
             const messageId = `msg_u_${randomBase64Url(8)}`;
             const answerResult = this.service.questions.answer(questionId, {
               sessionId,
-              optionId: req.option_id,
+              optionIds: req.option_ids,
               text: req.text,
               hasAttachments: decodedAttachments.length > 0,
               answerMessageId: messageId,
@@ -3204,25 +3205,26 @@ export class UnharnessChannel {
                   throw new UspProblemError(
                     400,
                     "invalid_request",
-                    `Option "${req.option_id ?? ""}" is not valid for question "${questionId}"`,
+                    `Invalid option_ids for question "${questionId}"`,
                   );
                 case "option_required":
                   throw new UspProblemError(
                     400,
                     "invalid_request",
-                    `Question "${questionId}" requires selecting a valid option_id`,
+                    `Question "${questionId}" requires selecting a valid option`,
                   );
                 case "empty_answer":
                   throw new UspProblemError(
                     400,
                     "invalid_request",
-                    "Question answer must include text, a valid option_id, or an attachment",
+                    "Question answer must include text, valid option_ids, or an attachment",
                   );
               }
             }
 
             const answerText = answerResult.answerText;
-            const matchedOption = answerResult.matchedOption;
+            const matchedOptions = answerResult.matchedOptions;
+            const optionIds = matchedOptions.map((opt) => opt.id);
             const attachmentParts = await storeAttachmentArtifacts(messageId);
             const busUserParts: BusMessagePart[] = [
               ...(answerText ? [{ type: "text" as const, text: answerText }] : []),
@@ -3232,7 +3234,11 @@ export class UnharnessChannel {
               busUserParts.push({ type: "text", text: "[Attachment]" });
             }
             const requestId = `usp:${messageId}`;
-            const llmText = `[Answer to question ${questionId}${matchedOption ? ` (option: ${matchedOption.id})` : ""}]: ${answerText || "[Attachment]"}`;
+            const llmText = formatQuestionAnswer(
+              questionId,
+              matchedOptions,
+              answerText || "[Attachment]",
+            );
             const content = composeAttachmentUserInput(
               llmText,
               decodedAttachments.map((item) => item.prepared),
@@ -3247,7 +3253,7 @@ export class UnharnessChannel {
                   idempotencyKey: req.idempotency_key,
                   disposition: "started",
                   replyTo: questionId,
-                  ...(matchedOption ? { optionId: matchedOption.id } : {}),
+                  ...(optionIds.length > 0 ? { optionIds } : {}),
                   parts: busUserParts,
                 },
                 sessionId,
@@ -3270,8 +3276,8 @@ export class UnharnessChannel {
             if (isBrokerOwned) {
               emitAnswerEvents();
               await this.onQuestionAnswered?.(questionId, {
-                optionId: matchedOption?.id ?? null,
-                text: answerText || null,
+                optionIds,
+                text: answerResult.note || null,
                 resolvedBy: deviceId,
               });
               return { message_id: messageId, disposition: "started" };
@@ -3302,7 +3308,7 @@ export class UnharnessChannel {
                   idempotencyKey: req.idempotency_key,
                   disposition,
                   replyTo: questionId,
-                  ...(matchedOption ? { optionId: matchedOption.id } : {}),
+                  ...(optionIds.length > 0 ? { optionIds } : {}),
                   parts: busUserParts,
                 },
                 sessionId,

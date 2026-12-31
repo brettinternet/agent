@@ -285,7 +285,7 @@ describe("PiQuestionBroker", () => {
 
     // Answer question #0 by optionId.
     const step1 = await broker.handleQuestionAnswered(q1Id, {
-      optionId: "opt_2",
+      optionIds: ["opt_2"],
       text: "Blue/Green",
       resolvedBy: "user:mobile",
     });
@@ -297,7 +297,11 @@ describe("PiQuestionBroker", () => {
 
     const q2 = questions.get(step1.nextQuestionId);
     expect(q2?.prompt).toContain("[2/2] Checks");
-    expect(q2?.prompt).toContain("Multi-select");
+    expect(q2?.multiSelect).toBe(true);
+    expect(q2?.options.map((opt) => opt.label)).toEqual(["Lint", "Unit", "E2E"]);
+    expect(emitted.findLast((ev) => ev.type === "question.requested")?.data).toMatchObject({
+      multiSelect: true,
+    });
 
     // Answer question #1 with comma-separated index + label + custom text.
     const step2 = await broker.handleQuestionAnswered(step1.nextQuestionId, {
@@ -540,7 +544,7 @@ describe("PiQuestionBroker", () => {
       await Bun.sleep(20);
       expect(broker.ownsQuestion(submitJson.active_question_id)).toBe(true);
       await broker.handleQuestionAnswered(submitJson.active_question_id, {
-        optionId: "opt_1",
+        optionIds: ["opt_1"],
         text: "Yes",
         resolvedBy: "dev_mobile",
       });
