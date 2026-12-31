@@ -1165,7 +1165,9 @@ export function createAgentLiveContextPolicy(
             const runId = event.data.run_id ?? activeRunId ?? undefined;
             if (
               (runId !== undefined && taintedRunIds.has(runId)) ||
-              matchesRestricted(event.data.prompt)
+              matchesRestricted(event.data.prompt) ||
+              (event.data.questions !== undefined &&
+                matchesRestricted(JSON.stringify(event.data.questions)))
             ) {
               if (runId) taintedRunIds.add(runId);
               return null;

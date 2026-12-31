@@ -56,7 +56,12 @@ export interface AssistantMessageMeta {
   readonly excerpt: string;
 }
 
-export function questionRecordToUspRequest(record: QuestionRecord): QuestionRequest {
+export function questionRecordToUspRequest(
+  record: Pick<
+    QuestionRecord,
+    "sessionId" | "id" | "prompt" | "options" | "multiSelect" | "allowText" | "items"
+  > & { readonly expiresAt?: number | null; readonly runId?: string | null },
+): QuestionRequest {
   return {
     session_id: record.sessionId,
     question_id: record.id,
@@ -64,7 +69,19 @@ export function questionRecordToUspRequest(record: QuestionRecord): QuestionRequ
     options: record.options.map((opt) => ({ ...opt })),
     ...(record.multiSelect ? { multi_select: true } : {}),
     allow_text: record.allowText,
-    ...(record.expiresAt !== null ? { expires_at: new Date(record.expiresAt).toISOString() } : {}),
+    ...(record.items
+      ? {
+          questions: record.items.map((item) => ({
+            id: item.id,
+            header: item.header,
+            prompt: item.prompt,
+            options: item.options.map((opt) => ({ ...opt })),
+            ...(item.multiSelect ? { multi_select: true } : {}),
+            allow_text: item.allowText,
+          })),
+        }
+      : {}),
+    ...(record.expiresAt != null ? { expires_at: new Date(record.expiresAt).toISOString() } : {}),
     ...(record.runId ? { run_id: record.runId } : {}),
   };
 }
@@ -564,6 +581,7 @@ export class UnharnessStreamBridge {
             ...(event.data.disposition ? { disposition: event.data.disposition } : {}),
             ...(event.data.replyTo ? { reply_to: event.data.replyTo } : {}),
             ...(event.data.optionIds?.length ? { option_ids: event.data.optionIds } : {}),
+            ...(event.data.answers ? { answers: event.data.answers } : {}),
             parts,
           },
           durableOpts,
@@ -789,18 +807,17 @@ export class UnharnessStreamBridge {
       case "question.requested": {
         if (this.knownQuestionIds.has(event.data.questionId)) break;
         this.knownQuestionIds.add(event.data.questionId);
-        const request: QuestionRequest = {
-          session_id: event.data.sessionId,
-          question_id: event.data.questionId,
+        const request = questionRecordToUspRequest({
+          sessionId: event.data.sessionId,
+          id: event.data.questionId,
           prompt: event.data.prompt,
-          options: event.data.options.map((opt) => ({ ...opt })),
-          ...(event.data.multiSelect ? { multi_select: true } : {}),
-          allow_text: event.data.allowText,
-          ...(event.data.expiresAt !== undefined
-            ? { expires_at: new Date(event.data.expiresAt).toISOString() }
-            : {}),
-          ...(event.data.runId ? { run_id: event.data.runId } : {}),
-        };
+          options: event.data.options,
+          multiSelect: event.data.multiSelect === true,
+          allowText: event.data.allowText,
+          items: event.data.items ?? null,
+          expiresAt: event.data.expiresAt,
+          runId: event.data.runId,
+        });
         appendedForLive = sessionLog.appendDurable(
           "question.requested",
           request,

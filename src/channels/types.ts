@@ -30,8 +30,10 @@ export interface QuestionAnswerEvent {
   questionId: string;
   /** The tapped quick-reply button. */
   optionIndex?: number;
-  /** A typed reply to a multi-select question prompt. */
+  /** A typed reply to a question prompt. */
   text?: string;
+  /** Which member of a grouped question the prompt asked. */
+  member?: number;
   actorId: string;
   chatId: string;
 }
@@ -56,11 +58,17 @@ export interface SubmittedMessage {
   wait(): Promise<SubmittedReply | null>;
 }
 
+/** An answer to one member of a group, with the group to ask the next member of. */
+export interface QuestionStep {
+  outcome: string;
+  next: QuestionRecord;
+}
+
 export interface ChannelHandlers {
   onMessage(message: IncomingMessage): Promise<string | SubmittedMessage | null>;
   onApprovalDecision(event: ApprovalDecisionEvent): Promise<string>;
   /** Returns the outcome to show, or null when typed text answers no open question. */
-  onQuestionAnswer?(event: QuestionAnswerEvent): Promise<string | null>;
+  onQuestionAnswer?(event: QuestionAnswerEvent): Promise<string | QuestionStep | null>;
   onScheduleAction?(event: ScheduleActionEvent): Promise<string>;
   onSlashCommand?(
     command: string,

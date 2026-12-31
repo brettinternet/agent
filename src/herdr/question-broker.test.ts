@@ -244,7 +244,7 @@ describe("PiQuestionBroker", () => {
     expect(questions.listOpen()).toHaveLength(1);
   });
 
-  test("steps multi-question flow, parses single/multi-select + custom text, resolves waiter, and writes doc best-effort", async () => {
+  test("surfaces a multi-question request as one group, parses single/multi-select + custom text, resolves waiter, and writes doc best-effort", async () => {
     const docWrites: Array<{ key: string; value: unknown; machine?: string }> = [];
     const { broker, questions, emitted } = createTestHarness({
       writeDoc: async (key, value, machine) => {
@@ -283,53 +283,101 @@ describe("PiQuestionBroker", () => {
 
     const waiterPromise = broker.waitForResult("req-multi-1", 5_000);
 
-    // Answer question #0 by optionId.
-    const step1 = await broker.handleQuestionAnswered(q1Id, {
-      optionIds: ["opt_2"],
-      text: "Blue/Green",
+    const group = questions.get(q1Id);
+    expect(group?.items?.map((item) => item.header)).toEqual(["Strategy", "Checks"]);
+    expect(group?.items?.[1]?.multiSelect).toBe(true);
+    expect(group?.items?.[1]?.options.map((opt) => opt.label)).toEqual(["Lint", "Unit", "E2E"]);
+
+    // A reply to one member is not an answer to the request.
+    expect(await broker.handleQuestionAnswered(q1Id, { optionIds: ["opt_2"] })).toEqual({
+      handled: false,
+    });
+
+    const done = await broker.handleQuestionAnswered(q1Id, {
+      answers: [
+        { id: "q1", option_ids: ["opt_2"] },
+        // Typed positions and labels, plus custom text.
+        { id: "q2", text: "1, E2E, smoke-test" },
+      ],
       resolvedBy: "user:mobile",
     });
-    expect(step1.handled).toBe(true);
-    if (!step1.handled || step1.completed) {
-      throw new Error("Expected step1 to advance to question #1");
-    }
-    expect(step1.nextQuestionId).toBeTruthy();
-
-    const q2 = questions.get(step1.nextQuestionId);
-    expect(q2?.prompt).toContain("[2/2] Checks");
-    expect(q2?.multiSelect).toBe(true);
-    expect(q2?.options.map((opt) => opt.label)).toEqual(["Lint", "Unit", "E2E"]);
-    expect(emitted.findLast((ev) => ev.type === "question.requested")?.data).toMatchObject({
-      multiSelect: true,
-    });
-
-    // Answer question #1 with comma-separated index + label + custom text.
-    const step2 = await broker.handleQuestionAnswered(step1.nextQuestionId, {
-      text: "1, E2E, smoke-test",
-      resolvedBy: "user:mobile",
-    });
-    expect(step2.handled).toBe(true);
-    if (!step2.handled || !step2.completed) {
-      throw new Error("Expected step2 to complete broker request");
+    if (!done.handled || !done.completed) {
+      throw new Error("Expected the group to complete the broker request");
     }
 
-    expect(step2.result.status).toBe("answered");
-    expect(step2.result.cancelled).toBe(false);
-    expect(step2.result.answers).toHaveLength(2);
-    expect(step2.result.answers[0]?.selectedOptions).toEqual(["Blue/Green"]);
-    expect(step2.result.answers[0]?.customText).toBeNull();
-    expect(step2.result.answers[1]?.selectedOptions).toEqual(["Lint", "E2E"]);
-    expect(step2.result.answers[1]?.customText).toBe("smoke-test");
+    expect(done.result.status).toBe("answered");
+    expect(done.result.cancelled).toBe(false);
+    expect(done.result.answers).toHaveLength(2);
+    expect(done.result.answers[0]?.selectedOptions).toEqual(["Blue/Green"]);
+    expect(done.result.answers[0]?.customText).toBeNull();
+    expect(done.result.answers[1]?.selectedOptions).toEqual(["Lint", "E2E"]);
+    expect(done.result.answers[1]?.customText).toBe("smoke-test");
 
     const waited = await waiterPromise;
-    expect(waited).toEqual(step2.result);
+    expect(waited).toEqual(done.result);
 
     expect(docWrites).toHaveLength(1);
     expect(docWrites[0]?.key).toBe("agent.broker.question.req-multi-1");
     expect(docWrites[0]?.machine).toBe("work-a");
-    expect(docWrites[0]?.value).toEqual(step2.result);
+    expect(docWrites[0]?.value).toEqual(done.result);
 
-    expect(emitted.filter((ev) => ev.type === "question.requested")).toHaveLength(2);
+    expect(emitted.filter((ev) => ev.type === "question.requested")).toHaveLength(1);
+  });
+
+  test("a request half-stepped before grouping stays answerable after the store migrates", async () => {
+    const db = new Database(":memory:");
+    const now = 1_700_000_000_000;
+    // The tables as the previous version left them: question 1 of 3 answered, question 2 open.
+    db.exec(`
+      CREATE TABLE questions (
+        question_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL,
+        options_json TEXT NOT NULL, multi_select INTEGER NOT NULL DEFAULT 0,
+        allow_text INTEGER NOT NULL, run_id TEXT, state TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER, answer_message_id TEXT,
+        answer_option_ids_json TEXT, answer_text TEXT, resolved_by TEXT, resolved_at INTEGER,
+        herdr_group_key TEXT
+      );
+      CREATE TABLE pi_question_broker (
+        request_id TEXT PRIMARY KEY, client TEXT NOT NULL, session_id TEXT NOT NULL,
+        machine TEXT, agent TEXT, pane_id TEXT, herdr_group_key TEXT,
+        questions_json TEXT NOT NULL, answers_json TEXT NOT NULL,
+        current_index INTEGER NOT NULL DEFAULT 0, active_question_id TEXT, state TEXT NOT NULL,
+        due_at INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        resolved_at INTEGER, cancel_reason TEXT, result_json TEXT
+      );
+      INSERT INTO questions (question_id, session_id, prompt, options_json, allow_text, state,
+        created_at) VALUES ('q_old', 'main', '[2/3] Two', '[]', 1, 'open', ${now});
+    `);
+    const items = ["One", "Two", "Three"].map((header) => ({
+      header,
+      question: `${header}?`,
+      options: [],
+      multiSelect: false,
+      allowText: true,
+    }));
+    const first = { index: 0, header: "One", question: "One?", selectedOptions: [] };
+    db.prepare(
+      `INSERT INTO pi_question_broker (request_id, client, session_id, questions_json,
+         answers_json, current_index, active_question_id, state, created_at, expires_at)
+       VALUES ('req-old', 'pi', 'main', ?, ?, 1, 'q_old', 'open', ?, ?)`,
+    ).run(JSON.stringify(items), JSON.stringify([first]), now, now + 900_000);
+
+    const questions = new QuestionStore(db, { now: () => now });
+    const broker = new PiQuestionBroker({
+      db,
+      questions,
+      presence: { getState: () => "away" },
+      now: () => now,
+      autoScheduleTimers: false,
+    });
+    expect(questions.answer("q_old", { text: "second", answerMessageId: "msg_1" }).ok).toBe(true);
+    const step = await broker.handleQuestionAnswered("q_old", { text: "second" });
+    if (!step.handled || step.completed) throw new Error("Expected the last question to surface");
+    expect(questions.get(step.nextQuestionId)?.prompt).toContain("[3/3] Three");
+    const done = await broker.handleQuestionAnswered(step.nextQuestionId, { text: "third" });
+    if (!done.handled || !done.completed) throw new Error("Expected completion");
+    expect(done.result.answers.map((answer) => answer.index)).toEqual([0, 1, 2]);
+    db.close();
   });
 
   test("cancels open and deferred requests by id and herdr_group_key and tolerates writeDoc errors", async () => {

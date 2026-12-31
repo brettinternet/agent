@@ -7,9 +7,9 @@ Inbox HTTP API and federated `herdr-core` documents.
 ## Overview
 
 When a coding agent running inside Pi needs structured user input
-(single-select, multi-select, or free-text answers across 1 to 4 sequential
-questions), it can submit a broker request to the local agent daemon instead of
-blocking silently in a background terminal:
+(single-select, multi-select, or free-text answers to 1 to 4 questions), it can
+submit a broker request to the local agent daemon instead of blocking silently
+in a background terminal:
 
 1. **Desk-aware deferral:** If desk presence is `active` and the effective
    `desk_dwell_seconds` is greater than `0`, the broker stores the request as
@@ -18,11 +18,13 @@ blocking silently in a background terminal:
    surfacing ever occurs.
 2. **Immediate promotion on away:** When desk presence is `away`, effective
    dwell is `0`, the dwell timer elapses, or desk presence transitions from
-   `active` to `away`, the broker surfaces question `#0` through `QuestionStore`
+   `active` to `away`, the broker surfaces the request through `QuestionStore`
    and emits a durable `question.requested` event on `SessionEventBus`.
-3. **Sequential multi-question stepping:** Answering an active question records
-   the structured selection/text and automatically surfaces the next question
-   until all questions are answered.
+3. **One grouped question:** A request with two or more questions surfaces as a
+   single question carrying `questions[]`. It has one ID, expiry, and first
+   answer, and one reply answers every member; a partial reply is rejected.
+   Dismissal, cancellation, and expiry apply to the whole set. A request already
+   part-way through one-at-a-time prompts surfaces its remaining questions.
 4. **Fail-closed expiry and cancellation:** Overdue requests expire fail-closed
    (`status: "expired"`) and never auto-answer. Cancelling a request (by
    `request_id` or correlated `herdr_group_key`) withdraws any open

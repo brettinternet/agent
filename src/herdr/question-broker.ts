@@ -13,9 +13,11 @@ import {
 import {
   MAX_QUESTION_PROMPT_CHARS,
   parseOptionReply,
+  type QuestionItemAnswer,
   type QuestionOption,
   type QuestionRecord,
   type QuestionStore,
+  questionRequestedEvent,
 } from "../questions/store.ts";
 import type { AutopilotApprovals } from "./approval-rules.ts";
 
@@ -221,6 +223,8 @@ export interface PiBrokerSubmitResult {
 export interface HandleBrokerAnswerInput {
   readonly optionIds?: readonly string[];
   readonly text?: string | null;
+  /** The reply to a grouped prompt, in question order; `optionIds` and `text` are then unused. */
+  readonly answers?: readonly QuestionItemAnswer[];
   readonly resolvedBy?: string | null;
 }
 
@@ -439,36 +443,16 @@ function formatQuestionBody(question: string): string {
   return sections.join("\n\n");
 }
 
-function formatSurfacePrompt(
-  item: PiBrokerQuestionItem,
-  index: number,
-  total: number,
-  meta: {
-    machine: string | null;
-    agent: string | null;
-    paneId: string | null;
-    herdrFocusBaseUrl?: string;
-  },
-): string {
-  const lines: string[] = [];
-  const stepPrefix = total > 1 ? `[${index + 1}/${total}] ` : "";
-  const originParts = [meta.agent, meta.machine, meta.paneId].filter((part): part is string =>
-    Boolean(part),
-  );
-  const focusUrl = buildHerdrFocusUrl(
-    {
-      ...(meta.machine ? { machine: meta.machine } : {}),
-      ...(meta.paneId ? { pane_id: meta.paneId } : {}),
-    },
-    meta.herdrFocusBaseUrl,
-  );
-  const headerSegments = [`**${stepPrefix}${item.header}**`];
-  if (originParts.length > 0) headerSegments.push(`\`${originParts.join(" · ")}\``);
-  lines.push(headerSegments.join(" · "));
-  lines.push("");
-  lines.push(formatQuestionBody(item.question));
+interface SurfaceMeta {
+  readonly machine: string | null;
+  readonly agent: string | null;
+  readonly paneId: string | null;
+  readonly herdrFocusBaseUrl?: string;
+}
 
-  // Previews have no question field, so they stay in the prompt.
+/** The command-formatted question text, with option previews (they have no question field). */
+function formatItemBody(item: PiBrokerQuestionItem): string {
+  const lines = [formatQuestionBody(item.question)];
   if (item.options.some((opt) => Boolean(opt.preview))) {
     lines.push("");
     for (let idx = 0; idx < item.options.length; idx += 1) {
@@ -480,15 +464,33 @@ function formatSurfacePrompt(
       lines.push(`   ${compactPreview.replaceAll("\n", "\n   ")}`);
     }
   }
+  return lines.join("\n");
+}
 
-  if (focusUrl) {
-    lines.push("");
-    lines.push(`[Focus in Herdr](${focusUrl})`);
-  }
+/** A title line naming the origin, an optional body, and the Herdr focus link. */
+function formatSurfacePrompt(title: string, body: string, meta: SurfaceMeta): string {
+  const originParts = [meta.agent, meta.machine, meta.paneId].filter((part): part is string =>
+    Boolean(part),
+  );
+  const focusUrl = buildHerdrFocusUrl(
+    {
+      ...(meta.machine ? { machine: meta.machine } : {}),
+      ...(meta.paneId ? { pane_id: meta.paneId } : {}),
+    },
+    meta.herdrFocusBaseUrl,
+  );
+  const headerSegments = [`**${title}**`];
+  if (originParts.length > 0) headerSegments.push(`\`${originParts.join(" · ")}\``);
+  const lines = [headerSegments.join(" · ")];
+  if (body) lines.push("", body);
+  if (focusUrl) lines.push("", `[Focus in Herdr](${focusUrl})`);
+  return clampPrompt(lines.join("\n"));
+}
 
-  const combined = lines.join("\n").trim();
-  if (combined.length <= MAX_QUESTION_PROMPT_CHARS) return combined;
-  return `${combined.slice(0, MAX_QUESTION_PROMPT_CHARS - 1).trimEnd()}…`;
+function clampPrompt(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_QUESTION_PROMPT_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_QUESTION_PROMPT_CHARS - 1).trimEnd()}…`;
 }
 
 function parseBrokerAnswer(
@@ -534,8 +536,8 @@ function parseBrokerAnswer(
  *
  * Persists multi-question requests in `pi_question_broker`, defers mobile surfacing
  * while the user is active at their desk for the configured dwell window, promotes
- * immediately on desk `active -> away` transitions, steps multi-question sequences
- * through `QuestionStore` + `SessionEventBus`, and writes terminal results best-effort
+ * immediately on desk `active -> away` transitions, surfaces multi-question requests as one
+ * grouped question through `QuestionStore` + `SessionEventBus`, and writes terminal results best-effort
  * to federated `herdr-core` documents (`agent.broker.question.<requestId>`).
  */
 export class PiQuestionBroker {
@@ -653,20 +655,7 @@ export class PiQuestionBroker {
   }
 
   private emitQuestionRequested(record: QuestionRecord): void {
-    this.events?.emitDurable(
-      {
-        type: "question.requested",
-        sessionId: record.sessionId,
-        questionId: record.id,
-        prompt: record.prompt,
-        options: record.options.map((opt) => ({ ...opt })),
-        ...(record.multiSelect ? { multiSelect: true } : {}),
-        allowText: record.allowText,
-        ...(record.expiresAt !== null ? { expiresAt: record.expiresAt } : {}),
-        ...(record.runId ? { runId: record.runId } : {}),
-      },
-      record.sessionId,
-    );
+    this.events?.emitDurable(questionRequestedEvent(record), record.sessionId);
   }
 
   private emitQuestionResolved(
@@ -726,6 +715,10 @@ export class PiQuestionBroker {
     return this.questions.withdrawByHerdrGroupKey(herdrGroupKey, nowMs, excludeIds);
   }
 
+  /**
+   * Surfaces every question from `index` on: one grouped question, or a plain one when a single
+   * question is left.
+   */
   private createSurfacedQuestionInTx(
     row: {
       sessionId: string;
@@ -739,23 +732,42 @@ export class PiQuestionBroker {
     index: number,
     nowMs: number,
   ): QuestionRecord {
-    const item = questions[index];
+    const remaining = questions.slice(index);
+    const [item] = remaining;
     if (!item) {
       throw new Error(`Missing question at index ${index}`);
     }
-    const prompt = formatSurfacePrompt(item, index, questions.length, {
+    const meta: SurfaceMeta = {
       machine: row.machine,
       agent: row.agent,
       paneId: row.paneId,
       herdrFocusBaseUrl: this.herdrFocusBaseUrl,
-    });
-    const options = buildQuestionStoreOptions(item);
+    };
+    const stepPrefix = questions.length > 1 ? `[${index + 1}/${questions.length}] ` : "";
     return this.questions.create({
       sessionId: row.sessionId,
-      prompt,
-      options,
-      multiSelect: item.multiSelect,
-      allowText: item.allowText,
+      ...(remaining.length > 1
+        ? {
+            prompt: formatSurfacePrompt(
+              remaining.map((member) => member.header).join(" · "),
+              "",
+              meta,
+            ),
+            items: remaining.map((member) => ({
+              header: member.header,
+              // Command formatting can leave nothing (a bare `Command:`).
+              prompt: clampPrompt(formatItemBody(member) || member.question),
+              options: buildQuestionStoreOptions(member),
+              multiSelect: member.multiSelect,
+              allowText: member.allowText,
+            })),
+          }
+        : {
+            prompt: formatSurfacePrompt(`${stepPrefix}${item.header}`, formatItemBody(item), meta),
+            options: buildQuestionStoreOptions(item),
+            multiSelect: item.multiSelect,
+            allowText: item.allowText,
+          }),
       expiresAt: row.expiresAt,
       herdrGroupKey: row.herdrGroupKey,
       now: nowMs,
@@ -1155,11 +1167,6 @@ export class PiQuestionBroker {
     return promoted;
   }
 
-  /**
-   * Records a user's answer to an active broker-owned question.
-   * Advances to the next question in multi-question requests, or finalizes the request,
-   * wakes waiters, and writes the terminal result to the federated doc best-effort.
-   */
   ownsQuestion(questionId: string): boolean {
     const row = this.db
       .prepare(
@@ -1191,6 +1198,11 @@ export class PiQuestionBroker {
     return updated.changes === 1;
   }
 
+  /**
+   * Records a user's answer to an active broker-owned question and finalizes the request: wakes
+   * waiters and writes the terminal result to the federated doc best-effort. A request that was
+   * already stepping one question at a time surfaces the questions that are left.
+   */
   async handleQuestionAnswered(
     questionId: string,
     answer: HandleBrokerAnswerInput,
@@ -1211,12 +1223,24 @@ export class PiQuestionBroker {
       if (!row) return;
 
       const record = rowToRecord(row);
-      const currentItem = record.questions[record.currentIndex];
-      if (!currentItem) return;
-
-      const parsedAnswer = parseBrokerAnswer(currentItem, record.currentIndex, answer, nowMs);
-      const updatedAnswers = [...record.answers, parsedAnswer];
-      const nextIndex = record.currentIndex + 1;
+      const remaining = record.questions.slice(record.currentIndex);
+      const group = this.questions.get(questionId)?.items;
+      // A grouped prompt covers every remaining question, and only a complete reply counts.
+      if (group && answer.answers?.length !== remaining.length) return;
+      const replies: readonly HandleBrokerAnswerInput[] = group
+        ? (answer.answers ?? []).map((entry) => ({
+            optionIds: entry.option_ids,
+            text: entry.text,
+            resolvedBy: answer.resolvedBy,
+          }))
+        : [answer];
+      const parsedAnswers = replies.flatMap((reply, offset) => {
+        const item = remaining[offset];
+        return item ? [parseBrokerAnswer(item, record.currentIndex + offset, reply, nowMs)] : [];
+      });
+      if (parsedAnswers.length === 0) return;
+      const updatedAnswers = [...record.answers, ...parsedAnswers];
+      const nextIndex = record.currentIndex + parsedAnswers.length;
 
       if (nextIndex < record.questions.length) {
         const nextQuestion = this.createSurfacedQuestionInTx(

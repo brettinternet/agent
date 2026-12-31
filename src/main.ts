@@ -9,6 +9,7 @@ import {
   handleSlashCommand,
 } from "./channels/commands.ts";
 import { buildUserInput } from "./channels/media.ts";
+import { createQuestionAnswerHandler } from "./channels/question-answer.ts";
 import { parseAllowedUsers, TelegramChannel } from "./channels/telegram.ts";
 import {
   resolveAttentionRelayConfig,
@@ -45,7 +46,7 @@ import {
 import { BlockerEscalator, type UnansweredBlocker } from "./inbox/blocker-escalation.ts";
 import { type DirectEventBusAlert, InboxRouter } from "./inbox/router.ts";
 import { type InboxServer, parseInboxTokens, startInboxServer } from "./inbox/server.ts";
-import { buildHerdrFocusUrl, type InboxEventRecord, InboxStore, isNoReply } from "./inbox/store.ts";
+import { buildHerdrFocusUrl, type InboxEventRecord, InboxStore } from "./inbox/store.ts";
 import { BlockerAdvisor, type BlockerInspectionHost, InboxTriageRunner } from "./inbox/triage.ts";
 import { normalizeMcpToolName } from "./mcp/bridge.ts";
 import { getMcpRemoteServers, type McpServerConfig } from "./mcp/config.ts";
@@ -57,7 +58,6 @@ import {
   resolveModelSelection,
   resolveTriageModelSelection,
 } from "./models.ts";
-import { formatQuestionAnswer, parseOptionReply } from "./questions/store.ts";
 import { type AgentService, openService } from "./service.ts";
 import { resolveAgentVersion } from "./version.ts";
 import { watchExtension } from "./watch/extension.ts";
@@ -822,107 +822,14 @@ async function main() {
         }
         return res.message;
       },
-      onQuestionAnswer: async (event) => {
-        const question = service.questions.get(event.questionId);
-        if (event.text !== undefined && question?.state !== "open") return null;
-        if (!question) return "Question not found.";
-        let reply: { optionIds: string[]; note: string };
-        if (event.text !== undefined) {
-          reply = parseOptionReply(event.text, question.options);
-        } else {
-          const option = question.options[event.optionIndex ?? -1];
-          if (!option) return "Invalid option.";
-          reply = { optionIds: [option.id], note: "" };
-        }
-        const messageId = `msg_tg_q_${Date.now().toString(36)}`;
-        const answerResult = service.questions.answer(event.questionId, {
-          sessionId: DEFAULT_SESSION_ID,
-          optionIds: reply.optionIds,
-          text: reply.note,
-          answerMessageId: messageId,
-          resolvedBy: `telegram:${event.actorId}`,
-        });
-        if (!answerResult.ok) {
-          if (answerResult.error === "expired") {
-            service.events.emitDurable(
-              {
-                type: "question.resolved",
-                sessionId: answerResult.question.sessionId,
-                questionId: event.questionId,
-                status: "expired",
-              },
-              answerResult.question.sessionId,
-            );
-            return "Question expired.";
-          }
-          if (answerResult.error === "already_closed") {
-            return `Question already ${answerResult.state}.`;
-          }
-          if (answerResult.error === "option_required") {
-            return "Reply to the question with its option numbers.";
-          }
-          return "Could not answer question.";
-        }
-
-        const requestId = `tg:q:${messageId}`;
-        const optionIds = answerResult.matchedOptions.map((opt) => opt.id);
-        service.events.emitDurable(
-          {
-            type: "message.created",
-            messageId,
-            role: "user",
-            origin: "user",
-            channel: "telegram",
-            disposition: "started",
-            replyTo: event.questionId,
-            ...(optionIds.length > 0 ? { optionIds } : {}),
-            parts: [{ type: "text", text: answerResult.answerText }],
-          },
-          DEFAULT_SESSION_ID,
-        );
-        const isBrokerOwned = questionBroker?.ownsQuestion(event.questionId) === true;
-        service.events.emitDurable(
-          {
-            type: "question.resolved",
-            sessionId: DEFAULT_SESSION_ID,
-            questionId: event.questionId,
-            status: "answered",
-            answerMessageId: messageId,
-            resolvedBy: `telegram:${event.actorId}`,
-          },
-          DEFAULT_SESSION_ID,
-        );
-        if (isBrokerOwned && questionBroker) {
-          await questionBroker.handleQuestionAnswered(event.questionId, {
-            optionIds,
-            text: answerResult.note,
-            resolvedBy: `telegram:${event.actorId}`,
-          });
-          return `Answered: ${answerResult.answerText}`;
-        }
-
-        const llmText = formatQuestionAnswer(
-          event.questionId,
-          answerResult.matchedOptions,
-          answerResult.answerText,
-        );
-        const submission = await service.submit(
-          requestId,
-          llmText,
-          config.channels.telegram.when_busy,
-          { conversational: true },
-        );
-        void service
-          .waitForReply(submission)
-          .then(async (reply) => {
-            if (reply?.text && !isNoReply(reply.text)) {
-              await telegram?.sendText(event.chatId, reply.text, { entryId: reply.answerId });
-            }
-          })
-          .catch(() => {});
-
-        return `Answered: ${answerResult.answerText}`;
-      },
+      onQuestionAnswer: createQuestionAnswerHandler({
+        service,
+        broker: questionBroker,
+        whenBusy: config.channels.telegram.when_busy,
+        sendReply: async (chatId, text, entryId) => {
+          await telegram?.sendText(chatId, text, { entryId });
+        },
+      }),
       onScheduleAction: (event) => executeScheduleAction(service, event.action, event.scheduleId),
       onSlashCommand: async (command, args) => {
         if (command === "schedules" && (!args.trim() || args.trim().toLowerCase() === "all")) {

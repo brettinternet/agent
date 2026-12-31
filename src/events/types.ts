@@ -2,7 +2,12 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { type ArtifactDraftChannel, ArtifactDraftChannelSchema } from "@unharness/protocol";
 import type { ApprovalProvenance, ApprovalRecord } from "../policy/gate.ts";
-import type { QuestionOption, QuestionRecord } from "../questions/store.ts";
+import type {
+  QuestionItem,
+  QuestionItemAnswer,
+  QuestionOption,
+  QuestionRecord,
+} from "../questions/store.ts";
 import type { RunUsagePayload } from "../telemetry/usp-traces.ts";
 
 export type { ArtifactDraftChannel, RunUsagePayload };
@@ -78,6 +83,8 @@ export type DurableEventPayload =
       disposition?: "started" | "steered" | "queued" | "handled";
       replyTo?: string;
       optionIds?: string[];
+      /** A grouped question's answers. */
+      answers?: QuestionItemAnswer[];
       source?: string;
       pushUrgency?: "low" | "normal" | "high";
       notificationTag?: string;
@@ -189,6 +196,8 @@ export type DurableEventPayload =
       options: QuestionOption[];
       multiSelect?: boolean;
       allowText: boolean;
+      /** Members of a grouped question. */
+      items?: QuestionItem[];
       expiresAt?: number;
       runId?: string;
     }

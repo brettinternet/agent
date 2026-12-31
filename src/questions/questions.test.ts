@@ -229,6 +229,40 @@ describe("ask_user tool & service integration", () => {
     }
   });
 
+  test("ask_user asks several questions as one grouped question", async () => {
+    const dir = await testDirectory();
+    const { models, model } = fake([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", {
+          prompt: "Release settings",
+          questions: [
+            { header: "Slot", prompt: "When?", options: [{ id: "am", label: "Morning" }] },
+            { header: "Note", prompt: "Anything else?" },
+          ],
+        }),
+        { stopReason: "toolUse" },
+      ),
+    ]);
+    const config = AgentConfigSchema.parse({ channels: { tell: { enabled: false } } });
+    const service = await openService({ directory: dir, buildModels: () => models, model, config });
+    try {
+      await service.ask("cli:group", "Plan the release");
+      expect(service.questions.listOpen()).toMatchObject([
+        {
+          prompt: "Release settings",
+          options: [],
+          allowText: false,
+          items: [
+            { id: "q1", header: "Slot", allowText: true },
+            { id: "q2", header: "Note", options: [] },
+          ],
+        },
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
+
   test("ask_user persists herdr_group_key and withdraws across bare/machine-prefixed aliases", async () => {
     const dir = await testDirectory();
     const { models, model } = fake([

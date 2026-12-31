@@ -11,6 +11,9 @@ import {
   MAX_QUESTION_OPTION_LABEL_CHARS,
   MAX_QUESTION_OPTIONS,
   MAX_QUESTION_PROMPT_CHARS,
+  QUESTION_GROUP_MAX,
+  QUESTION_GROUP_MIN,
+  type QuestionItemInput,
   type QuestionOption,
   type QuestionRecord,
 } from "./store.ts";
@@ -23,6 +26,7 @@ export interface AskQuestionParams {
   readonly options?: readonly QuestionOption[];
   readonly multiSelect?: boolean;
   readonly allowText?: boolean;
+  readonly items?: readonly QuestionItemInput[];
   readonly expiresAt?: number | null;
   readonly herdrGroupKey?: string | null;
   readonly conversationId?: ConversationId;
@@ -89,6 +93,32 @@ export function createQuestionTools(
             "Whether the user may type a free-form answer (default: true). Must be true when no options are provided.",
         }),
       ),
+      questions: Type.Optional(
+        Type.Array(
+          // Same fields as above, undescribed: every turn pays for this schema.
+          Type.Object({
+            header: Type.String({ description: "Short title, e.g. 'Rollout'." }),
+            prompt: Type.String(),
+            options: Type.Optional(
+              Type.Array(
+                Type.Object({
+                  id: Type.String(),
+                  label: Type.String(),
+                  description: Type.Optional(Type.String()),
+                }),
+              ),
+            ),
+            multi_select: Type.Optional(Type.Boolean()),
+            allow_text: Type.Optional(Type.Boolean()),
+          }),
+          {
+            minItems: QUESTION_GROUP_MIN,
+            maxItems: QUESTION_GROUP_MAX,
+            description:
+              "Related questions answered together; put choices on each, not at the top level.",
+          },
+        ),
+      ),
       expires_in_seconds: Type.Optional(
         Type.Number({
           minimum: MIN_QUESTION_EXPIRY_SECONDS,
@@ -120,6 +150,14 @@ export function createQuestionTools(
           control: { terminate: true },
         };
       }
+      if (
+        params.questions &&
+        (params.options !== undefined ||
+          params.multi_select !== undefined ||
+          params.allow_text !== undefined)
+      ) {
+        throw new Error("With questions, set options, multi_select, and allow_text on each one");
+      }
       const expiresAt =
         params.expires_in_seconds !== undefined
           ? nowFn() + Math.floor(params.expires_in_seconds * 1_000)
@@ -129,6 +167,13 @@ export function createQuestionTools(
         options: params.options,
         multiSelect: params.multi_select,
         allowText: params.allow_text,
+        items: params.questions?.map((item) => ({
+          header: item.header,
+          prompt: item.prompt,
+          options: item.options,
+          multiSelect: item.multi_select,
+          allowText: item.allow_text,
+        })),
         expiresAt,
         herdrGroupKey: params.herdr_group_key,
         conversationId: api?.conversationId,
@@ -149,6 +194,14 @@ export function createQuestionTools(
           multi_select: record.multiSelect,
           allow_text: record.allowText,
           options: record.options.map((opt) => ({ ...opt })),
+          ...(record.items
+            ? {
+                questions: record.items.map((item) => ({
+                  ...item,
+                  options: item.options.map((opt) => ({ ...opt })),
+                })),
+              }
+            : {}),
           ...(record.expiresAt !== null
             ? { expires_at: new Date(record.expiresAt).toISOString() }
             : {}),
