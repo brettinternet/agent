@@ -449,6 +449,18 @@ describe("Watch multi-host ingest and consolidation", () => {
     expect(lowRes.submitted).toBe(false);
     expect(submittedPrompts.length).toBe(0);
 
+    // No answer from the model: the high-priority delta goes out directly and escalates.
+    const unanswered = createProactiveWatchDeltaHandler({
+      minPriority: "normal",
+      submitAndWait: async () => null,
+      deliverToTelegram: async (text) => text.includes("Untriaged"),
+      onEscalatableAlert: async () => {},
+    });
+    expect(await unanswered(makeDelta("high", "Disk failing"))).toMatchObject({
+      delivered: true,
+      escalated: true,
+    });
+
     // 2. NO_REPLY suppresses Telegram delivery and escalation.
     nextReply = "NO_REPLY";
     const silentRes = await handler(makeDelta("high", "False alarm"));

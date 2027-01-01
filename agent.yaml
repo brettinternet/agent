@@ -154,6 +154,7 @@ inbox:
     # Deliver bounded, secret-redacted high-urgency alerts directly if budget is exhausted or triage fails.
     fail_open_high_urgency: true
   # Optional scheduled digest flush for queued events and brief self-resolved flaps (skips LLM when 0 queued).
+  # Events older than two days are closed with a count by source instead of being summarized.
   digest:
     enabled: false
     schedule: "0 8,20 * * *"

@@ -10,6 +10,7 @@ import {
   parseSafeCardUrl,
 } from "@unharness/protocol";
 import { z } from "zod";
+import { MAX_USER_TEXT_CHARS } from "../channels/media.ts";
 import type { ProactiveFeedbackRecord } from "../feedback/store.ts";
 import { redactLogText } from "../logs.ts";
 import { splitNtfyTags } from "./adapters.ts";
@@ -740,6 +741,43 @@ export function formatInboxBatchPrompt(
   ].join("\n\n");
 }
 
+/** Bounds one digest entry so no single event can fill the input limit and stall the queue. */
+const MAX_DIGEST_EVENT_CHARS = 4_000;
+
+function formatDigestEventXml(event: InboxEventRecord, includeDecisionNote = false): string {
+  const xml = formatEventXml(event, { includeDecisionNote });
+  if (xml.length <= MAX_DIGEST_EVENT_CHARS) return xml;
+  const closing = "…\n</external_agent_event>";
+  return `${xml.slice(0, MAX_DIGEST_EVENT_CHARS - closing.length)}${closing}`;
+}
+
+/**
+ * Builds a digest prompt within the input limit from newest-first candidates. Returns the
+ * events that fit, oldest first; the rest are left for a later digest.
+ */
+export function fitInboxDigest(
+  queuedNewestFirst: readonly InboxEventRecord[],
+  selfResolvedNewestFirst: readonly InboxEventRecord[],
+  negativeFeedback: readonly ProactiveFeedbackRecord[],
+  nowMs: number,
+): { queued: InboxEventRecord[]; selfResolved: InboxEventRecord[]; prompt: string } {
+  // The slack covers the two section headings.
+  let used = formatInboxDigestPrompt([], [], negativeFeedback, nowMs).length + 200;
+  const take = (events: readonly InboxEventRecord[], includeDecisionNote: boolean) => {
+    const taken: InboxEventRecord[] = [];
+    for (const event of events) {
+      used += formatDigestEventXml(event, includeDecisionNote).length + 1;
+      if (used > MAX_USER_TEXT_CHARS) break;
+      taken.push(event);
+    }
+    return taken.reverse();
+  };
+  const queued = take(queuedNewestFirst, true);
+  const selfResolved = take(selfResolvedNewestFirst, false);
+  const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback, nowMs);
+  return { queued, selfResolved, prompt };
+}
+
 /**
  * Formats queued inbox events and brief self-resolved flaps into a single digest turn.
  */
@@ -759,7 +797,7 @@ export function formatInboxDigestPrompt(
     sections.push(
       "",
       `Queued events (${queuedEvents.length}):`,
-      ...queuedEvents.map((event) => formatEventXml(event, { includeDecisionNote: true })),
+      ...queuedEvents.map((event) => formatDigestEventXml(event, true)),
     );
   }
 
@@ -767,7 +805,7 @@ export function formatInboxDigestPrompt(
     sections.push(
       "",
       `Self-resolved flaps (${selfResolvedFlaps.length} event${selfResolvedFlaps.length === 1 ? "" : "s"} recovered within debounce window):`,
-      ...selfResolvedFlaps.map((event) => formatEventXml(event)),
+      ...selfResolvedFlaps.map((event) => formatDigestEventXml(event)),
     );
   }
 
@@ -1357,6 +1395,17 @@ export function buildInboxAlertCard(
   };
 }
 
+/**
+ * The model's answer, or null when it gave none (failed call, spend limit); only an answer may
+ * mark events as handled. A completed turn without text is an answer: `ask_user` ends a turn so.
+ */
+export function answerText(
+  reply: { readonly text?: string | null; readonly status?: string } | null,
+): string | null {
+  if (!reply || reply.status === "budget_exceeded") return null;
+  return reply.text?.trim() ?? "";
+}
+
 export function isNoReply(text: string | null | undefined): boolean {
   if (!text) return true;
   return text.trim().toUpperCase() === "NO_REPLY";
@@ -1667,7 +1716,7 @@ export class InboxStore {
          WHERE status = 'queued'
            AND acknowledged_at IS NULL
            AND (decision_note IS NULL OR decision_note != 'mode_batch')
-         ORDER BY created_at ASC
+         ORDER BY created_at DESC
          LIMIT ?`,
       )
       .all(safeLimit);
@@ -1680,10 +1729,26 @@ export class InboxStore {
       .query<RawInboxRow, [number]>(
         `SELECT * FROM agent_inbox_events
          WHERE status = 'self_resolved' AND digested_at IS NULL AND acknowledged_at IS NULL
-         ORDER BY created_at ASC
+         ORDER BY created_at DESC
          LIMIT ?`,
       )
       .all(safeLimit);
+    return rows.map(mapRow);
+  }
+
+  /** Every event awaiting a digest that was created before `beforeMs`. */
+  listStaleForDigest(beforeMs: number, includeSelfResolved: boolean): InboxEventRecord[] {
+    const rows = this.db
+      .query<RawInboxRow, [number, number]>(
+        `SELECT * FROM agent_inbox_events
+         WHERE acknowledged_at IS NULL
+           AND created_at < ?
+           AND (
+             (status = 'queued' AND (decision_note IS NULL OR decision_note != 'mode_batch'))
+             OR (? = 1 AND status = 'self_resolved' AND digested_at IS NULL)
+           )`,
+      )
+      .all(beforeMs, includeSelfResolved ? 1 : 0);
     return rows.map(mapRow);
   }
 

@@ -251,6 +251,9 @@ async function main() {
             return true;
           },
           isUnharnessEnabled: config.channels.unharness.enabled,
+          ...(config.channels.unharness.enabled
+            ? { emitToEventBus: (alert) => emitProactiveEventBusAlert(alert) }
+            : {}),
           onEscalatableAlert: onEscalatableWatchAlert,
         })
       : undefined;
