@@ -568,6 +568,24 @@ describe("Live Voice integration (BL-50)", () => {
         session.injectedContexts.some((c) => c.text.includes("Recorded user answer")),
       );
       expect(service.questions.get(plain.id)?.state).toBe("answered");
+
+      // Nothing sweeps here, so only the rejected answer can clear the expired card.
+      const stale = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Still there?",
+        expiresAt: Date.now() - 1,
+      });
+      answer(stale.id);
+      await waitFor(() =>
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0)
+          .events.some(
+            (e) =>
+              e.data.type === "question.resolved" &&
+              e.data.questionId === stale.id &&
+              e.data.status === "expired",
+          ),
+      );
     } finally {
       await channel.stop();
       await service.close();

@@ -199,7 +199,9 @@ export interface UnharnessLiveVoiceDeps {
       resolvedBy: string;
       now: number;
     },
-  ) => { ok: true; answerText: string; matchedOptions: readonly QuestionOption[] } | { ok: false };
+  ) =>
+    | { ok: true; answerText: string; matchedOptions: readonly QuestionOption[] }
+    | { ok: false; error?: string };
   readonly countPendingApprovals: (nowMs: number, sessionId: string) => number;
   readonly now: () => number;
 }
@@ -1019,7 +1021,21 @@ export class UnharnessLiveVoiceManager {
                       now: this.deps.now(),
                     });
                     // The controller reports a throw to the voice model as not recorded.
-                    if (!answerResult.ok) throw new Error("Spoken answer was not recorded");
+                    if (!answerResult.ok) {
+                      // The store just closed it, so no expiry sweep will clear open cards.
+                      if (answerResult.error === "expired") {
+                        this.deps.emitDurableEvent(
+                          {
+                            type: "question.resolved",
+                            sessionId,
+                            questionId: input.questionId,
+                            status: "expired",
+                          },
+                          sessionId,
+                        );
+                      }
+                      throw new Error("Spoken answer was not recorded");
+                    }
                     const requestId = `live:${callId}:q:${++this.liveDelegationCounter}`;
                     this.deps.markEmittedRequestId(requestId);
                     const llmText = formatQuestionAnswer(
