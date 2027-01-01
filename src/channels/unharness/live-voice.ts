@@ -1043,41 +1043,55 @@ export class UnharnessLiveVoiceManager {
                       answerResult.matchedOptions,
                       answerResult.answerText,
                     );
-                    const submitted = await this.deps.submitAndWait({
-                      requestId,
-                      content: llmText,
-                      whenBusy: "followUp",
-                      sessionId,
-                      beforeSubmit: () => {
-                        this.deps.emitDurableEvent(
-                          {
-                            type: "message.created",
-                            messageId,
-                            role: "user",
-                            origin: "user",
-                            channel: LIVE_VOICE_CHANNEL,
-                            replyTo: input.questionId,
-                            ...(answerResult.matchedOptions.length > 0
-                              ? { optionIds: answerResult.matchedOptions.map((opt) => opt.id) }
-                              : {}),
-                            parts: [{ type: "text", text: answerResult.answerText }],
-                          },
+                    // Runs once, whether or not the turn starts, so open cards always close.
+                    let answerShown = false;
+                    const showAnswer = (): void => {
+                      if (answerShown) return;
+                      answerShown = true;
+                      this.deps.emitDurableEvent(
+                        {
+                          type: "message.created",
+                          messageId,
+                          role: "user",
+                          origin: "user",
+                          channel: LIVE_VOICE_CHANNEL,
+                          replyTo: input.questionId,
+                          ...(answerResult.matchedOptions.length > 0
+                            ? { optionIds: answerResult.matchedOptions.map((opt) => opt.id) }
+                            : {}),
+                          parts: [{ type: "text", text: answerResult.answerText }],
+                        },
+                        sessionId,
+                      );
+                      this.deps.emitDurableEvent(
+                        {
+                          type: "question.resolved",
                           sessionId,
-                        );
-                        this.deps.emitDurableEvent(
-                          {
-                            type: "question.resolved",
-                            sessionId,
-                            questionId: input.questionId,
-                            status: "answered",
-                            answerMessageId: messageId,
-                            resolvedBy: deviceId,
-                          },
-                          sessionId,
-                        );
-                      },
-                    });
-                    void submitted.wait().catch(() => {});
+                          questionId: input.questionId,
+                          status: "answered",
+                          answerMessageId: messageId,
+                          resolvedBy: deviceId,
+                        },
+                        sessionId,
+                      );
+                    };
+                    try {
+                      const submitted = await this.deps.submitAndWait({
+                        requestId,
+                        content: llmText,
+                        whenBusy: "followUp",
+                        sessionId,
+                        beforeSubmit: showAnswer,
+                      });
+                      void submitted.wait().catch(() => {});
+                    } catch {
+                      // Stored, so a throw here would wrongly report it as not recorded.
+                      showAnswer();
+                      console.warn(
+                        `[unharness] spoken answer recorded but its turn did not start call=${callId}`,
+                      );
+                      return { followUpStarted: false };
+                    }
                   },
                 }
               : {}),
