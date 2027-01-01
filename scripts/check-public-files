@@ -7,6 +7,7 @@ if [[ -n "$(git ls-files --cached --ignored --exclude-standard)" ]]; then
   exit 1
 fi
 
+candidate_files=()
 while IFS= read -r -d '' candidate_file; do
   if [[ -L "$candidate_file" || ! -f "$candidate_file" ]]; then
     continue
@@ -15,5 +16,13 @@ while IFS= read -r -d '' candidate_file; do
     printf 'Public candidate exceeds 1 MiB: %s\n' "$candidate_file" >&2
     exit 1
   fi
-  mise exec betterleaks -- betterleaks dir --redact --no-banner --log-level warn "$candidate_file"
+  candidate_files+=("$candidate_file")
 done < <(git ls-files --cached --others --exclude-standard -z)
+
+# With no path arguments betterleaks would scan the directory, ignored files included.
+# betterleaks reads its paths one after another, so run a few batches in parallel.
+if (( ${#candidate_files[@]} )); then
+  printf '%s\0' "${candidate_files[@]}" |
+    xargs -0 -n 50 -P 8 mise exec betterleaks -- betterleaks dir --redact --no-banner --log-level warn -- ||
+    exit 1
+fi
