@@ -12,6 +12,7 @@ import {
   type ConversationId,
   type defineExtension,
   type Harness,
+  InboxDoc,
   LiveDoc,
   type ModelRef,
   type ToolRegistration,
@@ -47,6 +48,7 @@ import {
 import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
 import { describeUnanswered, noReplyNotice } from "../provider-error.ts";
+import type { ProviderHealth } from "../provider-health.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
 import {
@@ -188,6 +190,7 @@ export interface KernelSessionManagerDeps {
   readonly spendGuard: SpendGuard;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
+  readonly providerHealth: ProviderHealth;
   readonly envelopeStore: TurnEnvelopeStore;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly restrictedMcpServers: ReadonlySet<string>;
@@ -397,9 +400,33 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       },
       sessionId,
       now: deps.now,
+      onReply: (message) => deps.providerHealth.record(message, true),
+      wakeQueue: () => wakeQueue(sessionId, conversationId),
     });
     deps.sessionBridges.set(sessionId, bridge);
     return bridge;
+  }
+
+  /**
+   * A failed run leaves input queued behind it unplaced, so its caller would wait forever. Any
+   * submission to the idle conversation places the queue; this one adds nothing to the context.
+   */
+  async function wakeQueue(sessionId: string, conversationId: ConversationId): Promise<void> {
+    if (deps.isClosing()) return;
+    const conv =
+      deps.sessionConversations.get(sessionId) ??
+      (sessionId === DEFAULT_SESSION_ID ? deps.root : undefined);
+    const inbox = await deps.harness.snapshot(InboxDoc, conversationId, context);
+    const live = await deps.harness.snapshot(LiveDoc, conversationId, context);
+    if (!conv || !inbox?.items.length || live?.run) return;
+    await conv.submit(
+      {
+        type: "write",
+        requestId: `queue-wake:${randomUUID()}`,
+        entry: { kind: "agent.queue_wake" },
+      },
+      context,
+    );
   }
 
   function getSessionConversation(sessionId = DEFAULT_SESSION_ID): Conversation {

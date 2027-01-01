@@ -393,6 +393,10 @@ export interface AttachPiEventBridgeOptions {
   }) => RunUsagePayload | undefined;
   readonly sessionId?: string;
   readonly now?: () => number;
+  /** Every finished assistant message of this conversation, except in scheduled runs. */
+  readonly onReply?: (message: AssistantMessage) => void;
+  /** Places input that a failed run left queued. */
+  readonly wakeQueue?: () => Promise<void>;
 }
 
 function isSyntheticHarnessPrompt(parts: readonly MessagePart[]): boolean {
@@ -725,6 +729,7 @@ export async function attachPiEventBridge(
         if (message.role === "assistant") {
           const runId = ensureRunId();
           const messageId = ensureMessageId();
+          if (activeRun?.origin !== "schedule") options.onReply?.(message);
           if (message.stopReason === "error" && isBudgetExceededMessage(message.errorMessage)) {
             const notice = stripBudgetExceededPrefix(message.errorMessage ?? "Budget exceeded.");
             if (activeRun) {
@@ -1057,6 +1062,7 @@ export async function attachPiEventBridge(
             sessionId,
           );
         }
+        void options.wakeQueue?.().catch(() => {});
         break;
       }
 
@@ -1082,6 +1088,9 @@ export async function attachPiEventBridge(
       await handleEvent(ev);
     }
   });
+
+  // A restart between a failed run and its wake-up leaves the queue behind.
+  void options.wakeQueue?.().catch(() => {});
 
   return {
     getActiveRuns() {

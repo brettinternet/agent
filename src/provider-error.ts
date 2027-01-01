@@ -30,7 +30,7 @@ const CREDIT_PATTERN =
   /insufficient[\s_-]*(?:credits|balance|funds)|requires more credits|payment required|credit balance is too low|billing_error|key limit exceeded/i;
 
 const KEY_PATTERN =
-  /invalid[\s_-]*(?:x-)?api[\s_-]*key|incorrect api key|no api key|no auth credentials|authentication[\s_-]*(?:error|failed|required)|invalid[\s_-]*auth|unauthorized|not authenticated|signed out/i;
+  /invalid[\s_-]*(?:x-)?api[\s_-]*key|api[\s_-]*key[\s_-]*(?:not[\s_-]*valid|invalid|expired)|incorrect api key|no api key|no auth credentials|authentication[\s_-]*(?:error|failed|required)|invalid[\s_-]*auth|unauthorized|not authenticated|signed out/i;
 
 const RATE_PATTERN =
   /rate[\s_-]*limit|too many requests|quota|usage[\s_-]*limit|ResourceExhausted|throttl/i;

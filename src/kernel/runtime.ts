@@ -966,9 +966,7 @@ export async function assembleKernelRuntime(
     Boolean(options.hasExplicitCompactionModel) || options.compactionModel.provider !== "faux";
 
   try {
-    rawModels = providerHealth.observe(options.buildModels(stores.store.credentials), {
-      reply: false,
-    });
+    rawModels = providerHealth.observe(options.buildModels(stores.store.credentials));
     rawModelsRef = rawModels;
     models = stores.spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
@@ -999,7 +997,7 @@ export async function assembleKernelRuntime(
     harness = await Harness.open(
       stores.store.storage,
       {
-        models: providerHealth.observe(models, { reply: true }),
+        models,
         registry,
         now: options.explicitNow,
         settings: {
@@ -1063,6 +1061,7 @@ export async function assembleKernelRuntime(
       spendGuard: stores.spendGuard,
       telemetryHooks,
       waitController,
+      providerHealth,
       envelopeStore,
       restrictedHosts: options.restrictedHosts,
       restrictedMcpServers: options.restrictedMcpServers,

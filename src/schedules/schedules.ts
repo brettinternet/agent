@@ -575,6 +575,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
           let status: "completed" | "failed" = "completed";
           let text: string | null = null;
           let errorMsg: string | undefined;
+          let providerOutage = false;
 
           if (!options.runSkillScript) {
             status = "failed";
@@ -594,6 +595,8 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
               if (outcome.status === "refused" || outcome.status === "failed") {
                 status = "failed";
                 errorMsg = outcome.error ?? `Skill script "${item.runScript}" ${outcome.status}.`;
+                // A notice without a reply: the escalation got no answer from the model.
+                providerOutage = outcome.notify && outcome.escalationReply === null;
               } else if (outcome.notify && outcome.notificationText) {
                 text = outcome.notificationText;
               } else {
@@ -618,6 +621,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
                 status,
                 text,
                 ...(errorMsg ? { error: errorMsg } : {}),
+                ...(providerOutage ? { providerOutage } : {}),
               },
             }),
             taskContext,

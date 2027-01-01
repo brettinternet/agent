@@ -26,6 +26,14 @@ import { fake, testDirectory } from "./test-support.ts";
 
 const answer = () => fauxAssistantMessage("Synthetic answer");
 
+async function waitFor(check: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("Timed out");
+    await Bun.sleep(5);
+  }
+}
+
 describe("AgentService core durability, security, and approval gates", () => {
   it("enforces explicit toolset, rejects bash, keeps private state, and deduplicates request IDs", async () => {
     const directory = await testDirectory();
@@ -771,6 +779,32 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
+  it("does not strand reminders queued behind a refused run", async () => {
+    const directory = await testDirectory();
+    const delivered: string[] = [];
+    const refused = () =>
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "402: Payment required" });
+    const f = fake([refused(), refused()]);
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      onReminderFired: async (r) => {
+        delivered.push(r.id);
+        return true;
+      },
+    });
+    try {
+      const due = Date.now() + 50;
+      await service.remind(due, "First", "rem-a");
+      await service.remind(due, "Second", "rem-b");
+      await waitFor(() => delivered.length === 2);
+      expect(delivered.sort()).toEqual(["rem-a", "rem-b"]);
+    } finally {
+      await service.close();
+    }
+  });
+
   it("alerts once per provider outage, across a restart, and once when replies work again", async () => {
     const directory = await testDirectory();
     const refused = () =>
@@ -815,7 +849,7 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(service.providerHealth.get("faux")?.kind).toBe("out_of_credits");
 
       expect(await service.ask("outage-3", "Third question")).toBe("Synthetic answer");
-      expect(service.providerHealth.get("faux")).toBeNull();
+      await waitFor(() => service.providerHealth.get("faux") === null && alerts.length === 2);
       expect(alerts.slice(1)).toEqual(["Faux accepts model calls again."]);
       await service.close();
     } finally {

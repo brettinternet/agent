@@ -4,6 +4,7 @@ import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/
 import { formatStatusCommand } from "./channels/commands.ts";
 import { AgentConfigSchema } from "./config.ts";
 import { DEFAULT_SESSION_ID, type SessionEvent } from "./events/types.ts";
+import { classifyProviderError } from "./provider-error.ts";
 import {
   classifyProviderWaitError,
   type ProviderWaitNotifyEvent,
@@ -118,6 +119,9 @@ describe("provider-wait classification and reset parsing", () => {
         nowMs,
       ),
     ).toBeNull();
+    expect(classifyProviderError("400: API key not valid. Please pass a valid API key.")).toBe(
+      "key_rejected",
+    );
     // An empty account is not a wait, even when the text also mentions a limit.
     for (const text of [
       "402: Insufficient credits. Add more using the billing page",
