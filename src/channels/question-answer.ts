@@ -40,8 +40,14 @@ export function createQuestionAnswerHandler(
   };
 
   /** A reply to an options-only question is taken whole or not at all. */
-  const rejectUnrecognized = (note: string, allowText: boolean): string | null => {
+  const rejectUnrecognized = (
+    questionId: string,
+    note: string,
+    allowText: boolean,
+  ): string | null => {
     if (allowText || !note) return null;
+    // An expired question goes on to the store, which closes it and says so.
+    if (!service.questions.listOpen().some((open) => open.id === questionId)) return null;
     const shown = note.length > 80 ? `${note.slice(0, 80)}…` : note;
     return `Not recorded. Unrecognized: ${shown}. Reply with its option numbers.`;
   };
@@ -70,7 +76,11 @@ export function createQuestionAnswerHandler(
       const item = question.items[member];
       const reply = parseReply(event, item?.options ?? []);
       if (!reply) return "Invalid option.";
-      const rejected = item && rejectUnrecognized(reply.note, item.allowText);
+      // A stale prompt goes on to the store too, which asks the pending member again.
+      const rejected =
+        item &&
+        member === question.draftAnswers.length &&
+        rejectUnrecognized(question.id, reply.note, item.allowText);
       if (rejected) return rejected;
       const draft = service.questions.draftAnswer(question.id, member, {
         optionIds: reply.optionIds,
@@ -102,7 +112,7 @@ export function createQuestionAnswerHandler(
     } else {
       const reply = parseReply(event, question.options);
       if (!reply) return "Invalid option.";
-      const rejected = rejectUnrecognized(reply.note, question.allowText);
+      const rejected = rejectUnrecognized(question.id, reply.note, question.allowText);
       if (rejected) return rejected;
       answerResult = service.questions.answer(question.id, {
         ...answerInput,
