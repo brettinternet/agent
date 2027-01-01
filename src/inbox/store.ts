@@ -10,7 +10,6 @@ import {
   parseSafeCardUrl,
 } from "@unharness/protocol";
 import { z } from "zod";
-import { MAX_USER_TEXT_CHARS } from "../channels/media.ts";
 import type { ProactiveFeedbackRecord } from "../feedback/store.ts";
 import { redactLogText } from "../logs.ts";
 import { splitNtfyTags } from "./adapters.ts";
@@ -760,6 +759,7 @@ export function fitInboxDigest(
   selfResolvedNewestFirst: readonly InboxEventRecord[],
   negativeFeedback: readonly ProactiveFeedbackRecord[],
   nowMs: number,
+  maxChars: number,
 ): { queued: InboxEventRecord[]; selfResolved: InboxEventRecord[]; prompt: string } {
   // The slack covers the two section headings.
   let used = formatInboxDigestPrompt([], [], negativeFeedback, nowMs).length + 200;
@@ -767,7 +767,7 @@ export function fitInboxDigest(
     const taken: InboxEventRecord[] = [];
     for (const event of events) {
       used += formatDigestEventXml(event, includeDecisionNote).length + 1;
-      if (used > MAX_USER_TEXT_CHARS) break;
+      if (used > maxChars) break;
       taken.push(event);
     }
     return taken.reverse();

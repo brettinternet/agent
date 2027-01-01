@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { CardAction, CardArtifact, CardBlock } from "@unharness/protocol";
+import { MAX_USER_TEXT_CHARS } from "../channels/media.ts";
 import type {
   InboxConfig,
   InboxQuietHoursConfig,
@@ -1656,6 +1657,7 @@ export class InboxRouter {
         resolvedCandidates,
         negativeFeedback,
         flushedAtMs,
+        MAX_USER_TEXT_CHARS,
       );
 
       let text = "";
