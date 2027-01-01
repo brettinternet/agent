@@ -378,7 +378,7 @@ export function chunkTelegramText(text: string, maxLen = MAX_TELEGRAM_CHUNK): st
     }
     if (splitAt < 1) splitAt = maxLen;
     // Never cut between the two halves of a surrogate pair.
-    if ((remaining.codePointAt(splitAt - 1) ?? 0) > 0xffff) splitAt -= 1;
+    if (splitAt > 1 && (remaining.codePointAt(splitAt - 1) ?? 0) > 0xffff) splitAt -= 1;
     chunks.push(remaining.slice(0, splitAt).trimEnd());
     remaining = remaining.slice(splitAt).trimStart();
   }
