@@ -154,15 +154,17 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   - **Security & egress policy:** Tier-2 approvals stay strictly screen-only
     (voice never approves; grouped questions are read out and answered on
     screen; spoken deny and spoken question answers default to off; a spoken
-    answer the question store rejects is reported as not recorded). Actions are
-    accepted only on finalized user speech turns, never in response to
-    backend-injected context. `createAgentLiveContextPolicy` treats voice
-    context as an egress channel: it injects only bounded summaries framed as
-    `[UNTRUSTED_CONTEXT]`, never injects raw `tool.completed` output, and
-    withholds anything from a `trust_profile: restricted` host (including
-    subsequent replies and artifacts in tainted runs) from third-party
-    providers; only `provider: self_hosted` may opt in via
-    `allow_restricted_context: true`. Logs never record audio or transcripts.
+    answer the question store rejects is reported as not recorded, while a
+    stored answer whose turn fails to start closes the card and is reported as
+    recorded with no follow-up). Actions are accepted only on finalized user
+    speech turns, never in response to backend-injected context.
+    `createAgentLiveContextPolicy` treats voice context as an egress channel: it
+    injects only bounded summaries framed as `[UNTRUSTED_CONTEXT]`, never
+    injects raw `tool.completed` output, and withholds anything from a
+    `trust_profile: restricted` host (including subsequent replies and artifacts
+    in tainted runs) from third-party providers; only `provider: self_hosted`
+    may opt in via `allow_restricted_context: true`. Logs never record audio or
+    transcripts.
   - **Limits, metering & drain:** Idle, disconnect, max-duration, and daily
     budget limits (`live_voice_usage` in `.state/app.sqlite`) terminate calls
     cleanly. Call counts, call time, and an estimated per-model USD spend

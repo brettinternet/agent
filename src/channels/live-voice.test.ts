@@ -495,7 +495,10 @@ describe("Live Voice integration (BL-50)", () => {
 
   test("reports a rejected spoken answer as not recorded and records an accepted one", async () => {
     const dir = await testDirectory();
-    const faux = fake([fauxAssistantMessage(fauxText("Noted."))]);
+    const faux = fake([
+      fauxAssistantMessage(fauxText("Noted.")),
+      fauxAssistantMessage(fauxText("Still here.")),
+    ]);
     const service = await openService({
       directory: dir,
       model: faux.model,
@@ -568,6 +571,71 @@ describe("Live Voice integration (BL-50)", () => {
         session.injectedContexts.some((c) => c.text.includes("Recorded user answer")),
       );
       expect(service.questions.get(plain.id)?.state).toBe("answered");
+
+      const unstarted = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Which list?",
+      });
+      const submit = service.submit;
+      service.submit = async () => {
+        throw new Error("BACKEND_SECRET");
+      };
+      answer(unstarted.id);
+      await waitFor(() =>
+        session.injectedContexts.some((c) =>
+          /was recorded, but the follow-up did not start/.test(c.text),
+        ),
+      );
+      // Nor may a failed event append report the stored answer as lost.
+      const unsaved = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Which day?",
+      });
+      const emitDurable = service.events.emitDurable;
+      service.events.emitDurable = (payload, sessionId) => {
+        if (payload.type === "message.created") throw new Error("BACKEND_SECRET");
+        return emitDurable.call(service.events, payload, sessionId) as never;
+      };
+      answer(unsaved.id);
+      await waitFor(
+        () =>
+          session.injectedContexts.filter((c) =>
+            /was recorded, but the follow-up did not start/.test(c.text),
+          ).length === 2,
+      );
+      service.events.emitDurable = emitDurable;
+      expect(
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0)
+          .events.some(
+            (e) => e.data.type === "question.resolved" && e.data.questionId === unsaved.id,
+          ),
+      ).toBe(true);
+      service.submit = submit;
+      const shown = service.events.replay(DEFAULT_SESSION_ID, 0).events.flatMap((e) => {
+        if (e.data.type === "question.resolved" && e.data.questionId === unstarted.id) {
+          return [e.data.status];
+        }
+        return e.data.type === "message.created" && e.data.replyTo === unstarted.id
+          ? ["message"]
+          : [];
+      });
+      expect(shown).toEqual(["message", "answered"]);
+      expect(session.injectedContexts.some((c) => c.text.includes("BACKEND_SECRET"))).toBe(false);
+      const next = await fetch(
+        `${channel.url}${USP_BASE_PATH}/sessions/${DEFAULT_SESSION_ID}/messages`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), text: "Hello?" }),
+        },
+      );
+      expect(next.status).toBe(202);
+      await waitFor(() =>
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0)
+          .events.some((e) => JSON.stringify(e.data).includes("Still here.")),
+      );
 
       // Nothing sweeps here, so only the rejected answer can clear the expired card.
       const stale = await service.askQuestion({
