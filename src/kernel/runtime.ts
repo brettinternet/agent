@@ -46,6 +46,7 @@ import { modelRefsEqual } from "../models.ts";
 import type { PolicyGate } from "../policy/gate.ts";
 import { type ContentLabel, joinContentLabel } from "../policy/labels.ts";
 import { createProposePlanTool } from "../policy/plan.ts";
+import { ProviderHealth } from "../provider-health.ts";
 import { ProviderWaitController, type ProviderWaitNotifyEvent } from "../provider-wait.ts";
 import {
   type CreateQuestionInput,
@@ -483,6 +484,7 @@ export interface KernelRuntime {
   readonly deepWorkerTask: ReturnType<typeof createDeepWorkerTask>;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
+  readonly providerHealth: ProviderHealth;
   readonly shadow?: ShadowRunner;
   readonly allExtensions: readonly Extension[];
   readonly allTools: readonly ToolRegistration[];
@@ -954,6 +956,8 @@ export async function assembleKernelRuntime(
     onWaitNotify: options.onWaitNotify,
   });
 
+  const providerHealth = new ProviderHealth(stores.store.appDb, nowFn);
+
   let harness: Harness;
   let models: Models;
   let rawModels: Models;
@@ -962,7 +966,9 @@ export async function assembleKernelRuntime(
     Boolean(options.hasExplicitCompactionModel) || options.compactionModel.provider !== "faux";
 
   try {
-    rawModels = options.buildModels(stores.store.credentials);
+    rawModels = providerHealth.observe(options.buildModels(stores.store.credentials), {
+      reply: false,
+    });
     rawModelsRef = rawModels;
     models = stores.spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
@@ -993,7 +999,7 @@ export async function assembleKernelRuntime(
     harness = await Harness.open(
       stores.store.storage,
       {
-        models,
+        models: providerHealth.observe(models, { reply: true }),
         registry,
         now: options.explicitNow,
         settings: {
@@ -1173,6 +1179,7 @@ export async function assembleKernelRuntime(
       deepWorkerTask,
       telemetryHooks,
       waitController,
+      providerHealth,
       ...(shadowRunner ? { shadow: shadowRunner } : {}),
       allExtensions,
       allTools,

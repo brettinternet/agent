@@ -180,7 +180,7 @@ export function createQuestionAnswerHandler(
       { conversational: true },
     );
     void service
-      .waitForReply(submission)
+      .waitForReply(submission, { explainFailure: true })
       .then(async (reply) => {
         if (reply?.text && !isNoReply(reply.text)) {
           await deps.sendReply(event.chatId, reply.text, reply.answerId);

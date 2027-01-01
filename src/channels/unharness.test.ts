@@ -497,6 +497,99 @@ describe("UnharnessChannel (USP v0)", () => {
     }
   });
 
+  test("a refused model call fails the run, says why, and shows a session error until a reply", async () => {
+    const dir = await testDirectory();
+    const providerText = "402: This request requires more credits, or fewer max_tokens.";
+    const { models, model } = fake([
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: providerText }),
+      fauxAssistantMessage("Working again"),
+    ]);
+    const service = await openService({
+      directory: dir,
+      buildModels: () => models,
+      model,
+      config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+    });
+    const channel = new UnharnessChannel({ service, bind: "127.0.0.1", port: 0 });
+    channel.start();
+
+    try {
+      const minted = await channel.mintPairingCode();
+      const pairRes = await fetch(`${channel.url}/usp/v1/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: minted.code, device_name: "Outage", credential: "bearer" }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+      const send = (text: string) =>
+        fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), text }),
+        });
+      const mainSession = async () => {
+        const res = await fetch(`${channel.url}/usp/v1/sessions`, { headers });
+        const body = (await res.json()) as {
+          sessions: Array<{ id: string; status: string; error?: { kind: string; hint: string } }>;
+        };
+        return body.sessions.find((s) => s.id === "main");
+      };
+      const events = () => service.events.history().events;
+      const finished = (count: number) =>
+        waitFor(() => {
+          const runs = events().flatMap((ev) => (ev.type === "run.finished" ? [ev.data] : []));
+          return runs.length >= count && runs;
+        });
+      const replies = () =>
+        events().flatMap((ev) =>
+          ev.type === "message.created" && ev.data.role !== "user" ? [ev.data.parts] : [],
+        );
+
+      expect((await send("Are you there?")).status).toBe(202);
+      const [failed] = await finished(1);
+      expect(failed?.status).toBe("failed");
+      expect(failed?.error).toBe("The model provider is out of credits.");
+      expect(replies()).toEqual([
+        [{ type: "text", text: "No reply is coming: the model provider is out of credits." }],
+      ]);
+      expect(JSON.stringify(events())).not.toContain("max_tokens");
+      const during = await mainSession();
+      expect(during?.status).toBe("error");
+      expect(during?.error?.kind).toBe("quota_exceeded");
+      expect(during?.error?.hint).toContain("Add credits");
+
+      expect((await send("And now?")).status).toBe(202);
+      await finished(2);
+      await waitFor(() => service.providerHealth.get("faux") === null);
+      const after = await mainSession();
+      expect(after?.status).toBe("idle");
+      expect(after?.error).toBeUndefined();
+
+      // Shown but never started: accepted, so the app does not send it a second time.
+      const submit = service.submit;
+      Object.assign(service, {
+        submit: async (...args: Parameters<typeof submit>) => {
+          args[3]?.beforeSubmit?.();
+          throw new Error("submit failed");
+        },
+      });
+      const before = replies().length;
+      expect((await send("Lost turn")).status).toBe(202);
+      expect(replies().slice(before)).toEqual([
+        [
+          {
+            type: "text",
+            text: "Your message was saved, but no reply is coming. To get one, send it again as a new message.",
+          },
+        ],
+      ]);
+    } finally {
+      await channel.stop();
+      await service.close();
+    }
+  });
+
   test("emits idle rollover marker.created before the triggering USP user message.created", async () => {
     const dir = await testDirectory();
     let clock = Date.UTC(2026, 3, 22, 9, 0, 0);

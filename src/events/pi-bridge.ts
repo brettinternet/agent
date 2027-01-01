@@ -18,6 +18,12 @@ import {
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { parseDirectToolOutput } from "../direct-tool-format.ts";
 import { isNoReply } from "../inbox/store.ts";
+import {
+  asSentence,
+  describeModelError,
+  type ModelFailure,
+  noReplyNotice,
+} from "../provider-error.ts";
 import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "../telemetry/spend-guard.ts";
 import type { SessionEventBus } from "./bus.ts";
 import { rewriteEntryLinksForUsp } from "./history-links.ts";
@@ -412,6 +418,8 @@ interface TrackedRun {
   approvalBlockedInRun?: boolean;
   failedError?: string;
   budgetExceededError?: string;
+  /** Set by a failed model call and cleared again when a retry answers. */
+  modelFailure?: { failure: ModelFailure; messageId: string; entryId: number };
   stopped?: boolean;
 }
 
@@ -738,6 +746,17 @@ export async function attachPiEventBridge(
             resetMessageStreamState();
             break;
           }
+          if (message.stopReason === "error" && activeRun) {
+            activeRun.modelFailure = {
+              failure: describeModelError(message.errorMessage),
+              messageId,
+              entryId: event.entry.id,
+            };
+            currentMessageId = null;
+            resetMessageStreamState();
+            break;
+          }
+          if (activeRun) activeRun.modelFailure = undefined;
           for (const [idx, block] of message.content.entries()) {
             emitBlockDelta(runId, messageId, idx, block);
           }
@@ -956,7 +975,11 @@ export async function attachPiEventBridge(
 
       case "task_failed": {
         if (activeRun) {
-          activeRun.failedError = event.message;
+          // Model task errors quote the provider; tool and other task errors are ours.
+          activeRun.failedError =
+            event.kind === "pi.generation" || event.kind === "pi.compaction"
+              ? asSentence(describeModelError(event.message))
+              : event.message;
         }
         break;
       }
@@ -989,15 +1012,33 @@ export async function attachPiEventBridge(
             ? "budget_exceeded"
             : finished.stopped
               ? "stopped"
-              : finished.failedError
+              : finished.failedError || finished.modelFailure
                 ? "failed"
                 : "completed";
+          // Only someone waiting for an answer is told in the thread; other runs just fail.
+          const unanswered = status === "failed" ? finished.modelFailure : undefined;
+          if (unanswered && finished.origin === "user") {
+            options.bus.emitDurable(
+              {
+                type: "message.created",
+                messageId: unanswered.messageId,
+                role: "assistant",
+                origin: "user",
+                runId: finished.runId,
+                entryId: unanswered.entryId,
+                parts: [{ type: "text", text: noReplyNotice(unanswered.failure) }],
+              },
+              sessionId,
+            );
+          }
           const finishError =
             status === "budget_exceeded"
               ? finished.budgetExceededError
-              : status === "failed"
-                ? finished.failedError
-                : undefined;
+              : unanswered
+                ? asSentence(unanswered.failure)
+                : status === "failed"
+                  ? finished.failedError
+                  : undefined;
           const usage = options.resolveRunUsage?.({
             sessionId,
             runId: finished.runId,

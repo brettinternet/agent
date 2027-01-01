@@ -46,6 +46,7 @@ import {
 } from "../handoff.ts";
 import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
+import { describeUnanswered, noReplyNotice } from "../provider-error.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
 import {
@@ -66,9 +67,10 @@ import { extractSourceHostsFromTurn, type TurnEnvelopeStore } from "./prefix.ts"
 
 export interface ReplyResult {
   entryId: number;
-  answerId: number;
+  /** Absent when there is no answer entry and `text` is a notice. */
+  answerId?: number;
   text: string | null;
-  status?: "completed" | "budget_exceeded";
+  status?: "completed" | "budget_exceeded" | "failed";
   /** Ephemeral conversation ID when the turn executed outside a persistent session (e.g. inbox digests). */
   conversationId?: ConversationId;
 }
@@ -257,8 +259,13 @@ export interface KernelSessionManager {
     whenBusy?: "followUp" | "steer",
     submitOptions?: SubmitOptions,
   ): ReturnType<Conversation["submit"]>;
+  /**
+   * `null` means there is no answer. With `explainFailure`, a failed model call instead returns
+   * the notice to show whoever is waiting, as `status: "failed"`.
+   */
   waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
+    options?: { readonly explainFailure?: boolean },
   ): Promise<ReplyResult | null>;
   ask(
     requestId: string,
@@ -1221,6 +1228,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
 
   async function waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
+    options: { readonly explainFailure?: boolean } = {},
   ): Promise<ReplyResult | null> {
     const ephemeralDigest = ephemeralDigestSubmissions.get(submission.id);
     if (ephemeralDigest) {
@@ -1241,7 +1249,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
             runError = stripBudgetExceededPrefix(settled.detail);
             return {
               entryId: settled.entry ?? 0,
-              answerId: 0,
               text: runError,
               status: "budget_exceeded",
               conversationId: ephemeralDigest.conv.id,
@@ -1308,10 +1315,13 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       ) {
         return {
           entryId: settled.entry ?? 0,
-          answerId: 0,
           text: stripBudgetExceededPrefix(settled.detail),
           status: "budget_exceeded",
         };
+      }
+      const failure = options.explainFailure ? describeUnanswered(settled) : null;
+      if (failure) {
+        return { entryId: 0, text: noReplyNotice(failure), status: "failed" };
       }
       return null;
     }

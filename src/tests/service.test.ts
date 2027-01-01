@@ -733,6 +733,100 @@ describe("AgentService core durability, security, and approval gates", () => {
     }
   });
 
+  it("sends the reminder itself, once, when the model call for it is refused", async () => {
+    const directory = await testDirectory();
+    const delivered: ReminderFiredEvent[] = [];
+    const f = fake([
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "402: Insufficient credits. Add more using the billing page",
+      }),
+    ]);
+    const options = {
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      onReminderFired: async (r: ReminderFiredEvent) => {
+        delivered.push(r);
+        return true;
+      },
+    };
+    const text = "Reminder not processed, because the model provider is out of credits:\nCall back";
+    let service = await openService(options);
+    try {
+      const record = await service.remind(Date.now() + 20, "Call back", "rem-refused");
+      await service.harness.waitForTask(record.taskId, context);
+      await service.close();
+
+      service = await openService(options);
+      await service.root.waitForIdle(context);
+      expect(delivered.map((r) => r.reply)).toEqual([text]);
+      const shown = service.events
+        .history()
+        .events.flatMap((ev) => (ev.type === "message.created" ? [ev.data] : []))
+        .filter((message) => message.source === "reminder:rem-refused");
+      expect(shown.map((message) => message.parts)).toEqual([[{ type: "text", text }]]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("alerts once per provider outage, across a restart, and once when replies work again", async () => {
+    const directory = await testDirectory();
+    const refused = () =>
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "402: Insufficient credits. Add more using the billing page",
+      });
+    const f = fake([refused(), refused(), refused(), answer(), answer()]);
+    const alerts: string[] = [];
+    const logged: string[] = [];
+    const write = process.stderr.write;
+    process.stderr.write = ((line: string) => {
+      logged.push(String(line));
+      return true;
+    }) as typeof process.stderr.write;
+    const open = async () => {
+      const service = await openService({ directory, buildModels: () => f.models, model: f.model });
+      service.startProviderAlerts(async (body) => {
+        alerts.push(body);
+      });
+      return service;
+    };
+    const sideCall = async (service: Awaited<ReturnType<typeof open>>) => {
+      const model = service.models.getModel("faux", "faux-1");
+      if (!model) throw new Error("Missing faux model");
+      await service.models.completeSimple(model, {
+        messages: [{ role: "user", content: "triage", timestamp: 0 }],
+      });
+    };
+    try {
+      let service = await open();
+      await sideCall(service);
+      expect(await service.ask("outage-1", "First question")).toBeNull();
+      await service.close();
+
+      service = await open();
+      expect(await service.ask("outage-2", "Second question")).toBeNull();
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toContain("Faux is out of credits.");
+      // A small side call passing does not mean replies work again.
+      await sideCall(service);
+      expect(service.providerHealth.get("faux")?.kind).toBe("out_of_credits");
+
+      expect(await service.ask("outage-3", "Third question")).toBe("Synthetic answer");
+      expect(service.providerHealth.get("faux")).toBeNull();
+      expect(alerts.slice(1)).toEqual(["Faux accepts model calls again."]);
+      await service.close();
+    } finally {
+      process.stderr.write = write;
+    }
+    expect(logged.filter((line) => line.startsWith("provider-outage:"))).toEqual([
+      "provider-outage: Faux refuses model calls (out of credits)\n",
+      "provider-outage: Faux model calls work again\n",
+    ]);
+  });
+
   it("annotates time gaps, skips idle rollover while approvals are pending, and resets cleanly after idle gap", async () => {
     const directory = await testDirectory();
     let clock = Date.UTC(2026, 3, 21, 16, 0, 0); // 2026-04-21 16:00 UTC

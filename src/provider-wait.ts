@@ -19,9 +19,9 @@ import {
   type RunWaitState,
   type SessionEvent,
 } from "./events/types.ts";
+import { describeModelError, isOutOfCredits } from "./provider-error.ts";
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const MAX_REASON_CHARS = 500;
 
 const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
@@ -114,12 +114,6 @@ interface ActiveWaitEntry {
 export function formatProviderLabel(provider: string): string {
   const normalized = provider.trim().toLowerCase();
   return PROVIDER_LABELS[normalized] ?? provider.trim();
-}
-
-function sanitizeReason(raw: string): string {
-  const collapsed = raw.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= MAX_REASON_CHARS) return collapsed;
-  return `${collapsed.slice(0, MAX_REASON_CHARS - 1).trimEnd()}…`;
 }
 
 function inferWaitPool(raw: string): string | undefined {
@@ -256,18 +250,20 @@ export function classifyProviderWaitError(
 
   const raw = (message.errorMessage ?? "").trim();
   if (!raw) return null;
-  if (NON_WAITABLE_AUTH_PATTERN.test(raw)) return null;
+  // Providers word an empty account like a quota limit; only credits or a new key help.
+  if (NON_WAITABLE_AUTH_PATTERN.test(raw) || isOutOfCredits(raw)) return null;
 
   const provider = formatProviderLabel(message.provider);
   const resetAtMs = parseResetAtMs(raw, nowMs, maxWaitMs);
   const pool = inferWaitPool(raw);
+  const { reason } = describeModelError(raw);
 
   if (QUOTA_RESET_PATTERN.test(raw)) {
     return {
       kind: "quota_reset",
       provider,
       ...(pool ? { pool } : {}),
-      reason: sanitizeReason(raw),
+      reason,
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
       retryNow: resetAtMs === undefined,
     };
@@ -278,7 +274,7 @@ export function classifyProviderWaitError(
       kind: "rate_limit",
       provider,
       ...(pool ? { pool } : {}),
-      reason: sanitizeReason(raw),
+      reason,
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
       retryNow: true,
     };
@@ -291,7 +287,7 @@ export function classifyProviderWaitError(
       kind: "retry_backoff",
       provider,
       ...(pool ? { pool } : {}),
-      reason: sanitizeReason(raw),
+      reason,
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
       retryNow: true,
     };

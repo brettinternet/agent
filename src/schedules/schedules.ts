@@ -25,6 +25,7 @@ import { isNoReply } from "../inbox/store.ts";
 import { type ActiveChannels, buildChannelFormattingInstructions } from "../kernel/prefix.ts";
 import { isThinkingLevel } from "../models.ts";
 import type { ContextLabelState } from "../policy/labels.ts";
+import { asSentence, describeUnanswered, type ModelFailure } from "../provider-error.ts";
 import { parseSkillScriptRef, SKILL_SCRIPT_REF_RE } from "../skills/loader.ts";
 import { SKILL_SCRIPT_APPROVE_TOOL_NAME, type SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { ToolCatalog } from "../tool-groups.ts";
@@ -47,6 +48,11 @@ import {
 export const MAX_ACTIVE_SCHEDULES = 20;
 export const MAX_CONSECUTIVE_FAILURES = 3;
 const MAX_RETAINED_TERMINAL_SCHEDULES = 20;
+const OUTAGE_KINDS: ReadonlySet<ModelFailure["kind"]> = new Set([
+  "out_of_credits",
+  "key_rejected",
+  "unavailable",
+]);
 const MAX_SUMMARY_CHARS = 600;
 const MAX_PASSIVE_SUMMARY_CHARS = 1600;
 const CATCH_UP_NOTE_THRESHOLD_MS = 60_000;
@@ -188,6 +194,8 @@ type ScheduleTaskCheckpoint =
       status: "completed" | "failed";
       text: string | null;
       error?: string;
+      /** The provider refused every call, so the failure does not count toward the pause. */
+      providerOutage?: boolean;
     };
 
 function truncateText(text: string, maxChars: number): string {
@@ -627,6 +635,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
         let status: "completed" | "failed" = "completed";
         let text: string | null = null;
         let errorMsg: string | undefined;
+        let providerOutage = false;
 
         const requestId = manual
           ? `schedule-manual:${task.input.manualRunId ?? String(runtime.taskId)}`
@@ -673,7 +682,11 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
             text = extractAssistantText(answerEntry);
           } else {
             status = "failed";
-            errorMsg = "Scheduled run did not produce a completed answer.";
+            const failure = describeUnanswered(settled);
+            errorMsg = failure
+              ? asSentence(failure)
+              : "Scheduled run did not produce a completed answer.";
+            providerOutage = failure !== null && OUTAGE_KINDS.has(failure.kind);
           }
         } catch (err) {
           if (runtime.signal.aborted) throw err;
@@ -709,6 +722,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
               status,
               text,
               ...(errorMsg ? { error: errorMsg } : {}),
+              ...(providerOutage ? { providerOutage } : {}),
             },
           }),
           taskContext,
@@ -719,7 +733,7 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
         if (task.state.status !== "running" || task.state.checkpoint.phase !== "deliver") {
           throw new Error("Invalid schedule checkpoint in deliver phase");
         }
-        const { runSeq, scheduledFor, startedAt, manual, status, text, error } =
+        const { runSeq, scheduledFor, startedAt, manual, status, text, error, providerOutage } =
           task.state.checkpoint;
         const now = runtime.now();
 
@@ -743,11 +757,11 @@ export function createScheduleTask(options: CreateScheduleTaskOptions) {
 
         const nextFailures =
           outcome === "failed"
-            ? manual
+            ? manual || providerOutage
               ? preItem.consecutiveFailures
               : preItem.consecutiveFailures + 1
             : 0;
-        const autoPaused = !manual && nextFailures >= MAX_CONSECUTIVE_FAILURES;
+        const autoPaused = !manual && !providerOutage && nextFailures >= MAX_CONSECUTIVE_FAILURES;
 
         const nextRunCount = manual ? preItem.runCount : preItem.runCount + 1;
         let computedNextRunAt: number | null = preItem.nextRunAt;

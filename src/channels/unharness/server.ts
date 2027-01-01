@@ -105,6 +105,7 @@ import {
   THINKING_LEVELS,
 } from "../../models.ts";
 import type { ApprovalRecord } from "../../policy/gate.ts";
+import { outageSessionError } from "../../provider-health.ts";
 import { formatQuestionAnswer } from "../../questions/store.ts";
 import type { AgentService } from "../../service.ts";
 import type { AgentSessionRecord } from "../../sessions.ts";
@@ -1042,6 +1043,7 @@ export class UnharnessChannel {
   private server: ReturnType<typeof Bun.serve<LiveAudioSocketData>> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeSessionChanges: (() => void) | null = null;
+  private unsubscribeProviderHealth: (() => void) | null = null;
   private readonly ownsBrokerQuestion?: UnharnessChannelOptions["ownsBrokerQuestion"];
   private readonly onQuestionAnswered?: UnharnessChannelOptions["onQuestionAnswered"];
   private readonly onQuestionDismissed?: UnharnessChannelOptions["onQuestionDismissed"];
@@ -1297,7 +1299,12 @@ export class UnharnessChannel {
     this.hydrated = true;
     this.unsubscribeEvents = this.service.events.subscribe((event) => {
       this.streams.handleBusEvent(event);
+      if (event.type === "session.options.updated") this.syncSessionError(event.sessionId);
     });
+    this.unsubscribeProviderHealth = this.service.providerHealth.onChange(() => {
+      this.syncSessionErrors();
+    });
+    this.syncSessionErrors();
     this.unsubscribeSessionChanges = this.service.onSessionChange((change) => {
       if (change.type === "deleted") {
         this.streams.cleanupDeletedSessionRuntime(change.sessionId);
@@ -1305,6 +1312,7 @@ export class UnharnessChannel {
       }
       if (change.type === "created") {
         this.ensureSessionRuntime(change.session);
+        this.syncSessionError(change.session.id);
       } else {
         const runtime = this.ensureSessionRuntime(change.session);
         const current = runtime.log.getSummary();
@@ -1707,6 +1715,20 @@ export class UnharnessChannel {
     this.streams.syncExpiredApprovals();
   }
 
+  private syncSessionErrors(): void {
+    for (const sessionId of this.streams.sessionRuntimes.keys()) this.syncSessionError(sessionId);
+  }
+
+  /** Shows an outage of the session's own provider; sessions on another one are unaffected. */
+  private syncSessionError(sessionId: string): void {
+    const runtime = this.streams.sessionRuntimes.get(sessionId);
+    if (!runtime || runtime.log.isArchived()) return;
+    const outage = this.service.providerHealth.get(this.service.getModel(sessionId).provider);
+    const next = outage ? outageSessionError(outage) : null;
+    if ((runtime.log.getSummary().error?.message ?? null) === (next?.message ?? null)) return;
+    runtime.log.setSessionError(next);
+  }
+
   private isSessionBusy(runtime: UspSessionRuntime): boolean {
     return this.streams.isSessionBusy(runtime);
   }
@@ -1888,6 +1910,7 @@ export class UnharnessChannel {
       this.unsubscribeEvents();
       this.unsubscribeEvents = null;
     }
+    this.unsubscribeProviderHealth?.();
     if (this.unsubscribeSessionChanges) {
       this.unsubscribeSessionChanges();
       this.unsubscribeSessionChanges = null;
@@ -3458,6 +3481,7 @@ export class UnharnessChannel {
           const disposition = busy ? "steered" : "started";
           runtime.pendingRunStarts.add(requestId);
           this.streams.emittedUspRequestIds.add(requestId);
+          let shown = false;
 
           // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
           // a send-only automation token must never silence escalations.
@@ -3479,17 +3503,29 @@ export class UnharnessChannel {
                   },
                   sessionId,
                 );
+                shown = true;
               },
             })
             .catch(() => {
               this.streams.releaseRunStart(sessionId, runtime, requestId);
-              // A 5xx so the app retries, without the backend error text.
               console.warn(`[unharness] message turn did not start session=${sessionId}`);
-              throw new UspProblemError(500, "invalid_request", "The message could not be started");
+              // Nothing is visible yet, so a 5xx makes the app retry, without backend error text.
+              if (!shown) {
+                throw new UspProblemError(
+                  500,
+                  "invalid_request",
+                  "The message could not be started",
+                );
+              }
+              // A retry would show the message twice, so accept it and say no reply is coming.
+              this.appendNotice(sessionId);
+              return null;
             });
-          void this.service.waitForReply(submission).catch(() => {
-            this.streams.releaseRunStart(sessionId, runtime, requestId);
-          });
+          if (submission) {
+            void this.service.waitForReply(submission).catch(() => {
+              this.streams.releaseRunStart(sessionId, runtime, requestId);
+            });
+          }
 
           return { message_id: messageId, disposition };
         },

@@ -360,10 +360,12 @@ describe("durable recurring schedules", () => {
     const prov = fauxProvider({
       models: [{ id: "fail-model" }],
     });
-    // Return error stopReason so generation fails deterministically across 3 runs (retry maxRetries: 1 -> 2 attempts per run).
+    // Every run fails: first because the provider refuses all calls, then for its own reasons.
+    let errorMessage = "402: Insufficient credits. Add more using the billing page";
     prov.setResponses(
-      Array.from({ length: 10 }, () =>
-        fauxAssistantMessage("", { stopReason: "error", errorMessage: "upstream outage" }),
+      Array.from(
+        { length: 20 },
+        () => () => fauxAssistantMessage("", { stopReason: "error", errorMessage }),
       ),
     );
 
@@ -407,7 +409,8 @@ describe("durable recurring schedules", () => {
     });
     await service.close();
 
-    for (let run = 1; run <= 3; run += 1) {
+    for (let run = 1; run <= 6; run += 1) {
+      if (run === 4) errorMessage = "upstream outage";
       nowMs += 30 * 60_000;
       service = await openService({
         directory,
@@ -424,6 +427,12 @@ describe("durable recurring schedules", () => {
         const doc = await service.harness.snapshot(SchedulesDoc, service.root.id, context);
         return doc?.items["sched-flaky"]?.runCount === run;
       });
+      if (run === 3) {
+        const rec = (await service.listSchedules(true)).find((s) => s.id === "sched-flaky");
+        expect(rec?.status).toBe("active");
+        expect(rec?.consecutiveFailures).toBe(0);
+        expect(rec?.lastError).toBe("The model provider is out of credits.");
+      }
       await service.close();
     }
 

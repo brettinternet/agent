@@ -118,6 +118,13 @@ describe("provider-wait classification and reset parsing", () => {
         nowMs,
       ),
     ).toBeNull();
+    // An empty account is not a wait, even when the text also mentions a limit.
+    for (const text of [
+      "402: Insufficient credits. Add more using the billing page",
+      "402: This request requires more credits, or fewer max_tokens. Raise the weekly limit.",
+    ]) {
+      expect(classifyProviderWaitError(makeErrorMessage(text), nowMs)).toBeNull();
+    }
   });
 });
 

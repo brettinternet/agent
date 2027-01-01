@@ -28,6 +28,21 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
                                         └── macOS, Vault & Skills (argv-only JXA, O_NOFOLLOW Markdown vault, fail-closed `skill_read`)
 ```
 
+## Provider Failures
+
+- `src/provider-error.ts` turns provider error text into a kind and a fixed
+  sentence. Only the trace keeps the provider text.
+- `waitForReply` returns `null` when there is no answer. Interactive channels
+  pass `explainFailure` to get the notice instead.
+- `src/provider-health.ts` watches every `Models` call and keeps one
+  `provider_outages` row per refusing provider (out of credits, key rejected) in
+  `app.sqlite`: sessions on that provider show `SessionSummary.error`, and each
+  outage is logged and announced once, across restarts. A successful side call
+  (triage, titles) does not end an outage that has refused a reply.
+- Schedule runs that fail with out of credits, key rejected, or unavailable do
+  not count toward the three-failure pause. Already paused schedules stay
+  paused.
+
 ## Storage & Crash Recovery
 
 - `.state/` is enforced owner-only (`0700`), canonical, non-symlinked, and free
