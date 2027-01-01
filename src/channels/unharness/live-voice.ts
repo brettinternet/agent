@@ -1018,7 +1018,8 @@ export class UnharnessLiveVoiceManager {
                       resolvedBy: deviceId,
                       now: this.deps.now(),
                     });
-                    if (!answerResult.ok) return;
+                    // The controller reports a throw to the voice model as not recorded.
+                    if (!answerResult.ok) throw new Error("Spoken answer was not recorded");
                     const requestId = `live:${callId}:q:${++this.liveDelegationCounter}`;
                     this.deps.markEmittedRequestId(requestId);
                     const llmText = formatQuestionAnswer(

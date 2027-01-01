@@ -493,6 +493,88 @@ describe("Live Voice integration (BL-50)", () => {
     }
   });
 
+  test("reports a rejected spoken answer as not recorded and records an accepted one", async () => {
+    const dir = await testDirectory();
+    const faux = fake([fauxAssistantMessage(fauxText("Noted."))]);
+    const service = await openService({
+      directory: dir,
+      model: faux.model,
+      buildModels: () => faux.models,
+      platform: "linux",
+    });
+    const fakeProvider = new FakeLiveVoiceProvider({ id: "openai", transports: ["websocket"] });
+    const channel = new UnharnessChannel({
+      service,
+      bind: "127.0.0.1",
+      port: 0,
+      liveVoiceConfig: UnharnessLiveVoiceConfigSchema.parse({
+        enabled: true,
+        provider: "openai",
+        transports: ["websocket"],
+        allow_spoken_question_answers: true,
+      }),
+      liveVoiceProvider: fakeProvider,
+    });
+    channel.start();
+
+    try {
+      const { token } = await pairBearer(channel);
+      const grouped = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Two things",
+        items: [
+          { header: "A", prompt: "A?" },
+          { header: "B", prompt: "B?" },
+        ],
+      });
+      const plain = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Which calendar?",
+        options: [{ id: "work", label: "Work" }],
+      });
+      const res = await fetch(
+        `${channel.url}${USP_BASE_PATH}/sessions/${DEFAULT_SESSION_ID}/live/calls`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ idempotency_key: generateUuidV7(), transport: "websocket" }),
+        },
+      );
+      expect(res.status).toBe(201);
+      const session = fakeProvider.sessions[0];
+      if (!session) throw new Error("expected session");
+
+      const answer = (questionId: string) => {
+        session.emit({
+          type: "input_transcript",
+          text: "Work.",
+          finalized: true,
+          turnId: questionId,
+        });
+        session.emit({
+          type: "action",
+          action: { kind: "answer_question", questionId, answer: "Work" },
+          turnId: questionId,
+        });
+      };
+      answer(grouped.id);
+      await waitFor(() =>
+        session.injectedContexts.some((c) => /not recorded.*on screen/.test(c.text)),
+      );
+      expect(service.questions.get(grouped.id)?.state).toBe("open");
+
+      answer(plain.id);
+      await waitFor(() =>
+        session.injectedContexts.some((c) => c.text.includes("Recorded user answer")),
+      );
+      expect(service.questions.get(plain.id)?.state).toBe("answered");
+    } finally {
+      await channel.stop();
+      await service.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("context policy withholds restricted-host & raw tool output from third-party providers, allows self-hosted opt-in, and blocks tool-result prompt-injection delegations", async () => {
     const restrictedHosts = new Set(["work-phi"]);
     const thirdPartyPolicy = createAgentLiveContextPolicy({
