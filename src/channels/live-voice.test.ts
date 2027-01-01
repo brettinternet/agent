@@ -586,6 +586,31 @@ describe("Live Voice integration (BL-50)", () => {
           /was recorded, but the follow-up did not start/.test(c.text),
         ),
       );
+      // Nor may a failed event append report the stored answer as lost.
+      const unsaved = await service.askQuestion({
+        sessionId: DEFAULT_SESSION_ID,
+        prompt: "Which day?",
+      });
+      const emitDurable = service.events.emitDurable;
+      service.events.emitDurable = (payload, sessionId) => {
+        if (payload.type === "message.created") throw new Error("BACKEND_SECRET");
+        return emitDurable.call(service.events, payload, sessionId) as never;
+      };
+      answer(unsaved.id);
+      await waitFor(
+        () =>
+          session.injectedContexts.filter((c) =>
+            /was recorded, but the follow-up did not start/.test(c.text),
+          ).length === 2,
+      );
+      service.events.emitDurable = emitDurable;
+      expect(
+        service.events
+          .replay(DEFAULT_SESSION_ID, 0)
+          .events.some(
+            (e) => e.data.type === "question.resolved" && e.data.questionId === unsaved.id,
+          ),
+      ).toBe(true);
       service.submit = submit;
       const shown = service.events.replay(DEFAULT_SESSION_ID, 0).events.flatMap((e) => {
         if (e.data.type === "question.resolved" && e.data.questionId === unstarted.id) {
