@@ -39,6 +39,13 @@ export function createQuestionAnswerHandler(
     return "Question expired.";
   };
 
+  /** A reply to an options-only question is taken whole or not at all. */
+  const rejectUnrecognized = (note: string, allowText: boolean): string | null => {
+    if (allowText || !note) return null;
+    const shown = note.length > 80 ? `${note.slice(0, 80)}…` : note;
+    return `Not recorded. Unrecognized: ${shown}. Reply with its option numbers.`;
+  };
+
   const parseReply = (event: QuestionAnswerEvent, options: QuestionRecord["options"]) => {
     if (event.text !== undefined) return parseOptionReply(event.text, options);
     const option = options[event.optionIndex ?? -1];
@@ -60,9 +67,11 @@ export function createQuestionAnswerHandler(
     let answerResult: ReturnType<typeof service.questions.answer>;
     if (question.items) {
       const member = event.member ?? -1;
-      const options = question.items[member]?.options ?? [];
-      const reply = parseReply(event, options);
+      const item = question.items[member];
+      const reply = parseReply(event, item?.options ?? []);
       if (!reply) return "Invalid option.";
+      const rejected = item && rejectUnrecognized(reply.note, item.allowText);
+      if (rejected) return rejected;
       const draft = service.questions.draftAnswer(question.id, member, {
         optionIds: reply.optionIds,
         // A reply naming no option is the user's own text, kept as typed.
@@ -93,6 +102,8 @@ export function createQuestionAnswerHandler(
     } else {
       const reply = parseReply(event, question.options);
       if (!reply) return "Invalid option.";
+      const rejected = rejectUnrecognized(reply.note, question.allowText);
+      if (rejected) return rejected;
       answerResult = service.questions.answer(question.id, {
         ...answerInput,
         optionIds: reply.optionIds,

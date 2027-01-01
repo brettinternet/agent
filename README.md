@@ -197,7 +197,9 @@ the full verification gate.
 - **Telegram (optional fallback):** Disabled by default; supports text, voice
   STT, media/PDF attachments, inline approval & question buttons (multi-select
   questions take a typed reply such as `1, 3`; `ask_user` can group related
-  questions, asked one at a time and delivered together), and copyable drafts.
+  questions, asked one at a time and delivered together; on a question without
+  free text, a reply with anything unrecognized records nothing), and copyable
+  drafts.
 - **Voice STT (`voice.stt`) & Read Aloud TTS (`channels.unharness.tts`):** STT
   is shared by both channels (local Whisper `mlx_whisper`/`whisper-cli` first;
   cloud OpenRouter, OpenAI, Deepgram `nova-3`, ElevenLabs `scribe_v2` only with
