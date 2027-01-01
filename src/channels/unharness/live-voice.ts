@@ -80,7 +80,7 @@ import {
   type VoiceTranscriberDeps,
   VoiceTranscriptionError,
 } from "../voice.ts";
-import type { UspSessionRuntime } from "./streams.ts";
+import { appendSavedEventsOnce, type UspSessionRuntime } from "./streams.ts";
 
 class LiveVoiceProblemError extends Error {
   constructor(
@@ -143,6 +143,11 @@ export interface UnharnessLiveVoiceDeps {
   ) => Promise<{ ok: true; data: unknown } | { ok: false; response: Response }>;
   readonly getSessionRuntime: (sessionId: string) => UspSessionRuntime | null;
   readonly isSessionBusy: (runtime: UspSessionRuntime) => boolean;
+  readonly releaseRunStart: (
+    sessionId: string,
+    runtime: UspSessionRuntime,
+    requestId: string,
+  ) => void;
   readonly markEmittedRequestId: (requestId: string) => void;
   readonly emitDurableEvent: (event: DurableSessionEvent["data"], sessionId: string) => unknown;
   readonly putArtifact: (input: {
@@ -971,9 +976,7 @@ export class UnharnessLiveVoiceManager {
                   ? "steered"
                   : "queued"
                 : "started";
-              if (!busy) {
-                runtime.pendingRunStart = true;
-              }
+              runtime.pendingRunStarts.add(requestId);
               const delegateSpan = this.deps.openDelegateSpan(
                 sanitizeSpanAttributes({
                   [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
@@ -986,16 +989,22 @@ export class UnharnessLiveVoiceManager {
                 }),
               );
               this.deps.registerPendingSpanParent(sessionId, delegateSpan.asParentRef());
-              const submitted = await this.deps.submitAndWait({
-                requestId,
-                content,
-                whenBusy: input.mode === "steer" ? "steer" : "followUp",
-                sessionId,
-              });
+              const submitted = await this.deps
+                .submitAndWait({
+                  requestId,
+                  content,
+                  whenBusy: input.mode === "steer" ? "steer" : "followUp",
+                  sessionId,
+                })
+                .catch((error: unknown) => {
+                  this.deps.releaseRunStart(sessionId, runtime, requestId);
+                  delegateSpan.end();
+                  throw error;
+                });
               void submitted
                 .wait()
                 .catch(() => {
-                  runtime.pendingRunStart = false;
+                  this.deps.releaseRunStart(sessionId, runtime, requestId);
                 })
                 .finally(() => {
                   delegateSpan.end();
@@ -1043,43 +1052,33 @@ export class UnharnessLiveVoiceManager {
                       answerResult.matchedOptions,
                       answerResult.answerText,
                     );
-                    // The answer is stored, so a failed append must not throw: the controller
-                    // would report it as not recorded.
-                    const appendAnswerEvent = (event: DurableSessionEvent["data"]): void => {
-                      try {
-                        this.deps.emitDurableEvent(event, sessionId);
-                      } catch {
-                        console.warn(
-                          `[unharness] spoken answer event not saved call=${callId} event=${event.type}`,
-                        );
-                      }
-                    };
                     // Runs once, whether or not the turn starts, so open cards always close.
-                    let answerShown = false;
-                    const showAnswer = (): void => {
-                      if (answerShown) return;
-                      answerShown = true;
-                      appendAnswerEvent({
-                        type: "message.created",
-                        messageId,
-                        role: "user",
-                        origin: "user",
-                        channel: LIVE_VOICE_CHANNEL,
-                        replyTo: input.questionId,
-                        ...(answerResult.matchedOptions.length > 0
-                          ? { optionIds: answerResult.matchedOptions.map((opt) => opt.id) }
-                          : {}),
-                        parts: [{ type: "text", text: answerResult.answerText }],
-                      });
-                      appendAnswerEvent({
-                        type: "question.resolved",
-                        sessionId,
-                        questionId: input.questionId,
-                        status: "answered",
-                        answerMessageId: messageId,
-                        resolvedBy: deviceId,
-                      });
-                    };
+                    const showAnswer = appendSavedEventsOnce(
+                      (event) => this.deps.emitDurableEvent(event, sessionId),
+                      [
+                        {
+                          type: "message.created",
+                          messageId,
+                          role: "user",
+                          origin: "user",
+                          channel: LIVE_VOICE_CHANNEL,
+                          replyTo: input.questionId,
+                          ...(answerResult.matchedOptions.length > 0
+                            ? { optionIds: answerResult.matchedOptions.map((opt) => opt.id) }
+                            : {}),
+                          parts: [{ type: "text", text: answerResult.answerText }],
+                        },
+                        {
+                          type: "question.resolved",
+                          sessionId,
+                          questionId: input.questionId,
+                          status: "answered",
+                          answerMessageId: messageId,
+                          resolvedBy: deviceId,
+                        },
+                      ],
+                      `call=${callId}`,
+                    );
                     try {
                       const submitted = await this.deps.submitAndWait({
                         requestId,

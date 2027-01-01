@@ -164,6 +164,7 @@ import {
 } from "./devices.ts";
 import { type LiveAudioSocketData, UnharnessLiveVoiceManager } from "./live-voice.ts";
 import {
+  appendSavedEventsOnce,
   extractMessagePreviewText,
   handleHistoryRequest,
   stripMarkdownForPreview,
@@ -1172,11 +1173,16 @@ export class UnharnessChannel {
       dispatchMessagePush: (sessionId, messageId, origin, parts, opts) =>
         this.dispatchMessagePush(sessionId, messageId, origin, parts, opts),
       submitQueuedFollowUp: async (sessionId, next) => {
-        const submission = await this.service.submit(next.requestId, next.content, "followUp", {
-          sessionId,
-          conversational: true,
-          ...(next.clientContext ? { clientContext: next.clientContext } : {}),
-        });
+        const submission = await this.service
+          .submit(next.requestId, next.content, "followUp", {
+            sessionId,
+            conversational: true,
+            ...(next.clientContext ? { clientContext: next.clientContext } : {}),
+          })
+          .catch((error: unknown) => {
+            this.appendNotice(sessionId);
+            throw error;
+          });
         await this.service.waitForReply(submission);
       },
       onMessageSourceCheck: (sessionId, messageId, source, runId) => {
@@ -1229,6 +1235,8 @@ export class UnharnessChannel {
       readJsonBody: (request, maxBytes) => this.readJsonBody(request, maxBytes),
       getSessionRuntime: (sessionId) => this.getSessionRuntime(sessionId),
       isSessionBusy: (runtime) => this.isSessionBusy(runtime),
+      releaseRunStart: (sessionId, runtime, requestId) =>
+        this.streams.releaseRunStart(sessionId, runtime, requestId),
       markEmittedRequestId: (requestId) => {
         this.streams.emittedUspRequestIds.add(requestId);
       },
@@ -1703,8 +1711,28 @@ export class UnharnessChannel {
     return this.streams.isSessionBusy(runtime);
   }
 
+  /** Says in the thread what the response cannot: by default, that a saved message gets no reply. */
+  private appendNotice(
+    sessionId: string,
+    text = "Your message was saved, but no reply is coming. To get one, send it again as a new message.",
+  ): void {
+    appendSavedEventsOnce(
+      (event) => this.service.events.emitDurable(event, sessionId),
+      [
+        {
+          type: "message.created",
+          messageId: `msg_sys_${randomBase64Url(8)}`,
+          role: "system",
+          origin: "user",
+          parts: [{ type: "text", text }],
+        },
+      ],
+      `session=${sessionId}`,
+    )();
+  }
+
   private async stopActiveRun(sessionId: string, runtime: UspSessionRuntime): Promise<void> {
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     await this.service.stop(false, sessionId);
   }
 
@@ -2849,7 +2877,7 @@ export class UnharnessChannel {
       return jsonResponse(response, 200);
     }
 
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     while (runtime.queuedMessages.length > 0) {
       const queued = runtime.queuedMessages.shift();
       if (!queued) break;
@@ -2909,7 +2937,7 @@ export class UnharnessChannel {
       });
     }
 
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     runtime.queuedMessages.length = 0;
 
     await this.service.deleteSession(sessionId);
@@ -2970,7 +2998,7 @@ export class UnharnessChannel {
 
     if (
       target.mutable_during_run === false &&
-      (runtime.pendingRunStart || runtime.log.getActiveRuns().length > 0)
+      (runtime.pendingRunStarts.size > 0 || runtime.log.getActiveRuns().length > 0)
     ) {
       return problemResponse(409, "run_active", {
         title: "Run Active",
@@ -3229,57 +3257,52 @@ export class UnharnessChannel {
             const matchedOptions = answerResult.matchedOptions;
             const optionIds = matchedOptions.map((opt) => opt.id);
             const answers = answerResult.answers;
-            const attachmentParts = await storeAttachmentArtifacts(messageId);
+            const attachmentParts = await storeAttachmentArtifacts(messageId).catch(() => null);
             const busUserParts: BusMessagePart[] = [
               ...(answerText ? [{ type: "text" as const, text: answerText }] : []),
-              ...attachmentParts,
+              ...(attachmentParts ?? []),
             ];
             if (busUserParts.length === 0) {
               busUserParts.push({ type: "text", text: "[Attachment]" });
             }
             const requestId = `usp:${messageId}`;
-            const llmText = formatQuestionAnswer(
-              questionId,
-              matchedOptions,
-              answerText || "[Attachment]",
-            );
-            const content = composeAttachmentUserInput(
-              llmText,
-              decodedAttachments.map((item) => item.prepared),
-            );
-            const emitAnswerEvents = (): void => {
-              this.service.events.emitDurable(
-                {
-                  type: "message.created",
-                  messageId,
-                  role: "user",
-                  origin: "user",
-                  idempotencyKey: req.idempotency_key,
-                  disposition: "started",
-                  replyTo: questionId,
-                  ...(optionIds.length > 0 ? { optionIds } : {}),
-                  ...(answers ? { answers: [...answers] } : {}),
-                  parts: busUserParts,
-                },
-                sessionId,
+            const appendAnswer = (disposition: "started" | "queued") =>
+              appendSavedEventsOnce(
+                (event) => this.service.events.emitDurable(event, sessionId),
+                [
+                  {
+                    type: "message.created",
+                    messageId,
+                    role: "user",
+                    origin: "user",
+                    idempotencyKey: req.idempotency_key,
+                    disposition,
+                    replyTo: questionId,
+                    ...(optionIds.length > 0 ? { optionIds } : {}),
+                    ...(answers ? { answers: [...answers] } : {}),
+                    parts: busUserParts,
+                  },
+                  {
+                    type: "question.resolved",
+                    sessionId,
+                    questionId,
+                    status: "answered",
+                    answerMessageId: messageId,
+                    resolvedBy: deviceId,
+                  },
+                ],
+                `question=${questionId}`,
               );
-
-              this.service.events.emitDurable(
-                {
-                  type: "question.resolved",
-                  sessionId,
-                  questionId,
-                  status: "answered",
-                  answerMessageId: messageId,
-                  resolvedBy: deviceId,
-                },
-                sessionId,
-              );
-            };
 
             const isBrokerOwned = this.ownsBrokerQuestion?.(questionId) === true;
             if (isBrokerOwned) {
-              emitAnswerEvents();
+              appendAnswer("started")();
+              if (!attachmentParts) {
+                this.appendNotice(
+                  sessionId,
+                  "Your answer was sent, but its attachment was not saved.",
+                );
+              }
               await this.onQuestionAnswered?.(questionId, {
                 optionIds,
                 text: answerResult.note || null,
@@ -3290,62 +3313,52 @@ export class UnharnessChannel {
             }
 
             const busy = this.isSessionBusy(runtime);
-            const disposition = busy ? "queued" : "started";
-
-            if (busy) {
-              runtime.queuedMessages.push({
-                messageId,
-                requestId,
-                content,
-                ...(clientContext ? { clientContext } : {}),
-              });
-            } else {
-              runtime.pendingRunStart = true;
+            let disposition: "started" | "queued" = busy ? "queued" : "started";
+            const showAnswer = appendAnswer(disposition);
+            if (!busy) {
+              runtime.pendingRunStarts.add(requestId);
             }
             this.streams.emittedUspRequestIds.add(requestId);
 
-            const emitTurnAnswerEvents = (): void => {
-              this.service.events.emitDurable(
-                {
-                  type: "message.created",
+            try {
+              if (!attachmentParts) throw new Error("Attachment not saved");
+              const content = composeAttachmentUserInput(
+                formatQuestionAnswer(questionId, matchedOptions, answerText || "[Attachment]"),
+                decodedAttachments.map((item) => item.prepared),
+              );
+              if (busy) {
+                runtime.queuedMessages.push({
                   messageId,
-                  role: "user",
-                  origin: "user",
-                  idempotencyKey: req.idempotency_key,
-                  disposition,
-                  replyTo: questionId,
-                  ...(optionIds.length > 0 ? { optionIds } : {}),
-                  ...(answers ? { answers: [...answers] } : {}),
-                  parts: busUserParts,
-                },
-                sessionId,
-              );
-
-              this.service.events.emitDurable(
-                {
-                  type: "question.resolved",
+                  requestId,
+                  content,
+                  ...(clientContext ? { clientContext } : {}),
+                });
+                showAnswer();
+              } else {
+                const submission = await this.service.submit(requestId, content, "followUp", {
                   sessionId,
-                  questionId,
-                  status: "answered",
-                  answerMessageId: messageId,
-                  resolvedBy: deviceId,
-                },
-                sessionId,
+                  conversational: true,
+                  ...(clientContext ? { clientContext } : {}),
+                  beforeSubmit: showAnswer,
+                });
+                void this.service.waitForReply(submission).catch(() => {
+                  this.streams.releaseRunStart(sessionId, runtime, requestId);
+                });
+              }
+            } catch {
+              // The answer is stored: an error would invite a second one, which is refused.
+              console.warn(
+                `[unharness] answer recorded but its turn did not start question=${questionId}`,
               );
-            };
-
-            if (busy) {
-              emitTurnAnswerEvents();
-            } else {
-              const submission = await this.service.submit(requestId, content, "followUp", {
-                sessionId,
-                conversational: true,
-                ...(clientContext ? { clientContext } : {}),
-                beforeSubmit: emitTurnAnswerEvents,
-              });
-              void this.service.waitForReply(submission).catch(() => {
-                runtime.pendingRunStart = false;
-              });
+              // Nothing was queued, so it must not be shown as waiting in the queue.
+              if (busy) {
+                disposition = "started";
+                appendAnswer(disposition)();
+              } else {
+                showAnswer();
+              }
+              this.appendNotice(sessionId);
+              this.streams.releaseRunStart(sessionId, runtime, requestId);
             }
 
             return { message_id: messageId, disposition };
@@ -3443,18 +3456,13 @@ export class UnharnessChannel {
           }
 
           const disposition = busy ? "steered" : "started";
-          if (!busy) {
-            runtime.pendingRunStart = true;
-          }
+          runtime.pendingRunStarts.add(requestId);
           this.streams.emittedUspRequestIds.add(requestId);
 
           // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
           // a send-only automation token must never silence escalations.
-          const submission = await this.service.submit(
-            requestId,
-            content,
-            mode === "steer" ? "steer" : "followUp",
-            {
+          const submission = await this.service
+            .submit(requestId, content, mode === "steer" ? "steer" : "followUp", {
               sessionId,
               conversational: true,
               ...(clientContext ? { clientContext } : {}),
@@ -3472,10 +3480,15 @@ export class UnharnessChannel {
                   sessionId,
                 );
               },
-            },
-          );
+            })
+            .catch(() => {
+              this.streams.releaseRunStart(sessionId, runtime, requestId);
+              // A 5xx so the app retries, without the backend error text.
+              console.warn(`[unharness] message turn did not start session=${sessionId}`);
+              throw new UspProblemError(500, "invalid_request", "The message could not be started");
+            });
           void this.service.waitForReply(submission).catch(() => {
-            runtime.pendingRunStart = false;
+            this.streams.releaseRunStart(sessionId, runtime, requestId);
           });
 
           return { message_id: messageId, disposition };

@@ -510,7 +510,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
 
       const hub = new UspSessionHub({ now: () => clock });
       const log = hub.createSession({ id: "main", title: "Main", default: true, epoch: "ep_1" });
-      const lvRuntime: UspSessionRuntime = { log, queuedMessages: [], pendingRunStart: false };
+      const lvRuntime: UspSessionRuntime = { log, queuedMessages: [], pendingRunStarts: new Set() };
       let delegatedWaitPromise: Promise<unknown> | null = null;
       const lvManager = new UnharnessLiveVoiceManager({
         liveVoiceConfig: AgentConfigSchema.parse({
@@ -527,6 +527,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
         readJsonBody: async (req) => ({ ok: true as const, data: await req.json() }),
         getSessionRuntime: (sid) => (sid === "main" ? lvRuntime : null),
         isSessionBusy: () => false,
+        releaseRunStart: () => {},
         markEmittedRequestId: () => {},
         emitDurableEvent: () => {},
         putArtifact: async () => ({ id: "art_1", etag: "etag_1" }),

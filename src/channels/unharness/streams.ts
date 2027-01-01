@@ -44,10 +44,34 @@ export interface QueuedFollowUp {
   clientContext?: NormalizedClientContext;
 }
 
+/**
+ * Appends the events for something already saved, such as an answer: at most once, each under
+ * its own guard, so a failed append never makes it look unsaved.
+ */
+export function appendSavedEventsOnce(
+  emit: (event: DurableSessionEvent["data"]) => unknown,
+  events: ReadonlyArray<DurableSessionEvent["data"]>,
+  logContext: string,
+): () => void {
+  let appended = false;
+  return () => {
+    if (appended) return;
+    appended = true;
+    for (const event of events) {
+      try {
+        emit(event);
+      } catch {
+        console.warn(`[unharness] event not saved ${logContext} event=${event.type}`);
+      }
+    }
+  };
+}
+
 export interface UspSessionRuntime {
   readonly log: SessionEventLog;
   readonly queuedMessages: QueuedFollowUp[];
-  pendingRunStart: boolean;
+  /** Request ids of the turns submitted here that no run has picked up yet. */
+  readonly pendingRunStarts: Set<string>;
 }
 
 export interface AssistantMessageMeta {
@@ -337,7 +361,7 @@ export class UnharnessStreamBridge {
     const runtime: UspSessionRuntime = {
       log,
       queuedMessages: [],
-      pendingRunStart: false,
+      pendingRunStarts: new Set(),
     };
     this.sessionRuntimes.set(record.id, runtime);
 
@@ -367,7 +391,7 @@ export class UnharnessStreamBridge {
     const runtime = this.sessionRuntimes.get(sessionId);
     if (runtime) {
       runtime.queuedMessages.length = 0;
-      runtime.pendingRunStart = false;
+      runtime.pendingRunStarts.clear();
       this.sessionRuntimes.delete(sessionId);
     }
     if (this.deps.sessionHub.getSession(sessionId)) {
@@ -465,7 +489,7 @@ export class UnharnessStreamBridge {
   }
 
   isSessionBusy(runtime: UspSessionRuntime): boolean {
-    return runtime.pendingRunStart || runtime.log.getActiveRuns().length > 0;
+    return runtime.pendingRunStarts.size > 0 || runtime.log.getActiveRuns().length > 0;
   }
 
   handleBusEvent(event: SessionEvent): void {
@@ -517,7 +541,7 @@ export class UnharnessStreamBridge {
     let appendedForLive: KnownDurableEventEnvelope | null = null;
     switch (event.data.type) {
       case "run.started": {
-        runtime.pendingRunStart = false;
+        runtime.pendingRunStarts.clear();
         appendedForLive = sessionLog.appendDurable(
           "run.started",
           {
@@ -530,7 +554,7 @@ export class UnharnessStreamBridge {
         break;
       }
       case "run.finished": {
-        runtime.pendingRunStart = false;
+        runtime.pendingRunStarts.clear();
         const uspStatus = event.data.status === "budget_exceeded" ? "failed" : event.data.status;
         const uspError =
           event.data.error ??
@@ -870,12 +894,21 @@ export class UnharnessStreamBridge {
     }
   }
 
+  /**
+   * For a turn that will not run: move on to what queued behind it. Does nothing if a run, stop,
+   * or archive cleared the start since, and drains nothing while another start is pending.
+   */
+  releaseRunStart(sessionId: string, runtime: UspSessionRuntime, requestId: string): void {
+    if (!runtime.pendingRunStarts.delete(requestId)) return;
+    this.drainNextQueuedMessage(sessionId, runtime);
+  }
+
   drainNextQueuedMessage(sessionId: string, runtime: UspSessionRuntime): void {
     if (runtime.log.isArchived() || this.isSessionBusy(runtime)) return;
     const next = runtime.queuedMessages.shift();
     if (!next) return;
 
-    runtime.pendingRunStart = true;
+    runtime.pendingRunStarts.add(next.requestId);
     this.deps.emitDurableEvent(
       {
         type: "message.updated",
@@ -886,7 +919,7 @@ export class UnharnessStreamBridge {
     );
 
     void this.deps.submitQueuedFollowUp(sessionId, next).catch(() => {
-      runtime.pendingRunStart = false;
+      this.releaseRunStart(sessionId, runtime, next.requestId);
     });
   }
 }
