@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import {
   createDefaultLiveContextPolicy,
   DEFAULT_GEMINI_LIVE_BASE_URL,
+  DEFAULT_MAX_CONTEXT_CHARS,
+  frameUntrustedVoiceContext,
   GeminiLiveProvider,
   GptLiveProvider,
   type LiveContextInjection,
@@ -13,6 +15,7 @@ import {
   type StartWebRtcCallResult,
   type StartWebSocketCallInput,
   type StartWebSocketCallResult,
+  truncateBoundedText,
 } from "@unharness/live-voice";
 import type {
   Attachment,
@@ -926,6 +929,7 @@ export function buildLiveVoiceInstructions(
     options.allowSpokenQuestionAnswers
       ? "When an open question arrives, you may submit the user's spoken answer via `answer_question` after they explicitly answer."
       : "When an open question arrives, read it briefly and tell the user to answer on screen; do not call `answer_question`.",
+    "Several questions asked together can only be answered on screen: never call `answer_question` for them.",
   ].join("\n");
 
   const trimmedSoul = soulPrompt.trim();
@@ -974,6 +978,25 @@ function buildRestrictedHostMatchers(restrictedHosts: ReadonlySet<string>): RegE
     matchers.push(new RegExp(`\\bmcp_${underscored}_`, "i"));
   }
   return matchers;
+}
+
+/**
+ * A grouped question as spoken context: every member within the size limit, and no question id,
+ * since a voice answer cannot resolve a group.
+ */
+function formatGroupQuestionContext(
+  members: readonly { readonly header: string; readonly prompt: string }[],
+  maxChars = DEFAULT_MAX_CONTEXT_CHARS,
+): string {
+  const intro = `The agent asked ${members.length} questions. Tell the user to answer them on screen, not by voice.`;
+  const share = Math.floor((maxChars - intro.length) / members.length) - 1;
+  const lines = members.map((member) => {
+    const prompt = member.prompt
+      .replace(/(`{3,})[\s\S]*?(\1|$)/g, "(command on screen)")
+      .replace(/\s+/g, " ");
+    return truncateBoundedText(`${member.header}: ${prompt}`, share);
+  });
+  return frameUntrustedVoiceContext("question.requested", [intro, ...lines].join("\n"), maxChars);
 }
 
 /**
@@ -1165,7 +1188,9 @@ export function createAgentLiveContextPolicy(
             const runId = event.data.run_id ?? activeRunId ?? undefined;
             if (
               (runId !== undefined && taintedRunIds.has(runId)) ||
-              matchesRestricted(event.data.prompt)
+              matchesRestricted(event.data.prompt) ||
+              (event.data.questions !== undefined &&
+                matchesRestricted(JSON.stringify(event.data.questions)))
             ) {
               if (runId) taintedRunIds.add(runId);
               return null;
@@ -1207,6 +1232,15 @@ export function createAgentLiveContextPolicy(
           default:
             break;
         }
+      }
+
+      // The shared policy speaks only the summary prompt, which for a group is just the headers.
+      if (event.event === "question.requested" && event.data.questions) {
+        return {
+          channel: "speakable",
+          text: formatGroupQuestionContext(event.data.questions, options.maxChars),
+          correlationId: event.data.question_id,
+        };
       }
 
       return basePolicy.evaluateDurableEvent(input);

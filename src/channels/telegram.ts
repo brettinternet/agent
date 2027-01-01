@@ -1092,42 +1092,62 @@ export class TelegramChannel implements Channel {
     const targetChat = chatId ?? this.getLastChatId();
     if (!targetChat) return;
 
+    // A grouped question is asked one member at a time: the first one without an answer.
+    const member = question.draftAnswers.length;
+    const item = question.items?.[member];
+    if (question.items && !item) return;
+    const view = item ?? question;
+    const step = item ? `[${member + 1}/${question.items?.length}] ${item.header}\n\n` : "";
+    const prompt = `${step}${view.prompt}`;
+
     // A button tap answers at once, so multi-select is answered by a typed reply instead.
-    const listOptions = question.multiSelect || question.options.some((opt) => opt.description);
+    const listOptions = view.multiSelect || view.options.some((opt) => opt.description);
     const optionList = listOptions
-      ? `\n\n${question.options
+      ? `\n\n${view.options
           .map(
             (opt, idx) =>
               `${idx + 1}. ${opt.label}${opt.description ? ` — ${opt.description}` : ""}`,
           )
           .join("\n")}`
       : "";
-    const inlineKeyboard: InlineKeyboardButton[][] = question.multiSelect
+    const suffix = item ? `:${member}` : "";
+    const inlineKeyboard: InlineKeyboardButton[][] = view.multiSelect
       ? []
-      : question.options.map((opt, idx) => [
-          { text: opt.label, callback_data: `q:${question.id}:${idx}` },
+      : view.options.map((opt, idx) => [
+          { text: opt.label, callback_data: `q:${question.id}:${idx}${suffix}` },
         ]);
 
     let hint = "";
-    if (question.multiSelect) {
-      hint = `Reply to this message with the numbers, e.g. "1, 2"${question.allowText ? ", plus any note" : ""}.`;
+    if (view.multiSelect) {
+      hint = `Reply to this message with the numbers, e.g. "1, 2"${view.allowText ? ", plus any note" : ""}.`;
     } else if (inlineKeyboard.length > 0) {
-      hint = question.allowText
+      hint = view.allowText
         ? "Tap an option or reply with your answer."
         : "Tap one of the options below.";
+    } else if (item) {
+      hint = "Reply to this message with your answer.";
     }
     // Telegram rejects messages over 4096 characters; shorten the prompt, never the options.
-    const body = `${question.prompt.slice(0, 3900 - optionList.length)}${optionList}`;
+    // The summary opens a group, but only in the room the question and its options leave.
+    const room = 3900 - optionList.length - prompt.length - 2;
+    const overview =
+      item && member === 0 && room > 0 ? `${question.prompt.slice(0, room)}\n\n` : "";
+    const body = `${overview}${prompt.slice(0, 3900 - optionList.length)}${optionList}`;
     const text = hint ? `${body}\n\n${hint}` : body;
 
+    const forceReply = view.multiSelect || (item !== undefined && inlineKeyboard.length === 0);
     const sent = await this.apiCall<{ message_id?: number } | undefined>("sendMessage", {
       chat_id: targetChat,
       text,
       ...(inlineKeyboard.length > 0 ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
-      ...(question.multiSelect ? { reply_markup: { force_reply: true } } : {}),
+      ...(forceReply ? { reply_markup: { force_reply: true } } : {}),
     });
-    if (question.multiSelect && sent?.message_id !== undefined) {
-      this.setState(`telegram.question.${targetChat}.${sent.message_id}`, question.id);
+    // Every member of a group collects typed replies, so none of them leaks into the chat.
+    if ((view.multiSelect || item) && sent?.message_id !== undefined) {
+      this.setState(
+        `telegram.question.${targetChat}.${sent.message_id}`,
+        item ? `${question.id}#${member}` : question.id,
+      );
     }
   }
 
@@ -1238,7 +1258,7 @@ export class TelegramChannel implements Channel {
         return;
       }
 
-      const questionMatch = /^q:([a-zA-Z0-9_-]+):(\d+)$/.exec(data);
+      const questionMatch = /^q:([a-zA-Z0-9_-]+):(\d+)(?::(\d+))?$/.exec(data);
       if (questionMatch) {
         const questionId = questionMatch[1] ?? "";
         const optionIndex = Number(questionMatch[2]);
@@ -1248,12 +1268,24 @@ export class TelegramChannel implements Channel {
           text: "Recording answer…",
         }).catch(() => {});
         const baseText = cb.message?.text ?? questionId;
+        const member = questionMatch[3] === undefined ? undefined : Number(questionMatch[3]);
         let outcome: string;
+        let next: QuestionRecord | undefined;
         try {
           const answered = handlers.onQuestionAnswer
-            ? await handlers.onQuestionAnswer({ questionId, optionIndex, actorId, chatId })
+            ? await handlers.onQuestionAnswer({
+                questionId,
+                optionIndex,
+                ...(member !== undefined ? { member } : {}),
+                actorId,
+                chatId,
+              })
             : "Question answering is not configured.";
-          outcome = answered ?? "Question already closed.";
+          if (answered !== null && typeof answered === "object") {
+            ({ outcome, next } = answered);
+          } else {
+            outcome = answered ?? "Question already closed.";
+          }
         } catch (error) {
           outcome = `Failed: ${error instanceof Error ? error.message : String(error)}`;
         }
@@ -1264,6 +1296,7 @@ export class TelegramChannel implements Channel {
             text: `${baseText}\n\n✓ ${outcome}`,
           }).catch(() => {});
         }
+        if (next) await this.sendQuestionPrompt(next, chatId);
         return;
       }
 
@@ -1414,19 +1447,27 @@ export class TelegramChannel implements Channel {
 
       if (!text && images.length === 0) return;
 
-      const questionId =
+      const asked =
         rawText && !hasInboundMedia(msg) && msg.reply_to_message
           ? this.getState(`telegram.question.${chatId}.${msg.reply_to_message.message_id}`)
           : null;
-      if (questionId && handlers.onQuestionAnswer) {
-        const outcome = await handlers.onQuestionAnswer({
+      if (asked && handlers.onQuestionAnswer) {
+        const [questionId = "", member] = asked.split("#");
+        const answered = await handlers.onQuestionAnswer({
           questionId,
           text: rawText,
+          ...(member !== undefined ? { member: Number(member) } : {}),
           actorId: senderId,
           chatId,
         });
-        if (outcome !== null) {
-          await this.sendText(chatId, outcome);
+        if (answered !== null) {
+          if (typeof answered === "string") {
+            await this.sendText(chatId, answered);
+          } else {
+            // A lost confirmation must not cost the user the next question.
+            await this.sendText(chatId, answered.outcome).catch(() => {});
+            await this.sendQuestionPrompt(answered.next, chatId);
+          }
           return;
         }
       }

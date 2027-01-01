@@ -3166,6 +3166,7 @@ export class UnharnessChannel {
               sessionId,
               optionIds: req.option_ids,
               text: req.text,
+              answers: req.answers,
               hasAttachments: decodedAttachments.length > 0,
               answerMessageId: messageId,
               resolvedBy: deviceId,
@@ -3213,6 +3214,8 @@ export class UnharnessChannel {
                     "invalid_request",
                     `Question "${questionId}" requires selecting a valid option`,
                   );
+                case "invalid_answers":
+                  throw new UspProblemError(400, "invalid_request", answerResult.detail);
                 case "empty_answer":
                   throw new UspProblemError(
                     400,
@@ -3225,6 +3228,7 @@ export class UnharnessChannel {
             const answerText = answerResult.answerText;
             const matchedOptions = answerResult.matchedOptions;
             const optionIds = matchedOptions.map((opt) => opt.id);
+            const answers = answerResult.answers;
             const attachmentParts = await storeAttachmentArtifacts(messageId);
             const busUserParts: BusMessagePart[] = [
               ...(answerText ? [{ type: "text" as const, text: answerText }] : []),
@@ -3254,6 +3258,7 @@ export class UnharnessChannel {
                   disposition: "started",
                   replyTo: questionId,
                   ...(optionIds.length > 0 ? { optionIds } : {}),
+                  ...(answers ? { answers: [...answers] } : {}),
                   parts: busUserParts,
                 },
                 sessionId,
@@ -3278,6 +3283,7 @@ export class UnharnessChannel {
               await this.onQuestionAnswered?.(questionId, {
                 optionIds,
                 text: answerResult.note || null,
+                ...(answers ? { answers } : {}),
                 resolvedBy: deviceId,
               });
               return { message_id: messageId, disposition: "started" };
@@ -3309,6 +3315,7 @@ export class UnharnessChannel {
                   disposition,
                   replyTo: questionId,
                   ...(optionIds.length > 0 ? { optionIds } : {}),
+                  ...(answers ? { answers: [...answers] } : {}),
                   parts: busUserParts,
                 },
                 sessionId,

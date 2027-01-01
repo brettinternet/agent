@@ -52,6 +52,7 @@ import {
   type QuestionRecord,
   type QuestionRequestHandler,
   QuestionStore,
+  questionRequestedEvent,
 } from "../questions/store.ts";
 import { createQuestionTools } from "../questions/tools.ts";
 import { SessionRegistry } from "../sessions.ts";
@@ -200,20 +201,7 @@ export async function openKernelStores(options: KernelStoresOptions): Promise<Ke
       runId,
       now: input.now ?? nowFn(),
     });
-    events.emitDurable(
-      {
-        type: "question.requested",
-        sessionId: record.sessionId,
-        questionId: record.id,
-        prompt: record.prompt,
-        options: record.options.map((opt) => ({ ...opt })),
-        ...(record.multiSelect ? { multiSelect: true } : {}),
-        allowText: record.allowText,
-        ...(record.expiresAt !== null ? { expiresAt: record.expiresAt } : {}),
-        ...(record.runId ? { runId: record.runId } : {}),
-      },
-      record.sessionId,
-    );
+    events.emitDurable(questionRequestedEvent(record), record.sessionId);
     if (questionRequestHandler) {
       try {
         await questionRequestHandler(record);
@@ -411,6 +399,7 @@ export function createBaseKernelTools(deps: {
           options: params.options,
           multiSelect: params.multiSelect,
           allowText: params.allowText,
+          items: params.items,
           expiresAt: params.expiresAt,
           herdrGroupKey: params.herdrGroupKey,
           sessionId: stores.resolveSessionIdForConversation(params.conversationId),

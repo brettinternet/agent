@@ -205,6 +205,18 @@ function makeAdaptiveFauxStep(triggeredWaits = new Set<string>()): FauxResponseS
   };
 }
 
+const conformanceGroup = {
+  prompt: "Release checks",
+  items: [
+    {
+      header: "Checks",
+      prompt: "Which checks should run?",
+      options: [{ id: "lint", label: "Lint" }],
+    },
+    { header: "Note", prompt: "Anything else?" },
+  ],
+};
+
 describe("UnharnessChannel (USP v0)", () => {
   test("passes 100% of @unharness/protocol conformance checks against the real durable runtime", async () => {
     const dir = await testDirectory();
@@ -280,6 +292,17 @@ describe("UnharnessChannel (USP v0)", () => {
             multiSelect,
           });
         },
+        createQuestionGroup: async (sessionId) => {
+          await service.askQuestion({ sessionId, ...conformanceGroup });
+        },
+        createExpiredQuestionGroup: async (sessionId) => {
+          const expired = await service.askQuestion({
+            sessionId,
+            ...conformanceGroup,
+            expiresAt: Date.now() - 1_000,
+          });
+          return { question_id: expired.id };
+        },
         createExpiredApproval: async () => {
           const pastNow = Date.now() - 20 * 60_000;
           const expired = service.policy.requestApproval(
@@ -354,6 +377,9 @@ describe("UnharnessChannel (USP v0)", () => {
         const check = report.checks.find((c) => c.id === id);
         expect(check?.status).toBe("pass");
       }
+      expect(report.checks.find((c) => c.id === "questions.group")?.detail).toBe(
+        "answered, dismissed, expired",
+      );
       const optionsCheck = report.checks.find((c) => c.id === "session_options.contract");
       expect(optionsCheck?.detail).toContain("full-list PUT & live multi-device sync passed");
       const usageCheck = report.checks.find((c) => c.id === "usage_summary.contract");
