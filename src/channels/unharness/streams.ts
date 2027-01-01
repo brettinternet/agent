@@ -44,6 +44,29 @@ export interface QueuedFollowUp {
   clientContext?: NormalizedClientContext;
 }
 
+/**
+ * Appends the events for something already saved, such as an answer: at most once, each under
+ * its own guard, so a failed append never makes it look unsaved.
+ */
+export function appendSavedEventsOnce(
+  emit: (event: DurableSessionEvent["data"]) => unknown,
+  events: ReadonlyArray<DurableSessionEvent["data"]>,
+  logContext: string,
+): () => void {
+  let appended = false;
+  return () => {
+    if (appended) return;
+    appended = true;
+    for (const event of events) {
+      try {
+        emit(event);
+      } catch {
+        console.warn(`[unharness] event not saved ${logContext} event=${event.type}`);
+      }
+    }
+  };
+}
+
 export interface UspSessionRuntime {
   readonly log: SessionEventLog;
   readonly queuedMessages: QueuedFollowUp[];
@@ -870,6 +893,12 @@ export class UnharnessStreamBridge {
     }
   }
 
+  /** For a turn that will not run: free the session and move on to what queued behind it. */
+  releaseRunStart(sessionId: string, runtime: UspSessionRuntime): void {
+    runtime.pendingRunStart = false;
+    this.drainNextQueuedMessage(sessionId, runtime);
+  }
+
   drainNextQueuedMessage(sessionId: string, runtime: UspSessionRuntime): void {
     if (runtime.log.isArchived() || this.isSessionBusy(runtime)) return;
     const next = runtime.queuedMessages.shift();
@@ -886,7 +915,7 @@ export class UnharnessStreamBridge {
     );
 
     void this.deps.submitQueuedFollowUp(sessionId, next).catch(() => {
-      runtime.pendingRunStart = false;
+      this.releaseRunStart(sessionId, runtime);
     });
   }
 }

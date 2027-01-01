@@ -4641,7 +4641,17 @@ describe("UnharnessChannel (USP v0)", () => {
         seenByModel = JSON.stringify(context.messages.at(-1));
         return fauxAssistantMessage(fauxText("Running both."));
       },
+      fauxAssistantMessage(fauxText("Yes.")),
+      fauxAssistantMessage([], { stopReason: "error", errorMessage: "invalid request" }),
+      async () => {
+        await held;
+        return fauxAssistantMessage(fauxText("Done."));
+      },
     ]);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const service = await openService({
       directory: dir,
       buildModels: () => models,
@@ -4687,6 +4697,144 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(answerRes.status).toBe(202);
       await waitFor(() => seenByModel || undefined);
       expect(seenByModel).toContain("Lint, Tests\\nSkip the slow ones.");
+
+      const send = (body: Record<string, unknown>) =>
+        fetch(`${channel.url}/usp/v1/sessions/main/messages`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        });
+      const events = () =>
+        service.events.replay(DEFAULT_SESSION_ID, 0, 500).events.map((e) => e.data);
+      const replyCount = (text: string) =>
+        events().filter(
+          (e) =>
+            e.type === "message.created" &&
+            e.role === "assistant" &&
+            e.parts.some((p) => p.type === "text" && p.text === text),
+        ).length;
+      const notices = () =>
+        events().filter(
+          (e) =>
+            e.type === "message.created" &&
+            e.role === "system" &&
+            e.parts.some((p) => p.type === "text" && p.text.includes("no reply is coming")),
+        ).length;
+      await waitFor(() => replyCount("Running both.") || undefined);
+
+      // A saved answer whose turn does not start is accepted once and closes its card.
+      const submit = service.submit;
+      let attempts = 0;
+      service.submit = async (_requestId, _content, _whenBusy, options) => {
+        attempts += 1;
+        // The last one fails after the events are out, which must not repeat them.
+        if (attempts === 4) options?.beforeSubmit?.();
+        throw new Error("BACKEND_SECRET");
+      };
+      const pick = [{ id: "mon", label: "Monday" }];
+      const answerShapes = [
+        { ask: { prompt: "Which list?" }, reply: { text: "Groceries" } },
+        { ask: { prompt: "Which day?", options: pick }, reply: { option_ids: ["mon"] } },
+        {
+          ask: {
+            prompt: "Plan",
+            items: [
+              { header: "Day", prompt: "Which day?", options: pick },
+              { header: "Note", prompt: "Anything else?" },
+            ],
+          },
+          reply: {
+            answers: [
+              { id: "q1", option_ids: ["mon"] },
+              { id: "q2", text: "No" },
+            ],
+          },
+        },
+        { ask: { prompt: "Which time?" }, reply: { text: "Noon" } },
+      ];
+      for (const { ask, reply } of answerShapes) {
+        const question = await service.askQuestion(ask);
+        const body = { idempotency_key: generateUuidV7(), reply_to: question.id, ...reply };
+        const first = await send(body);
+        expect(first.status).toBe(202);
+        const retried = await send(body);
+        expect(retried.status).toBe(202);
+        expect(await retried.json()).toEqual(await first.json());
+        expect(
+          events().flatMap((e) =>
+            (e.type === "message.created" && e.replyTo === question.id) ||
+            (e.type === "question.resolved" && e.questionId === question.id)
+              ? [e.type]
+              : [],
+          ),
+        ).toEqual(["message.created", "question.resolved"]);
+      }
+      expect(attempts).toBe(answerShapes.length);
+      expect(notices()).toBe(answerShapes.length);
+      expect(JSON.stringify(events())).not.toContain("BACKEND_SECRET");
+
+      // A failed attachment save after the answer is stored closes the card the same way.
+      const put = service.artifacts.put;
+      service.artifacts.put = async () => {
+        throw new Error("BACKEND_SECRET");
+      };
+      const withFile = await service.askQuestion({ prompt: "Which file?" });
+      const fileRes = await send({
+        idempotency_key: generateUuidV7(),
+        reply_to: withFile.id,
+        attachments: [
+          { name: "a.txt", mime_type: "text/plain", data: Buffer.from("a").toString("base64") },
+        ],
+      });
+      expect(fileRes.status).toBe(202);
+      service.artifacts.put = put;
+      expect(
+        events().some((e) => e.type === "question.resolved" && e.questionId === withFile.id),
+      ).toBe(true);
+
+      // An ordinary message that fails to start frees the session for what queued behind it.
+      let failStart: (() => void) | undefined;
+      service.submit = () =>
+        new Promise((_, reject) => {
+          failStart = () => reject(new Error("BACKEND_SECRET"));
+        });
+      const hello = send({ idempotency_key: generateUuidV7(), text: "Hello" });
+      await waitFor(() => failStart);
+      const behind = await send({
+        idempotency_key: generateUuidV7(),
+        text: "Still there?",
+        mode: "follow_up",
+      });
+      expect(await behind.json()).toMatchObject({ disposition: "queued" });
+      service.submit = submit;
+      failStart?.();
+      expect((await hello).status).toBe(500);
+      await waitFor(() => replyCount("Yes.") || undefined);
+
+      // A turn whose model call errors also leaves the session idle.
+      const failing = await service.askQuestion({ prompt: "Retry?" });
+      expect(
+        (await send({ idempotency_key: generateUuidV7(), reply_to: failing.id, text: "Go" }))
+          .status,
+      ).toBe(202);
+      await waitFor(() => (events().at(-1)?.type === "run.finished" ? true : undefined));
+
+      // An answer queued behind a running turn says so when its own turn cannot start.
+      const held = await send({ idempotency_key: generateUuidV7(), text: "Take your time" });
+      expect(await held.json()).toMatchObject({ disposition: "started" });
+      const waiting = await service.askQuestion({ prompt: "Later?" });
+      const queued = await send({
+        idempotency_key: generateUuidV7(),
+        reply_to: waiting.id,
+        text: "Yes",
+      });
+      expect(await queued.json()).toMatchObject({ disposition: "queued" });
+      service.submit = async () => {
+        throw new Error("BACKEND_SECRET");
+      };
+      release();
+      await waitFor(() => (notices() > answerShapes.length + 1 ? true : undefined));
+      service.submit = submit;
     } finally {
       await channel.stop();
       await service.close();

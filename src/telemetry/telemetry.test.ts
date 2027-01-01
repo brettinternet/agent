@@ -527,6 +527,7 @@ describe("End-to-end linked spans across callers, retention, CLI, and /usage", (
         readJsonBody: async (req) => ({ ok: true as const, data: await req.json() }),
         getSessionRuntime: (sid) => (sid === "main" ? lvRuntime : null),
         isSessionBusy: () => false,
+        releaseRunStart: () => {},
         markEmittedRequestId: () => {},
         emitDurableEvent: () => {},
         putArtifact: async () => ({ id: "art_1", etag: "etag_1" }),

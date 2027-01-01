@@ -32,6 +32,7 @@ function makeManager(
     readJsonBody: async (req) => ({ ok: true as const, data: await req.json() }),
     getSessionRuntime: (sid) => (sid === "main" ? runtime : null),
     isSessionBusy: () => false,
+    releaseRunStart: () => {},
     markEmittedRequestId: () => {},
     emitDurableEvent: () => {},
     putArtifact: async () => ({ id: "art_1", etag: "etag_1" }),
