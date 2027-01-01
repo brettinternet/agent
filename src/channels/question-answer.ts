@@ -39,6 +39,21 @@ export function createQuestionAnswerHandler(
     return "Question expired.";
   };
 
+  /** A reply to an options-only question is taken whole or not at all. */
+  const rejectUnrecognized = (
+    questionId: string,
+    note: string,
+    allowText: boolean,
+  ): string | null => {
+    if (allowText || !note) return null;
+    // An expired question goes on to the store, which closes it and says so.
+    if (!service.questions.listOpen().some((open) => open.id === questionId)) return null;
+    // Code points, so the cut cannot leave half an emoji behind.
+    const chars = Array.from(note);
+    const shown = chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : note;
+    return `Not recorded. Unrecognized: ${shown}. Reply with its option numbers.`;
+  };
+
   const parseReply = (event: QuestionAnswerEvent, options: QuestionRecord["options"]) => {
     if (event.text !== undefined) return parseOptionReply(event.text, options);
     const option = options[event.optionIndex ?? -1];
@@ -60,9 +75,15 @@ export function createQuestionAnswerHandler(
     let answerResult: ReturnType<typeof service.questions.answer>;
     if (question.items) {
       const member = event.member ?? -1;
-      const options = question.items[member]?.options ?? [];
-      const reply = parseReply(event, options);
+      const item = question.items[member];
+      const reply = parseReply(event, item?.options ?? []);
       if (!reply) return "Invalid option.";
+      // A stale prompt goes on to the store too, which asks the pending member again.
+      const rejected =
+        item &&
+        member === question.draftAnswers.length &&
+        rejectUnrecognized(question.id, reply.note, item.allowText);
+      if (rejected) return rejected;
       const draft = service.questions.draftAnswer(question.id, member, {
         optionIds: reply.optionIds,
         // A reply naming no option is the user's own text, kept as typed.
@@ -93,6 +114,8 @@ export function createQuestionAnswerHandler(
     } else {
       const reply = parseReply(event, question.options);
       if (!reply) return "Invalid option.";
+      const rejected = rejectUnrecognized(question.id, reply.note, question.allowText);
+      if (rejected) return rejected;
       answerResult = service.questions.answer(question.id, {
         ...answerInput,
         optionIds: reply.optionIds,

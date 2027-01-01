@@ -152,6 +152,51 @@ describe("stepping a grouped question over Telegram", () => {
     }
   });
 
+  test("an options-only reply with anything unrecognized records nothing", async () => {
+    const h = createHarness();
+    const lastText = () => String(h.sent.findLast((body) => body.text !== undefined)?.text);
+    try {
+      const pick = {
+        options: [{ id: "a", label: "Alpha" }],
+        multiSelect: true,
+        allowText: false,
+      };
+      const plain = h.questions.create({ prompt: "Pick", ...pick });
+      const group = h.questions.create({
+        prompt: "Two things",
+        items: [
+          { header: "A", prompt: "A?", ...pick },
+          { header: "B", prompt: "B?", ...pick },
+        ],
+      });
+
+      await h.channel.sendQuestionPrompt(plain, "1001");
+      const plainPrompt = 100 + h.sent.length;
+      await h.reply(plainPrompt, "1, 9");
+      expect(lastText()).toContain("Unrecognized: 9.");
+      expect(h.questions.get(plain.id)?.state).toBe("open");
+      await h.reply(plainPrompt, "1");
+      expect(h.questions.get(plain.id)?.answerOptionIds).toEqual(["a"]);
+
+      await h.channel.sendQuestionPrompt(group, "1001");
+      const groupPrompt = 100 + h.sent.length;
+      await h.reply(groupPrompt, `1, ${"x".repeat(500)}`);
+      expect(lastText()).toContain("Unrecognized: x");
+      expect(lastText().length).toBeLessThan(200);
+      expect(h.questions.get(group.id)?.draftAnswers).toHaveLength(0);
+
+      // The emoji is the 80th code point and straddles the 80th UTF-16 unit.
+      const typed = `[label](https://example.com)${"x".repeat(51)}😀`;
+      await h.reply(groupPrompt, `1, ${typed}tail`);
+      const body = h.sent.findLast((sent) => sent.text !== undefined);
+      expect(body?.parse_mode).toBeUndefined();
+      expect(body?.text).toContain(`Unrecognized: ${typed}….`);
+      expect(String(body?.text).isWellFormed()).toBe(true);
+    } finally {
+      await h.close();
+    }
+  });
+
   test("a lost next-question prompt is asked again on the next tap", async () => {
     const h = createHarness();
     try {

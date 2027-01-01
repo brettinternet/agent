@@ -153,7 +153,8 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
     `SOUL.md` plus a concise spoken-style block (never curated memory).
   - **Security & egress policy:** Tier-2 approvals stay strictly screen-only
     (voice never approves; grouped questions are read out and answered on
-    screen; spoken deny and spoken question answers default to off). Actions are
+    screen; spoken deny and spoken question answers default to off; a spoken
+    answer the question store rejects is reported as not recorded). Actions are
     accepted only on finalized user speech turns, never in response to
     backend-injected context. `createAgentLiveContextPolicy` treats voice
     context as an egress channel: it injects only bounded summaries framed as

@@ -377,6 +377,8 @@ export function chunkTelegramText(text: string, maxLen = MAX_TELEGRAM_CHUNK): st
       splitAt = remaining.lastIndexOf(" ", maxLen);
     }
     if (splitAt < 1) splitAt = maxLen;
+    // Never cut between the two halves of a surrogate pair.
+    if (splitAt > 1 && (remaining.codePointAt(splitAt - 1) ?? 0) > 0xffff) splitAt -= 1;
     chunks.push(remaining.slice(0, splitAt).trimEnd());
     remaining = remaining.slice(splitAt).trimStart();
   }
@@ -671,6 +673,17 @@ export class TelegramChannel implements Channel {
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       });
       recordEntry(sent);
+    }
+  }
+
+  /** Sends a status line that may quote the user, as typed: no Markdown, no link preview. */
+  private async sendStatus(chatId: string, text: string): Promise<void> {
+    for (const chunk of chunkTelegramText(text)) {
+      await this.apiCall("sendMessage", {
+        chat_id: chatId,
+        text: chunk,
+        disable_web_page_preview: true,
+      });
     }
   }
 
@@ -1462,10 +1475,10 @@ export class TelegramChannel implements Channel {
         });
         if (answered !== null) {
           if (typeof answered === "string") {
-            await this.sendText(chatId, answered);
+            await this.sendStatus(chatId, answered);
           } else {
             // A lost confirmation must not cost the user the next question.
-            await this.sendText(chatId, answered.outcome).catch(() => {});
+            await this.sendStatus(chatId, answered.outcome).catch(() => {});
             await this.sendQuestionPrompt(answered.next, chatId);
           }
           return;
