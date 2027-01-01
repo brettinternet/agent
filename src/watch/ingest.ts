@@ -286,7 +286,7 @@ export interface ProactiveWatchTriageOptions {
   ) => Promise<{
     text: string | null;
     answerId?: number;
-    status?: "completed" | "budget_exceeded";
+    status?: "completed" | "budget_exceeded" | "failed";
   } | null>;
   deliverToTelegram?: (text: string, answerId?: number) => Promise<boolean>;
   isUnharnessEnabled?: boolean | (() => boolean);
@@ -332,11 +332,7 @@ export function createProactiveWatchDeltaHandler(
     const telegramDelivered = options.deliverToTelegram
       ? await options.deliverToTelegram(text, reply?.answerId)
       : false;
-    const unharnessDelivered =
-      typeof options.isUnharnessEnabled === "function"
-        ? options.isUnharnessEnabled()
-        : Boolean(options.isUnharnessEnabled);
-    const delivered = telegramDelivered || unharnessDelivered;
+    const delivered = telegramDelivered || isAppChannelOn(options);
     const highest = highestDeltaPriority(qualifying);
     let escalated = false;
     if (
@@ -366,6 +362,12 @@ export function createProactiveWatchDeltaHandler(
   };
 }
 
+function isAppChannelOn({ isUnharnessEnabled }: ProactiveWatchTriageOptions): boolean {
+  return typeof isUnharnessEnabled === "function"
+    ? isUnharnessEnabled()
+    : Boolean(isUnharnessEnabled);
+}
+
 /**
  * A delta has no queue to wait in: when the model gives no answer, high and emergency items are
  * sent directly and armed for escalation; the rest stay readable in the Watch store.
@@ -386,7 +388,7 @@ async function deliverUntriagedDelta(
       3_000,
     );
     const text = `**${title}**\n${body}`;
-    if (options.emitToEventBus) {
+    if (options.emitToEventBus && isAppChannelOn(options)) {
       await options.emitToEventBus({
         messageId: `msg_watch_untriaged_${randomBytes(6).toString("hex")}`,
         source: "watch:untriaged",

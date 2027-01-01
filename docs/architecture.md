@@ -339,11 +339,14 @@ structural boundaries enforce safety:
    authenticated source/restricted labels per digest) and deliver non-silent
    summaries into the default `Personal Assistant` (`main`) session as UI-only
    proactive messages without writing into `main`'s model context or tainting
-   `main`'s labels. A digest takes the newest events that fit the input limit
-   and leaves the rest queued; events older than two days are closed with a
-   count by source. A model call with no answer (failure or spend limit) never
-   marks events handled: they stay queued, and high-urgency ones are delivered
-   directly), optionally classifies immediate events via a stateless, tool-free
+   `main`'s labels. A digest takes high-urgency events first and then the newest
+   ones that fit the input limit, and leaves the rest queued; other events older
+   than two days are closed with a count by source. A model call without a
+   completed reply never marks events handled: they stay queued, and every
+   high-urgency one is sent directly. Events are closed by count or by direct
+   delivery only once the user can see the message (the app channel is on, or
+   the Telegram send succeeded), and a summary is marked handled on the same
+   condition), optionally classifies immediate events via a stateless, tool-free
    Layer-1 triage model (`src/inbox/triage.ts`, `models.triage` /
    `inbox.triage`) with bounded `notifications.md` preferences and per-client
    history injected as demarcated untrusted data (waking the main Pi Durable

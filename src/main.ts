@@ -251,9 +251,7 @@ async function main() {
             return true;
           },
           isUnharnessEnabled: config.channels.unharness.enabled,
-          ...(config.channels.unharness.enabled
-            ? { emitToEventBus: (alert) => emitProactiveEventBusAlert(alert) }
-            : {}),
+          emitToEventBus: (alert) => emitProactiveEventBusAlert(alert),
           onEscalatableAlert: onEscalatableWatchAlert,
         })
       : undefined;
@@ -674,6 +672,7 @@ async function main() {
         return true;
       },
       emitToEventBus: emitProactiveEventBusAlert,
+      appChannel: config.channels.unharness.enabled,
       deskAttention: attentionMonitor !== null,
       onHerdrEvent: () => attentionMonitor?.requestRefresh(),
       // Run members' completions wait for the run report, which the attention refresh drives.

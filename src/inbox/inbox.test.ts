@@ -662,6 +662,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
       store,
       now: () => now,
       autoScheduleTimers: false,
+      appChannel: true,
       config: {
         sources: {
           kuma: {
@@ -960,6 +961,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     const router = new InboxRouter({
       store,
       autoScheduleTimers: false,
+      appChannel: true,
       config: {
         sources: {
           backups: {
@@ -1038,9 +1040,13 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
         kind: "completed",
         summary: `job ${i} done`,
         urgency: "low",
+        tags: i === 599 ? Array.from({ length: 32 }, (_, t) => `${t}`.padEnd(64, "&")) : [],
         details: i === 599 ? "<".repeat(20_000) : "x".repeat(600),
       });
     }
+    // An urgent event far past the age limit goes first and is never closed by count.
+    clock = nowMs - 300 * hour;
+    const old = store.record("work-a", { kind: "alert", summary: "old urgent", urgency: "high" });
     clock = nowMs;
 
     const prompts: string[] = [];
@@ -1060,11 +1066,26 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
       },
     });
 
+    // No channel accepts the message: nothing is closed or marked.
+    const unreachable = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      now: () => nowMs,
+      config: { sources: {}, budget: defaultBudget, digest: defaultDigest },
+      submitAndWait: async () => ({ text: "Digest" }),
+      emitToEventBus: () => {},
+      deliverToTelegram: async () => false,
+    });
+    expect((await unreachable.flushDigest()).expiredCount).toBeUndefined();
+    expect(store.listQueuedForDigest(-1)).toHaveLength(601);
+
     const first = await router.flushDigest();
+    expect(prompts[0]).toContain("Summary: old urgent");
+    expect(store.get(old.event.id)?.decisionNote).toBe("digest_NO_REPLY");
     expect(first.expiredCount).toBe(500);
     expect(prompts[0]).toContain("job 599 done");
     expect(sent).toEqual([
-      "Closed without a summary (older than 2 days): 500 — work-b 250, work-a 250",
+      "Closed without a summary (older than 2 days): 500 — work-a 250, work-b 250",
     ]);
     for (let i = 0; i < 20 && store.listQueuedForDigest().length > 0; i++) {
       await router.flushDigest();
@@ -1080,7 +1101,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
   it("never marks events handled when the model gives no answer", async () => {
     const db = new Database(":memory:");
     const store = new InboxStore(db);
-    let reply: { text: string; status?: "budget_exceeded" } | null = null;
+    let reply: { text: string; status?: "budget_exceeded" | "failed" } | null = null;
     const sent: string[] = [];
     const router = new InboxRouter({
       store,
@@ -1106,9 +1127,11 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     expect(store.get(batched.id)?.status).toBe("queued");
 
     const urgentQueued = record("urgent queued", "high");
+    // Behind more newer urgent events than one digest holds.
+    for (let i = 0; i < defaultDigest.max_events_per_digest; i++) record(`urgent ${i}`, "high");
     reply = { text: "spend limit reached", status: "budget_exceeded" };
     expect((await router.flushDigest()).error).toBeDefined();
-    reply = null;
+    reply = { text: "the provider is unavailable", status: "failed" };
     await router.flushDigest();
 
     for (const event of [single, batched]) expect(store.get(event.id)?.status).toBe("queued");
@@ -1119,7 +1142,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     expect(store.get(asked.id)?.status).toBe("triaged");
     expect(store.get(urgentQueued.id)?.status).toBe("bypassed");
     // Each urgent event went out exactly once, and nothing else did.
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(2 + defaultDigest.max_events_per_digest);
   });
 
   it("surfaces recent bounded, redacted negative feedback in digests and omits stale or positive ratings", async () => {
@@ -1155,6 +1178,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     const router = new InboxRouter({
       store,
       autoScheduleTimers: false,
+      appChannel: true,
       now: () => nowMs,
       feedbackStore,
       config: {
