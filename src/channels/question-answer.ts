@@ -48,7 +48,9 @@ export function createQuestionAnswerHandler(
     if (allowText || !note) return null;
     // An expired question goes on to the store, which closes it and says so.
     if (!service.questions.listOpen().some((open) => open.id === questionId)) return null;
-    const shown = note.length > 80 ? `${note.slice(0, 80)}…` : note;
+    // Code points, so the cut cannot leave half an emoji behind.
+    const chars = Array.from(note);
+    const shown = chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : note;
     return `Not recorded. Unrecognized: ${shown}. Reply with its option numbers.`;
   };
 

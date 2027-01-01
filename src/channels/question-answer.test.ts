@@ -184,6 +184,14 @@ describe("stepping a grouped question over Telegram", () => {
       expect(lastText()).toContain("Unrecognized: x");
       expect(lastText().length).toBeLessThan(200);
       expect(h.questions.get(group.id)?.draftAnswers).toHaveLength(0);
+
+      // The emoji is the 80th code point and straddles the 80th UTF-16 unit.
+      const typed = `[label](https://example.com)${"x".repeat(51)}😀`;
+      await h.reply(groupPrompt, `1, ${typed}tail`);
+      const body = h.sent.findLast((sent) => sent.text !== undefined);
+      expect(body?.parse_mode).toBeUndefined();
+      expect(body?.text).toContain(`Unrecognized: ${typed}….`);
+      expect(String(body?.text).isWellFormed()).toBe(true);
     } finally {
       await h.close();
     }
