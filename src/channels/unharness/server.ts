@@ -1180,7 +1180,7 @@ export class UnharnessChannel {
             ...(next.clientContext ? { clientContext: next.clientContext } : {}),
           })
           .catch((error: unknown) => {
-            this.announceTurnNotStarted(sessionId);
+            this.appendNotice(sessionId);
             throw error;
           });
         await this.service.waitForReply(submission);
@@ -1235,7 +1235,8 @@ export class UnharnessChannel {
       readJsonBody: (request, maxBytes) => this.readJsonBody(request, maxBytes),
       getSessionRuntime: (sessionId) => this.getSessionRuntime(sessionId),
       isSessionBusy: (runtime) => this.isSessionBusy(runtime),
-      releaseRunStart: (sessionId, runtime) => this.streams.releaseRunStart(sessionId, runtime),
+      releaseRunStart: (sessionId, runtime, requestId) =>
+        this.streams.releaseRunStart(sessionId, runtime, requestId),
       markEmittedRequestId: (requestId) => {
         this.streams.emittedUspRequestIds.add(requestId);
       },
@@ -1710,8 +1711,11 @@ export class UnharnessChannel {
     return this.streams.isSessionBusy(runtime);
   }
 
-  /** The message is saved but no turn will run for it, so the thread has to say so. */
-  private announceTurnNotStarted(sessionId: string): void {
+  /** Says in the thread what the response cannot: by default, that a saved message gets no reply. */
+  private appendNotice(
+    sessionId: string,
+    text = "Your message was saved, but no reply is coming. To get one, send it again as a new message.",
+  ): void {
     appendSavedEventsOnce(
       (event) => this.service.events.emitDurable(event, sessionId),
       [
@@ -1720,12 +1724,7 @@ export class UnharnessChannel {
           messageId: `msg_sys_${randomBase64Url(8)}`,
           role: "system",
           origin: "user",
-          parts: [
-            {
-              type: "text",
-              text: "Your message was saved, but no reply is coming. To get one, send it again as a new message.",
-            },
-          ],
+          parts: [{ type: "text", text }],
         },
       ],
       `session=${sessionId}`,
@@ -1733,7 +1732,7 @@ export class UnharnessChannel {
   }
 
   private async stopActiveRun(sessionId: string, runtime: UspSessionRuntime): Promise<void> {
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     await this.service.stop(false, sessionId);
   }
 
@@ -2878,7 +2877,7 @@ export class UnharnessChannel {
       return jsonResponse(response, 200);
     }
 
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     while (runtime.queuedMessages.length > 0) {
       const queued = runtime.queuedMessages.shift();
       if (!queued) break;
@@ -2938,7 +2937,7 @@ export class UnharnessChannel {
       });
     }
 
-    runtime.pendingRunStart = false;
+    runtime.pendingRunStarts.clear();
     runtime.queuedMessages.length = 0;
 
     await this.service.deleteSession(sessionId);
@@ -2999,7 +2998,7 @@ export class UnharnessChannel {
 
     if (
       target.mutable_during_run === false &&
-      (runtime.pendingRunStart || runtime.log.getActiveRuns().length > 0)
+      (runtime.pendingRunStarts.size > 0 || runtime.log.getActiveRuns().length > 0)
     ) {
       return problemResponse(409, "run_active", {
         title: "Run Active",
@@ -3298,6 +3297,12 @@ export class UnharnessChannel {
             const isBrokerOwned = this.ownsBrokerQuestion?.(questionId) === true;
             if (isBrokerOwned) {
               appendAnswer("started")();
+              if (!attachmentParts) {
+                this.appendNotice(
+                  sessionId,
+                  "Your answer was sent, but its attachment was not saved.",
+                );
+              }
               await this.onQuestionAnswered?.(questionId, {
                 optionIds,
                 text: answerResult.note || null,
@@ -3311,7 +3316,7 @@ export class UnharnessChannel {
             let disposition: "started" | "queued" = busy ? "queued" : "started";
             const showAnswer = appendAnswer(disposition);
             if (!busy) {
-              runtime.pendingRunStart = true;
+              runtime.pendingRunStarts.add(requestId);
             }
             this.streams.emittedUspRequestIds.add(requestId);
 
@@ -3337,7 +3342,7 @@ export class UnharnessChannel {
                   beforeSubmit: showAnswer,
                 });
                 void this.service.waitForReply(submission).catch(() => {
-                  runtime.pendingRunStart = false;
+                  this.streams.releaseRunStart(sessionId, runtime, requestId);
                 });
               }
             } catch {
@@ -3352,10 +3357,8 @@ export class UnharnessChannel {
               } else {
                 showAnswer();
               }
-              this.announceTurnNotStarted(sessionId);
-              if (!busy) {
-                this.streams.releaseRunStart(sessionId, runtime);
-              }
+              this.appendNotice(sessionId);
+              this.streams.releaseRunStart(sessionId, runtime, requestId);
             }
 
             return { message_id: messageId, disposition };
@@ -3453,9 +3456,7 @@ export class UnharnessChannel {
           }
 
           const disposition = busy ? "steered" : "started";
-          if (!busy) {
-            runtime.pendingRunStart = true;
-          }
+          runtime.pendingRunStarts.add(requestId);
           this.streams.emittedUspRequestIds.add(requestId);
 
           // Intentionally do NOT acknowledge Tell/Pushover escalations from POST /messages:
@@ -3481,15 +3482,13 @@ export class UnharnessChannel {
               },
             })
             .catch(() => {
-              if (!busy) {
-                this.streams.releaseRunStart(sessionId, runtime);
-              }
+              this.streams.releaseRunStart(sessionId, runtime, requestId);
               // A 5xx so the app retries, without the backend error text.
               console.warn(`[unharness] message turn did not start session=${sessionId}`);
               throw new UspProblemError(500, "invalid_request", "The message could not be started");
             });
           void this.service.waitForReply(submission).catch(() => {
-            runtime.pendingRunStart = false;
+            this.streams.releaseRunStart(sessionId, runtime, requestId);
           });
 
           return { message_id: messageId, disposition };

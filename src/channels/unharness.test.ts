@@ -4792,23 +4792,32 @@ describe("UnharnessChannel (USP v0)", () => {
         events().some((e) => e.type === "question.resolved" && e.questionId === withFile.id),
       ).toBe(true);
 
-      // An ordinary message that fails to start frees the session for what queued behind it.
-      let failStart: (() => void) | undefined;
+      // What queued behind a failing start waits for every other pending start, then runs.
+      const failStarts: Array<() => void> = [];
       service.submit = () =>
         new Promise((_, reject) => {
-          failStart = () => reject(new Error("BACKEND_SECRET"));
+          failStarts.push(() => reject(new Error("BACKEND_SECRET")));
         });
       const hello = send({ idempotency_key: generateUuidV7(), text: "Hello" });
-      await waitFor(() => failStart);
-      const behind = await send({
-        idempotency_key: generateUuidV7(),
-        text: "Still there?",
-        mode: "follow_up",
-      });
-      expect(await behind.json()).toMatchObject({ disposition: "queued" });
+      await waitFor(() => failStarts[0]);
+      const steer = send({ idempotency_key: generateUuidV7(), text: "Also", mode: "steer" });
+      await waitFor(() => failStarts[1]);
+      const behind = (await (
+        await send({
+          idempotency_key: generateUuidV7(),
+          text: "Still there?",
+          mode: "follow_up",
+        })
+      ).json()) as { message_id: string; disposition: string };
+      expect(behind.disposition).toBe("queued");
       service.submit = submit;
-      failStart?.();
+      const behindStarted = () =>
+        events().some((e) => e.type === "message.updated" && e.messageId === behind.message_id);
+      failStarts[0]?.();
       expect((await hello).status).toBe(500);
+      expect(behindStarted()).toBe(false);
+      failStarts[1]?.();
+      expect((await steer).status).toBe(500);
       await waitFor(() => replyCount("Yes.") || undefined);
 
       // A turn whose model call errors also leaves the session idle.

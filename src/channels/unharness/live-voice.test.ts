@@ -20,7 +20,7 @@ function makeManager(
   const runtime: UspSessionRuntime = {
     log,
     queuedMessages: [],
-    pendingRunStart: false,
+    pendingRunStarts: new Set(),
   };
   return new UnharnessLiveVoiceManager({
     maxAttachmentBytes: 1024 * 1024,

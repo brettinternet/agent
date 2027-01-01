@@ -111,7 +111,9 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   `X-Forwarded-Proto: https`, and per-IP + global sliding-window rate limiting
   on `POST /usp/v1/pair`. A typed or tapped answer that is stored but whose turn
   fails to start is still accepted (`202`): the card closes and a system message
-  in the thread says no reply is coming.
+  in the thread says no reply is coming. A queued message whose turn fails to
+  start gets the same notice, and an ordinary message that cannot start returns
+  a clean `500`.
   - **Pairing workflow (`scripts/pair.ts`, `task pair`, `agent pair`):**
     Out-of-band CLI pairing mints a single-use expiring 256-bit code stored
     hashed in `usp_pairing_codes` via `DeviceRegistry` +

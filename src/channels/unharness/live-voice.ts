@@ -143,7 +143,11 @@ export interface UnharnessLiveVoiceDeps {
   ) => Promise<{ ok: true; data: unknown } | { ok: false; response: Response }>;
   readonly getSessionRuntime: (sessionId: string) => UspSessionRuntime | null;
   readonly isSessionBusy: (runtime: UspSessionRuntime) => boolean;
-  readonly releaseRunStart: (sessionId: string, runtime: UspSessionRuntime) => void;
+  readonly releaseRunStart: (
+    sessionId: string,
+    runtime: UspSessionRuntime,
+    requestId: string,
+  ) => void;
   readonly markEmittedRequestId: (requestId: string) => void;
   readonly emitDurableEvent: (event: DurableSessionEvent["data"], sessionId: string) => unknown;
   readonly putArtifact: (input: {
@@ -972,9 +976,7 @@ export class UnharnessLiveVoiceManager {
                   ? "steered"
                   : "queued"
                 : "started";
-              if (!busy) {
-                runtime.pendingRunStart = true;
-              }
+              runtime.pendingRunStarts.add(requestId);
               const delegateSpan = this.deps.openDelegateSpan(
                 sanitizeSpanAttributes({
                   [GEN_AI_ATTRS.CONVENTION_VERSION]: OTEL_GENAI_CONVENTION_VERSION,
@@ -995,14 +997,14 @@ export class UnharnessLiveVoiceManager {
                   sessionId,
                 })
                 .catch((error: unknown) => {
-                  if (!busy) this.deps.releaseRunStart(sessionId, runtime);
+                  this.deps.releaseRunStart(sessionId, runtime, requestId);
                   delegateSpan.end();
                   throw error;
                 });
               void submitted
                 .wait()
                 .catch(() => {
-                  runtime.pendingRunStart = false;
+                  this.deps.releaseRunStart(sessionId, runtime, requestId);
                 })
                 .finally(() => {
                   delegateSpan.end();
