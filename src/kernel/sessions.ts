@@ -398,7 +398,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
           canceled: status === "stopped",
         });
         return deps.computeRunUsageForRun(sid, runId, {
-          fallbackModelId: getModel(sid).modelId,
+          fallbackModelId: deps.providerHealth.answeringModel(getModel(sid)).modelId,
           fallbackThinkingLevel: getThinkingLevel(sid),
           fallbackStartedAt: startedAt,
         });

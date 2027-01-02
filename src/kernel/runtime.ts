@@ -703,7 +703,7 @@ export async function assembleKernelRuntime(
         completion.status === "completed" ? undefined : completion.error,
       );
       const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
-        fallbackModelId: completion.model.modelId,
+        fallbackModelId: providerHealth.answeringModel(completion.model).modelId,
         fallbackThinkingLevel: completion.thinkingLevel,
       });
       stores.transientConversationToSession.delete(completion.childConversationId);
@@ -767,7 +767,7 @@ export async function assembleKernelRuntime(
         deepWorkerConversations.delete(aborted.childConversationId);
       }
       const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
-        fallbackModelId: options.deepModel.modelId,
+        fallbackModelId: providerHealth.answeringModel(options.deepModel).modelId,
         fallbackThinkingLevel: options.deepThinkingLevel,
       });
       stores.getActiveSubagentsMap(parentSessionId).delete(aborted.id);
@@ -1264,6 +1264,7 @@ export async function assembleKernelRuntime(
       getSessionArtifactLabels,
       async close() {
         closing = true;
+        providerHealth.close();
         clearInterval(stores.telemetryRetentionTimer);
         autoTitleAbort.abort();
         for (const bridge of stores.sessionBridges.values()) {

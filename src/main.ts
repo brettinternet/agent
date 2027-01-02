@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { CARD_ARTIFACT_MIME_TYPE } from "@unharness/protocol";
+import { ZodError } from "zod";
 import { MAX_INLINE_PREVIEW_BYTES } from "./artifacts/store.ts";
 import {
   buildSchedulesKeyboard,
@@ -1211,7 +1212,14 @@ async function main() {
   }
 }
 
-main().catch(() => {
-  process.stderr.write("Agent service failed; check private configuration and state ownership.\n");
+main().catch((error) => {
+  // Only the names of invalid settings: their values may be private.
+  const settings =
+    error instanceof ZodError
+      ? ` Invalid settings: ${error.issues.map((issue) => issue.path.join(".")).join(", ")}.`
+      : "";
+  process.stderr.write(
+    `Agent service failed; check private configuration and state ownership.${settings}\n`,
+  );
   process.exitCode = 1;
 });

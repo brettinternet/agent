@@ -1001,7 +1001,9 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
           status === "completed" ? undefined : error,
         );
         const usage = runtimeRef.computeRunUsageForRun(session.id, runId, {
-          fallbackModelId: runtimeRef.sessionManager.getModel(session.id).modelId,
+          fallbackModelId: runtimeRef.providerHealth.answeringModel(
+            runtimeRef.sessionManager.getModel(session.id),
+          ).modelId,
           fallbackThinkingLevel: runtimeRef.sessionManager.getThinkingLevel(session.id),
         });
         stores.events.emitDurable(

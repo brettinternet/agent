@@ -25,6 +25,9 @@ import { isBudgetExceededMessage } from "./telemetry/spend-guard.ts";
 /** How often work tries a refusing provider again while a backup answers. */
 const RETRY_INTERVAL_MS = 15 * 60_000;
 
+/** How long an alert waits for the call that found the outage, to say whether a backup answered. */
+const ALERT_HOLD_MS = 30_000;
+
 export type ProviderOutageKind = "out_of_credits" | "key_rejected";
 
 export interface ProviderOutage {
@@ -36,7 +39,9 @@ export interface ProviderOutage {
 export interface ProviderAlert {
   readonly state: "started" | "ended";
   readonly outage: ProviderOutage;
-  /** The model that answers meanwhile. */
+  /** Backups found refusing by the same call. */
+  readonly others: readonly ProviderOutage[];
+  /** The model that answers meanwhile, named only once it has answered. */
   readonly backup: Model<string> | null;
 }
 
@@ -50,6 +55,14 @@ interface OutageRow {
   refused_at: number;
   ended: number;
   announced: number;
+  /** `provider/model` of the fallback that last answered during this outage. */
+  backup: string | null;
+}
+
+/** An outage nobody is told about yet. `call` is the one that found it, unless that is waiting. */
+interface Hold {
+  call: object | null;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -65,6 +78,9 @@ interface OutageRow {
  *
  * While a provider refuses, `withBackup` answers its calls with the first usable fallback on another
  * provider, and lets one agent run per `RETRY_INTERVAL_MS` try the refusing provider first.
+ *
+ * Alerts and session errors name a backup only once it has answered, so a new outage is held until
+ * the call that found it is over, for at most `ALERT_HOLD_MS`.
  */
 export class ProviderHealth {
   private readonly db: Database;
@@ -77,8 +93,9 @@ export class ProviderHealth {
   private readonly runs = new WeakMap<Message, ConversationId>();
   /** Latest try of a refusing provider. A run that got through keeps it until its answer. */
   private readonly retries = new Map<string, { at: number; conversation?: ConversationId }>();
-  /** Fallback providers that are not signed in or failed for good, so no message promises them. */
-  private readonly unusable = new Set<string>();
+  private readonly held = new Map<string, Hold>();
+  /** The `withBackup` call behind each observed call, by its options. */
+  private readonly calls = new WeakMap<SimpleStreamOptions, object>();
 
   constructor(
     db: Database,
@@ -96,8 +113,15 @@ export class ProviderHealth {
       since INTEGER NOT NULL,
       refused_at INTEGER NOT NULL,
       ended INTEGER NOT NULL,
-      announced INTEGER NOT NULL
+      announced INTEGER NOT NULL,
+      backup TEXT
     )`);
+    const columns = db.prepare("PRAGMA table_info(provider_outages)").all() as Array<{
+      name: string;
+    }>;
+    if (!columns.some((column) => column.name === "backup")) {
+      db.exec("ALTER TABLE provider_outages ADD COLUMN backup TEXT");
+    }
   }
 
   get(provider: string): ProviderOutage | null {
@@ -105,7 +129,13 @@ export class ProviderHealth {
     return row && !row.ended ? { provider: row.provider, kind: row.kind, since: row.since } : null;
   }
 
-  /** Called whenever an outage starts, changes kind, or ends. */
+  /** What can be said about an outage: nothing until the call that found it is over. */
+  status(provider: string): { outage: ProviderOutage; backup: Model<string> | null } | null {
+    const outage = this.held.has(provider) ? null : this.get(provider);
+    return outage && { outage, backup: this.backupFor(provider) };
+  }
+
+  /** Called whenever the `status` of a provider may have changed. */
   onChange(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -114,21 +144,35 @@ export class ProviderHealth {
   /** Registers the one alert sender and hands it whatever was not announced yet. */
   onAlert(handler: ProviderAlertHandler): void {
     this.handler = handler;
+    // After a stop in between, the next answer tells whether the backup works.
+    for (const row of this.unannounced()) {
+      if (!row.ended && !row.backup && this.backups(row.provider).length > 0) {
+        this.hold(row.provider, null);
+      }
+    }
     this.announce();
+  }
+
+  /** Stops alerts; the next start sends what is still unannounced. */
+  close(): void {
+    this.handler = null;
+    for (const { timer } of this.held.values()) clearTimeout(timer);
+    this.held.clear();
   }
 
   /** The model expected to answer calls for `ref`: the backup during an outage, else `ref`. */
   answeringModel(ref: ModelRef): ModelRef {
-    const backup = this.get(ref.provider) && this.backupFor(ref.provider);
+    const backup = this.backupFor(ref.provider);
     return backup ? { provider: backup.provider, modelId: backup.id } : ref;
   }
 
-  /** The first fallback on another provider that is not refusing calls. */
-  backupFor(provider: string): Model<string> | null {
-    const usable = this.backups(provider).find(
-      ({ model }) => !this.get(model.provider) && !this.unusable.has(model.provider),
+  /** The fallback that last answered during this provider's outage. */
+  private backupFor(provider: string): Model<string> | null {
+    const row = this.row(provider);
+    if (!row?.backup || row.ended) return null;
+    return (
+      this.backups(provider).find(({ model }) => modelKey(model) === row.backup)?.model ?? null
     );
-    return usable?.model ?? null;
   }
 
   /** Recognizes agent runs among the calls, and ends an outage when one gets its answer. */
@@ -152,12 +196,14 @@ export class ProviderHealth {
 
   /** Watches every `streamSimple` and `completeSimple` call for refusals. */
   observe(inner: Models): Models {
-    const record = (message: AssistantMessage) => {
+    const record = (message: AssistantMessage, options?: SimpleStreamOptions) => {
       try {
         if (message.stopReason === "error") {
           if (isBudgetExceededMessage(message.errorMessage)) return;
           const kind = classifyProviderError(message.errorMessage);
-          if (kind === "out_of_credits" || kind === "key_rejected") this.refused(message, kind);
+          if (kind === "out_of_credits" || kind === "key_rejected") {
+            this.refused(message, kind, options && this.calls.get(options));
+          }
         } else if (
           message.stopReason !== "aborted" &&
           this.get(message.provider) &&
@@ -174,7 +220,10 @@ export class ProviderHealth {
         if (prop === "streamSimple") {
           return (...args: Parameters<Models["streamSimple"]>) => {
             const stream = target.streamSimple(...args);
-            void stream.result().then(record, () => {});
+            void stream.result().then(
+              (message) => record(message, args[2]),
+              () => {},
+            );
             return stream;
           };
         }
@@ -198,10 +247,12 @@ export class ProviderHealth {
   withBackup(inner: Models): Models {
     this.models = inner;
     for (const provider of new Set(this.fallbacks.map((fallback) => fallback.provider))) {
-      void inner.checkAuth(provider).then(
-        (auth) => this.setUsable(provider, auth !== undefined),
-        () => {},
-      );
+      void inner
+        .checkAuth(provider)
+        .then((auth) => {
+          if (!auth) this.forgetBackup(`${provider}/*`);
+        })
+        .catch(() => {});
     }
     const hasBackup = (model: Model<string>) => this.backups(model.provider).length > 0;
     const streamSimple = (
@@ -243,71 +294,145 @@ export class ProviderHealth {
 
     /** Forwards the answer, or returns the error of a call that streamed nothing. */
     const attempt = async (target: Model<string>, targetOptions?: SimpleStreamOptions) => {
-      const stream = inner.streamSimple(target, context, targetOptions);
-      let start: AssistantMessageEvent | null = null;
-      let streamed = false;
-      for await (const event of stream) {
-        if (event.type === "start") {
-          start = event;
-          continue;
+      const callOptions = { ...targetOptions };
+      this.calls.set(callOptions, outer);
+      let result: AssistantMessage | null = null;
+      try {
+        const stream = inner.streamSimple(target, context, callOptions);
+        let start: AssistantMessageEvent | null = null;
+        let streamed = false;
+        for await (const event of stream) {
+          if (event.type === "start") {
+            start = event;
+            continue;
+          }
+          if (event.type === "error" && !streamed) {
+            result = await stream.result(); // `observe` has recorded a refusal by then.
+            return event;
+          }
+          if (start) outer.push(start);
+          start = null;
+          streamed = true;
+          outer.push(event);
         }
-        if (event.type === "error" && !streamed) {
-          await stream.result(); // `observe` has recorded a refusal by then.
-          return event;
-        }
-        if (start) outer.push(start);
-        start = null;
-        streamed = true;
-        outer.push(event);
+        result = await stream.result();
+        outer.end(result);
+        return null;
+      } finally {
+        this.settled(target, result, conversation, target.provider !== model.provider);
       }
-      outer.end(await stream.result());
-      return null;
     };
 
-    // When nobody answers, the error of the requested model is the one to report.
-    let failure: Extract<AssistantMessageEvent, { type: "error" }> | null = null;
-    if (this.mayCall(model.provider, conversation)) {
-      failure = await attempt(model, options);
-      if (!failure) return;
-      if (failure.reason === "aborted" || !this.get(model.provider)) {
-        outer.push(failure);
-        return;
+    // Waiting or compacting can still get this call its answer, so the outage is not clear yet.
+    let undecided = false;
+    try {
+      // When nobody answers, the error of the requested model is the one to report.
+      let failure: Extract<AssistantMessageEvent, { type: "error" }> | null = null;
+      if (this.mayCall(model.provider, conversation)) {
+        failure = await attempt(model, options);
+        if (!failure) return;
+        if (failure.reason === "aborted" || !this.get(model.provider)) {
+          outer.push(failure);
+          return;
+        }
       }
-      this.retryFailed(model.provider);
+      for (const backup of this.backups(model.provider)) {
+        const { provider } = backup.model;
+        if (!this.mayCall(provider, conversation)) continue;
+        const error = await attempt(
+          backup.model,
+          backupOptions(backup, options, conversation !== undefined),
+        );
+        if (!error) return;
+        // A missing sign-in or unknown model is no reason to stop here; an overflow is, as the run
+        // then compacts and asks again, and so is anything that waiting can solve.
+        const unusable =
+          classifyProviderError(error.error.errorMessage) === "other" &&
+          !isContextOverflow(error.error);
+        if (error.reason === "aborted" || !(this.get(provider) || unusable)) {
+          undecided = error.reason !== "aborted";
+          outer.push(error);
+          return;
+        }
+      }
+      failure ??= await attempt(model, options);
+      if (failure) outer.push(failure);
+    } finally {
+      this.callOver(outer, model.provider, undecided);
     }
-    for (const backup of this.backups(model.provider)) {
-      const { provider } = backup.model;
-      if (!this.mayCall(provider, conversation)) continue;
-      const error = await attempt(
-        backup.model,
-        backupOptions(backup, options, conversation !== undefined),
-      );
-      if (!error) {
-        this.setUsable(provider, true);
-        return;
-      }
-      const refused = this.get(provider) !== null;
-      // A missing sign-in or unknown model is no reason to stop here; an overflow is, as the run
-      // then compacts and asks again, and so is anything that waiting can solve.
-      const unusable =
-        classifyProviderError(error.error.errorMessage) === "other" &&
-        !isContextOverflow(error.error);
-      if (error.reason === "aborted" || !(refused || unusable)) {
-        outer.push(error);
-        return;
-      }
-      if (refused) this.retryFailed(provider);
-      else this.setUsable(provider, false);
-    }
-    failure ??= await attempt(model, options);
-    if (failure) outer.push(failure);
   }
 
-  private setUsable(provider: string, usable: boolean): void {
-    if (this.unusable.has(provider) !== usable) return;
-    if (usable) this.unusable.delete(provider);
-    else this.unusable.add(provider);
-    for (const listener of this.listeners) listener();
+  /** The one place that learns from how a call to one model ended. */
+  private settled(
+    target: Model<string>,
+    result: AssistantMessage | null,
+    conversation: ConversationId | undefined,
+    isBackup: boolean,
+  ): void {
+    const failed = !result || result.stopReason === "error" || result.stopReason === "aborted";
+    const retry = this.retries.get(target.provider);
+    // A failed try gives up its place: the conversation goes back to the backup.
+    if (failed && retry && retry.conversation === conversation) {
+      this.retries.set(target.provider, { at: retry.at });
+    }
+    try {
+      if (!failed && isBackup) this.backupAnswered(target);
+      else if (result?.stopReason === "error" && !isContextOverflow(result)) {
+        this.forgetBackup(modelKey(target));
+      }
+    } catch {
+      // As in `observe`: bookkeeping must never fail a model call.
+    }
+  }
+
+  /** Every refused provider's calls go to the same first working fallback. */
+  private backupAnswered(model: Model<string>): void {
+    const { changes } = this.db
+      .prepare(
+        "UPDATE provider_outages SET backup = ?1 WHERE ended = 0 AND provider <> ?2 AND backup IS NOT ?1",
+      )
+      .run(modelKey(model), model.provider);
+    const released = [...this.held.keys()].filter((provider) => provider !== model.provider);
+    for (const provider of released) this.release(provider);
+    if (changes > 0 || released.length > 0) this.changed();
+  }
+
+  /** Stops naming the backups that match a `provider/model` glob. */
+  private forgetBackup(glob: string): void {
+    const { changes } = this.db
+      .prepare("UPDATE provider_outages SET backup = NULL WHERE backup GLOB ?")
+      .run(glob);
+    if (changes > 0) this.changed();
+  }
+
+  /** Releases the outages a call found, unless it is `undecided` and a later one has to tell. */
+  private callOver(call: object, requested: string, undecided: boolean): void {
+    let released = false;
+    for (const [provider, hold] of this.held) {
+      if (hold.call !== call && (hold.call || provider !== requested)) continue;
+      if (undecided) {
+        hold.call = null;
+      } else {
+        this.release(provider);
+        released = true;
+      }
+    }
+    if (released) this.changedSafely();
+  }
+
+  private hold(provider: string, call: object | null): void {
+    if (this.held.has(provider)) return;
+    const timer = setTimeout(() => {
+      this.held.delete(provider);
+      this.changedSafely();
+    }, ALERT_HOLD_MS);
+    timer.unref();
+    this.held.set(provider, { call, timer });
+  }
+
+  private release(provider: string): void {
+    clearTimeout(this.held.get(provider)?.timer);
+    this.held.delete(provider);
   }
 
   private backups(provider: string) {
@@ -323,20 +448,13 @@ export class ProviderHealth {
     const row = this.row(provider);
     if (!row || row.ended) return true;
     const retry = this.retries.get(provider);
-    if (conversation === undefined) {
-      if (this.usedByRuns(provider)) return false;
-    } else if (retry?.conversation === conversation) {
-      return true;
-    }
+    if (conversation === undefined && this.usedByRuns(provider)) return false;
     const now = this.now();
-    if (now - Math.max(row.refused_at, retry?.at ?? 0) < RETRY_INTERVAL_MS) return false;
+    const ownsRetry = conversation !== undefined && retry?.conversation === conversation;
+    const lastTry = Math.max(row.refused_at, retry?.at ?? 0);
+    if (!ownsRetry && now - lastTry < RETRY_INTERVAL_MS) return false;
     this.retries.set(provider, { at: now, conversation });
     return true;
-  }
-
-  private retryFailed(provider: string): void {
-    const retry = this.retries.get(provider);
-    if (retry) this.retries.set(provider, { at: retry.at });
   }
 
   /** Runs also use a fallback's provider while it stands in for theirs. */
@@ -355,8 +473,9 @@ export class ProviderHealth {
       .get(provider) as OutageRow | null;
   }
 
-  private refused(message: AssistantMessage, kind: ProviderOutageKind): void {
+  private refused(message: AssistantMessage, kind: ProviderOutageKind, call?: object): void {
     const { provider, timestamp } = message;
+    this.forgetBackup(`${provider}/*`);
     const row = this.row(provider);
     if (row && !row.ended) {
       this.db
@@ -367,10 +486,11 @@ export class ProviderHealth {
     }
     // A recovery nobody heard about yet means the old outage never ended for the user.
     this.db
-      .prepare("INSERT OR REPLACE INTO provider_outages VALUES (?, ?, ?, ?, 0, ?)")
+      .prepare("INSERT OR REPLACE INTO provider_outages VALUES (?, ?, ?, ?, 0, ?, NULL)")
       .run(provider, kind, row?.since ?? this.now(), timestamp, row ? 1 : 0);
     const cause = kind === "out_of_credits" ? "out of credits" : "API key rejected";
     this.log(`provider-outage: ${formatProviderLabel(provider)} refuses model calls (${cause})`);
+    if (call) this.hold(provider, call);
     this.changed();
   }
 
@@ -378,6 +498,7 @@ export class ProviderHealth {
     const row = this.row(provider);
     if (!row || row.ended || timestamp < row.refused_at) return;
     this.retries.delete(provider);
+    this.release(provider);
     if (row.announced) {
       this.db
         .prepare("UPDATE provider_outages SET ended = 1, announced = 0 WHERE provider = ?")
@@ -394,14 +515,26 @@ export class ProviderHealth {
     for (const listener of this.listeners) listener();
   }
 
+  private changedSafely(): void {
+    try {
+      this.changed();
+    } catch {
+      // The database may be closing; an alert not sent yet goes out after the next start.
+    }
+  }
+
+  /** Oldest first, so an outage comes before those of its backups. */
+  private unannounced(): OutageRow[] {
+    return this.db
+      .prepare("SELECT * FROM provider_outages WHERE announced = 0 ORDER BY rowid")
+      .all() as OutageRow[];
+  }
+
   /** Marks before sending, so a restart never repeats an alert. */
   private announce(): void {
-    const handler = this.handler;
-    if (!handler) return;
-    const pending = this.db
-      .prepare("SELECT * FROM provider_outages WHERE announced = 0")
-      .all() as OutageRow[];
-    for (const row of pending) {
+    if (!this.handler) return;
+    const due = this.unannounced().filter((row) => row.ended || !this.held.has(row.provider));
+    for (const row of due) {
       this.db
         .prepare(
           row.ended
@@ -409,16 +542,24 @@ export class ProviderHealth {
             : "UPDATE provider_outages SET announced = 1 WHERE provider = ?",
         )
         .run(row.provider);
-      const alert: ProviderAlert = {
-        state: row.ended ? "ended" : "started",
-        outage: { provider: row.provider, kind: row.kind, since: row.since },
-        backup: this.backupFor(row.provider),
-      };
-      void Promise.resolve()
-        .then(() => handler(alert))
-        .catch(() => {});
+      if (row.ended) this.send({ state: "ended", outage: row, others: [], backup: null });
     }
+    // One alert covers every provider found refusing at once.
+    const [first, ...others] = due.filter((row) => !row.ended);
+    if (!first) return;
+    this.send({ state: "started", outage: first, others, backup: this.backupFor(first.provider) });
   }
+
+  private send(alert: ProviderAlert): void {
+    const handler = this.handler;
+    void Promise.resolve()
+      .then(() => handler?.(alert))
+      .catch(() => {});
+  }
+}
+
+function modelKey(model: Model<string>): string {
+  return `${model.provider}/${model.id}`;
 }
 
 function backupOptions(
@@ -467,8 +608,13 @@ export function formatProviderAlert(alert: ProviderAlert): { title: string; body
   if (alert.state === "ended") {
     return { title: `${provider} works again`, body: `${provider} accepts model calls again.` };
   }
-  const { message, hint } = outageSessionError(alert.outage, alert.backup);
-  const title = message.slice(0, -1);
+  const first = outageSessionError(alert.outage, alert.backup);
+  const { hint } = first;
+  const title = first.message.slice(0, -1);
+  const message = [
+    first.message,
+    ...alert.others.map((outage) => outageSessionError(outage, null).message),
+  ].join(" ");
   if (alert.backup) return { title, body: `${message} ${hint}` };
   return {
     title,

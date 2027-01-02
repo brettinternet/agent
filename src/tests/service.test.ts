@@ -967,6 +967,26 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(alerts[1]).toBe("Faux accepts model calls again.");
       expect(await small()).toBe("faux");
       expect(alerts).toHaveLength(2);
+
+      // A new outage that the backup cannot bridge either is one alert, and promises nothing.
+      f.provider.setResponses([refused()]);
+      backup.setResponses([refused()]);
+      expect(await service.ask("backup-5", "Fifth question")).toBeNull();
+      await waitFor(() => alerts.length === 3);
+      expect(alerts[2]).toStartWith(
+        "Faux is out of credits. OpenRouter is out of credits. Replies",
+      );
+      expect(service.providerHealth.status("faux")?.backup).toBeNull();
+
+      // A try that fails after its first words does not keep the conversation on the provider.
+      later += 16 * 60_000;
+      f.provider.setResponses([
+        fauxAssistantMessage("Partial", { stopReason: "error", errorMessage: "invalid request" }),
+      ]);
+      backup.setResponses([fauxAssistantMessage("Backup answer")]);
+      expect(await service.ask("backup-6", "Sixth question")).toBeNull();
+      expect(await service.ask("backup-7", "Seventh question")).toBe("Backup answer");
+      expect(service.providerHealth.status("faux")?.backup?.id).toBe("backup-1");
     } finally {
       await service.close();
     }

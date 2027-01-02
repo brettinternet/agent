@@ -266,7 +266,8 @@ export function computeRunUsageFromSpans(
     if (isExecuteToolSpan(span)) {
       toolCallsCount += 1;
     }
-    if (span.model?.trim()) {
+    // A call blocked by a limit reached no model, so it only counts when nothing else did.
+    if (span.model?.trim() && !(modelId && span.attributes[AGENT_ATTRS.BUDGET_EXCEEDED] === true)) {
       modelId = span.model.trim();
     }
     const spanThinking = span.attributes[AGENT_ATTRS.THINKING_LEVEL];
