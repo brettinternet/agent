@@ -1086,7 +1086,13 @@ export async function attachPiEventBridge(
   };
 
   stream.start(async (events) => {
+    // A commit lists its entries before the submissions that placed them. Read those first, so that
+    // input placed after a restart still finds its request id.
     for (const ev of events) {
+      if (ev.type === "submission") await handleEvent(ev);
+    }
+    for (const ev of events) {
+      if (ev.type === "submission") continue;
       await handleEvent(ev);
     }
   });

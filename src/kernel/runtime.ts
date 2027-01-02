@@ -519,6 +519,7 @@ export async function assembleKernelRuntime(
   let modelsRef: Models | null = null;
   let allExtensionsRef: readonly Extension[] = [];
   let allToolsRef: readonly ToolRegistration[] = [];
+  let getSessionModelRef: (sessionId: string) => ModelRef = () => options.model;
   let getThinkingLevelRef: (sessionId?: string) => ModelThinkingLevel = () =>
     options.defaultThinkingLevel;
   let onSessionCompactedRef: ((conversationId: ConversationId, summary: string) => void) | null =
@@ -905,7 +906,17 @@ export async function assembleKernelRuntime(
     : undefined;
   shadowRunner?.pruneRetention(nowFn());
 
-  const providerHealth = new ProviderHealth(stores.store.appDb, nowFn);
+  // Schedules run on the deep model or on the main session's, so sessions cover them.
+  const providerHealth = new ProviderHealth(
+    stores.store.appDb,
+    (provider) =>
+      options.model.provider === provider ||
+      options.deepModel.provider === provider ||
+      stores.sessions
+        .list({ includeArchived: true })
+        .some((record) => getSessionModelRef(record.id).provider === provider),
+    nowFn,
+  );
 
   const coreExtension = defineExtension({
     name: "agent",
@@ -1081,6 +1092,7 @@ export async function assembleKernelRuntime(
       validateUserInput: options.validateUserInput,
       now: nowFn,
     });
+    getSessionModelRef = sessionManager.getModel;
     getThinkingLevelRef = sessionManager.getThinkingLevel;
     onSessionCompactedRef = sessionManager.onSessionCompacted;
 

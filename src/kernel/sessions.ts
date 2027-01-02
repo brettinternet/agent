@@ -6,8 +6,10 @@ import {
   type Models,
   type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import {
   AssistantEntry,
+  CompactionEntry,
   type Conversation,
   type ConversationId,
   type defineExtension,
@@ -1253,16 +1255,19 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     return submission;
   }
 
-  /** The error that ended the run holding `from`: the first one no retry or later turn followed. */
+  /** The error that ended the run holding `from`: the first one the run did not recover from. */
   async function failedRunEntry(conv: Conversation, from: EntryId): Promise<number | undefined> {
     const page = await conv.entries({ minEntryId: from }, 200, undefined, context);
     const entries = page.items.toReversed();
     return entries.find((entry, i) => {
       const message = entry.model?.[0];
+      const next = entries[i + 1];
       return (
         message?.role === "assistant" &&
         message.stopReason === "error" &&
-        entries[i + 1]?.model?.[0]?.role !== "assistant"
+        next?.model?.[0]?.role !== "assistant" &&
+        // An overflow that a compaction follows is retried in the same run.
+        !(next?.kind === CompactionEntry.kind && isContextOverflow(message))
       );
     })?.id;
   }

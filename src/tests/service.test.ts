@@ -3,7 +3,11 @@ import { describe, expect, it } from "bun:test";
 import { chmod, lstat, readdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import { CompactionEntry, InboxDoc, ResetEntry, UserEntry } from "@earendil-works/pi-durable";
 import { handleSlashCommand } from "../channels/commands.ts";
 import { AgentConfigSchema } from "../config.ts";
@@ -813,6 +817,9 @@ describe("AgentService core durability, security, and approval gates", () => {
         errorMessage: "402: Insufficient credits. Add more using the billing page",
       });
     const f = fake([refused(), refused(), refused(), answer(), answer()]);
+    const side = fauxProvider({ provider: "side" });
+    side.setResponses([refused(), answer()]);
+    f.models.setProvider(side.provider);
     const alerts: string[] = [];
     const logged: string[] = [];
     const write = process.stderr.write;
@@ -827,8 +834,8 @@ describe("AgentService core durability, security, and approval gates", () => {
       });
       return service;
     };
-    const sideCall = async (service: Awaited<ReturnType<typeof open>>) => {
-      const model = service.models.getModel("faux", "faux-1");
+    const sideCall = async (service: Awaited<ReturnType<typeof open>>, provider = "faux") => {
+      const model = service.models.getModel(provider, "faux-1");
       if (!model) throw new Error("Missing faux model");
       await service.models.completeSimple(model, {
         messages: [{ role: "user", content: "triage", timestamp: 0 }],
@@ -851,6 +858,11 @@ describe("AgentService core durability, security, and approval gates", () => {
       expect(await service.ask("outage-3", "Third question")).toBe("Synthetic answer");
       await waitFor(() => service.providerHealth.get("faux") === null && alerts.length === 2);
       expect(alerts.slice(1)).toEqual(["Faux accepts model calls again."]);
+      // No run can use this provider, so only a small call can end its outage.
+      await sideCall(service, "side");
+      expect(service.providerHealth.get("side")?.kind).toBe("out_of_credits");
+      await sideCall(service, "side");
+      await waitFor(() => service.providerHealth.get("side") === null && alerts.length === 4);
       await service.close();
     } finally {
       process.stderr.write = write;
@@ -858,25 +870,75 @@ describe("AgentService core durability, security, and approval gates", () => {
     expect(logged.filter((line) => line.startsWith("provider-outage:"))).toEqual([
       "provider-outage: Faux refuses model calls (out of credits)\n",
       "provider-outage: Faux model calls work again\n",
+      "provider-outage: side refuses model calls (out of credits)\n",
+      "provider-outage: side model calls work again\n",
     ]);
+  });
+
+  it("keeps each waiting message's id when it is placed after a restart", async () => {
+    const directory = await testDirectory();
+    const held = fake([
+      (_context, options) =>
+        new Promise((resolve) => {
+          options?.signal?.addEventListener("abort", () => resolve(answer()));
+        }),
+    ]);
+    let service = await openService({
+      directory,
+      buildModels: () => held.models,
+      model: held.model,
+    });
+    // A Telegram run: nothing about it can be mistaken for the waiting app messages.
+    await service.submit("tg:1:1", "First");
+    await waitFor(() => held.provider.state.callCount === 1);
+    await service.submit("usp:msg_follow_1", "Second", "followUp");
+    await service.submit("usp:msg_follow_2", "Third", "followUp");
+    await service.submit("usp:msg_steer", "Fourth", "steer");
+    await service.close();
+
+    const f = fake(Array.from({ length: 5 }, () => answer));
+    service = await openService({ directory, buildModels: () => f.models, model: f.model });
+    try {
+      await service.root.waitForIdle(context);
+      await Bun.sleep(50);
+      // The app already shows these under the ids above; a second copy would have another id.
+      const shownAgain = service.events
+        .history()
+        .events.flatMap((ev) => (ev.type === "message.created" ? [ev.data] : []))
+        .filter((message) => message.role === "user")
+        .flatMap((message) => message.parts.map((part) => (part.type === "text" ? part.text : "")));
+      expect(shownAgain.filter((text) => text !== "First")).toEqual([]);
+    } finally {
+      await service.close();
+    }
   });
 
   it("gives messages steered into one failed run the same notice to send once", async () => {
     const directory = await testDirectory();
     const release = Promise.withResolvers<void>();
     const f = fake([
+      fauxAssistantMessage(`Earlier answer ${"neutral ".repeat(1500)}`),
       async () => {
         await release.promise;
-        return fauxAssistantMessage(fauxToolCall("synthetic_unknown_tool", {}), {
-          stopReason: "toolUse",
+        return fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "This model's maximum context length is 200000 tokens.",
         });
       },
+      fauxAssistantMessage("Synthetic summary"),
+      fauxAssistantMessage(fauxToolCall("synthetic_unknown_tool", {}), { stopReason: "toolUse" }),
       fauxAssistantMessage("", { stopReason: "error", errorMessage: "402: Payment required" }),
     ]);
-    const service = await openService({ directory, buildModels: () => f.models, model: f.model });
+    const service = await openService({
+      directory,
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({ context: { keep_recent_tokens: 1000 } }),
+    });
     try {
+      await service.ask("steer-0", `Earlier question ${"neutral ".repeat(1500)}`);
       const first = await service.submit("steer-1", "First");
-      await waitFor(() => f.provider.state.callCount === 1);
+      await waitFor(() => f.provider.state.callCount === 2);
       const steered = [
         await service.submit("steer-2", "Second", "steer"),
         await service.submit("steer-3", "Third", "steer"),

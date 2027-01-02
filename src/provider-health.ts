@@ -37,7 +37,9 @@ interface OutageRow {
  *
  * Only a full agent run that gets its answer ends an outage: a chat reply, a schedule, reminder,
  * inbox, watch or deep worker run. Small calls (triage, titles, compaction) ask for little and can
- * still pass on a nearly empty account. A call that started before the last refusal proves nothing.
+ * still pass on a nearly empty account, so they end an outage only for a provider that no agent run
+ * can use, which would otherwise never recover. A call that started before the last refusal proves
+ * nothing.
  */
 export class ProviderHealth {
   private readonly db: Database;
@@ -48,6 +50,7 @@ export class ProviderHealth {
 
   constructor(
     db: Database,
+    private readonly usedByRuns: (provider: string) => boolean,
     now: () => number = Date.now,
     log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
   ) {
@@ -95,14 +98,21 @@ export class ProviderHealth {
     });
   }
 
-  /** Starts an outage when any `streamSimple` or `completeSimple` call is refused. */
+  /** Watches every `streamSimple` and `completeSimple` call for refusals. */
   observe(inner: Models): Models {
     const record = (message: AssistantMessage) => {
-      if (message.stopReason !== "error" || isBudgetExceededMessage(message.errorMessage)) return;
-      const kind = classifyProviderError(message.errorMessage);
-      if (kind !== "out_of_credits" && kind !== "key_rejected") return;
       try {
-        this.refused(message, kind);
+        if (message.stopReason === "error") {
+          if (isBudgetExceededMessage(message.errorMessage)) return;
+          const kind = classifyProviderError(message.errorMessage);
+          if (kind === "out_of_credits" || kind === "key_rejected") this.refused(message, kind);
+        } else if (
+          message.stopReason !== "aborted" &&
+          this.get(message.provider) &&
+          !this.usedByRuns(message.provider)
+        ) {
+          this.succeeded(message);
+        }
       } catch {
         // Health bookkeeping must never fail a model call (e.g. database closing).
       }
@@ -207,8 +217,8 @@ export function outageSessionError(outage: ProviderOutage) {
     kind: credits ? ("quota_exceeded" as const) : ("auth_required" as const),
     message: credits ? `${provider} is out of credits.` : `${provider} rejected the API key.`,
     hint: credits
-      ? `Add credits to your ${provider} account, then send your message again.`
-      : `Check the ${provider} API key or sign-in, then send your message again.`,
+      ? `Add credits to your ${provider} account to resume work.`
+      : `Check the ${provider} API key or sign-in to resume work.`,
     recoverable: true,
     updated_at: new Date(outage.since).toISOString(),
   };
