@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { parseCardArtifact } from "@unharness/protocol";
 import type { ScheduleEscalationInput } from "../channels/escalation.ts";
+import { MAX_USER_TEXT_CHARS } from "../channels/media.ts";
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { SessionEventBus } from "../events/bus.ts";
 import type { DurableEventPayload } from "../events/types.ts";
@@ -661,6 +662,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
       store,
       now: () => now,
       autoScheduleTimers: false,
+      appChannel: true,
       config: {
         sources: {
           kuma: {
@@ -959,6 +961,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     const router = new InboxRouter({
       store,
       autoScheduleTimers: false,
+      appChannel: true,
       config: {
         sources: {
           backups: {
@@ -1024,10 +1027,128 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     expect(llmCalls).toHaveLength(1);
   });
 
-  it("surfaces recent bounded, redacted negative feedback in digests and omits stale or positive ratings", async () => {
+  it("drains a large digest queue within the input limit, closing old events by count", async () => {
+    const db = new Database(":memory:");
+    const nowMs = 1_800_000_000_000;
+    const hour = 60 * 60 * 1000;
+    let clock = nowMs;
+    const store = new InboxStore(db, { now: () => clock });
+    for (let i = 0; i < 600; i++) {
+      // 500 events older than two days, then 100 recent ones; one recent event is oversized.
+      clock = i < 500 ? nowMs - 72 * hour + i : nowMs - hour + i;
+      store.record(i % 2 ? "work-a" : "work-b", {
+        kind: "completed",
+        summary: `job ${i} done`,
+        urgency: "low",
+        tags: i === 599 ? Array.from({ length: 32 }, (_, t) => `${t}`.padEnd(64, "&")) : [],
+        details: i === 599 ? "<".repeat(20_000) : "x".repeat(600),
+      });
+    }
+    // An urgent event far past the age limit goes first and is never closed by count.
+    clock = nowMs - 300 * hour;
+    const old = store.record("work-a", { kind: "alert", summary: "old urgent", urgency: "high" });
+    clock = nowMs;
+
+    const prompts: string[] = [];
+    const sent: string[] = [];
+    const router = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      now: () => nowMs,
+      config: { sources: {}, budget: defaultBudget, digest: defaultDigest },
+      submitAndWait: async (_requestId, prompt) => {
+        prompts.push(prompt);
+        return { text: "NO_REPLY" };
+      },
+      deliverToTelegram: async (text) => {
+        sent.push(text);
+        return true;
+      },
+    });
+
+    // No channel accepts the message: nothing is closed or marked.
+    const unreachable = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      now: () => nowMs,
+      config: { sources: {}, budget: defaultBudget, digest: defaultDigest },
+      submitAndWait: async () => ({ text: "Digest" }),
+      emitToEventBus: () => {},
+      deliverToTelegram: async () => false,
+    });
+    expect((await unreachable.flushDigest()).expiredCount).toBeUndefined();
+    expect(store.listQueuedForDigest(-1)).toHaveLength(601);
+
+    const first = await router.flushDigest();
+    expect(prompts[0]).toContain("Summary: old urgent");
+    expect(store.get(old.event.id)?.decisionNote).toBe("digest_NO_REPLY");
+    expect(first.expiredCount).toBe(500);
+    expect(prompts[0]).toContain("job 599 done");
+    expect(sent).toEqual([
+      "Closed without a summary (older than 2 days): 500 — work-a 250, work-b 250",
+    ]);
+    for (let i = 0; i < 20 && store.listQueuedForDigest().length > 0; i++) {
+      await router.flushDigest();
+    }
+    expect(store.listQueuedForDigest()).toHaveLength(0);
+    expect(Math.max(...prompts.map((p) => p.length))).toBeLessThanOrEqual(MAX_USER_TEXT_CHARS);
+    const summarized = prompts.join("\n").match(/Summary: job \d+ done/g) ?? [];
+    expect(new Set(summarized).size).toBe(100);
+    expect(summarized).toHaveLength(100);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("never marks events handled when the model gives no answer", async () => {
     const db = new Database(":memory:");
     const store = new InboxStore(db);
+    let reply: { text: string; status?: "budget_exceeded" | "failed" } | null = null;
+    const sent: string[] = [];
+    const router = new InboxRouter({
+      store,
+      autoScheduleTimers: false,
+      config: { sources: {}, budget: defaultBudget, digest: defaultDigest },
+      submitAndWait: async () => reply,
+      deliverToTelegram: async (text) => {
+        sent.push(text);
+        return true;
+      },
+    });
+    const record = (summary: string, urgency: "low" | "high") =>
+      store.record("backups", { kind: "completed", summary, urgency }).event;
+
+    const single = record("single", "low");
+    expect((await router.handleEvent(single)).action).toBe("queued");
+    const urgentSingle = record("urgent single", "high");
+    expect((await router.handleEvent(urgentSingle)).action).toBe("bypassed");
+
+    const batched = record("batched", "low");
+    store.updateDisposition(batched.id, "queued", { decisionNote: "mode_batch" });
+    await router.flushBatch("backups");
+    expect(store.get(batched.id)?.status).toBe("queued");
+
+    const urgentQueued = record("urgent queued", "high");
+    // Behind more newer urgent events than one digest holds.
+    for (let i = 0; i < defaultDigest.max_events_per_digest; i++) record(`urgent ${i}`, "high");
+    reply = { text: "spend limit reached", status: "budget_exceeded" };
+    expect((await router.flushDigest()).error).toBeDefined();
+    reply = { text: "the provider is unavailable", status: "failed" };
+    await router.flushDigest();
+
+    for (const event of [single, batched]) expect(store.get(event.id)?.status).toBe("queued");
+    // A completed turn without text (for example one that ended in `ask_user`) is an answer.
+    reply = { text: "" };
+    const asked = record("asked", "high");
+    await router.handleEvent(asked);
+    expect(store.get(asked.id)?.status).toBe("triaged");
+    expect(store.get(urgentQueued.id)?.status).toBe("bypassed");
+    // Each urgent event went out exactly once, and nothing else did.
+    expect(sent).toHaveLength(2 + defaultDigest.max_events_per_digest);
+  });
+
+  it("surfaces recent bounded, redacted negative feedback in digests and omits stale or positive ratings", async () => {
+    const db = new Database(":memory:");
     const nowMs = 1_800_000_000_000;
+    const store = new InboxStore(db, { now: () => nowMs });
     const day = 24 * 60 * 60 * 1000;
     let clock = nowMs - 10 * day;
     const feedbackStore = new ProactiveFeedbackStore(db, { now: () => clock });
@@ -1057,6 +1178,7 @@ describe("InboxRouter Layer-0 routing, flap suppression, digest, and persistent 
     const router = new InboxRouter({
       store,
       autoScheduleTimers: false,
+      appChannel: true,
       now: () => nowMs,
       feedbackStore,
       config: {

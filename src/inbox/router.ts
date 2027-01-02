@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { CardAction, CardArtifact, CardBlock } from "@unharness/protocol";
+import { MAX_USER_TEXT_CHARS } from "../channels/media.ts";
 import type {
   InboxConfig,
   InboxQuietHoursConfig,
@@ -20,6 +21,7 @@ import type { SkillScriptRunOutcome } from "../skills/scripts.ts";
 import type { BlockerEscalator } from "./blocker-escalation.ts";
 import type { DeskPresenceTracker, PresenceState } from "./presence.ts";
 import {
+  answerText,
   type BuildInboxAlertCardOptions,
   buildHerdrFocusUrl,
   buildInboxAlertCard,
@@ -28,9 +30,9 @@ import {
   computeHerdrGroupKey,
   computeSummaryHash,
   extractFirstSafeUrl,
+  fitInboxDigest,
   formatFailOpenAlert,
   formatInboxBatchPrompt,
-  formatInboxDigestPrompt,
   formatInboxEventPrompt,
   type InboxEventRecord,
   type InboxStore,
@@ -414,6 +416,7 @@ function formatRecommendationAlert(
 export interface InboxSubmitReply {
   readonly text?: string | null;
   readonly answerId?: number;
+  readonly status?: "completed" | "budget_exceeded" | "failed";
 }
 
 export interface DirectEventBusAlertCorrelation {
@@ -464,6 +467,8 @@ export interface DigestFlushResult {
   readonly selfResolvedCount: number;
   readonly skippedLlm: boolean;
   readonly delivered: boolean;
+  /** Events closed by count because they were too old to summarize. */
+  readonly expiredCount?: number;
   readonly error?: string;
 }
 
@@ -503,6 +508,8 @@ export interface InboxRouterOptions {
   }) => Promise<SkillScriptRunOutcome>;
   readonly deliverToTelegram?: (text: string, entryId?: number) => Promise<boolean>;
   readonly emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
+  /** The app channel is on, so the user sees what reaches the event bus. */
+  readonly appChannel?: boolean;
   readonly onHerdrResolved?: (input: {
     readonly groupKey: string;
     readonly event: InboxEventRecord;
@@ -532,6 +539,19 @@ export interface InboxRouterOptions {
   readonly autoScheduleTimers?: boolean;
 }
 
+const DIGEST_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+const DIGEST_FAILED_LOG = "[inbox] digest failed; unhandled events stay queued";
+
+function formatExpiredDigestLine(events: readonly InboxEventRecord[]): string {
+  const counts = new Map<string, number>();
+  for (const event of events) counts.set(event.client, (counts.get(event.client) ?? 0) + 1);
+  const bySource = [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .map(([client, count]) => `${client} ${count}`)
+    .join(", ");
+  return `Closed without a summary (older than 2 days): ${events.length} — ${bySource}`;
+}
+
 /**
  * Deterministic Layer-0 host routing, deduplication, flap debounce, quiet-hours downgrade,
  * persistent proactive wake budgeting, fail-open high-urgency delivery, and digest flushing
@@ -547,6 +567,7 @@ export class InboxRouter {
   private readonly runSkillScript?: InboxRouterOptions["runSkillScript"];
   private readonly deliverToTelegram?: InboxRouterOptions["deliverToTelegram"];
   private readonly emitToEventBus?: InboxRouterOptions["emitToEventBus"];
+  private readonly appChannel: boolean;
   private readonly onHerdrResolved?: InboxRouterOptions["onHerdrResolved"];
   private readonly hasActiveHerdrBrokerRequest?: InboxRouterOptions["hasActiveHerdrBrokerRequest"];
   private readonly deskAttention: boolean;
@@ -566,6 +587,8 @@ export class InboxRouter {
   private readonly digestSpec: ScheduleSpec | null;
   private readonly inflight = new Set<Promise<unknown>>();
   private digestRunning = false;
+  /** Events being routed right now; the digest must not pick them up as well. */
+  private readonly routing = new Set<string>();
   private stopped = false;
 
   constructor(options: InboxRouterOptions) {
@@ -578,6 +601,7 @@ export class InboxRouter {
     this.runSkillScript = options.runSkillScript;
     this.deliverToTelegram = options.deliverToTelegram;
     this.emitToEventBus = options.emitToEventBus;
+    this.appChannel = options.appChannel ?? false;
     this.onHerdrResolved = options.onHerdrResolved;
     this.hasActiveHerdrBrokerRequest = options.hasActiveHerdrBrokerRequest;
     this.deskAttention = options.deskAttention ?? false;
@@ -905,6 +929,15 @@ export class InboxRouter {
     event: InboxEventRecord,
     src: InboxSourceConfig,
   ): Promise<RouteOutcome> {
+    this.routing.add(event.id);
+    try {
+      return await this.route(event, src);
+    } finally {
+      this.routing.delete(event.id);
+    }
+  }
+
+  private async route(event: InboxEventRecord, src: InboxSourceConfig): Promise<RouteOutcome> {
     const brokerSuppressed = this.suppressIfHerdrBrokerActive(event);
     if (brokerSuppressed) {
       return brokerSuppressed;
@@ -1328,7 +1361,8 @@ export class InboxRouter {
         formatInboxEventPrompt(event, this.config.herdr_focus_base_url),
         this.resolveEventSourceHost(event),
       );
-      const text = reply?.text?.trim() ?? "";
+      const text = answerText(reply);
+      if (text === null) throw new Error("no_answer");
       if (isNoReply(text)) {
         this.store.markTriaged(event.id, "triaged", escalated ? "escalated:NO_REPLY" : "NO_REPLY");
         return {
@@ -1351,8 +1385,8 @@ export class InboxRouter {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (event.urgency === "high" && this.config.budget.fail_open_high_urgency) {
-        await this.deliverFailOpen(event, "triage_failed");
-        return { action: "bypassed", reason: "triage_failed" };
+        const seen = await this.deliverFailOpen(event, "triage_failed");
+        return { action: seen ? "bypassed" : "queued", reason: "triage_failed" };
       }
       this.store.updateDisposition(event.id, "queued", {
         decisionNote: `triage_failed_queued:${message.slice(0, 120)}`,
@@ -1361,7 +1395,8 @@ export class InboxRouter {
     }
   }
 
-  private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<void> {
+  /** Sends an event directly. It stays queued unless a channel the user sees accepted it. */
+  private async deliverFailOpen(event: InboxEventRecord, reason: string): Promise<boolean> {
     const focusBaseUrl = this.config.herdr_focus_base_url;
     const alertText = formatFailOpenAlert(event, reason, focusBaseUrl);
     const card = this.buildAlertCard(event, { mode: "direct", herdrFocusBaseUrl: focusBaseUrl });
@@ -1390,13 +1425,13 @@ export class InboxRouter {
         },
       });
     }
-    if (this.deliverToTelegram) {
-      await this.deliverToTelegram(alertText).catch(() => false);
-    }
-    this.store.updateDisposition(event.id, "bypassed", {
-      decisionNote: `fail_open:${reason}`,
-      triaged: true,
+    const sent = await this.deliverToTelegram?.(alertText).catch(() => false);
+    const seen = this.appChannel || sent === true;
+    this.store.updateDisposition(event.id, seen ? "bypassed" : "queued", {
+      decisionNote: `${seen ? "fail_open" : "undelivered"}:${reason}`,
+      triaged: seen,
     });
+    return seen;
   }
 
   /**
@@ -1514,8 +1549,7 @@ export class InboxRouter {
         let bypassedCount = 0;
         for (const evt of events) {
           if (evt.urgency === "high" && this.config.budget.fail_open_high_urgency) {
-            await this.deliverFailOpen(evt, reason);
-            bypassedCount += 1;
+            if (await this.deliverFailOpen(evt, reason)) bypassedCount += 1;
           } else {
             this.store.updateDisposition(evt.id, "queued", {
               decisionNote: `budget_exhausted:${reason}`,
@@ -1544,7 +1578,8 @@ export class InboxRouter {
           formatInboxBatchPrompt(client, events),
           batchSourceHost,
         );
-        const text = reply?.text?.trim() ?? "";
+        const text = answerText(reply);
+        if (text === null) throw new Error("no_answer");
         const silent = isNoReply(text);
         if (!silent && this.deliverToTelegram) {
           await this.deliverToTelegram(text, reply?.answerId);
@@ -1564,8 +1599,7 @@ export class InboxRouter {
         let bypassedCount = 0;
         for (const evt of events) {
           if (evt.urgency === "high" && this.config.budget.fail_open_high_urgency) {
-            await this.deliverFailOpen(evt, "triage_failed");
-            bypassedCount += 1;
+            if (await this.deliverFailOpen(evt, "triage_failed")) bypassedCount += 1;
           } else {
             this.store.updateDisposition(evt.id, "queued", {
               decisionNote: `triage_failed_queued:${message.slice(0, 120)}`,
@@ -1587,76 +1621,142 @@ export class InboxRouter {
   }
 
   /**
-   * Summarizes all queued inbox events (and optional unsummarized self-resolved flaps)
-   * in a single LLM turn. Skips the LLM completely when 0 events are queued.
+   * Summarizes the newest queued inbox events (and self-resolved flaps) that fit the input limit
+   * in a single LLM turn; the rest wait for the next digest. Events older than
+   * `DIGEST_MAX_AGE_MS` are closed with a count by source instead. Skips the LLM when nothing
+   * recent is waiting.
    */
   async flushDigest(): Promise<DigestFlushResult> {
     if (this.digestRunning) {
       return { flushed: 0, selfResolvedCount: 0, skippedLlm: true, delivered: false };
     }
     this.digestRunning = true;
+    let skippedLlm = true;
     try {
       const maxEvents = this.config.digest.max_events_per_digest;
-      const queued = this.store.listQueuedForDigest(maxEvents);
-      const selfResolved = this.config.digest.include_self_resolved
-        ? this.store.listUndigestedSelfResolved(maxEvents)
+      const includeSelfResolved = this.config.digest.include_self_resolved;
+      const flushedAtMs = this.now();
+      const cutoff = flushedAtMs - DIGEST_MAX_AGE_MS;
+      // High-urgency events come first and are never closed by count.
+      const isStale = (e: InboxEventRecord) => e.urgency !== "high" && e.createdAt < cutoff;
+      const idle = (e: InboxEventRecord) => !this.routing.has(e.id);
+      const queuedAll = this.store.listQueuedForDigest(-1).filter(idle);
+      const resolvedAll = includeSelfResolved
+        ? this.store.listUndigestedSelfResolved(-1).filter(idle)
         : [];
+      const stale = [...queuedAll, ...resolvedAll].filter(isStale);
+      const waiting = queuedAll.filter((e) => !isStale(e));
+      const candidates = waiting.slice(0, maxEvents);
+      const resolvedCandidates = resolvedAll.filter((e) => !isStale(e)).slice(0, maxEvents);
 
-      if (queued.length === 0 && selfResolved.length === 0) {
-        return { flushed: 0, selfResolvedCount: 0, skippedLlm: true, delivered: false };
+      if (waiting.length === 0 && resolvedCandidates.length === 0 && stale.length === 0) {
+        return { flushed: 0, selfResolvedCount: 0, skippedLlm, delivered: false };
       }
 
       const digestId = randomBytes(4).toString("hex");
-      const requestId = `inbox:digest:${digestId}`;
-      const flushedAtMs = this.now();
       const negativeFeedback = this.feedbackStore
         ? this.feedbackStore.listRecentNegative(
             MAX_DIGEST_FEEDBACK_ITEMS,
             flushedAtMs - DIGEST_FEEDBACK_WINDOW_MS,
           )
         : [];
-      const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback, flushedAtMs);
+      const { queued, selfResolved, prompt } = fitInboxDigest(
+        candidates,
+        resolvedCandidates,
+        negativeFeedback,
+        flushedAtMs,
+        MAX_USER_TEXT_CHARS,
+      );
 
-      // If all queued events come from a single source, propagate sourceHost for trust policy;
-      // for multi-source digests (or events referencing a restricted host / Herdr machine),
-      // pick any restricted source resolved via resolveEventSourceHost so PolicyGate stays strict
-      // and payload fields can never loosen attribution.
-      const allEvents = [...queued, ...selfResolved];
-      const clients = new Set(allEvents.map((e) => e.client));
-      const restrictedHost = allEvents
-        .map((e) => this.resolveEventSourceHost(e))
-        .find((host) => this.isRestrictedHost(host));
-      const sourceHost = restrictedHost ?? (clients.size === 1 ? [...clients][0] : undefined);
+      let text = "";
+      let answerId: number | undefined;
+      if (queued.length > 0 || selfResolved.length > 0) {
+        skippedLlm = false;
+        // If all queued events come from a single source, propagate sourceHost for trust policy;
+        // for multi-source digests (or events referencing a restricted host / Herdr machine),
+        // pick any restricted source resolved via resolveEventSourceHost so PolicyGate stays
+        // strict and payload fields can never loosen attribution.
+        const allEvents = [...queued, ...selfResolved];
+        const clients = new Set(allEvents.map((e) => e.client));
+        const restrictedHost = allEvents
+          .map((e) => this.resolveEventSourceHost(e))
+          .find((host) => this.isRestrictedHost(host));
+        const sourceHost = restrictedHost ?? (clients.size === 1 ? [...clients][0] : undefined);
 
-      const reply = await this.submitAndWait(requestId, prompt, sourceHost);
-      const text = reply?.text?.trim() ?? "";
-      const silent = isNoReply(text);
-
-      if (!silent && this.deliverToTelegram) {
-        await this.deliverToTelegram(text, reply?.answerId);
+        const reply = await this.submitAndWait(
+          `inbox:digest:${digestId}`,
+          prompt,
+          sourceHost,
+        ).catch(() => null);
+        const answer = answerText(reply);
+        if (answer === null) {
+          if (this.config.budget.fail_open_high_urgency) {
+            // Every waiting one, not only those in this prompt.
+            for (const event of waiting) {
+              if (event.urgency === "high") await this.deliverFailOpen(event, "digest_failed");
+            }
+          }
+          throw new Error("Digest got no answer from the model");
+        }
+        text = isNoReply(answer) ? "" : answer;
+        answerId = reply?.answerId;
       }
 
+      const expired = stale.length > 0 ? formatExpiredDigestLine(stale) : "";
+      if (expired && this.appChannel && this.emitToEventBus) {
+        await this.emitToEventBus({
+          messageId: `msg_inbox_expired_${digestId}`,
+          source: "inbox:digest",
+          text: expired,
+          pushUrgency: "low",
+          notificationTag: "inbox:digest-expired",
+        });
+      }
+      const message = [text, expired].filter(Boolean).join("\n\n");
+      const sent = message
+        ? await this.deliverToTelegram?.(message, answerId).catch(() => false)
+        : false;
+      // The app already shows the model's reply; without it only a successful send counts.
+      const seen = this.appChannel || sent === true;
+      if (message && !seen) console.warn(DIGEST_FAILED_LOG);
+
+      const silent = text === "";
+      const handled = silent || seen;
+      if (handled) {
+        this.store.markDigested(
+          queued.map((e) => e.id),
+          { markTriaged: true, decisionNote: silent ? "digest_NO_REPLY" : "digested" },
+        );
+        this.store.markDigested(
+          selfResolved.map((e) => e.id),
+          { markTriaged: false },
+        );
+      }
+      const closed = seen ? stale : [];
       this.store.markDigested(
-        queued.map((e) => e.id),
-        { markTriaged: true, decisionNote: silent ? "digest_NO_REPLY" : "digested" },
+        closed.filter((e) => e.status === "queued").map((e) => e.id),
+        { markTriaged: true, decisionNote: "digest_expired" },
       );
       this.store.markDigested(
-        selfResolved.map((e) => e.id),
+        closed.filter((e) => e.status === "self_resolved").map((e) => e.id),
         { markTriaged: false },
       );
 
       return {
-        flushed: queued.length,
-        selfResolvedCount: selfResolved.length,
-        skippedLlm: false,
-        delivered: !silent,
+        flushed: handled ? queued.length : 0,
+        selfResolvedCount: handled ? selfResolved.length : 0,
+        skippedLlm,
+        delivered: seen && message !== "",
+        ...(closed.length > 0 ? { expiredCount: closed.length } : {}),
       };
     } catch (error) {
+      // The error can carry provider or event text, so it is not logged.
+      console.warn(DIGEST_FAILED_LOG);
       const message = error instanceof Error ? error.message : String(error);
       return {
         flushed: 0,
         selfResolvedCount: 0,
-        skippedLlm: false,
+        skippedLlm,
         delivered: false,
         error: message,
       };

@@ -1,10 +1,17 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { InboxRouter } from "../inbox/router.ts";
-import { type InboxEventInput, type InboxStore, isNoReply } from "../inbox/store.ts";
+import type { DirectEventBusAlert, InboxRouter } from "../inbox/router.ts";
+import {
+  answerText,
+  type InboxEventInput,
+  type InboxStore,
+  isNoReply,
+  redactInboxText,
+} from "../inbox/store.ts";
 import { normalizeMcpToolName } from "../mcp/bridge.ts";
 import type { McpServerConfig } from "../mcp/config.ts";
 import {
   filterQualifyingDelta,
+  formatWatchDeltaBody,
   formatWatchDeltaPrompt,
   hasWatchDelta,
   highestDeltaPriority,
@@ -276,9 +283,15 @@ export interface ProactiveWatchTriageOptions {
     requestId: string,
     prompt: string,
     sourceHost?: string,
-  ) => Promise<{ text: string | null; answerId?: number } | null>;
+  ) => Promise<{
+    text: string | null;
+    answerId?: number;
+    status?: "completed" | "budget_exceeded" | "failed";
+  } | null>;
   deliverToTelegram?: (text: string, answerId?: number) => Promise<boolean>;
   isUnharnessEnabled?: boolean | (() => boolean);
+  /** Reaches Unharness when there is no model reply for it to show. */
+  emitToEventBus?: (alert: DirectEventBusAlert) => void | Promise<void>;
   onEscalatableAlert?: (alert: {
     host: string;
     priority: "high" | "emergency";
@@ -307,8 +320,11 @@ export function createProactiveWatchDeltaHandler(
     const requestId = `watch:${safeHost}:${batchId}`;
     const prompt = formatWatchDeltaPrompt(qualifying);
 
-    const reply = await options.submitAndWait(requestId, prompt, delta.host);
-    const text = reply?.text?.trim() ?? "";
+    const reply = await options.submitAndWait(requestId, prompt, delta.host).catch(() => null);
+    const text = answerText(reply);
+    if (text === null) {
+      return deliverUntriagedDelta(options, qualifying);
+    }
     if (isNoReply(text)) {
       return { submitted: true, suppressed: true, delivered: false, escalated: false };
     }
@@ -316,11 +332,7 @@ export function createProactiveWatchDeltaHandler(
     const telegramDelivered = options.deliverToTelegram
       ? await options.deliverToTelegram(text, reply?.answerId)
       : false;
-    const unharnessDelivered =
-      typeof options.isUnharnessEnabled === "function"
-        ? options.isUnharnessEnabled()
-        : Boolean(options.isUnharnessEnabled);
-    const delivered = telegramDelivered || unharnessDelivered;
+    const delivered = telegramDelivered || isAppChannelOn(options);
     const highest = highestDeltaPriority(qualifying);
     let escalated = false;
     if (
@@ -348,6 +360,53 @@ export function createProactiveWatchDeltaHandler(
       highestPriority: highest,
     };
   };
+}
+
+function isAppChannelOn({ isUnharnessEnabled }: ProactiveWatchTriageOptions): boolean {
+  return typeof isUnharnessEnabled === "function"
+    ? isUnharnessEnabled()
+    : Boolean(isUnharnessEnabled);
+}
+
+/**
+ * A delta has no queue to wait in: when the model gives no answer, high and emergency items are
+ * sent directly and armed for escalation; the rest stay readable in the Watch store.
+ */
+async function deliverUntriagedDelta(
+  options: ProactiveWatchTriageOptions,
+  delta: WatchIngestDelta,
+): Promise<ProactiveTriageResult> {
+  process.stderr.write("[watch] proactive triage got no answer\n");
+  const highest = highestDeltaPriority(delta);
+  let delivered = false;
+  let escalated = false;
+  if (highest === "high" || highest === "emergency") {
+    const title = `Untriaged ${highest} Watch alert (${delta.host})`;
+    // Only the items named in the title, so lower ones cannot push them past the length cap.
+    const body = redactInboxText(formatWatchDeltaBody(filterQualifyingDelta(delta, highest))).slice(
+      0,
+      3_000,
+    );
+    const text = `**${title}**\n${body}`;
+    if (options.emitToEventBus && isAppChannelOn(options)) {
+      await options.emitToEventBus({
+        messageId: `msg_watch_untriaged_${randomBytes(6).toString("hex")}`,
+        source: "watch:untriaged",
+        text,
+        pushUrgency: "high",
+        notificationTag: "watch:untriaged",
+      });
+      delivered = true;
+    }
+    if (options.deliverToTelegram) {
+      delivered = (await options.deliverToTelegram(text).catch(() => false)) || delivered;
+    }
+    if (options.onEscalatableAlert) {
+      await options.onEscalatableAlert({ host: delta.host, priority: highest, title, body });
+      escalated = true;
+    }
+  }
+  return { submitted: true, suppressed: false, delivered, escalated, highestPriority: highest };
 }
 
 export interface WatchInboxRouterHandlerOptions {

@@ -1679,6 +1679,7 @@ describe("AgentService core durability, security, and approval gates", () => {
         store: inboxStore,
         config: config.inbox,
         autoScheduleTimers: false,
+        appChannel: true,
         resolveTrustProfile: (host) => (host === "work-a" ? "restricted" : "standard"),
         submitAndWait: async (requestId, prompt, sourceHost) => {
           const submission = await service.submit(requestId, prompt, "followUp", { sourceHost });

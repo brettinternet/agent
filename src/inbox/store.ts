@@ -740,6 +740,49 @@ export function formatInboxBatchPrompt(
   ].join("\n\n");
 }
 
+/** Bounds one digest entry so no single event can fill the input limit and stall the queue. */
+const MAX_DIGEST_EVENT_CHARS = 4_000;
+
+function formatDigestEventXml(event: InboxEventRecord, includeDecisionNote = false): string {
+  const format = (target: InboxEventRecord, maxDetailsChars?: number) =>
+    formatEventXml(target, { includeDecisionNote, maxDetailsChars });
+  // Only the details are cut, so the summary always survives.
+  for (let chars = MAX_DIGEST_EVENT_CHARS; chars > 0; chars = Math.floor(chars / 2)) {
+    const xml = format(event, chars);
+    if (xml.length <= MAX_DIGEST_EVENT_CHARS) return xml;
+  }
+  // Oversized attributes: the bounded fields alone fit.
+  return format({ ...event, details: null, tags: [], herdr: null });
+}
+
+/**
+ * Builds a digest prompt within the input limit, taking candidates in priority order. Returns the
+ * events that fit, oldest first; the rest are left for a later digest.
+ */
+export function fitInboxDigest(
+  queuedByPriority: readonly InboxEventRecord[],
+  selfResolvedByPriority: readonly InboxEventRecord[],
+  negativeFeedback: readonly ProactiveFeedbackRecord[],
+  nowMs: number,
+  maxChars: number,
+): { queued: InboxEventRecord[]; selfResolved: InboxEventRecord[]; prompt: string } {
+  // The slack covers the two section headings.
+  let used = formatInboxDigestPrompt([], [], negativeFeedback, nowMs).length + 200;
+  const take = (events: readonly InboxEventRecord[], includeDecisionNote: boolean) => {
+    const taken: InboxEventRecord[] = [];
+    for (const event of events) {
+      used += formatDigestEventXml(event, includeDecisionNote).length + 1;
+      if (used > maxChars) break;
+      taken.push(event);
+    }
+    return taken.reverse().sort((a, b) => a.createdAt - b.createdAt);
+  };
+  const queued = take(queuedByPriority, true);
+  const selfResolved = take(selfResolvedByPriority, false);
+  const prompt = formatInboxDigestPrompt(queued, selfResolved, negativeFeedback, nowMs);
+  return { queued, selfResolved, prompt };
+}
+
 /**
  * Formats queued inbox events and brief self-resolved flaps into a single digest turn.
  */
@@ -759,7 +802,7 @@ export function formatInboxDigestPrompt(
     sections.push(
       "",
       `Queued events (${queuedEvents.length}):`,
-      ...queuedEvents.map((event) => formatEventXml(event, { includeDecisionNote: true })),
+      ...queuedEvents.map((event) => formatDigestEventXml(event, true)),
     );
   }
 
@@ -767,7 +810,7 @@ export function formatInboxDigestPrompt(
     sections.push(
       "",
       `Self-resolved flaps (${selfResolvedFlaps.length} event${selfResolvedFlaps.length === 1 ? "" : "s"} recovered within debounce window):`,
-      ...selfResolvedFlaps.map((event) => formatEventXml(event)),
+      ...selfResolvedFlaps.map((event) => formatDigestEventXml(event)),
     );
   }
 
@@ -1357,6 +1400,17 @@ export function buildInboxAlertCard(
   };
 }
 
+/**
+ * The model's answer, or null when it gave none (failed call, spend limit); only a completed reply may
+ * mark events as handled. A completed turn without text is an answer: `ask_user` ends a turn so.
+ */
+export function answerText(
+  reply: { readonly text?: string | null; readonly status?: string } | null,
+): string | null {
+  if (!reply || (reply.status ?? "completed") !== "completed") return null;
+  return reply.text?.trim() ?? "";
+}
+
 export function isNoReply(text: string | null | undefined): boolean {
   if (!text) return true;
   return text.trim().toUpperCase() === "NO_REPLY";
@@ -1659,28 +1713,30 @@ export class InboxStore {
     return rows.map(mapRow);
   }
 
+  /** High urgency first, then newest first. A negative limit returns every waiting event. */
   listQueuedForDigest(limit = 50): InboxEventRecord[] {
-    const safeLimit = Math.max(1, Math.min(limit, 200));
+    const safeLimit = limit < 0 ? -1 : Math.max(1, Math.min(limit, 200));
     const rows = this.db
       .query<RawInboxRow, [number]>(
         `SELECT * FROM agent_inbox_events
          WHERE status = 'queued'
            AND acknowledged_at IS NULL
            AND (decision_note IS NULL OR decision_note != 'mode_batch')
-         ORDER BY created_at ASC
+         ORDER BY urgency = 'high' DESC, created_at DESC
          LIMIT ?`,
       )
       .all(safeLimit);
     return rows.map(mapRow);
   }
 
+  /** Ordered and limited like `listQueuedForDigest`. */
   listUndigestedSelfResolved(limit = 50): InboxEventRecord[] {
-    const safeLimit = Math.max(1, Math.min(limit, 200));
+    const safeLimit = limit < 0 ? -1 : Math.max(1, Math.min(limit, 200));
     const rows = this.db
       .query<RawInboxRow, [number]>(
         `SELECT * FROM agent_inbox_events
          WHERE status = 'self_resolved' AND digested_at IS NULL AND acknowledged_at IS NULL
-         ORDER BY created_at ASC
+         ORDER BY urgency = 'high' DESC, created_at DESC
          LIMIT ?`,
       )
       .all(safeLimit);
