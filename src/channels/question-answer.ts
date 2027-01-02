@@ -1,6 +1,5 @@
 import { DEFAULT_SESSION_ID } from "../events/types.ts";
 import type { PiQuestionBroker } from "../herdr/question-broker.ts";
-import { isNoReply } from "../inbox/store.ts";
 import { formatQuestionAnswer, parseOptionReply, type QuestionRecord } from "../questions/store.ts";
 import type { AgentService } from "../service.ts";
 import type { ChannelHandlers, QuestionAnswerEvent } from "./types.ts";
@@ -12,8 +11,7 @@ export interface QuestionAnswerHandlerDeps {
   /** Delivers the assistant's reply to an answer that started a turn. */
   readonly sendReply: (
     chatId: string,
-    text: string,
-    entryId: NonNullable<Awaited<ReturnType<AgentService["waitForReply"]>>>["answerId"],
+    reply: NonNullable<Awaited<ReturnType<AgentService["waitForReply"]>>>,
   ) => Promise<void>;
 }
 
@@ -180,11 +178,9 @@ export function createQuestionAnswerHandler(
       { conversational: true },
     );
     void service
-      .waitForReply(submission)
+      .waitForReply(submission, { explainFailure: true })
       .then(async (reply) => {
-        if (reply?.text && !isNoReply(reply.text)) {
-          await deps.sendReply(event.chatId, reply.text, reply.answerId);
-        }
+        if (reply) await deps.sendReply(event.chatId, reply);
       })
       .catch(() => {});
 

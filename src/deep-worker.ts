@@ -21,6 +21,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { type ActiveChannels, buildChannelFormattingInstructions } from "./kernel/prefix.ts";
 import { isThinkingLevel } from "./models.ts";
+import { asSentence, describeUnanswered } from "./provider-error.ts";
 import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "./telemetry/spend-guard.ts";
 import type { ToolCatalog } from "./tool-groups.ts";
 
@@ -362,7 +363,10 @@ export function createDeepWorkerTask(options: CreateDeepWorkerTaskOptions) {
             text = stripBudgetExceededPrefix(settled.detail);
           } else {
             status = "failed";
-            errorMsg = "Deep worker did not produce a completed answer.";
+            const failure = describeUnanswered(settled);
+            errorMsg = failure
+              ? asSentence(failure)
+              : "Deep worker did not produce a completed answer.";
           }
         } catch (err) {
           if (runtime.signal.aborted) throw err;

@@ -107,6 +107,20 @@ POST /mcp | /v1/events | /gotify/message | /ntfy/:topic | /pushover/1/messages.j
 Marking a proactive alert card done persists its correlation in SQLite and
 suppresses redundant follow-ups and digest repeats without calling a model.
 
+### When the model provider fails
+
+A failed model call ends the run as `failed` with a short reason (out of
+credits, key rejected, rate limited, unavailable), never the provider's text.
+The app thread and Telegram say that no reply is coming. A due reminder is sent
+as its own text, marked as unprocessed, and failures caused by the provider
+refusing every call do not pause schedules.
+
+While a provider is out of credits or rejects the key, its sessions show that in
+the app, and one alert goes out through app push, Telegram, and Tell. The outage
+ends, with one more message, when a full agent run on that provider gets its
+answer: a chat reply, a scheduled run, a reminder, or an inbox or watch run.
+Small calls such as triage and titles do not end it.
+
 ### Durable runtime, traces & evals
 
 Turns, tool calls, provider rate-limit waits (`429`/quota resets), DST-safe

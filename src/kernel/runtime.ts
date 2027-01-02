@@ -46,6 +46,7 @@ import { modelRefsEqual } from "../models.ts";
 import type { PolicyGate } from "../policy/gate.ts";
 import { type ContentLabel, joinContentLabel } from "../policy/labels.ts";
 import { createProposePlanTool } from "../policy/plan.ts";
+import { ProviderHealth } from "../provider-health.ts";
 import { ProviderWaitController, type ProviderWaitNotifyEvent } from "../provider-wait.ts";
 import {
   type CreateQuestionInput,
@@ -483,6 +484,7 @@ export interface KernelRuntime {
   readonly deepWorkerTask: ReturnType<typeof createDeepWorkerTask>;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
+  readonly providerHealth: ProviderHealth;
   readonly shadow?: ShadowRunner;
   readonly allExtensions: readonly Extension[];
   readonly allTools: readonly ToolRegistration[];
@@ -517,6 +519,7 @@ export async function assembleKernelRuntime(
   let modelsRef: Models | null = null;
   let allExtensionsRef: readonly Extension[] = [];
   let allToolsRef: readonly ToolRegistration[] = [];
+  let getSessionModelRef: (sessionId: string) => ModelRef = () => options.model;
   let getThinkingLevelRef: (sessionId?: string) => ModelThinkingLevel = () =>
     options.defaultThinkingLevel;
   let onSessionCompactedRef: ((conversationId: ConversationId, summary: string) => void) | null =
@@ -903,6 +906,18 @@ export async function assembleKernelRuntime(
     : undefined;
   shadowRunner?.pruneRetention(nowFn());
 
+  // Schedules run on the deep model or on the main session's, so sessions cover them.
+  const providerHealth = new ProviderHealth(
+    stores.store.appDb,
+    (provider) =>
+      options.model.provider === provider ||
+      options.deepModel.provider === provider ||
+      stores.sessions
+        .list({ includeArchived: true })
+        .some((record) => getSessionModelRef(record.id).provider === provider),
+    nowFn,
+  );
+
   const coreExtension = defineExtension({
     name: "agent",
     tools: coreTools,
@@ -920,6 +935,7 @@ export async function assembleKernelRuntime(
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
+      providerHealth.createGenerationHook(),
       ...(shadowRunner ? [shadowRunner.createGenerationHook(), shadowRunner.createToolHook()] : []),
       compactionHook,
     ],
@@ -962,7 +978,7 @@ export async function assembleKernelRuntime(
     Boolean(options.hasExplicitCompactionModel) || options.compactionModel.provider !== "faux";
 
   try {
-    rawModels = options.buildModels(stores.store.credentials);
+    rawModels = providerHealth.observe(options.buildModels(stores.store.credentials));
     rawModelsRef = rawModels;
     models = stores.spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
@@ -1076,6 +1092,7 @@ export async function assembleKernelRuntime(
       validateUserInput: options.validateUserInput,
       now: nowFn,
     });
+    getSessionModelRef = sessionManager.getModel;
     getThinkingLevelRef = sessionManager.getThinkingLevel;
     onSessionCompactedRef = sessionManager.onSessionCompacted;
 
@@ -1173,6 +1190,7 @@ export async function assembleKernelRuntime(
       deepWorkerTask,
       telemetryHooks,
       waitController,
+      providerHealth,
       ...(shadowRunner ? { shadow: shadowRunner } : {}),
       allExtensions,
       allTools,

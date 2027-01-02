@@ -8,6 +8,7 @@ import type { DeepJobRecord, EnqueueDeepJobInput } from "../deep-worker.ts";
 import type { SessionEventBus } from "../events/bus.ts";
 import { DEFAULT_SESSION_ID, type RunWaitState } from "../events/types.ts";
 import type { ApprovalRecord, PolicyGate } from "../policy/gate.ts";
+import type { ProviderHealth } from "../provider-health.ts";
 import type {
   CreateQuestionInput,
   QuestionRecord,
@@ -28,7 +29,7 @@ import type {
   CreateAgentSessionInput,
   CreateHandoffInput,
   CreateHandoffResult,
-  ReplyResult,
+  KernelSessionManager,
   SessionChangeListener,
   SetSessionModelResult,
   SetThinkingLevelMeta,
@@ -38,6 +39,7 @@ import type {
 export interface KernelService {
   readonly harness: Harness;
   readonly models: Models;
+  readonly providerHealth: ProviderHealth;
   readonly root: Conversation;
   readonly sessions: SessionRegistry;
   readonly store: OwnedStore;
@@ -99,9 +101,7 @@ export interface KernelService {
     whenBusy?: "followUp" | "steer",
     options?: SubmitOptions,
   ): ReturnType<Conversation["submit"]>;
-  waitForReply(
-    submission: Awaited<ReturnType<Conversation["submit"]>>,
-  ): Promise<ReplyResult | null>;
+  waitForReply: KernelSessionManager["waitForReply"];
   ask(
     requestId: string,
     content: UserInput,
@@ -213,6 +213,7 @@ export function createKernelServiceFacade(input: KernelServiceFacadeInput): Kern
     withdrawOpenQuestions: stores.withdrawOpenQuestions,
     getActiveWait: (sessionId?: string) => runtime.waitController.getActiveWait(sessionId),
     getActiveWaitEntries: () => runtime.waitController.getActiveWaitEntries(),
+    providerHealth: runtime.providerHealth,
     retryWaitNow: (runId?: string, sessionId?: string) =>
       runtime.waitController.retryNow(runId, sessionId),
     stop: (background = false, sessionId = DEFAULT_SESSION_ID) =>

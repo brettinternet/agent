@@ -4,6 +4,7 @@ import { Type } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   type Conversation,
+  type ConversationId,
   defineDoc,
   defineTask,
   defineTool,
@@ -11,6 +12,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { extractAssistantText } from "./context.ts";
 import { isNoReply } from "./inbox/store.ts";
+import { describeUnanswered } from "./provider-error.ts";
 
 export type ReminderRecord = {
   id: string;
@@ -37,6 +39,8 @@ export type ReminderFiredEvent = {
   text: string;
   reply: string;
   answerId?: number;
+  /** Set when the model call failed and `reply` is the unprocessed reminder itself. */
+  unprocessed?: { conversationId: ConversationId };
 };
 
 export type ReminderNotifyFn = (reminder: ReminderFiredEvent) => Promise<boolean> | Promise<void>;
@@ -95,6 +99,11 @@ export function createReminderTask(onFire?: ReminderNotifyFn) {
           const entry = await runtime.entry(AssistantEntry, settled.answer, taskContext);
           replyText = extractAssistantText(entry);
         }
+        // A failed call is not NO_REPLY: hand over the reminder itself instead of losing it.
+        const failure = describeUnanswered(settled);
+        if (failure) {
+          replyText = `Reminder not processed, because ${failure.reason}:\n${task.input.text}`;
+        }
 
         const suppressed = isNoReply(replyText);
         if (!suppressed && replyText && onFire) {
@@ -103,6 +112,7 @@ export function createReminderTask(onFire?: ReminderNotifyFn) {
               ...task.input,
               reply: replyText.trim(),
               answerId,
+              ...(failure ? { unprocessed: { conversationId: task.conversationId } } : {}),
             });
           } catch {
             // Notification failure must not block durable completion.

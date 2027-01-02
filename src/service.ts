@@ -114,6 +114,7 @@ import {
   resolveApprovalRisk,
 } from "./policy/gate.ts";
 import { buildPolicyLabelOverrides, type ContentLabel, joinContentLabel } from "./policy/labels.ts";
+import { formatProviderAlert } from "./provider-health.ts";
 import type { ProviderWaitNotifyEvent } from "./provider-wait.ts";
 import type { QuestionRequestHandler } from "./questions/store.ts";
 import { type BoundExtractHelper, createReaderExtractHelper } from "./reader/extension.ts";
@@ -218,6 +219,8 @@ export interface OpenServiceOptions {
 }
 
 export interface AgentService extends KernelService {
+  /** Call once the channels are up: alerts raised before then are delivered now. */
+  startProviderAlerts(sendChat?: (text: string) => Promise<void>): void;
   readonly memory: MemoryStore;
   readonly transcriptIndex: TranscriptIndex;
   readonly watch: WatchStore;
@@ -480,6 +483,20 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
   const tell = new TellNotifier(config.channels.tell, options.runner);
   const escalationTask = createEscalationTask({ tell, now: nowFn });
   const reminderTask = createReminderTask(async (rem) => {
+    // A model answer reaches the app through its run; the unprocessed text has none.
+    if (rem.unprocessed) {
+      stores.events.emitDurable(
+        {
+          type: "message.created",
+          messageId: `msg_rem_${rem.id}`,
+          role: "assistant",
+          origin: "proactive",
+          source: `reminder:${rem.id}`,
+          parts: [{ type: "text", text: rem.reply }],
+        },
+        stores.resolveSessionIdForConversation(rem.unprocessed.conversationId),
+      );
+    }
     if (options.onReminderFired) {
       const delivered = await options.onReminderFired(rem);
       if (delivered !== false) return;
@@ -1465,6 +1482,28 @@ export async function openService(options: OpenServiceOptions): Promise<AgentSer
     },
     runMemoryHygienePass: memoryHygiene.runPass,
     remind: (due, text, id) => scheduleReminder(runtime.root, reminderTask, due, text, id),
+    startProviderAlerts: (sendChat) => {
+      runtime.providerHealth.onAlert(async (alert) => {
+        const { title, body } = formatProviderAlert(alert);
+        stores.events.emitDurable(
+          {
+            type: "message.created",
+            messageId: `msg_provider_${crypto.randomUUID().slice(0, 8)}`,
+            role: "assistant",
+            origin: "proactive",
+            source: "provider",
+            pushUrgency: alert.state === "started" ? "high" : "normal",
+            notificationTag: `provider:${alert.outage.provider}`,
+            parts: [{ type: "text", text: body }],
+          },
+          DEFAULT_SESSION_ID,
+        );
+        await Promise.allSettled([
+          sendChat?.(body),
+          tell.notify({ title, body, level: alert.state === "started" ? "high" : "low" }),
+        ]);
+      });
+    },
     scheduleEscalation: (input, sessionId = DEFAULT_SESSION_ID) =>
       scheduleEscalation(
         runtime.sessionManager.getSessionConversation(sessionId),

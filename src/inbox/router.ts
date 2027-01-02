@@ -11,6 +11,7 @@ import type {
 } from "../config.ts";
 import type { ProactiveFeedbackStore } from "../feedback/store.ts";
 import { deriveWorkspaceLabelFromCwd, normalizeTerminalLabels } from "../herdr/backend.ts";
+import { describeModelError } from "../provider-error.ts";
 import {
   computeNextRun,
   defaultHostTimezone,
@@ -1292,7 +1293,7 @@ export class InboxRouter {
           return { action: "bypassed", reason: failReason };
         }
         this.store.updateDisposition(event.id, "queued", {
-          decisionNote: `triage_failed_queued:${triageOutcome.kind}:${triageOutcome.error.slice(0, 120)}`,
+          decisionNote: `triage_failed_queued:${triageOutcome.kind}:${describeModelError(triageOutcome.error).reason}`,
         });
         return { action: "queued", reason: failReason };
       }

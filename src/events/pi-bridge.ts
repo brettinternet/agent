@@ -18,6 +18,12 @@ import {
 import { isSyntheticHarnessPromptText } from "../context.ts";
 import { parseDirectToolOutput } from "../direct-tool-format.ts";
 import { isNoReply } from "../inbox/store.ts";
+import {
+  asSentence,
+  describeModelError,
+  type ModelFailure,
+  noReplyNotice,
+} from "../provider-error.ts";
 import { isBudgetExceededMessage, stripBudgetExceededPrefix } from "../telemetry/spend-guard.ts";
 import type { SessionEventBus } from "./bus.ts";
 import { rewriteEntryLinksForUsp } from "./history-links.ts";
@@ -387,6 +393,8 @@ export interface AttachPiEventBridgeOptions {
   }) => RunUsagePayload | undefined;
   readonly sessionId?: string;
   readonly now?: () => number;
+  /** Places input that a failed run left queued. */
+  readonly wakeQueue?: () => Promise<void>;
 }
 
 function isSyntheticHarnessPrompt(parts: readonly MessagePart[]): boolean {
@@ -412,7 +420,11 @@ interface TrackedRun {
   approvalBlockedInRun?: boolean;
   failedError?: string;
   budgetExceededError?: string;
+  /** Set by a failed model call and cleared again when a retry answers. */
+  modelFailure?: { failure: ModelFailure; messageId: string; entryId: number };
   stopped?: boolean;
+  /** The user sent a message into this run, whatever started it. */
+  userWaiting?: boolean;
 }
 
 /**
@@ -738,6 +750,17 @@ export async function attachPiEventBridge(
             resetMessageStreamState();
             break;
           }
+          if (message.stopReason === "error" && activeRun) {
+            activeRun.modelFailure = {
+              failure: describeModelError(message.errorMessage),
+              messageId,
+              entryId: event.entry.id,
+            };
+            currentMessageId = null;
+            resetMessageStreamState();
+            break;
+          }
+          if (activeRun) activeRun.modelFailure = undefined;
           for (const [idx, block] of message.content.entries()) {
             emitBlockDelta(runId, messageId, idx, block);
           }
@@ -808,11 +831,14 @@ export async function attachPiEventBridge(
           // USP user messages and Telegram question quick-replies are persisted directly via
           // `service.events.emitDurable` with their exact reply_to, option_id, and clean text.
           const preEmittedMsgId = requestId ? extractPreEmittedMessageId(requestId) : null;
+          const classified = requestId ? classifyRequestIds([requestId]) : undefined;
+          if (activeRun && (preEmittedMsgId || classified?.origin === "user")) {
+            activeRun.userWaiting = true;
+          }
           if (preEmittedMsgId) {
             options.bus.bindEntryToMessage(sessionId, event.entry.id, preEmittedMsgId);
             break;
           }
-          const classified = requestId ? classifyRequestIds([requestId]) : undefined;
           const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
           if (origin !== "user") break;
           const channel = requestId?.startsWith("tg:") ? "telegram" : activeRun?.channel;
@@ -956,7 +982,11 @@ export async function attachPiEventBridge(
 
       case "task_failed": {
         if (activeRun) {
-          activeRun.failedError = event.message;
+          // Model task errors quote the provider; tool and other task errors are ours.
+          activeRun.failedError =
+            event.kind === "pi.generation" || event.kind === "pi.compaction"
+              ? asSentence(describeModelError(event.message))
+              : event.message;
         }
         break;
       }
@@ -989,15 +1019,33 @@ export async function attachPiEventBridge(
             ? "budget_exceeded"
             : finished.stopped
               ? "stopped"
-              : finished.failedError
+              : finished.failedError || finished.modelFailure
                 ? "failed"
                 : "completed";
+          // Only someone waiting for an answer is told in the thread; other runs just fail.
+          const unanswered = status === "failed" ? finished.modelFailure : undefined;
+          if (unanswered && (finished.origin === "user" || finished.userWaiting)) {
+            options.bus.emitDurable(
+              {
+                type: "message.created",
+                messageId: unanswered.messageId,
+                role: "assistant",
+                origin: "user",
+                runId: finished.runId,
+                entryId: unanswered.entryId,
+                parts: [{ type: "text", text: noReplyNotice(unanswered.failure) }],
+              },
+              sessionId,
+            );
+          }
           const finishError =
             status === "budget_exceeded"
               ? finished.budgetExceededError
-              : status === "failed"
-                ? finished.failedError
-                : undefined;
+              : unanswered
+                ? asSentence(unanswered.failure)
+                : status === "failed"
+                  ? finished.failedError
+                  : undefined;
           const usage = options.resolveRunUsage?.({
             sessionId,
             runId: finished.runId,
@@ -1016,6 +1064,7 @@ export async function attachPiEventBridge(
             sessionId,
           );
         }
+        void options.wakeQueue?.().catch(() => {});
         break;
       }
 
@@ -1037,10 +1086,19 @@ export async function attachPiEventBridge(
   };
 
   stream.start(async (events) => {
+    // A commit lists its entries before the submissions that placed them. Read those first, so that
+    // input placed after a restart still finds its request id.
     for (const ev of events) {
+      if (ev.type === "submission") await handleEvent(ev);
+    }
+    for (const ev of events) {
+      if (ev.type === "submission") continue;
       await handleEvent(ev);
     }
   });
+
+  // A restart between a failed run and its wake-up leaves the queue behind.
+  void options.wakeQueue?.().catch(() => {});
 
   return {
     getActiveRuns() {

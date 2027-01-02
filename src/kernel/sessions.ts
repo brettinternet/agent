@@ -6,12 +6,16 @@ import {
   type Models,
   type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import {
   AssistantEntry,
+  CompactionEntry,
   type Conversation,
   type ConversationId,
   type defineExtension,
+  type EntryId,
   type Harness,
+  InboxDoc,
   LiveDoc,
   type ModelRef,
   type ToolRegistration,
@@ -46,6 +50,7 @@ import {
 } from "../handoff.ts";
 import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
+import { describeUnanswered, noReplyNotice } from "../provider-error.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
 import {
@@ -66,9 +71,12 @@ import { extractSourceHostsFromTurn, type TurnEnvelopeStore } from "./prefix.ts"
 
 export interface ReplyResult {
   entryId: number;
-  answerId: number;
+  /** Absent when there is no answer entry and `text` is a notice. */
+  answerId?: number;
+  /** The failed run a notice is about, so it is shown once however many messages were waiting. */
+  failureId?: number;
   text: string | null;
-  status?: "completed" | "budget_exceeded";
+  status?: "completed" | "budget_exceeded" | "failed";
   /** Ephemeral conversation ID when the turn executed outside a persistent session (e.g. inbox digests). */
   conversationId?: ConversationId;
 }
@@ -257,8 +265,13 @@ export interface KernelSessionManager {
     whenBusy?: "followUp" | "steer",
     submitOptions?: SubmitOptions,
   ): ReturnType<Conversation["submit"]>;
+  /**
+   * `null` means there is no answer. With `explainFailure`, a failed model call instead returns
+   * the notice to show whoever is waiting, as `status: "failed"`.
+   */
   waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
+    options?: { readonly explainFailure?: boolean },
   ): Promise<ReplyResult | null>;
   ask(
     requestId: string,
@@ -390,9 +403,32 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       },
       sessionId,
       now: deps.now,
+      wakeQueue: () => wakeQueue(sessionId, conversationId),
     });
     deps.sessionBridges.set(sessionId, bridge);
     return bridge;
+  }
+
+  /**
+   * A failed run leaves input queued behind it unplaced, so its caller would wait forever. Any
+   * submission to the idle conversation places the queue; this one adds nothing to the context.
+   */
+  async function wakeQueue(sessionId: string, conversationId: ConversationId): Promise<void> {
+    if (deps.isClosing()) return;
+    const conv =
+      deps.sessionConversations.get(sessionId) ??
+      (sessionId === DEFAULT_SESSION_ID ? deps.root : undefined);
+    const inbox = await deps.harness.snapshot(InboxDoc, conversationId, context);
+    const live = await deps.harness.snapshot(LiveDoc, conversationId, context);
+    if (!conv || !inbox?.items.length || live?.run) return;
+    await conv.submit(
+      {
+        type: "write",
+        requestId: `queue-wake:${randomUUID()}`,
+        entry: { kind: "agent.queue_wake" },
+      },
+      context,
+    );
   }
 
   function getSessionConversation(sessionId = DEFAULT_SESSION_ID): Conversation {
@@ -1219,8 +1255,26 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     return submission;
   }
 
+  /** The error that ended the run holding `from`: the first one the run did not recover from. */
+  async function failedRunEntry(conv: Conversation, from: EntryId): Promise<number | undefined> {
+    const page = await conv.entries({ minEntryId: from }, 200, undefined, context);
+    const entries = page.items.toReversed();
+    return entries.find((entry, i) => {
+      const message = entry.model?.[0];
+      const next = entries[i + 1];
+      return (
+        message?.role === "assistant" &&
+        message.stopReason === "error" &&
+        next?.model?.[0]?.role !== "assistant" &&
+        // An overflow that a compaction follows is retried in the same run.
+        !(next?.kind === CompactionEntry.kind && isContextOverflow(message))
+      );
+    })?.id;
+  }
+
   async function waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
+    options: { readonly explainFailure?: boolean } = {},
   ): Promise<ReplyResult | null> {
     const ephemeralDigest = ephemeralDigestSubmissions.get(submission.id);
     if (ephemeralDigest) {
@@ -1241,7 +1295,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
             runError = stripBudgetExceededPrefix(settled.detail);
             return {
               entryId: settled.entry ?? 0,
-              answerId: 0,
               text: runError,
               status: "budget_exceeded",
               conversationId: ephemeralDigest.conv.id,
@@ -1299,23 +1352,23 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     const settled = await submission.wait(context);
     const sessionId = submissionToSession.get(submission.id) ?? DEFAULT_SESSION_ID;
     submissionToSession.delete(submission.id);
+    const conv = deps.sessionConversations.get(sessionId) ?? deps.root;
     if (settled.status !== "done" || settled.type !== "input") {
-      if (
+      const budget =
         settled.status === "unanswered" &&
         settled.type === "input" &&
         typeof settled.detail === "string" &&
         isBudgetExceededMessage(settled.detail)
-      ) {
-        return {
-          entryId: settled.entry ?? 0,
-          answerId: 0,
-          text: stripBudgetExceededPrefix(settled.detail),
-          status: "budget_exceeded",
-        };
-      }
-      return null;
+          ? stripBudgetExceededPrefix(settled.detail)
+          : null;
+      const failure = options.explainFailure ? describeUnanswered(settled) : null;
+      if (budget === null && !failure) return null;
+      const entry = settled.type === "input" ? settled.entry : undefined;
+      const failureId = entry === undefined ? undefined : await failedRunEntry(conv, entry);
+      const notice = { entryId: entry ?? 0, ...(failureId === undefined ? {} : { failureId }) };
+      if (budget !== null) return { ...notice, text: budget, status: "budget_exceeded" };
+      return failure ? { ...notice, text: noReplyNotice(failure), status: "failed" } : null;
     }
-    const conv = deps.sessionConversations.get(sessionId) ?? deps.root;
     const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
     void maybeAutoCompact(sessionId).catch(() => {});
     return {

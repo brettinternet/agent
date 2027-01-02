@@ -1324,6 +1324,8 @@ export function createSkillScriptTask(options: CreateSkillScriptTaskOptions) {
               errorMessage: cp.errorMessage,
               outputText: cp.outputText,
             });
+            // No answer at all, unlike NO_REPLY: report the script error itself.
+            escalationFailed = escalationReply === null;
           } catch (err) {
             if (runtime.signal.aborted) throw err;
             escalationFailed = true;
@@ -1337,7 +1339,7 @@ export function createSkillScriptTask(options: CreateSkillScriptTaskOptions) {
           trigger: input.trigger,
           status: options.onEscalate && !escalationFailed ? "escalated" : "failed",
           sha256: cp.sha256,
-          notify: Boolean(escalationReply && !isNoReply(escalationReply)),
+          notify: escalationReply ? !isNoReply(escalationReply) : escalationFailed,
           notificationTitle: `Skill script error: ${input.scriptRef}`,
           notificationText: escalationReply
             ? boundNotificationText(escalationReply)

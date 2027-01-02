@@ -804,7 +804,7 @@ async function main() {
           { conversational: true, receivedAt: msg.receivedAt },
         );
         return {
-          wait: () => service.waitForReply(submission),
+          wait: () => service.waitForReply(submission, { explainFailure: true }),
         };
       },
       onApprovalDecision: async (event) => {
@@ -828,8 +828,8 @@ async function main() {
         service,
         broker: questionBroker,
         whenBusy: config.channels.telegram.when_busy,
-        sendReply: async (chatId, text, entryId) => {
-          await telegram?.sendText(chatId, text, { entryId });
+        sendReply: async (chatId, reply) => {
+          await telegram?.sendReply(chatId, reply);
         },
       }),
       onScheduleAction: (event) => executeScheduleAction(service, event.action, event.scheduleId),
@@ -925,6 +925,10 @@ async function main() {
     unharness.start();
     void unharness.refreshLiveVoiceModels();
   }
+  service.startProviderAlerts(async (text) => {
+    const chatId = telegram?.getLastChatId();
+    if (telegram && chatId) await telegram.sendText(chatId, text);
+  });
   attentionMonitor?.start();
   keepalive?.start(config.supervision.attention.refresh_seconds * 1000);
   service.brief.observeMode(service.supervision.getStatus().mode);

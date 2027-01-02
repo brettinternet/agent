@@ -27,6 +27,7 @@ import type {
   InlineKeyboardButton,
   SlashCommandReply,
   SubmittedMessage,
+  SubmittedReply,
 } from "./types.ts";
 
 const MAX_TELEGRAM_CHUNK = 3400;
@@ -1027,16 +1028,7 @@ export class TelegramChannel implements Channel {
             this.recordMessageEntry(chatId, messageId, reply.entryId);
           }
         }
-        if (reply.text && !isNoReply(reply.text)) {
-          const dedupKey =
-            reply.answerId !== undefined ? `${chatId}:${String(reply.answerId)}` : null;
-          if (!dedupKey || !this.sentAnswers.has(dedupKey)) {
-            if (dedupKey) this.recordSentAnswer(dedupKey);
-            await this.sendText(chatId, reply.text, {
-              entryId: typeof reply.answerId === "number" ? reply.answerId : undefined,
-            });
-          }
-        }
+        await this.sendReply(chatId, reply);
       }
     } catch {
       // Closed harness or transient send error; cleaned up in finally.
@@ -1046,6 +1038,23 @@ export class TelegramChannel implements Channel {
         await this.clearReactions(chatId, messageIds);
       }
     }
+  }
+
+  /** Sends a run's answer or failure notice once, however many messages were waiting for it. */
+  async sendReply(
+    chatId: string,
+    reply: Pick<SubmittedReply, "text" | "answerId" | "failureId">,
+  ): Promise<void> {
+    if (!reply.text || isNoReply(reply.text)) return;
+    const id = reply.answerId ?? reply.failureId;
+    if (id !== undefined) {
+      const key = `${chatId}:${String(id)}`;
+      if (this.sentAnswers.has(key)) return;
+      this.recordSentAnswer(key);
+    }
+    await this.sendText(chatId, reply.text, {
+      entryId: typeof reply.answerId === "number" ? reply.answerId : undefined,
+    });
   }
 
   /** Flushes all buffered messages and waits for their durable submission. */
