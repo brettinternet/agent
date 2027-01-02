@@ -70,15 +70,30 @@ export function formatModelChoiceLabel(ref: ModelRef, model?: { readonly name?: 
     : ref.modelId;
 }
 
+export interface FallbackModel extends ModelRef {
+  readonly thinkingLevel?: ModelThinkingLevel;
+  readonly maxTokens?: number;
+}
+
 export function resolveFallbackModelRefs(
-  fallbacks?: ReadonlyArray<{ readonly provider: SupportedProvider; readonly id?: string }>,
-): ModelRef[] {
+  fallbacks?: ReadonlyArray<{
+    readonly provider: SupportedProvider;
+    readonly id?: string;
+    readonly thinking?: ModelThinkingLevel;
+    readonly max_tokens?: number;
+  }>,
+): FallbackModel[] {
   if (!fallbacks || fallbacks.length === 0) return [];
-  const refs: ModelRef[] = [];
+  const refs: FallbackModel[] = [];
   for (const fb of fallbacks) {
     const modelId = fb.id?.trim() || DEFAULT_MODEL_BY_PROVIDER[fb.provider];
     if (!modelId) continue;
-    refs.push({ provider: fb.provider, modelId });
+    refs.push({
+      provider: fb.provider,
+      modelId,
+      thinkingLevel: fb.thinking,
+      maxTokens: fb.max_tokens,
+    });
   }
   return refs;
 }

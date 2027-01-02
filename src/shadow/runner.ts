@@ -60,6 +60,8 @@ export interface ShadowRunnerOptions {
   readonly resolveToolLabel: (toolName: string, args: Record<string, unknown>) => ToolLabel;
   readonly resolveConversationMeta: (conversationId: ConversationId) => {
     readonly caller: TelemetryCaller;
+    /** Provider of the session's chosen model; an answer from another one came from a backup. */
+    readonly provider?: string;
     readonly sessionId?: string;
     readonly runId?: string;
   };
@@ -390,6 +392,11 @@ export class ShadowRunner {
         const meta = this.resolveConversationMeta(api.conversationId);
         if (!captured.runId && meta.runId) {
           captured.runId = meta.runId;
+        }
+        if (meta.provider && message.provider !== meta.provider) {
+          this.activePrimaryTurns.delete(api.conversationId);
+          if (message.stopReason === "toolUse") this.unsampledTurns.add(api.conversationId);
+          return;
         }
 
         const resolvedCost = this.spendGuard.resolveCost(

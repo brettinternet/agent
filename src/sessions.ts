@@ -266,6 +266,7 @@ export async function generateSessionTitle(
               : { costUsd: res.usage?.cost?.total ?? 0, source: "provider" as const };
             span.setAttributes(
               sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.SYSTEM]: res.provider,
                 [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
                 [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,
                 [GEN_AI_ATTRS.USAGE_OUTPUT_TOKENS]: res.usage?.output ?? 0,

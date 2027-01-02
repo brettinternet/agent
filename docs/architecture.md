@@ -46,6 +46,23 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
   next successful small call. Sessions on that provider, archived ones included,
   show `SessionSummary.error` while it lasts, and each outage is logged and
   announced once, across restarts.
+- `ProviderHealth.withBackup` wraps the observed `Models` inside the wait
+  controller and the spend guard, so every caller is covered (the shadow runner
+  uses the unwrapped one). A refused call that has streamed nothing goes to the
+  first entry of `models.fallbacks` on another provider that works, and the wait
+  controller then waits for that one as usual. `beforeRequest` marks agent runs:
+  one per 15 minutes tries a refusing provider first and stays on it through its
+  tool calls, until a call fails or is stopped. Small calls do so only for a
+  provider no run can use. If nobody answers, the call reports the requested
+  model's own error. Runs use the entry's `thinking`; small calls keep theirs,
+  because their output limit is short. pi-ai adapts thinking, tool call ids,
+  images and deferred tools of another provider's messages, and a context too
+  long for the backup is compacted. `provider_outages.backup` holds the fallback
+  that last answered, and alerts and session errors name only that one. A new
+  outage is held back until the call that found it is over, at most 30 seconds,
+  so one alert covers every provider that call found refusing. Answers carry
+  their real provider and model into the spend ledger, traces and
+  `run.finished.usage.model_id`.
 - Schedule runs that fail with out of credits, key rejected, or unavailable do
   not count toward the three-failure pause. Already paused schedules stay
   paused.

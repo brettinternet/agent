@@ -42,7 +42,7 @@ import {
   type MessagePart,
 } from "../events/types.ts";
 import { createHandoffTool } from "../handoff.ts";
-import { modelRefsEqual } from "../models.ts";
+import { modelRefsEqual, resolveFallbackModelRefs } from "../models.ts";
 import type { PolicyGate } from "../policy/gate.ts";
 import { type ContentLabel, joinContentLabel } from "../policy/labels.ts";
 import { createProposePlanTool } from "../policy/plan.ts";
@@ -703,7 +703,7 @@ export async function assembleKernelRuntime(
         completion.status === "completed" ? undefined : completion.error,
       );
       const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
-        fallbackModelId: completion.model.modelId,
+        fallbackModelId: providerHealth.answeringModel(completion.model).modelId,
         fallbackThinkingLevel: completion.thinkingLevel,
       });
       stores.transientConversationToSession.delete(completion.childConversationId);
@@ -767,7 +767,7 @@ export async function assembleKernelRuntime(
         deepWorkerConversations.delete(aborted.childConversationId);
       }
       const deepUsage = computeRunUsageForRun(parentSessionId, deepRunId, {
-        fallbackModelId: options.deepModel.modelId,
+        fallbackModelId: providerHealth.answeringModel(options.deepModel).modelId,
         fallbackThinkingLevel: options.deepThinkingLevel,
       });
       stores.getActiveSubagentsMap(parentSessionId).delete(aborted.id);
@@ -895,6 +895,7 @@ export async function assembleKernelRuntime(
           const sessionId = stores.resolveSessionIdForConversation(conversationId);
           return {
             caller: "main",
+            provider: getSessionModelRef(sessionId).provider,
             sessionId,
             runId: stores.sessionBridges.get(sessionId)?.getCurrentRunId(),
           };
@@ -915,6 +916,7 @@ export async function assembleKernelRuntime(
       stores.sessions
         .list({ includeArchived: true })
         .some((record) => getSessionModelRef(record.id).provider === provider),
+    resolveFallbackModelRefs(config.models.fallbacks),
     nowFn,
   );
 
@@ -978,8 +980,9 @@ export async function assembleKernelRuntime(
     Boolean(options.hasExplicitCompactionModel) || options.compactionModel.provider !== "faux";
 
   try {
-    rawModels = providerHealth.observe(options.buildModels(stores.store.credentials));
-    rawModelsRef = rawModels;
+    // A shadow run measures its own candidate, so no backup stands in for it.
+    rawModelsRef = providerHealth.observe(options.buildModels(stores.store.credentials));
+    rawModels = providerHealth.withBackup(rawModelsRef);
     models = stores.spendGuard.wrapModels(waitController.wrapModels(rawModels));
     modelsRef = models;
     options.onModelsReady?.(models);
@@ -1073,6 +1076,7 @@ export async function assembleKernelRuntime(
       spendGuard: stores.spendGuard,
       telemetryHooks,
       waitController,
+      providerHealth,
       envelopeStore,
       restrictedHosts: options.restrictedHosts,
       restrictedMcpServers: options.restrictedMcpServers,
@@ -1260,6 +1264,7 @@ export async function assembleKernelRuntime(
       getSessionArtifactLabels,
       async close() {
         closing = true;
+        providerHealth.close();
         clearInterval(stores.telemetryRetentionTimer);
         autoTitleAbort.abort();
         for (const bridge of stores.sessionBridges.values()) {

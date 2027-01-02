@@ -291,6 +291,7 @@ export class FollowupTriageRunner {
               const missReason = extractCacheMissReason(res);
               span.setAttributes(
                 sanitizeSpanAttributes({
+                  [GEN_AI_ATTRS.SYSTEM]: res.provider,
                   [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
                   [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],
                   [GEN_AI_ATTRS.USAGE_INPUT_TOKENS]: res.usage?.input ?? 0,

@@ -828,7 +828,12 @@ describe("AgentService core durability, security, and approval gates", () => {
       return true;
     }) as typeof process.stderr.write;
     const open = async () => {
-      const service = await openService({ directory, buildModels: () => f.models, model: f.model });
+      const service = await openService({
+        directory,
+        buildModels: () => f.models,
+        model: f.model,
+        config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+      });
       service.startProviderAlerts(async (body) => {
         alerts.push(body);
       });
@@ -873,6 +878,146 @@ describe("AgentService core durability, security, and approval gates", () => {
       "provider-outage: side refuses model calls (out of credits)\n",
       "provider-outage: side model calls work again\n",
     ]);
+  });
+
+  it("answers with the backup during an outage, prices it as the backup, and returns afterwards", async () => {
+    const directory = await testDirectory();
+    const refused = () =>
+      fauxAssistantMessage([], { stopReason: "error", errorMessage: "402: Insufficient credits" });
+    const toolUse = () =>
+      fauxAssistantMessage(fauxToolCall("host_time", {}), { stopReason: "toolUse" });
+    const f = fake([refused()]);
+    const backup = fauxProvider({
+      provider: "openrouter",
+      models: [{ id: "backup-1", name: "Backup One" }],
+    });
+    backup.setResponses([
+      toolUse(),
+      ...Array.from({ length: 4 }, () => fauxAssistantMessage("Backup answer")),
+    ]);
+    f.models.setProvider(backup.provider);
+    const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
+      models: { fallbacks: [{ provider: "faux" }, { provider: "openrouter", id: "backup-1" }] },
+    });
+    const alerts: string[] = [];
+    let later = 0;
+    const open = async () => {
+      const service = await openService({
+        directory,
+        buildModels: () => f.models,
+        model: f.model,
+        config,
+        fallbackRates: { "openrouter/backup-1": { input: 1, output: 1 } },
+        now: () => Date.now() + later,
+      });
+      service.startProviderAlerts(async (body) => {
+        alerts.push(body);
+      });
+      return service;
+    };
+
+    let service = await open();
+    try {
+      // The call that finds the outage is answered, and so is the one after its tool call.
+      expect(await service.ask("backup-1", "First question")).toBe("Backup answer");
+      await waitFor(() => alerts.length === 1);
+      expect(alerts[0]).toBe(
+        "Faux is out of credits. Backup One on OpenRouter answers in the meantime. Add credits to your Faux account to switch back.",
+      );
+      expect(service.getModel()).toEqual(f.model);
+      const finished = () =>
+        service.events
+          .history()
+          .events.flatMap((ev) => (ev.data.type === "run.finished" ? [ev.data] : []));
+      await waitFor(() => finished().length === 1);
+      expect(finished()[0]?.status).toBe("completed");
+      expect(finished()[0]?.usage?.model_id).toBe("backup-1");
+      const ledger = service.store.appDb
+        .prepare("SELECT provider, model, requests, cost_usd FROM spend_ledger")
+        .all() as Array<{ provider: string; model: string; requests: number; cost_usd: number }>;
+      expect(ledger).toHaveLength(1);
+      expect(ledger[0]).toMatchObject({ provider: "openrouter", model: "backup-1", requests: 2 });
+      expect(ledger[0]?.cost_usd).toBeGreaterThan(0);
+      await service.close();
+
+      service = await open();
+      const small = async () => {
+        const model = service.models.getModel("faux", "faux-1");
+        if (!model) throw new Error("Missing faux model");
+        const messages = [{ role: "user" as const, content: "triage", timestamp: 0 }];
+        return (await service.models.completeSimple(model, { messages })).provider;
+      };
+      expect(await service.ask("backup-2", "Second question")).toBe("Backup answer");
+      later = 16 * 60_000;
+      expect(await small()).toBe("openrouter");
+      expect(f.provider.state.callCount).toBe(1);
+
+      // One run tries the provider again, is refused, and still gets its answer.
+      f.provider.setResponses([refused()]);
+      expect(await service.ask("backup-3", "Third question")).toBe("Backup answer");
+      expect(f.provider.state.callCount).toBe(2);
+      expect(alerts).toHaveLength(1);
+
+      // A run that gets through stays on the provider after its tool call and ends the outage.
+      later += 16 * 60_000;
+      f.provider.setResponses([toolUse(), answer(), answer()]);
+      expect(await service.ask("backup-4", "Fourth question")).toBe("Synthetic answer");
+      await waitFor(() => alerts.length === 2);
+      expect(alerts[1]).toBe("Faux accepts model calls again.");
+      expect(await small()).toBe("faux");
+      expect(alerts).toHaveLength(2);
+
+      // A new outage that the backup cannot bridge either is one alert, and promises nothing.
+      f.provider.setResponses([refused()]);
+      backup.setResponses([refused()]);
+      expect(await service.ask("backup-5", "Fifth question")).toBeNull();
+      await waitFor(() => alerts.length === 3);
+      expect(alerts[2]).toStartWith(
+        "Faux is out of credits. OpenRouter is out of credits. Replies",
+      );
+      expect(service.providerHealth.status("faux")?.backup).toBeNull();
+
+      // A try that fails after its first words does not keep the conversation on the provider.
+      later += 16 * 60_000;
+      f.provider.setResponses([
+        fauxAssistantMessage("Partial", { stopReason: "error", errorMessage: "invalid request" }),
+      ]);
+      backup.setResponses([fauxAssistantMessage("Backup answer")]);
+      expect(await service.ask("backup-6", "Sixth question")).toBeNull();
+      expect(await service.ask("backup-7", "Seventh question")).toBe("Backup answer");
+      expect(service.providerHealth.status("faux")?.backup?.id).toBe("backup-1");
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("does not use a fallback on the refused provider", async () => {
+    const f = fake([
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "401: invalid api key" }),
+      answer(),
+    ]);
+    const service = await openService({
+      directory: await testDirectory(),
+      buildModels: () => f.models,
+      model: f.model,
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        models: { fallbacks: [{ provider: "faux" }] },
+      }),
+    });
+    const alerts: string[] = [];
+    service.startProviderAlerts(async (body) => {
+      alerts.push(body);
+    });
+    try {
+      expect(await service.ask("same-1", "First question")).toBeNull();
+      await waitFor(() => alerts.length === 1);
+      expect(alerts[0]).toContain("are stopped");
+      expect(await service.ask("same-2", "Second question")).toBe("Synthetic answer");
+    } finally {
+      await service.close();
+    }
   });
 
   it("keeps each waiting message's id when it is placed after a restart", async () => {

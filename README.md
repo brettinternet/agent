@@ -119,7 +119,17 @@ While a provider is out of credits or rejects the key, its sessions show that in
 the app, and one alert goes out through app push, Telegram, and Tell. The outage
 ends, with one more message, when a full agent run on that provider gets its
 answer: a chat reply, a scheduled run, a reminder, or an inbox or watch run.
-Small calls such as triage and titles do not end it.
+Small calls such as triage and titles end it only for a provider that no full
+run uses.
+
+With a model from another provider in `models.fallbacks`, work continues during
+the outage: that model answers every call, starting with the one that found the
+outage. The alert is sent when that call is over, or after 30 seconds, and it
+and the app name the model once it has answered. Each run's details show the
+model that replied; the session keeps its chosen model. While there is work, one
+agent run every 15 minutes tries the refusing provider first, and everything
+returns to it once it answers. Rate limits and overload still wait and retry.
+Spend limits count the backup at its own price.
 
 ### Durable runtime, traces & evals
 
