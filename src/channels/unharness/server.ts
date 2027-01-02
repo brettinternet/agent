@@ -1723,9 +1723,12 @@ export class UnharnessChannel {
   private syncSessionError(sessionId: string): void {
     const runtime = this.streams.sessionRuntimes.get(sessionId);
     if (!runtime) return;
-    const outage = this.service.providerHealth.get(this.service.getModel(sessionId).provider);
-    const next = outage ? outageSessionError(outage) : null;
-    if ((runtime.log.getSummary().error?.message ?? null) === (next?.message ?? null)) return;
+    const health = this.service.providerHealth;
+    const { provider } = this.service.getModel(sessionId);
+    const outage = health.get(provider);
+    const next = outage ? outageSessionError(outage, health.backupFor(provider)) : null;
+    const shown = runtime.log.getSummary().error;
+    if (shown?.message === next?.message && shown?.hint === next?.hint) return;
     runtime.log.setSessionError(next);
   }
 

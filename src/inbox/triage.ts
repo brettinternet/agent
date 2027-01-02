@@ -444,7 +444,8 @@ export class InboxTriageRunner {
       return { ok: false, kind: "invalid_json", error: parsed.error };
     }
 
-    if (this.onEvaluated) {
+    // An answer from another provider came from a backup and says nothing about the primary.
+    if (this.onEvaluated && response.provider === model.provider) {
       const primaryLatencyMs = Math.max(0, this.now() - startedAt);
       const primaryCostUsd =
         completion.costUsd ??
@@ -587,6 +588,7 @@ async function runIsolatedCompletion(
               : null;
             span.setAttributes(
               sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.SYSTEM]: res.provider,
                 [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
                 ...(res.responseId ? { [GEN_AI_ATTRS.RESPONSE_ID]: res.responseId } : {}),
                 [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],

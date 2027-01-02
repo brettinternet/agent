@@ -121,6 +121,14 @@ ends, with one more message, when a full agent run on that provider gets its
 answer: a chat reply, a scheduled run, a reminder, or an inbox or watch run.
 Small calls such as triage and titles do not end it.
 
+With a model from another provider in `models.fallbacks`, work continues during
+the outage: that model answers every call, starting with the one that found the
+outage. The alert and the app name it, and each run's details show the model
+that replied; the session keeps its chosen model. While there is work, one agent
+run every 15 minutes tries the refusing provider first, and everything returns
+to it once it answers. Rate limits and overload still wait and retry. Spend
+limits count the backup at its own price.
+
 ### Durable runtime, traces & evals
 
 Turns, tool calls, provider rate-limit waits (`429`/quota resets), DST-safe

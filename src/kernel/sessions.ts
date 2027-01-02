@@ -51,6 +51,7 @@ import {
 import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
 import { describeUnanswered, noReplyNotice } from "../provider-error.ts";
+import type { ProviderHealth } from "../provider-health.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
 import {
@@ -194,6 +195,7 @@ export interface KernelSessionManagerDeps {
   readonly spendGuard: SpendGuard;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
+  readonly providerHealth: ProviderHealth;
   readonly envelopeStore: TurnEnvelopeStore;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly restrictedMcpServers: ReadonlySet<string>;
@@ -385,7 +387,7 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       conversationId,
       bus: deps.events,
       artifacts: deps.artifacts,
-      getModelRef: () => getModel(sessionId),
+      getModelRef: () => deps.providerHealth.answeringModel(getModel(sessionId)),
       getActiveWaitForRun: (runId) => deps.waitController.getActiveWaitForRun(runId),
       onRunStart: (runId) => {
         deps.telemetryHooks.bindRunId(conversationId, runId);

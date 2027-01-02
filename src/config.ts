@@ -291,7 +291,11 @@ export const ModelsConfigSchema = z.object({
   deep: ModelProfileSchema.optional(),
   triage: ModelProfileSchema.optional(),
   compaction: ModelProfileSchema.optional(),
-  fallbacks: z.array(FallbackModelProfileSchema).default([]),
+  fallbacks: z
+    .array(
+      FallbackModelProfileSchema.extend({ max_tokens: z.number().int().positive().optional() }),
+    )
+    .default([]),
   wait: ProviderWaitConfigSchema.default(DEFAULT_PROVIDER_WAIT_CONFIG),
   shadow: ShadowModelConfigSchema.default(() => ({
     ...DEFAULT_SHADOW_MODEL_CONFIG,

@@ -26,7 +26,9 @@ models:
   #   provider: openrouter
   #   id: google/gemini-2.5-flash
   #   thinking: off
-  # Optional ordered fallback model profiles.
+  # Optional ordered models (provider, id, thinking, max_tokens), also offered in the model picker.
+  # While a provider is out of credits or rejects its key, the first one on another provider that
+  # works answers instead.
   fallbacks: []
   # Durable wait policy for provider rate limits, quota resets, and transient errors.
   wait:

@@ -329,7 +329,13 @@ export function formatProviderWaitNotification(wait: RunWaitState, nowMs = Date.
   return `Waiting on ${provider} ${label} — retrying automatically. Use /stop to cancel.`;
 }
 
-function createAbortedAssistantMessage(model: Model<string>, nowMs: number): AssistantMessage {
+/** An empty answer for a call that ended before any provider gave one. */
+export function createFailedAssistantMessage(
+  model: Model<string>,
+  stopReason: "error" | "aborted",
+  errorMessage: string,
+  nowMs: number,
+): AssistantMessage {
   return {
     role: "assistant",
     content: [],
@@ -344,10 +350,14 @@ function createAbortedAssistantMessage(model: Model<string>, nowMs: number): Ass
       totalTokens: 0,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
-    stopReason: "aborted",
-    errorMessage: "Request was aborted.",
+    stopReason,
+    errorMessage,
     timestamp: nowMs,
   };
+}
+
+function createAbortedAssistantMessage(model: Model<string>, nowMs: number): AssistantMessage {
+  return createFailedAssistantMessage(model, "aborted", "Request was aborted.", nowMs);
 }
 
 function rowToWaitState(row: PersistedWaitRow): RunWaitState {
@@ -1030,24 +1040,8 @@ export class ProviderWaitController {
         this.emitWaitUpdate(currentSessionId, currentRunId, null);
       }
     } catch (error) {
-      const msg: AssistantMessage = {
-        role: "assistant",
-        content: [],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: "error",
-        errorMessage: error instanceof Error ? error.message : String(error),
-        timestamp: this.now(),
-      };
+      const text = error instanceof Error ? error.message : String(error);
+      const msg = createFailedAssistantMessage(model, "error", text, this.now());
       outer.push({ type: "error", reason: "error", error: msg });
       outer.end(msg);
     }

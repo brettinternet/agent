@@ -348,6 +348,7 @@ export async function extract(
               : null;
             span.setAttributes(
               sanitizeSpanAttributes({
+                [GEN_AI_ATTRS.SYSTEM]: res.provider,
                 [GEN_AI_ATTRS.RESPONSE_MODEL]: res.responseModel ?? res.model,
                 ...(res.responseId ? { [GEN_AI_ATTRS.RESPONSE_ID]: res.responseId } : {}),
                 [GEN_AI_ATTRS.RESPONSE_FINISH_REASONS]: [res.stopReason],
