@@ -116,8 +116,10 @@ as its own text, marked as unprocessed, and failures caused by the provider
 refusing every call do not pause schedules.
 
 While a provider is out of credits or rejects the key, its sessions show that in
-the app, and one alert goes out through app push, Telegram, and Tell, followed
-by one message when replies work again.
+the app, and one alert goes out through app push, Telegram, and Tell. The outage
+ends, with one more message, when a full agent run on that provider gets its
+answer: a chat reply, a scheduled run, a reminder, or an inbox or watch run.
+Small calls such as triage and titles do not end it.
 
 ### Durable runtime, traces & evals
 

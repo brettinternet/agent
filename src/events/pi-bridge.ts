@@ -393,8 +393,6 @@ export interface AttachPiEventBridgeOptions {
   }) => RunUsagePayload | undefined;
   readonly sessionId?: string;
   readonly now?: () => number;
-  /** Every finished assistant message of this conversation, except in scheduled runs. */
-  readonly onReply?: (message: AssistantMessage) => void;
   /** Places input that a failed run left queued. */
   readonly wakeQueue?: () => Promise<void>;
 }
@@ -425,6 +423,8 @@ interface TrackedRun {
   /** Set by a failed model call and cleared again when a retry answers. */
   modelFailure?: { failure: ModelFailure; messageId: string; entryId: number };
   stopped?: boolean;
+  /** The user sent a message into this run, whatever started it. */
+  userWaiting?: boolean;
 }
 
 /**
@@ -729,7 +729,6 @@ export async function attachPiEventBridge(
         if (message.role === "assistant") {
           const runId = ensureRunId();
           const messageId = ensureMessageId();
-          if (activeRun?.origin !== "schedule") options.onReply?.(message);
           if (message.stopReason === "error" && isBudgetExceededMessage(message.errorMessage)) {
             const notice = stripBudgetExceededPrefix(message.errorMessage ?? "Budget exceeded.");
             if (activeRun) {
@@ -832,11 +831,14 @@ export async function attachPiEventBridge(
           // USP user messages and Telegram question quick-replies are persisted directly via
           // `service.events.emitDurable` with their exact reply_to, option_id, and clean text.
           const preEmittedMsgId = requestId ? extractPreEmittedMessageId(requestId) : null;
+          const classified = requestId ? classifyRequestIds([requestId]) : undefined;
+          if (activeRun && (preEmittedMsgId || classified?.origin === "user")) {
+            activeRun.userWaiting = true;
+          }
           if (preEmittedMsgId) {
             options.bus.bindEntryToMessage(sessionId, event.entry.id, preEmittedMsgId);
             break;
           }
-          const classified = requestId ? classifyRequestIds([requestId]) : undefined;
           const origin: MessageOrigin = classified?.origin ?? activeRun?.origin ?? "user";
           if (origin !== "user") break;
           const channel = requestId?.startsWith("tg:") ? "telegram" : activeRun?.channel;
@@ -1022,7 +1024,7 @@ export async function attachPiEventBridge(
                 : "completed";
           // Only someone waiting for an answer is told in the thread; other runs just fail.
           const unanswered = status === "failed" ? finished.modelFailure : undefined;
-          if (unanswered && finished.origin === "user") {
+          if (unanswered && (finished.origin === "user" || finished.userWaiting)) {
             options.bus.emitDurable(
               {
                 type: "message.created",

@@ -51,6 +51,8 @@ export interface SlashCommandReply {
 export interface SubmittedReply {
   entryId?: number;
   answerId?: string | number;
+  /** The failed run a notice is about. */
+  failureId?: number;
   text: string | null;
 }
 

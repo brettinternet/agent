@@ -905,6 +905,8 @@ export async function assembleKernelRuntime(
     : undefined;
   shadowRunner?.pruneRetention(nowFn());
 
+  const providerHealth = new ProviderHealth(stores.store.appDb, nowFn);
+
   const coreExtension = defineExtension({
     name: "agent",
     tools: coreTools,
@@ -922,6 +924,7 @@ export async function assembleKernelRuntime(
       telemetryHooks.createTelemetryToolHook(),
       volatileEnvelopeHook,
       telemetryHooks.createGenerationHook(),
+      providerHealth.createGenerationHook(),
       ...(shadowRunner ? [shadowRunner.createGenerationHook(), shadowRunner.createToolHook()] : []),
       compactionHook,
     ],
@@ -955,8 +958,6 @@ export async function assembleKernelRuntime(
     },
     onWaitNotify: options.onWaitNotify,
   });
-
-  const providerHealth = new ProviderHealth(stores.store.appDb, nowFn);
 
   let harness: Harness;
   let models: Models;
@@ -1061,7 +1062,6 @@ export async function assembleKernelRuntime(
       spendGuard: stores.spendGuard,
       telemetryHooks,
       waitController,
-      providerHealth,
       envelopeStore,
       restrictedHosts: options.restrictedHosts,
       restrictedMcpServers: options.restrictedMcpServers,

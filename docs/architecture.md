@@ -31,14 +31,17 @@ NDJSON stdin / scripts ───────┘         │            + exclusi
 ## Provider Failures
 
 - `src/provider-error.ts` turns provider error text into a kind and a fixed
-  sentence. Only the trace keeps the provider text.
+  sentence. The provider text stays in the trace and the durable session
+  records; it is not shown, logged, or sent.
 - `waitForReply` returns `null` when there is no answer. Interactive channels
   pass `explainFailure` to get the notice instead.
-- `src/provider-health.ts` watches every `Models` call and keeps one
-  `provider_outages` row per refusing provider (out of credits, key rejected) in
-  `app.sqlite`: sessions on that provider show `SessionSummary.error`, and each
-  outage is logged and announced once, across restarts. A successful side call
-  (triage, titles) does not end an outage that has refused a reply.
+- `src/provider-health.ts` keeps one `provider_outages` row per refusing
+  provider (out of credits, key rejected) in `app.sqlite`. Any refused `Models`
+  call starts an outage. Only an agent run's answer (a Pi Durable generation:
+  chat, schedule, reminder, inbox, watch, deep worker) from a call started after
+  the last refusal ends it; small `completeSimple` calls never do. Sessions on
+  that provider, archived ones included, show `SessionSummary.error` while it
+  lasts, and each outage is logged and announced once, across restarts.
 - Schedule runs that fail with out of credits, key rejected, or unavailable do
   not count toward the three-failure pause. Already paused schedules stay
   paused.

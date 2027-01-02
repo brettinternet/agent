@@ -1719,10 +1719,10 @@ export class UnharnessChannel {
     for (const sessionId of this.streams.sessionRuntimes.keys()) this.syncSessionError(sessionId);
   }
 
-  /** Shows an outage of the session's own provider; sessions on another one are unaffected. */
+  /** Shows an outage of the session's own provider, archived or not; others are unaffected. */
   private syncSessionError(sessionId: string): void {
     const runtime = this.streams.sessionRuntimes.get(sessionId);
-    if (!runtime || runtime.log.isArchived()) return;
+    if (!runtime) return;
     const outage = this.service.providerHealth.get(this.service.getModel(sessionId).provider);
     const next = outage ? outageSessionError(outage) : null;
     if ((runtime.log.getSummary().error?.message ?? null) === (next?.message ?? null)) return;

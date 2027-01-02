@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import { GenerationTask, hook } from "@earendil-works/pi-durable";
 import { classifyProviderError } from "./provider-error.ts";
 import { formatProviderLabel } from "./provider-wait.ts";
 import { isBudgetExceededMessage } from "./telemetry/spend-guard.ts";
@@ -23,7 +24,6 @@ interface OutageRow {
   provider: string;
   kind: ProviderOutageKind;
   since: number;
-  reply_refused: number;
   /** `AssistantMessage.timestamp` of the newest refused call: when that call started. */
   refused_at: number;
   ended: number;
@@ -35,10 +35,9 @@ interface OutageRow {
  * watching the outcome of each model call. One row is one outage: it is announced once, and once
  * more when calls work again.
  *
- * A "reply" is an answer in a session's own conversation, reported by its event bridge. Anything
- * else (triage, titles, compaction, schedules, deep jobs) is a side call: it asks for little and can
- * still pass on a nearly empty account, so it does not end an outage that has refused a reply. A call
- * that started before the last refusal proves nothing either.
+ * Only a full agent run that gets its answer ends an outage: a chat reply, a schedule, reminder,
+ * inbox, watch or deep worker run. Small calls (triage, titles, compaction) ask for little and can
+ * still pass on a nearly empty account. A call that started before the last refusal proves nothing.
  */
 export class ProviderHealth {
   private readonly db: Database;
@@ -59,7 +58,6 @@ export class ProviderHealth {
       provider TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       since INTEGER NOT NULL,
-      reply_refused INTEGER NOT NULL,
       refused_at INTEGER NOT NULL,
       ended INTEGER NOT NULL,
       announced INTEGER NOT NULL
@@ -83,24 +81,28 @@ export class ProviderHealth {
     this.announce();
   }
 
-  record(message: AssistantMessage, reply: boolean): void {
-    if (message.stopReason === "aborted") return;
-    if (message.stopReason !== "error") {
-      this.succeeded(message, reply);
-      return;
-    }
-    if (isBudgetExceededMessage(message.errorMessage)) return;
-    const kind = classifyProviderError(message.errorMessage);
-    if (kind === "out_of_credits" || kind === "key_rejected") {
-      this.refused(message, kind, reply);
-    }
+  /** Ends an outage when an agent run gets its answer. */
+  createGenerationHook() {
+    return hook(GenerationTask, {
+      afterResponse: (message) => {
+        if (message.stopReason !== "stop" && message.stopReason !== "length") return;
+        try {
+          this.succeeded(message);
+        } catch {
+          // As below: bookkeeping must never fail the run.
+        }
+      },
+    });
   }
 
-  /** Reports the outcome of every `streamSimple` and `completeSimple` call as a side call. */
+  /** Starts an outage when any `streamSimple` or `completeSimple` call is refused. */
   observe(inner: Models): Models {
     const record = (message: AssistantMessage) => {
+      if (message.stopReason !== "error" || isBudgetExceededMessage(message.errorMessage)) return;
+      const kind = classifyProviderError(message.errorMessage);
+      if (kind !== "out_of_credits" && kind !== "key_rejected") return;
       try {
-        this.record(message, false);
+        this.refused(message, kind);
       } catch {
         // Health bookkeeping must never fail a model call (e.g. database closing).
       }
@@ -133,37 +135,28 @@ export class ProviderHealth {
       .get(provider) as OutageRow | null;
   }
 
-  private refused(message: AssistantMessage, kind: ProviderOutageKind, reply: boolean): void {
+  private refused(message: AssistantMessage, kind: ProviderOutageKind): void {
     const { provider, timestamp } = message;
     const row = this.row(provider);
     if (row && !row.ended) {
       this.db
-        .prepare(
-          `UPDATE provider_outages SET kind = ?, reply_refused = ?, refused_at = ?
-           WHERE provider = ?`,
-        )
-        .run(
-          kind,
-          row.reply_refused || reply ? 1 : 0,
-          Math.max(row.refused_at, timestamp),
-          provider,
-        );
+        .prepare("UPDATE provider_outages SET kind = ?, refused_at = ? WHERE provider = ?")
+        .run(kind, Math.max(row.refused_at, timestamp), provider);
       if (row.kind !== kind) this.changed();
       return;
     }
     // A recovery nobody heard about yet means the old outage never ended for the user.
     this.db
-      .prepare("INSERT OR REPLACE INTO provider_outages VALUES (?, ?, ?, ?, ?, 0, ?)")
-      .run(provider, kind, row?.since ?? this.now(), reply ? 1 : 0, timestamp, row ? 1 : 0);
+      .prepare("INSERT OR REPLACE INTO provider_outages VALUES (?, ?, ?, ?, 0, ?)")
+      .run(provider, kind, row?.since ?? this.now(), timestamp, row ? 1 : 0);
     const cause = kind === "out_of_credits" ? "out of credits" : "API key rejected";
     this.log(`provider-outage: ${formatProviderLabel(provider)} refuses model calls (${cause})`);
     this.changed();
   }
 
-  private succeeded({ provider, timestamp }: AssistantMessage, reply: boolean): void {
+  private succeeded({ provider, timestamp }: AssistantMessage): void {
     const row = this.row(provider);
     if (!row || row.ended || timestamp < row.refused_at) return;
-    if (row.reply_refused && !reply) return;
     if (row.announced) {
       this.db
         .prepare("UPDATE provider_outages SET ended = 1, announced = 0 WHERE provider = ?")

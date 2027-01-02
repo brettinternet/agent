@@ -861,6 +861,40 @@ describe("AgentService core durability, security, and approval gates", () => {
     ]);
   });
 
+  it("gives messages steered into one failed run the same notice to send once", async () => {
+    const directory = await testDirectory();
+    const release = Promise.withResolvers<void>();
+    const f = fake([
+      async () => {
+        await release.promise;
+        return fauxAssistantMessage(fauxToolCall("synthetic_unknown_tool", {}), {
+          stopReason: "toolUse",
+        });
+      },
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "402: Payment required" }),
+    ]);
+    const service = await openService({ directory, buildModels: () => f.models, model: f.model });
+    try {
+      const first = await service.submit("steer-1", "First");
+      await waitFor(() => f.provider.state.callCount === 1);
+      const steered = [
+        await service.submit("steer-2", "Second", "steer"),
+        await service.submit("steer-3", "Third", "steer"),
+      ];
+      release.resolve();
+      const replies = await Promise.all(
+        [first, ...steered].map((submission) =>
+          service.waitForReply(submission, { explainFailure: true }),
+        ),
+      );
+      expect(replies.map((reply) => reply?.status)).toEqual(["failed", "failed", "failed"]);
+      expect(new Set(replies.map((reply) => reply?.failureId)).size).toBe(1);
+      expect(replies[0]?.failureId).toBeNumber();
+    } finally {
+      await service.close();
+    }
+  });
+
   it("annotates time gaps, skips idle rollover while approvals are pending, and resets cleanly after idle gap", async () => {
     const directory = await testDirectory();
     let clock = Date.UTC(2026, 3, 21, 16, 0, 0); // 2026-04-21 16:00 UTC

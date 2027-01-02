@@ -11,6 +11,7 @@ import {
   type Conversation,
   type ConversationId,
   type defineExtension,
+  type EntryId,
   type Harness,
   InboxDoc,
   LiveDoc,
@@ -48,7 +49,6 @@ import {
 import { formatModelRef, modelRefsEqual, resolveSelectableModels } from "../models.ts";
 import type { ApprovalRecord, InboundEventSource, PolicyGate } from "../policy/gate.ts";
 import { describeUnanswered, noReplyNotice } from "../provider-error.ts";
-import type { ProviderHealth } from "../provider-health.ts";
 import type { ProviderWaitController } from "../provider-wait.ts";
 import type { QuestionStore } from "../questions/store.ts";
 import {
@@ -71,6 +71,8 @@ export interface ReplyResult {
   entryId: number;
   /** Absent when there is no answer entry and `text` is a notice. */
   answerId?: number;
+  /** The failed run a notice is about, so it is shown once however many messages were waiting. */
+  failureId?: number;
   text: string | null;
   status?: "completed" | "budget_exceeded" | "failed";
   /** Ephemeral conversation ID when the turn executed outside a persistent session (e.g. inbox digests). */
@@ -190,7 +192,6 @@ export interface KernelSessionManagerDeps {
   readonly spendGuard: SpendGuard;
   readonly telemetryHooks: TelemetryHookCoordinator;
   readonly waitController: ProviderWaitController;
-  readonly providerHealth: ProviderHealth;
   readonly envelopeStore: TurnEnvelopeStore;
   readonly restrictedHosts: ReadonlySet<string>;
   readonly restrictedMcpServers: ReadonlySet<string>;
@@ -400,7 +401,6 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
       },
       sessionId,
       now: deps.now,
-      onReply: (message) => deps.providerHealth.record(message, true),
       wakeQueue: () => wakeQueue(sessionId, conversationId),
     });
     deps.sessionBridges.set(sessionId, bridge);
@@ -1253,6 +1253,20 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     return submission;
   }
 
+  /** The error that ended the run holding `from`: the first one no retry or later turn followed. */
+  async function failedRunEntry(conv: Conversation, from: EntryId): Promise<number | undefined> {
+    const page = await conv.entries({ minEntryId: from }, 200, undefined, context);
+    const entries = page.items.toReversed();
+    return entries.find((entry, i) => {
+      const message = entry.model?.[0];
+      return (
+        message?.role === "assistant" &&
+        message.stopReason === "error" &&
+        entries[i + 1]?.model?.[0]?.role !== "assistant"
+      );
+    })?.id;
+  }
+
   async function waitForReply(
     submission: Awaited<ReturnType<Conversation["submit"]>>,
     options: { readonly explainFailure?: boolean } = {},
@@ -1333,26 +1347,23 @@ export function createKernelSessionManager(deps: KernelSessionManagerDeps): Kern
     const settled = await submission.wait(context);
     const sessionId = submissionToSession.get(submission.id) ?? DEFAULT_SESSION_ID;
     submissionToSession.delete(submission.id);
+    const conv = deps.sessionConversations.get(sessionId) ?? deps.root;
     if (settled.status !== "done" || settled.type !== "input") {
-      if (
+      const budget =
         settled.status === "unanswered" &&
         settled.type === "input" &&
         typeof settled.detail === "string" &&
         isBudgetExceededMessage(settled.detail)
-      ) {
-        return {
-          entryId: settled.entry ?? 0,
-          text: stripBudgetExceededPrefix(settled.detail),
-          status: "budget_exceeded",
-        };
-      }
+          ? stripBudgetExceededPrefix(settled.detail)
+          : null;
       const failure = options.explainFailure ? describeUnanswered(settled) : null;
-      if (failure) {
-        return { entryId: 0, text: noReplyNotice(failure), status: "failed" };
-      }
-      return null;
+      if (budget === null && !failure) return null;
+      const entry = settled.type === "input" ? settled.entry : undefined;
+      const failureId = entry === undefined ? undefined : await failedRunEntry(conv, entry);
+      const notice = { entryId: entry ?? 0, ...(failureId === undefined ? {} : { failureId }) };
+      if (budget !== null) return { ...notice, text: budget, status: "budget_exceeded" };
+      return failure ? { ...notice, text: noReplyNotice(failure), status: "failed" } : null;
     }
-    const conv = deps.sessionConversations.get(sessionId) ?? deps.root;
     const entry = await conv.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
     void maybeAutoCompact(sessionId).catch(() => {});
     return {

@@ -828,8 +828,8 @@ async function main() {
         service,
         broker: questionBroker,
         whenBusy: config.channels.telegram.when_busy,
-        sendReply: async (chatId, text, entryId) => {
-          await telegram?.sendText(chatId, text, { entryId });
+        sendReply: async (chatId, reply) => {
+          await telegram?.sendReply(chatId, reply);
         },
       }),
       onScheduleAction: (event) => executeScheduleAction(service, event.action, event.scheduleId),

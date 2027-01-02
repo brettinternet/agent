@@ -7,7 +7,7 @@ export type ProviderErrorKind =
   | "unavailable"
   | "other";
 
-/** Why a model call has no answer, in our own words. Provider text never leaves the trace. */
+/** Why a model call has no answer, in our own words. Provider text is never shown or sent. */
 export interface ModelFailure {
   readonly kind: ProviderErrorKind | "budget";
   /** Lower-case clause without a full stop, for use inside a sentence. */

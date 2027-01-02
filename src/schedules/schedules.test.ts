@@ -365,7 +365,10 @@ describe("durable recurring schedules", () => {
     prov.setResponses(
       Array.from(
         { length: 20 },
-        () => () => fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+        () => () =>
+          errorMessage
+            ? fauxAssistantMessage("", { stopReason: "error", errorMessage })
+            : fauxAssistantMessage("Synced"),
       ),
     );
 
@@ -409,8 +412,9 @@ describe("durable recurring schedules", () => {
     });
     await service.close();
 
-    for (let run = 1; run <= 6; run += 1) {
-      if (run === 4) errorMessage = "upstream outage";
+    for (let run = 1; run <= 7; run += 1) {
+      if (run === 4) errorMessage = "";
+      if (run === 5) errorMessage = "upstream outage";
       nowMs += 30 * 60_000;
       service = await openService({
         directory,
@@ -432,7 +436,10 @@ describe("durable recurring schedules", () => {
         expect(rec?.status).toBe("active");
         expect(rec?.consecutiveFailures).toBe(0);
         expect(rec?.lastError).toBe("The model provider is out of credits.");
+        expect(service.providerHealth.get("faux")?.kind).toBe("out_of_credits");
       }
+      // A scheduled run that gets its answer ends the outage; no chat message is needed.
+      if (run === 4) expect(service.providerHealth.get("faux")).toBeNull();
       await service.close();
     }
 
@@ -449,8 +456,7 @@ describe("durable recurring schedules", () => {
       expect(rec?.consecutiveFailures).toBe(3);
       expect(rec?.pausedReason).toContain("3 consecutive failures");
       expect(rec?.nextRunAt).toBeNull();
-      expect(alerts).toHaveLength(1);
-      expect(alerts[0]?.autoPaused).toBe(true);
+      expect(alerts.filter((alert) => alert.autoPaused)).toHaveLength(1);
     } finally {
       await service.close();
     }
