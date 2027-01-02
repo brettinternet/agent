@@ -828,7 +828,12 @@ describe("AgentService core durability, security, and approval gates", () => {
       return true;
     }) as typeof process.stderr.write;
     const open = async () => {
-      const service = await openService({ directory, buildModels: () => f.models, model: f.model });
+      const service = await openService({
+        directory,
+        buildModels: () => f.models,
+        model: f.model,
+        config: AgentConfigSchema.parse({ channels: { tell: { enabled: false } } }),
+      });
       service.startProviderAlerts(async (body) => {
         alerts.push(body);
       });
@@ -892,6 +897,7 @@ describe("AgentService core durability, security, and approval gates", () => {
     ]);
     f.models.setProvider(backup.provider);
     const config = AgentConfigSchema.parse({
+      channels: { tell: { enabled: false } },
       models: { fallbacks: [{ provider: "faux" }, { provider: "openrouter", id: "backup-1" }] },
     });
     const alerts: string[] = [];
@@ -975,7 +981,10 @@ describe("AgentService core durability, security, and approval gates", () => {
       directory: await testDirectory(),
       buildModels: () => f.models,
       model: f.model,
-      config: AgentConfigSchema.parse({ models: { fallbacks: [{ provider: "faux" }] } }),
+      config: AgentConfigSchema.parse({
+        channels: { tell: { enabled: false } },
+        models: { fallbacks: [{ provider: "faux" }] },
+      }),
     });
     const alerts: string[] = [];
     service.startProviderAlerts(async (body) => {
