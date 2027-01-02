@@ -456,7 +456,8 @@ describe("durable recurring schedules", () => {
       expect(rec?.consecutiveFailures).toBe(3);
       expect(rec?.pausedReason).toContain("3 consecutive failures");
       expect(rec?.nextRunAt).toBeNull();
-      expect(alerts.filter((alert) => alert.autoPaused)).toHaveLength(1);
+      // The successful run's result, then the pause; no failed run alerts on its own.
+      expect(alerts.map((alert) => alert.autoPaused)).toEqual([false, true]);
     } finally {
       await service.close();
     }
