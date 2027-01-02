@@ -558,6 +558,9 @@ describe("UnharnessChannel (USP v0)", () => {
       expect(during?.status).toBe("error");
       expect(during?.error?.kind).toBe("quota_exceeded");
       expect(during?.error?.hint).toContain("Add credits");
+      // A session archived during the outage must not keep the error once it is over.
+      const { id: shelved } = await service.createSession({ title: "Shelved" });
+      await service.archiveSession(shelved);
 
       expect((await send("And now?")).status).toBe(202);
       await finished(2);
@@ -565,6 +568,13 @@ describe("UnharnessChannel (USP v0)", () => {
       const after = await mainSession();
       expect(after?.status).toBe("idle");
       expect(after?.error).toBeUndefined();
+      const restore = await fetch(`${channel.url}/usp/v1/sessions/${shelved}/restore`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      const { session } = (await restore.json()) as { session: { error?: unknown } };
+      expect(session.error).toBeUndefined();
 
       // Shown but never started: accepted, so the app does not send it a second time.
       const submit = service.submit;
